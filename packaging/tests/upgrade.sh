@@ -30,7 +30,9 @@ elif command -v apt-get >/dev/null; then
   install_package() { apt-get install -y "$1"; }
   remove_package() { apt-get remove -y -qq "$package"; }
 elif command -v pacman >/dev/null; then
-  pacman -Syu --noconfirm --needed curl dbus systemd python-dbus python-gobject >/dev/null
+  # Without --needed: the image installed dbus before the dbus group existed,
+  # so the bus may not run its launch helper until dbus is installed again.
+  pacman -Syu --noconfirm curl dbus systemd python-dbus python-gobject >/dev/null
   install_package() { pacman -U --noconfirm "$1"; }
   remove_package() { pacman -R --noconfirm "$package"; }
 else
