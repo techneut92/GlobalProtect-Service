@@ -1232,10 +1232,25 @@ Two new patches to openconnect, in `crates/openconnect/deps/patches`:
   key the session accepted before. `gpst_stop_background()` ends the thread
   before the main loop pauses, ends or leaves ESP. A failed HIP check that the
   gateway did not refuse is tried again after a minute. A tunnel through a
-  proxy or over TLS still does both in the main loop.
+  proxy still does both in the main loop.
+- **0018:** `receive_esp_packet()` in `esp.c` (new) checks the sequence number
+  of an ESP packet after the packet is authenticated, as upstream openconnect
+  does. `gnutls-esp.c` and `openssl-esp.c` did it before that. After a rekey,
+  `gpst_parse_config_xml()` lets no more packets in under the old keys, whose
+  ciphers are gone by then.
+- **0019:** `background_action()` in `gpst.c` also serves a tunnel over TLS.
+- **0020:** `gpst_esp_lossy()` in `gpst.c` (new) compares the ESP packets sent
+  and received, probes the gateway when few come in, and leaves ESP when 6
+  probes go unanswered before 5 are answered. Silence stays with dead peer
+  detection. `esp_setup()` starts the count of the first probes again, so that
+  ESP gets repeats after every rekey. `gpst_esp_replaced()` keeps the
+  tunnel on TLS when that happens within 10 minutes of a rekey, or when ESP
+  falls silent within that time for the second time. `gpst_esp_failed()` logs
+  what came in and what was dropped.
 
-`src/test_gateway.rs` has a gateway with an ESP tunnel for the test of this,
-and `vpn_run_mainloop()` in `vpn.c`, which only tests call, allows ESP.
+`src/test_gateway.rs` has a gateway with a tunnel over ESP or TLS for the tests
+of this, and `vpn_run_mainloop()` in `vpn.c`, which only tests call, allows
+ESP.
 
 ### Third-party components
 

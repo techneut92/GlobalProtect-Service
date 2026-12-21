@@ -8,8 +8,18 @@
   around 7 seconds over the first answer on a new connection. The HIP check
   and the renewal of the tunnel's keys waited for that while no traffic went
   through, and with a short dead peer detection interval the tunnel then often
-  fell back from ESP to TLS. While ESP carries the tunnel, both now wait beside
-  it, and the renewal goes over the connection that is already answering.
+  fell back from ESP to TLS. Both now wait beside the tunnel, over ESP and over
+  TLS, and the renewal goes over the connection that is already answering.
+- **Nothing came through the tunnel for up to two minutes** when a gateway
+  stopped carrying ESP some hours after the login. A stray packet now and then
+  was enough to take ESP for a working tunnel. The service now probes the
+  gateway when few packets come in, and moves to TLS within about 10 seconds
+  when most probes go unanswered. ESP then came up and failed again after every
+  renewal of the keys, some 40 seconds each time: the tunnel now stays on TLS
+  until the next login. The log tells what came in when ESP failed.
+- **One stray ESP packet could cut off the tunnel.** The sequence number of a
+  packet counted before the packet was known to come from the gateway, so one
+  with a high number made all later ones too old.
 - **A reconnect could hang for over two minutes** when the gateway did not
   take the connection. An address now gets 10 seconds, and a request to the
   gateway 30, after which the tunnel tries again.

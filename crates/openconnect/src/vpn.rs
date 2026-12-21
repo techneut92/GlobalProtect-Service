@@ -1144,16 +1144,15 @@ mod tests {
     assert_eq!(end, ConnectEnd::Cancelled);
   }
 
-  /// The gateway takes 3 s over the first answer on a new connection, and
-  /// drops the old ESP keys as it hands out new ones.
-  #[test]
-  fn a_rekey_keeps_the_tunnel_going_while_the_gateway_takes_its_time() {
-    use crate::test_gateway::slow_esp_gateway;
+  /// Send packets through a tunnel to a gateway, 50 a second, until it saw the
+  /// request `last`. Returns the requests and packets the gateway got.
+  fn tunnel_until(
+    gateway: &crate::test_gateway::SlowGateway,
+    last: (usize, &str),
+  ) -> (Vec<crate::test_gateway::Request>, Vec<crate::test_gateway::Packet>) {
     use std::os::fd::AsRawFd;
     use std::sync::mpsc;
 
-    let delay = Duration::from_secs(3);
-    let gateway = slow_esp_gateway(Duration::from_secs(1), delay);
     let vpn = Arc::new(
       Vpn::builder(&gateway.url, "authcookie=x")
         .script("/bin/sh".to_string())
@@ -1176,29 +1175,86 @@ mod tests {
     });
 
     let mut requests = Vec::new();
-    while !requests.contains(&(2, "/ssl-vpn/hipreportcheck.esp".to_string())) {
-      let request = gateway.requests.recv_timeout(Duration::from_secs(10));
-      requests.push(request.expect("no second rekey"));
+    while requests.last() != Some(&(last.0, last.1.to_string())) {
+      let request = gateway.requests.recv_timeout(Duration::from_secs(20));
+      requests.push(request.unwrap_or_else(|_| panic!("no {last:?} after {requests:?}")));
     }
+    // Long enough for packets after that request.
+    std::thread::sleep(Duration::from_millis(500));
     vpn.disconnect();
     let end = ended
       .recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(2))
       .expect("the attempt did not end");
     assert_eq!(end, ConnectEnd::Cancelled);
+    (requests, gateway.packets.try_iter().collect())
+  }
 
-    let packets: Vec<_> = gateway.packets.try_iter().collect();
-    let took = *packets.last().unwrap() - packets[0];
-    assert!(took > delay, "the tunnel carried packets for {took:?}");
-    let gap = packets.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+  /// The paths of the requests on one connection.
+  fn paths(requests: &[crate::test_gateway::Request], connection: usize) -> Vec<&str> {
+    let of_connection = requests.iter().filter(|(number, _)| *number == connection);
+    of_connection.map(|(_, path)| path.as_str()).collect()
+  }
+
+  fn longest_gap(packets: &[crate::test_gateway::Packet]) -> Duration {
+    packets.windows(2).map(|pair| pair[1].0 - pair[0].0).max().unwrap()
+  }
+
+  const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
+  const HIP_CHECK: &str = "/ssl-vpn/hipreportcheck.esp";
+
+  /// The gateway takes 3 s over the first answer on a new connection, and
+  /// drops the old ESP keys as it hands out new ones.
+  #[test]
+  fn a_rekey_keeps_the_tunnel_going_while_the_gateway_takes_its_time() {
+    use crate::test_gateway::{Carrier, TLS_TUNNEL, slow_gateway};
+
+    let delay = Duration::from_secs(3);
+    let tls = std::thread::spawn(move || {
+      let gateway = slow_gateway(Carrier::Tls, Duration::from_secs(1), delay);
+      tunnel_until(&gateway, (2, TLS_TUNNEL))
+    });
+    let gateway = slow_gateway(Carrier::Esp, Duration::from_secs(1), delay);
+    let esp = tunnel_until(&gateway, (2, HIP_CHECK));
+
+    for (requests, packets) in [&esp, &tls.join().unwrap()] {
+      let took = packets.last().unwrap().0 - packets[0].0;
+      assert!(took > delay, "the tunnel carried packets for {took:?}: {requests:?}");
+      let gap = longest_gap(packets);
+      assert!(
+        gap < Duration::from_secs(1),
+        "the tunnel stood still for {gap:?}: {requests:?}"
+      );
+      assert_eq!(paths(requests, 0)[..2], [GETCONFIG, HIP_CHECK]);
+      assert_eq!(paths(requests, 1)[..3], [HIP_CHECK, GETCONFIG, HIP_CHECK], "the rekey");
+    }
+  }
+
+  /// Every second or so a packet still comes in, so the gateway is no dead
+  /// peer. The TLS tunnel then stays, also after the next rekey.
+  #[test]
+  #[ignore = "takes 25 s"]
+  fn a_gateway_that_loses_most_esp_packets_after_a_rekey_gets_a_tls_tunnel() {
+    use crate::test_gateway::{Carrier, TLS_TUNNEL, slow_gateway};
+
+    let gateway = slow_gateway(Carrier::LossyEspAfterRekey, Duration::from_secs(12), Duration::ZERO);
+    let (requests, packets) = tunnel_until(&gateway, (3, TLS_TUNNEL));
+
+    assert_eq!(paths(&requests, 0), [GETCONFIG, HIP_CHECK]);
+    assert_eq!(
+      paths(&requests, 1),
+      [HIP_CHECK, GETCONFIG, HIP_CHECK],
+      "the first rekey"
+    );
+    assert_eq!(paths(&requests, 2), [TLS_TUNNEL], "instead of ESP");
+    assert_eq!(
+      paths(&requests, 3),
+      [HIP_CHECK, GETCONFIG, HIP_CHECK, TLS_TUNNEL],
+      "the second rekey"
+    );
+    let first_tls = packets.iter().position(|(_, tls)| *tls).expect("no packet over TLS");
+    assert!(packets[first_tls..].iter().all(|(_, tls)| *tls), "ESP came back");
+    let gap = longest_gap(&packets);
     assert!(gap < Duration::from_secs(1), "the tunnel stood still for {gap:?}");
-
-    let paths = |connection| -> Vec<&str> {
-      let of_connection = requests.iter().filter(|(number, _)| *number == connection);
-      of_connection.map(|(_, path)| path.as_str()).collect()
-    };
-    let (config, hip_check) = ("/ssl-vpn/getconfig.esp", "/ssl-vpn/hipreportcheck.esp");
-    assert_eq!(paths(0), [config, hip_check]);
-    assert_eq!(paths(1), [hip_check, config, hip_check], "the rekey");
   }
 
   /// The exit code of `child`, or `None` when it did not exit within `limit`,

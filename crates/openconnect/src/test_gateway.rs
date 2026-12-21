@@ -83,13 +83,30 @@ pub(crate) fn tunnel_gateway(config: &'static str) -> String {
   url
 }
 
-/// What a [`slow_esp_gateway`] saw.
-pub(crate) struct EspGateway {
+/// What carries the tunnel to a [`slow_gateway`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Carrier {
+  Esp,
+  /// ESP comes up after a rekey, but the gateway then answers no probe, and
+  /// sends a packet every second or so.
+  LossyEspAfterRekey,
+  Tls,
+}
+
+/// The request that opens the TLS tunnel, as [`SlowGateway::requests`] has it.
+pub(crate) const TLS_TUNNEL: &str = "TLS tunnel";
+
+/// A request's connection, counted from 0, and path.
+pub(crate) type Request = (usize, String);
+
+/// When a packet sent through the tunnel came in, and whether over TLS.
+pub(crate) type Packet = (Instant, bool);
+
+/// What a [`slow_gateway`] saw.
+pub(crate) struct SlowGateway {
   pub(crate) url: String,
-  /// Each request's connection, counted from 0, and path.
-  pub(crate) requests: mpsc::Receiver<(usize, String)>,
-  /// When each packet sent through the tunnel came in, over ESP.
-  pub(crate) packets: mpsc::Receiver<Instant>,
+  pub(crate) requests: mpsc::Receiver<Request>,
+  pub(crate) packets: mpsc::Receiver<Packet>,
 }
 
 /// The gateway's ESP keys, the same ones for both directions and each rekey.
@@ -100,11 +117,11 @@ const ESP_PROBE_ADDRESS: [u8; 4] = [10, 99, 0, 1];
 /// An ESP probe's size on the wire. The packets of a test are smaller.
 const ESP_PROBE_SIZE: usize = 84;
 
-/// A gateway on 127.0.0.1 with an ESP tunnel, whose keys are due a rekey
-/// `rekey` after it handed them out. It drops the old keys as it hands out new
-/// ones, and takes `delay` over the first answer on every connection after the
-/// first.
-pub(crate) fn slow_esp_gateway(rekey: Duration, delay: Duration) -> EspGateway {
+/// A gateway on 127.0.0.1 with a tunnel over ESP or TLS that is due a rekey
+/// `rekey` after each configuration. It drops the old ESP keys as it hands out
+/// new ones, and takes `delay` over the first answer on every connection after
+/// the first.
+pub(crate) fn slow_gateway(carrier: Carrier, rekey: Duration, delay: Duration) -> SlowGateway {
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   let url = format!("https://{}/", listener.local_addr().unwrap());
   let esp = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -115,21 +132,34 @@ pub(crate) fn slow_esp_gateway(rekey: Duration, delay: Duration) -> EspGateway {
   let keys = Arc::new(AtomicU32::new(0));
 
   std::thread::spawn({
-    let keys = Arc::clone(&keys);
-    move || answer_esp(&esp, &keys, &received)
+    let (keys, received) = (Arc::clone(&keys), received.clone());
+    move || answer_esp(&esp, &keys, carrier, &received)
   });
   std::thread::spawn(move || {
     for (connection, stream) in listener.incoming().flatten().enumerate() {
-      let requested = requested.clone();
+      let (requested, received) = (requested.clone(), received.clone());
       let keys = Arc::clone(&keys);
       std::thread::spawn(move || {
         let tls = TlsSession::accept(&stream, None);
         let mut wait = if connection == 0 { Duration::ZERO } else { delay };
         while let Some(path) = tls.next_request() {
+          // Only this request has the cookie in its path.
+          let path = if path.contains("authcookie=") {
+            TLS_TUNNEL.to_owned()
+          } else {
+            path
+          };
           let _ = requested.send((connection, path.clone()));
           std::thread::sleep(std::mem::take(&mut wait));
+          if path == TLS_TUNNEL {
+            tls.send(b"START_TUNNEL");
+            return tls.receive_packets(&received);
+          }
           tls.send_response(&match path.as_str() {
-            "/ssl-vpn/getconfig.esp" => esp_config(keys.fetch_add(1, Ordering::SeqCst) + 1, esp_port, rekey),
+            "/ssl-vpn/getconfig.esp" => {
+              let spi = keys.fetch_add(1, Ordering::SeqCst) + 1;
+              tunnel_config(rekey, (carrier != Carrier::Tls).then_some((spi, esp_port)))
+            }
             "/ssl-vpn/hipreportcheck.esp" => {
               "<response><hip-report-needed>no</hip-report-needed></response>".to_owned()
             }
@@ -139,55 +169,78 @@ pub(crate) fn slow_esp_gateway(rekey: Duration, delay: Duration) -> EspGateway {
       });
     }
   });
-  EspGateway { url, requests, packets }
+  SlowGateway { url, requests, packets }
 }
 
-fn esp_config(spi: u32, port: u16, rekey: Duration) -> String {
+/// A tunnel configuration, with ESP on the given SPI and port.
+fn tunnel_config(rekey: Duration, esp: Option<(u32, u16)>) -> String {
   let key = |name: &str, key: &[u8]| {
     let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("<{name}><bits>{}</bits><val>{hex}</val></{name}>", key.len() * 8)
   };
+  let ipsec = esp.map_or_else(String::new, |(spi, port)| {
+    format!(
+      "<ipsec><udp-port>{port}</udp-port>\
+       <ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-128-cbc</enc-algo><hmac-algo>sha1</hmac-algo>\
+       <c2s-spi>0x{spi:08x}</c2s-spi><s2c-spi>0x{spi:08x}</s2c-spi>{}{}{}{}</ipsec>",
+      key("akey-s2c", &ESP_MAC_KEY),
+      key("ekey-s2c", &ESP_CIPHER_KEY),
+      key("akey-c2s", &ESP_MAC_KEY),
+      key("ekey-c2s", &ESP_CIPHER_KEY),
+    )
+  });
   let [a, b, c, d] = ESP_PROBE_ADDRESS;
   format!(
     "<response><ip-address>10.0.0.2</ip-address><netmask>255.255.255.255</netmask>\
-     <gw-address>{a}.{b}.{c}.{d}</gw-address><timeout>{}</timeout><ipsec><udp-port>{port}</udp-port>\
-     <ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-128-cbc</enc-algo><hmac-algo>sha1</hmac-algo>\
-     <c2s-spi>0x{spi:08x}</c2s-spi><s2c-spi>0x{spi:08x}</s2c-spi>{}{}{}{}</ipsec></response>",
+     <gw-address>{a}.{b}.{c}.{d}</gw-address><timeout>{}</timeout>{ipsec}</response>",
     // openconnect rekeys a minute early.
     rekey.as_secs() + 60,
-    key("akey-s2c", &ESP_MAC_KEY),
-    key("ekey-s2c", &ESP_CIPHER_KEY),
-    key("akey-c2s", &ESP_MAC_KEY),
-    key("ekey-c2s", &ESP_CIPHER_KEY),
   )
 }
 
-/// Answer the ESP probes under the current keys, and report other packets.
-fn answer_esp(socket: &UdpSocket, keys: &AtomicU32, received: &mpsc::Sender<Instant>) {
+/// Answer the ESP probes under the current keys, as far as `carrier` has it,
+/// and report other packets.
+fn answer_esp(socket: &UdpSocket, keys: &AtomicU32, carrier: Carrier, received: &mpsc::Sender<Packet>) {
   let mut packet = [0u8; 2048];
   let mut sequence = 0u32;
+  let mut answered = 0;
+  let mut packets = 0;
   while let Ok((size, tunnel)) = socket.recv_from(&mut packet) {
-    let spi = keys.load(Ordering::SeqCst).to_be_bytes();
+    let key = keys.load(Ordering::SeqCst);
+    let spi = key.to_be_bytes();
     if packet[..4] != spi {
       continue;
     }
-    if size < ESP_PROBE_SIZE {
-      let _ = received.send(Instant::now());
-      continue;
-    }
+    let lossy = carrier == Carrier::LossyEspAfterRekey && key > 1;
+    let payload = if size < ESP_PROBE_SIZE {
+      let _ = received.send((Instant::now(), false));
+      packets += 1;
+      if !lossy || packets % 50 != 0 {
+        continue;
+      }
+      b"stray packet    "
+    } else {
+      // ESP comes up with the first answer.
+      if lossy && answered == key {
+        continue;
+      }
+      answered = key;
+      b"monitor\0\0pan ha "
+    };
     sequence += 1;
-    let _ = socket.send_to(&esp_probe_reply(spi, sequence), tunnel);
+    let _ = socket.send_to(&esp_echo_reply(spi, sequence, payload), tunnel);
   }
 }
 
-/// An ESP packet with the ICMP echo reply openconnect waits for.
-fn esp_probe_reply(spi: [u8; 4], sequence: u32) -> Vec<u8> {
+/// An ESP packet with an ICMP echo reply. openconnect waits for the one with
+/// its probe's payload.
+fn esp_echo_reply(spi: [u8; 4], sequence: u32, payload: &[u8; 16]) -> Vec<u8> {
   let mut inner = Vec::with_capacity(48);
   inner.extend([0x45, 0, 0, 44, 0, 0, 0, 0, 64, 1, 0, 0]);
   inner.extend(ESP_PROBE_ADDRESS);
   inner.extend([10, 0, 0, 2]);
   inner.extend([0; 8]);
-  inner.extend(b"monitor\0\0pan ha ");
+  inner.extend(payload);
   // Two bytes of padding, their number, and IPv4 as the next header.
   inner.extend([1, 2, 2, 4]);
 
@@ -325,6 +378,24 @@ impl TlsSession {
     let request = &request[..usize::try_from(read).ok().filter(|&read| read > 0)?];
     let path = request.split(|&byte| byte == b' ').nth(1)?;
     Some(String::from_utf8_lossy(path).into_owned())
+  }
+
+  /// Report the packets that come in through a TLS tunnel, until it closes.
+  fn receive_packets(&self, received: &mpsc::Sender<Packet>) {
+    let mut frame = [0u8; 16384];
+    loop {
+      // SAFETY: reads into a buffer of the given size.
+      let read = unsafe { gnutls_record_recv(self.session, frame.as_mut_ptr().cast(), frame.len()) };
+      if read <= 0 {
+        return;
+      }
+      // The type of the packet, which is 0 for a keepalive.
+      if frame[4..6] == [0, 0] {
+        self.send(&frame[..16]);
+      } else {
+        let _ = received.send((Instant::now(), true));
+      }
+    }
   }
 
   fn send_response(&self, body: &str) {
