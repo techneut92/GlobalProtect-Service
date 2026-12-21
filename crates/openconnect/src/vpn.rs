@@ -1144,6 +1144,63 @@ mod tests {
     assert_eq!(end, ConnectEnd::Cancelled);
   }
 
+  /// The gateway takes 3 s over the first answer on a new connection, and
+  /// drops the old ESP keys as it hands out new ones.
+  #[test]
+  fn a_rekey_keeps_the_tunnel_going_while_the_gateway_takes_its_time() {
+    use crate::test_gateway::slow_esp_gateway;
+    use std::os::fd::AsRawFd;
+    use std::sync::mpsc;
+
+    let delay = Duration::from_secs(3);
+    let gateway = slow_esp_gateway(Duration::from_secs(1), delay);
+    let vpn = Arc::new(
+      Vpn::builder(&gateway.url, "authcookie=x")
+        .script("/bin/sh".to_string())
+        .ignore_tls_errors(true)
+        .dpd_interval(2)
+        .build()
+        .unwrap(),
+    );
+    let (tunnel, device) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let (done, ended) = mpsc::channel();
+    let runner = Arc::clone(&vpn);
+    std::thread::spawn(move || {
+      let end = runner.attempt(|options| ffi::run_mainloop(options, tunnel.as_raw_fd()));
+      done.send(end)
+    });
+    std::thread::spawn(move || {
+      while device.send(b"E ping").is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+      }
+    });
+
+    let mut requests = Vec::new();
+    while !requests.contains(&(2, "/ssl-vpn/hipreportcheck.esp".to_string())) {
+      let request = gateway.requests.recv_timeout(Duration::from_secs(10));
+      requests.push(request.expect("no second rekey"));
+    }
+    vpn.disconnect();
+    let end = ended
+      .recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(2))
+      .expect("the attempt did not end");
+    assert_eq!(end, ConnectEnd::Cancelled);
+
+    let packets: Vec<_> = gateway.packets.try_iter().collect();
+    let took = *packets.last().unwrap() - packets[0];
+    assert!(took > delay, "the tunnel carried packets for {took:?}");
+    let gap = packets.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+    assert!(gap < Duration::from_secs(1), "the tunnel stood still for {gap:?}");
+
+    let paths = |connection| -> Vec<&str> {
+      let of_connection = requests.iter().filter(|(number, _)| *number == connection);
+      of_connection.map(|(_, path)| path.as_str()).collect()
+    };
+    let (config, hip_check) = ("/ssl-vpn/getconfig.esp", "/ssl-vpn/hipreportcheck.esp");
+    assert_eq!(paths(0), [config, hip_check]);
+    assert_eq!(paths(1), [hip_check, config, hip_check], "the rekey");
+  }
+
   /// The exit code of `child`, or `None` when it did not exit within `limit`,
   /// after which it is killed.
   fn exit_code_within(child: libc::pid_t, limit: Duration) -> Option<i32> {
@@ -1242,29 +1299,64 @@ mod tests {
   }
 
   #[test]
-  #[ignore = "takes 40 s"]
-  fn a_handshake_the_gateway_never_answers_fails_after_40_s() {
+  #[ignore = "takes 30 s"]
+  fn a_request_the_gateway_never_answers_fails_after_30_s() {
     use crate::test_gateway::{Silence, silent_gateway};
     use std::time::Instant;
 
-    let (url, waits) = silent_gateway(Silence::Handshake);
-    let vpn = Arc::new(
-      Vpn::builder(&url, "authcookie=x")
+    let attempts = [Silence::Handshake, Silence::GetConfig, Silence::HipCheck].map(|silence| {
+      let (url, waits) = silent_gateway(silence);
+      let vpn = Vpn::builder(&url, "authcookie=x")
         .script("/bin/sh".to_string())
+        .ignore_tls_errors(true)
         .build()
-        .unwrap(),
-    );
+        .unwrap();
+      (silence, waits, spawn_connect(Arc::new(vpn)), Instant::now())
+    });
+    for (silence, waits, ended, started) in attempts {
+      waits
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{silence:?}: the attempt did not reach the gateway"));
+      let end = ended
+        .recv_timeout(Duration::from_secs(40))
+        .unwrap_or_else(|_| panic!("{silence:?}: the request was not given up"));
+      let elapsed = started.elapsed();
+      assert!(
+        matches!(end, ConnectEnd::Exited(code) if code < 0),
+        "{silence:?}: {end:?}"
+      );
+      assert!(
+        (Duration::from_secs(30)..Duration::from_secs(32)).contains(&elapsed),
+        "{silence:?}: given up after {elapsed:?}"
+      );
+    }
+  }
+
+  /// The kernel alone would try for over two minutes.
+  #[test]
+  #[ignore = "takes 10 s"]
+  fn a_gateway_that_takes_no_connection_is_given_up_after_10_s() {
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // SAFETY: shortens the queue of a listener this test holds, to one
+    // connection. With that one waiting, the kernel drops the next.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _waiting = std::net::TcpStream::connect(address).unwrap();
+    let vpn = Vpn::builder(&format!("https://{address}/"), "authcookie=x")
+      .script("/bin/sh".to_string())
+      .build()
+      .unwrap();
+
     let started = Instant::now();
-    let ended = spawn_connect(vpn);
-    waits.recv_timeout(Duration::from_secs(10)).expect("no handshake");
-    let end = ended
-      .recv_timeout(Duration::from_secs(50))
-      .expect("the handshake was not given up");
+    let end = connect_within(Arc::new(vpn), Duration::from_secs(20));
     assert_eq!(end, ConnectEnd::Exited(-libc::EIO));
     let elapsed = started.elapsed();
     assert!(
-      (Duration::from_secs(40)..Duration::from_secs(42)).contains(&elapsed),
-      "the handshake was given up after {elapsed:?}"
+      (Duration::from_secs(10)..Duration::from_secs(12)).contains(&elapsed),
+      "given up after {elapsed:?}"
     );
   }
 

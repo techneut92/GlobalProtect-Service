@@ -1214,6 +1214,29 @@ changes users see are listed in `changelog.md`.
   a release again and creates it with `--verify-tag`. COPR, OBS, the PPA, the
   AUR and Docker publish final tags only.
 
+## 2026-12-21 - The tunnel keeps going while the gateway is slow (#82)
+
+Two new patches to openconnect, in `crates/openconnect/deps/patches`:
+
+- **0016:** `cancellable_connect()` in `ssl.c` gives an address 10 seconds, and
+  `gpst_request()` in `gpst.c` (new) gives the configuration request, the HIP
+  check and the HIP report 30 seconds each, with their connection. The answer
+  to the TLS tunnel's request gets the same limit. When the gateway is out of
+  reach during a HIP check, or as the tunnel falls back from ESP to TLS, the
+  main loop reconnects instead of ending the session.
+- **0017:** while ESP carries the tunnel, `gpst.c` does the HIP check in a
+  thread, on a copy of the session with its own TLS connection
+  (`copy_session()`, `start_background()`). A rekey does the same first and
+  then takes that connection over (`openconnect_take_https()` in `gnutls.c`).
+  The copy accepts a certificate that fails verification only when it has the
+  key the session accepted before. `gpst_stop_background()` ends the thread
+  before the main loop pauses, ends or leaves ESP. A failed HIP check that the
+  gateway did not refuse is tried again after a minute. A tunnel through a
+  proxy or over TLS still does both in the main loop.
+
+`src/test_gateway.rs` has a gateway with an ESP tunnel for the test of this,
+and `vpn_run_mainloop()` in `vpn.c`, which only tests call, allows ESP.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

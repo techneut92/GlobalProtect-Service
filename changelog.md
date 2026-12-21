@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **The tunnel stood still for seconds every hour.** Some gateways take
+  around 7 seconds over the first answer on a new connection. The HIP check
+  and the renewal of the tunnel's keys waited for that while no traffic went
+  through, and with a short dead peer detection interval the tunnel then often
+  fell back from ESP to TLS. While ESP carries the tunnel, both now wait beside
+  it, and the renewal goes over the connection that is already answering.
+- **A reconnect could hang for over two minutes** when the gateway did not
+  take the connection. An address now gets 10 seconds, and a request to the
+  gateway 30, after which the tunnel tries again.
+- **A gateway that was out of reach for a moment could end the session**,
+  during a HIP check or as the tunnel fell back from ESP to TLS. The tunnel
+  now stays up and checks again after a minute, or reconnects.
+
 ## [1.7.0] - 2026-12-11
 
 ### Added

@@ -575,6 +575,9 @@ int vpn_run_mainloop(const vpn_options *options, int tun_fd)
 
 	if (!ret && openconnect_setup_tun_fd(context.vpninfo, tun_fd))
 		ret = 1;
+	/* There are no ESP keys yet, so this only allows ESP once there are. */
+	if (!ret)
+		openconnect_setup_dtls(context.vpninfo, 60);
 	if (!ret)
 		ret = run_mainloop(&context);
 	end_attempt(&context);
