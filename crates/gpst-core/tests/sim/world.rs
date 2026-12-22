@@ -91,6 +91,8 @@ pub struct Plan {
   pub scenario: Scenario,
   /// How many addresses the gateway's name has.
   pub addresses: u8,
+  /// How long the gateway's UDP port is closed, from the first datagram on.
+  pub udp_closed: Duration,
   pub greeting: Greeting,
   pub sabotage: Sabotage,
 }
@@ -100,6 +102,7 @@ impl Plan {
     Plan {
       scenario,
       addresses: 1,
+      udp_closed: Duration::ZERO,
       greeting: Greeting::default(),
       sabotage: Sabotage::None,
     }
@@ -131,8 +134,8 @@ pub struct Run {
   /// Reads of the tunnel that waited in the socket for the core.
   pub left_in_the_socket: usize,
   pub sockets: Vec<Duration>,
-  /// The datagrams the core sent, and those it read of the socket it had: when
-  /// and how long.
+  /// The datagrams the core sent, and those it read and took for the
+  /// gateway's: when and how long.
   pub esp_out: Vec<(Duration, usize)>,
   pub esp_in: Vec<(Duration, usize)>,
   pub esp: EspCounts,
@@ -183,7 +186,7 @@ impl Run {
     probes.map(|(at, _)| *at).collect()
   }
 
-  /// When the core last read a datagram before `until`.
+  /// When the core last heard the gateway over ESP before `until`.
   #[track_caller]
   pub fn last_heard(&self, until: Duration) -> Duration {
     let before = self.esp_in.iter().rfind(|(at, _)| *at < until);
@@ -298,8 +301,9 @@ struct World {
   accepted: Vec<ConnId>,
   /// The core's UDP socket.
   socket: Option<UdpGen>,
-  /// Whether the gateway has its own.
+  /// Whether the gateway has its own, and from when on, once a datagram came.
   udp_open: bool,
+  udp_opens: Option<Duration>,
   /// The UDP path to the gateway and back.
   lanes: [Lane; 2],
   /// The greeting's sequence numbers over ESP, once it came.
@@ -354,6 +358,7 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
     accepted: Vec::new(),
     socket: None,
     udp_open: true,
+    udp_opens: None,
     lanes: [Lane::default(); 2],
     greeting,
     unread: VecDeque::new(),
@@ -615,13 +620,16 @@ impl World {
   /// One input, with everything the core asks for and the check of its
   /// rules.
   fn tell(&mut self, input: Input) {
-    if let Input::Udp { socket, datagram } = &input
-      && self.socket == Some(*socket)
-    {
-      self.run.esp_in.push((self.now, datagram.len()));
-    }
+    let datagram = match &input {
+      Input::Udp { datagram, .. } => datagram.len(),
+      _ => 0,
+    };
+    let taken = self.core.counters().esp.received;
     let now = Time(EPOCH + self.now);
     self.core.handle(now, input);
+    if self.core.counters().esp.received > taken {
+      self.run.esp_in.push((self.now, datagram));
+    }
     self.checked();
     while let Some(action) = self.core.poll_action() {
       let ended = self.run.end.is_some() || self.run.end_after_run.is_some();
@@ -745,7 +753,8 @@ impl World {
   /// A datagram at the gateway. If nothing has its port, the client's socket
   /// hears of it.
   fn datagram(&mut self, socket: UdpGen, data: &[u8]) {
-    if !self.udp_open {
+    let opens = *self.udp_opens.get_or_insert(self.now + self.plan.udp_closed);
+    if !self.udp_open || self.now < opens {
       let trip = self.trip();
       let error = NetError("Connection refused".into());
       return self.at(self.now + trip, What::ToCore(Input::UdpError { socket, error }));

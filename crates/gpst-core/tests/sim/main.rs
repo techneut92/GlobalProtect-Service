@@ -78,11 +78,18 @@ fn between(at: Duration, from: Duration, most: Duration, run: &Run) {
 /// `transports` in turn, with `reconnects` in between.
 #[track_caller]
 fn running(run: &Run, transports: &[Transport], reconnects: usize) {
+  running_after(run, transports, Duration::ZERO);
+  assert_eq!(run.reconnects.len(), reconnects, "{run}");
+}
+
+/// The same without a reconnect, for a tunnel that took `wait` longer to come
+/// up.
+#[track_caller]
+fn running_after(run: &Run, transports: &[Transport], wait: Duration) {
   assert_eq!(run.end, None, "{run}");
   assert_eq!(run.carriers(), transports, "{run}");
   assert_eq!(run.ups.len(), 1, "{run}");
-  between(run.ups[0], Duration::ZERO, SETUP + SCRIPT * 2, run);
-  assert_eq!(run.reconnects.len(), reconnects, "{run}");
+  between(run.ups[0], wait, SETUP + SCRIPT * 2, run);
   assert!(run.measures.answers > 0, "{run}");
 }
 
@@ -550,6 +557,43 @@ fn udp_port_unreachable() {
   });
 }
 
+/// Not a row: the gateway's UDP port opens a moment after the first probes.
+/// Nothing else wakes the core before the device is up.
+#[test]
+fn a_udp_port_that_opens_late_still_gives_esp() {
+  let closed_for = |millis_closed| Plan {
+    udp_closed: millis(millis_closed),
+    ..Plan::new(only("hip_report_needed"))
+  };
+  for (closed, errors) in [(500, 1), (2_500, 3)] {
+    at_every_seed(&closed_for(closed), |run| {
+      running_after(run, &[Negotiating, Esp], secs(errors));
+      let failed = run.logged("ESP receive error: Connection refused");
+      assert_eq!(failed.len() as u64, errors, "{run}");
+      // The errors of the other probes of the burst may come in too, and end
+      // the wait for the next step.
+      let first = run.sockets[0];
+      assert!(
+        (first + secs(1)..=failed[0] + secs(1)).contains(&run.sockets[1]),
+        "{run}"
+      );
+      let next: Vec<Duration> = failed[1..].iter().map(|at| *at + secs(1)).collect();
+      assert_eq!(run.sockets[2..], next, "{run}");
+      let probes = [&[first; 3], &run.sockets[1..]].concat();
+      assert_eq!(run.probes(Duration::ZERO)[..probes.len()], probes, "{run}");
+      assert_eq!(run.logged(FALLBACK), [], "{run}");
+      assert_eq!(run.esp.receive_errors, errors, "{run}");
+    });
+  }
+  // One that opens too late: four more probes, and TLS in time.
+  at_every_seed(&closed_for(6_000), |run| {
+    running_after(run, &[Negotiating, Tls], secs(5));
+    assert_eq!(run.sockets.len(), 5, "{run}");
+    let attempt = run.once("ESP magic selected from gw-address");
+    assert_eq!(run.once(FALLBACK), attempt + secs(5), "{run}");
+  });
+}
+
 #[test]
 fn pause_on_esp() {
   let mut scenarios = matrix::scenarios("pause_on_esp");
@@ -593,6 +637,51 @@ fn answers_probes(run: &Run) -> Option<Duration> {
   answers.map(|(at, _)| *at).find(|at| *at > up + secs(5))
 }
 
+/// The probes of the health check: all but those of dead peer detection.
+fn health_probes(run: &Run) -> Vec<Duration> {
+  let mut asked = run.probes(run.once("ESP session established with server"));
+  for at in run.logged("Send ESP probes for DPD") {
+    asked.remove(asked.iter().position(|probe| *probe == at).unwrap());
+  }
+  asked
+}
+
+/// When the rule of design §3.8 first calls for a verdict, from what the run
+/// shows: a probe is due, six are lost since the first packet or the one that
+/// ended a silence, the gateway was heard within 5 s, and it answers probes.
+fn verdict_due(run: &Run) -> Option<Duration> {
+  let answers_probes = answers_probes(run)?;
+  let asked = health_probes(run);
+  let episodes = asked.chunk_by(|probe, next| *next == *probe + secs(1));
+  let due = episodes.filter_map(|episode| {
+    let end = *episode.last().unwrap() + secs(1);
+    let (mut heard, mut silence) = (false, false);
+    let (mut probes, mut answers) = (0, 0);
+    let mut last = run.last_heard(episode[0]);
+    let mut packets = run.esp_in.iter().filter(|(at, _)| *at > episode[0]).peekable();
+    for due in episode.iter().copied().chain([end]) {
+      while let Some((at, len)) = packets.next_if(|(at, _)| *at < due) {
+        let silent = *at >= last + secs(5);
+        last = *at;
+        if !heard || (silent && !silence) {
+          silence |= silent;
+          heard = true;
+          (probes, answers) = (0, 0);
+        } else if *len == world::PROBE {
+          answers += 1;
+        }
+      }
+      let lost = heard && due < last + secs(5) && probes >= answers + 6;
+      if lost && answers < 5 && answers_probes < due {
+        return Some(due);
+      }
+      probes += 1;
+    }
+    None
+  });
+  due.min().filter(|due| *due < run.device.until)
+}
+
 /// ESP makes way for TLS at a verdict, with exactly the probes of design §3.8
 /// before it: one a second, until six of them are lost.
 #[track_caller]
@@ -600,7 +689,7 @@ fn leaves_esp_at_a_verdict(run: &Run) {
   running(run, &[Negotiating, Esp, Tls], 0);
   let lossy = run.once(LOSSY);
   falls_back(run, lossy);
-  assert!(answers_probes(run).is_some_and(|at| at < lossy), "{run}");
+  assert_eq!(verdict_due(run), Some(lossy), "{run}");
   let mut lines = run.lines.iter().map(|(_, line)| &line.text);
   let counts = lines.find(|text| text.starts_with("Since few packets came in: "));
   let counts: Vec<u64> = counts
@@ -611,10 +700,7 @@ fn leaves_esp_at_a_verdict(run: &Run) {
   let (answered, probes) = (counts[0], counts[1]);
   assert_eq!(probes - answered, 6, "{run}");
 
-  let mut asked = run.probes(Duration::ZERO);
-  for at in run.logged("Send ESP probes for DPD") {
-    asked.remove(asked.iter().position(|probe| *probe == at).unwrap());
-  }
+  let asked = health_probes(run);
   let before = asked.iter().rev().skip_while(|at| **at >= lossy).copied();
   let before: Vec<Duration> = before.take(probes.try_into().unwrap()).collect();
   let every_second: Vec<Duration> = (1..=probes).map(|back| lossy - secs(back)).collect();
@@ -634,13 +720,14 @@ fn loss_95_percent() {
       running(run, &[Negotiating, Esp, Tls], 0);
       assert_eq!(at, run.last_heard(at) + secs(6) + NANO, "{run}");
       falls_back(run, at);
+      assert_eq!(verdict_due(run), None, "{run}");
     } else {
       count(&stayed);
       stays_on_esp(run);
+      // The gateway answered no probe, or the run ended too soon after that.
+      assert_eq!(verdict_due(run), None, "{run}");
     }
   });
-  // In the others the gateway answered no probe, or answered it too late for
-  // a verdict before the end.
   assert!(
     verdicts.get() > 50 && dead.get() > 0,
     "{verdicts:?} {dead:?} {stayed:?}"
@@ -654,6 +741,7 @@ fn loss_answered_with_an_unknown_spi() {
     if run.logged(LOSSY).is_empty() {
       stayed.set(stayed.get() + 1);
       stays_on_esp(run);
+      assert_eq!(verdict_due(run), None, "{run}");
       let strays = run.records.departures.iter().filter(|packet| packet.spi == Some(0xbad));
       let strays = u64::try_from(strays.count()).unwrap();
       // The run may end with the last one on its way.
@@ -662,13 +750,6 @@ fn loss_answered_with_an_unknown_spi() {
     } else {
       left.set(left.get() + 1);
       leaves_esp_at_a_verdict(run);
-    }
-    if answers_probes(run).is_none() {
-      assert_eq!(
-        run.logged(LOSSY),
-        [],
-        "a gateway may answer only while ESP comes up: {run}"
-      );
     }
     let keys = run.lines.iter().find(|(_, line)| line.text.starts_with("ESP keys "));
     let (_, keys) = keys.unwrap_or_else(|| panic!("{run}"));
