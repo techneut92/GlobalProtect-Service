@@ -24,9 +24,13 @@ use std::{
 };
 
 use gp_testgw::{
-  ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario, records::ControlRequest,
+  ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario,
+  certs::HOST,
+  proxy::{Access, Credentials, Exchange, Login, Proxy, ProxyRecords},
+  records::ControlRequest,
   scenario::ClientAction,
 };
+use log::Level;
 use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, Transport, Vpn, VpnBuilder};
 use tunnel_types::{Configuration, RekeyPolicy};
 
@@ -45,6 +49,16 @@ pub const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent
 const HIP_REPORT: &str = "<hip-report name=\"hip-report\"><md5-sum>0123456789abcdef0123456789abcdef</md5-sum>\
                           <user-name>jdoe</user-name><domain>EXAMPLE</domain><host-name>host</host-name>\
                           <ip-address>10.0.0.2</ip-address><categories></categories></hip-report>";
+
+/// How the errors begin that openconnect logs in every run over TLS: for the
+/// certificate nobody signed, a configuration without ESP keys and MTU, and a
+/// tun that is a socket.
+const EVERY_RUN: [&str; 4] = [
+  "Accepting the server certificate though signer not found",
+  "Did not receive ESP keys and matching gateway in GlobalProtect config",
+  "No MTU received.",
+  "Failed to set vring #0 RX backend",
+];
 
 /// Which of openconnect's entry points runs the tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +87,8 @@ pub struct Tools {
   /// Where the reports go.
   pub reports: PathBuf,
   hip_wrapper: PathBuf,
+  /// What the HIP wrapper got: its command line and its environment.
+  hip_calls: PathBuf,
   _dir: tempfile::TempDir,
 }
 
@@ -80,12 +96,18 @@ impl Tools {
   pub fn new(recorder: &Path, reports: &Path) -> Tools {
     let dir = tempfile::tempdir().unwrap();
     let hip_wrapper = dir.path().join("hip-report.sh");
-    fs::write(&hip_wrapper, format!("#!/bin/sh\nprintf '%s\\n' '{HIP_REPORT}'\n")).unwrap();
+    let hip_calls = dir.path().join("hip-calls");
+    let script = format!(
+      "#!/bin/sh\n{{ printf '%s\\n' \"$0\" \"$@\"; export -p; }} >> '{}'\nprintf '%s\\n' '{HIP_REPORT}'\n",
+      hip_calls.display()
+    );
+    fs::write(&hip_wrapper, script).unwrap();
     fs::set_permissions(&hip_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     Tools {
       recorder: recorder.to_owned(),
       reports: reports.to_owned(),
       hip_wrapper,
+      hip_calls,
       _dir: dir,
     }
   }
@@ -101,7 +123,11 @@ impl Tools {
     );
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    let builder = Vpn::builder(&gateway.url(), knobs.cookie.as_deref().unwrap_or(COOKIE))
+    let url = match &knobs.host {
+      Some(host) => format!("https://{host}:{}/", gateway.port()),
+      None => gateway.url(),
+    };
+    let builder = Vpn::builder(&url, knobs.cookie.as_deref().unwrap_or(COOKIE))
       .user_agent("PAN GlobalProtect".to_owned())
       .local_hostname("host".to_owned())
       .ignore_tls_errors(true)
@@ -143,8 +169,98 @@ pub struct Run {
   /// openconnect's lines, from the gateway's start.
   pub log: Vec<String>,
   pub last_error_line: Option<String>,
+  /// openconnect's errors among them, without their times and without those
+  /// that every run has ([`EVERY_RUN`]).
+  pub errors: Vec<String>,
   /// Whether the gateway sat behind a load balancer.
   pub nlb: bool,
+  /// The proxy between the client and the gateway, and what it saw.
+  pub proxy: Option<ProxyRun>,
+  /// What a password must not be in, beside the report: all the client's
+  /// lines, the gateway's requests, and the command lines and environments of
+  /// the processes of the run.
+  unreported: Vec<(&'static str, String)>,
+}
+
+/// The proxy of a run.
+pub struct ProxyRun {
+  pub records: ProxyRecords,
+  /// The one it takes.
+  pub credentials: Option<Credentials>,
+  /// The gateway's port and its own, which differ from run to run.
+  ports: [u16; 2],
+}
+
+impl ProxyRun {
+  /// `text` with names for the ports of this run.
+  pub fn without_ports(&self, text: &str) -> String {
+    let [gateway, proxy] = self.ports;
+    text
+      .replace(&format!(":{gateway}"), ":<gateway port>")
+      .replace(&format!(":{proxy}"), ":<proxy port>")
+  }
+
+  fn login(&self, login: Option<Login>) -> &'static str {
+    match login {
+      None => "no login",
+      Some(login) if login.taken => "the login",
+      Some(login)
+        if self
+          .credentials
+          .as_ref()
+          .is_some_and(|right| right.hash() == login.hash) =>
+      {
+        "the login, refused"
+      }
+      Some(_) => "another login, refused",
+    }
+  }
+
+  /// What the proxy saw, line by line, as the baseline keeps it.
+  pub fn summary(&self) -> Vec<String> {
+    let records = &self.records;
+    let mut lines = vec![format!(
+      "proxy: {} connections, {} to the gateway, {} datagrams",
+      records.connections.len(),
+      records.opened.len(),
+      records.datagrams.len()
+    )];
+    for request in &records.requests {
+      let answer = |answer: Option<String>| answer.unwrap_or_else(|| "no answer".to_owned());
+      let exchange = match &request.exchange {
+        Exchange::Connect {
+          target,
+          login,
+          answer: status,
+          ..
+        } => {
+          let status = answer(status.map(|status| status.to_string()));
+          format!("CONNECT {target}, {}: {status}", self.login(*login))
+        }
+        Exchange::Socks5 {
+          methods,
+          method,
+          login,
+          target,
+          answer: code,
+        } => {
+          let method = answer(method.map(|method| method.to_string()));
+          let target = match target {
+            Some((kind, target)) => format!("CONNECT {target} by address type {kind}"),
+            None => "no CONNECT".to_owned(),
+          };
+          let code = answer(code.map(|code| code.to_string()));
+          format!(
+            "methods {methods:?}: {method}, {}, {target}: {code}",
+            self.login(*login)
+          )
+        }
+      };
+      let line = format!("{} on {}: {exchange}", secs(Some(request.at)), request.conn);
+      lines.push(self.without_ports(&line));
+    }
+    lines
+  }
 }
 
 /// Runs `scenario` with `seed` against gp-testgw in strict mode.
@@ -165,7 +281,7 @@ pub fn run_on(
   prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
 ) -> Run {
   logs::install();
-  assert_loopback(&gateway);
+  assert_loopback(&gateway, scenario);
   let start = gateway.started();
   let started = SystemTime::now() - start.elapsed();
   let recorder = Arc::new(TunRecorder::new().unwrap());
@@ -173,10 +289,16 @@ pub fn run_on(
     Openconnect::Mainloop => "true".to_owned(),
     Openconnect::Connect => recorder.command(&tools.recorder),
   };
-  let builder = tools
+  let _ = fs::remove_file(&tools.hip_calls);
+  let proxy = scenario.proxy.clone().map(|setup| Proxy::start(setup, &gateway));
+  let mut builder = tools
     .builder(&gateway, scenario)
     .script(script)
-    .script_tun(client == Openconnect::Connect);
+    .script_tun(client == Openconnect::Connect)
+    .proxy(proxy.as_ref().map(Proxy::url));
+  if let Some(Credentials { user, password }) = scenario.client.proxy_login.clone() {
+    builder = builder.proxy_login(user, password);
+  }
   let vpn = Arc::new(prepare(builder).build().unwrap());
 
   let transports = Arc::new(Mutex::new(Vec::new()));
@@ -254,6 +376,8 @@ pub fn run_on(
     }
   }
 
+  let arguments = command_lines();
+
   let device_log = match device {
     Some(device) => device.stop(),
     None => DeviceLog {
@@ -273,6 +397,14 @@ pub fn run_on(
   let environment = (client == Openconnect::Connect)
     .then(|| recorder.environment().ok())
     .flatten();
+  let proxy = proxy.map(|proxy| ProxyRun {
+    ports: [gateway.port(), proxy.address().port()],
+    records: proxy.stop(),
+    credentials: match &scenario.proxy.as_ref().unwrap().access {
+      Access::Password(credentials) => Some(credentials.clone()),
+      _ => None,
+    },
+  });
   let records = gateway.stop();
 
   let transports = transports.lock().unwrap().clone();
@@ -288,11 +420,28 @@ pub fn run_on(
     Some((from, until.and_then(|until| until.time(&records))))
   });
   let measures = Measures::of(&device_log, &records, &report, window);
-  let log = logs::take(&thread_name)
-    .iter()
-    .map(|line: &Line| line.since(start))
+  let lines = logs::take(&thread_name);
+  let up_to = |level: Level| lines.iter().filter(move |line: &&Line| line.level <= level);
+  let requests = records.connections.iter().flat_map(|connection| &connection.requests);
+  let requests: Vec<_> = requests
+    .map(|request| String::from_utf8_lossy(&request.http.raw))
     .collect();
-  Run {
+  let unreported = vec![
+    (
+      "the log",
+      lines.iter().map(|line| format!("{}\n", line.text)).collect::<String>(),
+    ),
+    ("the gateway's requests", requests.join("\n")),
+    ("a command line", arguments),
+    ("the tun program's environment", format!("{environment:?}")),
+    (
+      "the HIP wrapper's command line or environment",
+      fs::read(&tools.hip_calls)
+        .map(|calls| String::from_utf8_lossy(&calls).into_owned())
+        .unwrap_or_default(),
+    ),
+  ];
+  let run = Run {
     scenario: scenario.name.clone(),
     seed,
     client,
@@ -306,14 +455,61 @@ pub fn run_on(
     window,
     configuration: vpn.configuration(),
     environment,
-    log,
+    log: up_to(Level::Debug).map(|line| line.since(start)).collect(),
+    errors: up_to(Level::Warn)
+      .map(|line| line.text.trim_end().to_owned())
+      .filter(|error| !EVERY_RUN.iter().any(|start| error.starts_with(start)))
+      .collect(),
     last_error_line: vpn.last_error_line(),
     nlb: scenario.gateway.nlb.is_some(),
+    proxy,
+    unreported,
+  };
+  let logins = [
+    scenario.client.proxy_login.as_ref(),
+    run.proxy.as_ref().and_then(|proxy| proxy.credentials.as_ref()),
+  ];
+  for login in logins.into_iter().flatten() {
+    let places = run.places_of(login);
+    assert!(places.is_empty(), "{}: the password is in {places:?}", scenario.name);
   }
+  if let Some(proxy) = &run.proxy {
+    assert_eq!(proxy.records.violations, [""; 0], "{}", scenario.name);
+  }
+  run
 }
 
-/// The ground rule of every run: the gateway listens on loopback only.
-fn assert_loopback(gateway: &Gateway) {
+/// The command lines of this process and of those it started that run now,
+/// which every user of a machine can read.
+fn command_lines() -> String {
+  let mut lines = String::new();
+  let mut processes = vec![std::process::id()];
+  while let Some(process) = processes.pop() {
+    let dir = PathBuf::from(format!("/proc/{process}"));
+    let line = fs::read(dir.join("cmdline")).unwrap_or_default();
+    lines.push_str(&String::from_utf8_lossy(&line).replace('\0', " "));
+    lines.push('\n');
+    for thread in fs::read_dir(dir.join("task")).into_iter().flatten().flatten() {
+      let children = fs::read_to_string(thread.path().join("children")).unwrap_or_default();
+      processes.extend(
+        children
+          .split_whitespace()
+          .filter_map(|child| child.parse::<u32>().ok()),
+      );
+    }
+  }
+  lines
+}
+
+/// The ground rule of every run: the gateway listens on loopback only. A
+/// client gets its name, or an address of loopback that is not the gateway's,
+/// only with a proxy.
+fn assert_loopback(gateway: &Gateway, scenario: &Scenario) {
+  if let Some(host) = &scenario.client.host {
+    assert!(scenario.proxy.is_some(), "{}: {host} without a proxy", scenario.name);
+    let hosts = [HOST, "127.0.0.1", "[::1]"];
+    assert!(hosts.contains(&host.as_str()), "{}: {host}", scenario.name);
+  }
   let url = gateway.url();
   let host = url
     .strip_prefix("https://")
@@ -444,6 +640,19 @@ impl Run {
     )
   }
 
+  /// Where the password of `credentials`, or a part of it, stands in what the
+  /// run left behind, and in which form.
+  pub fn places_of(&self, credentials: &Credentials) -> Vec<String> {
+    let report = self.report("");
+    let proxy = format!("{:?}", self.proxy.as_ref().map(|proxy| &proxy.records));
+    let mut texts: Vec<(&str, &str)> = vec![("the report", &report), ("the proxy's records", &proxy)];
+    texts.extend(self.unreported.iter().map(|(place, text)| (*place, text.as_str())));
+    let found = texts
+      .into_iter()
+      .filter_map(|(place, text)| Some(format!("{place}, {}", credentials.found_in(text)?)));
+    found.collect()
+  }
+
   /// Everything about the run, for a reader who wants to know why.
   pub fn report(&self, build: &str) -> String {
     let mut text = String::new();
@@ -457,6 +666,9 @@ impl Run {
     let _ = writeln!(text, "configurations: {:?}", self.configs());
     if self.nlb {
       let _ = writeln!(text, "NLB: {}", self.nlb_summary());
+    }
+    for line in self.proxy.iter().flat_map(ProxyRun::summary) {
+      let _ = writeln!(text, "{line}");
     }
     let _ = writeln!(text, "requests per connection:");
     for (conn, connection) in self.records.connections.iter().enumerate() {

@@ -23,16 +23,20 @@ use std::{
 
 use gp_testgw::{
   Carrier, RequestKind,
+  matrix::proxies,
   nlb::{VIP, VIP6},
+  proxy::{Exchange, Login},
 };
 use openconnect::Transport;
 use tunnel_compare::{
   build_id::{self, build_id},
   matrix,
-  run::{self, Openconnect, Run, Tools},
+  run::{self, Openconnect, ProxyRun, Run, Tools},
 };
 
-use RequestKind::{Getconfig as GETCONFIG, HipCheck as HIP_CHECK, Logout as LOGOUT, TunnelGet as TUNNEL_GET};
+use RequestKind::{
+  Getconfig as GETCONFIG, HipCheck as HIP_CHECK, HipReport as HIP_REPORT, Logout as LOGOUT, TunnelGet as TUNNEL_GET,
+};
 
 /// Held by the row that runs: design §8.6 has runs never overlap.
 static MATRIX: Mutex<()> = Mutex::new(());
@@ -73,6 +77,17 @@ impl Row {
       if run.nlb {
         text.push_str(&format!("  {}\n", run.nlb_summary()));
       }
+      if let Some(proxy) = &run.proxy {
+        for line in proxy.summary() {
+          text.push_str(&format!("  {line}\n"));
+        }
+        for error in &run.errors {
+          text.push_str(&format!("  error: {}\n", proxy.without_ports(error)));
+        }
+      }
+    }
+    for login in [proxies::login(), proxies::wrong_login()] {
+      assert_eq!(login.found_in(&text), None, "{}", self.name);
     }
     let path = dir.join(format!("{}.txt", self.name));
     fs::write(&path, text).unwrap();
@@ -1159,5 +1174,523 @@ fn nlb_first_address_repeated() {
     assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert_end(run, &exited(libc::EPERM), from, from + 1.5);
   }
+  runs.passed();
+}
+
+fn proxy(run: &Run) -> &ProxyRun {
+  run.proxy.as_ref().expect("a run without a proxy")
+}
+
+/// The scenario `name` of the row.
+fn named<'a>(runs: &'a [Run], name: &str) -> &'a Run {
+  let mut runs = runs.iter();
+  runs
+    .find(|run| run.scenario == name)
+    .unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// What an HTTP proxy got on each request: its connection, whether the login
+/// came with it and was taken, and the status.
+fn connects(run: &Run) -> Vec<(usize, Option<bool>, Option<u16>)> {
+  let requests = proxy(run).records.requests.iter();
+  let connects = requests.map(|request| match &request.exchange {
+    Exchange::Connect { login, answer, .. } => (request.conn, login.map(|login| login.taken), *answer),
+    Exchange::Socks5 { .. } => panic!("SOCKS5 to an HTTP proxy"),
+  });
+  connects.collect()
+}
+
+/// What a SOCKS5 proxy got on each connection: the methods, whether the login
+/// was taken, the address type, and the answer.
+type Socks = (Vec<u8>, Option<bool>, Option<u8>, Option<u8>);
+
+fn socks(run: &Run) -> Vec<Socks> {
+  let requests = proxy(run).records.requests.iter();
+  let exchanges = requests.map(|request| match &request.exchange {
+    Exchange::Socks5 {
+      methods,
+      login,
+      target,
+      answer,
+      ..
+    } => (
+      methods.clone(),
+      login.map(|login| login.taken),
+      target.as_ref().map(|(kind, _)| *kind),
+      *answer,
+    ),
+    Exchange::Connect { .. } => panic!("an HTTP proxy in place of SOCKS5"),
+  });
+  exchanges.collect()
+}
+
+fn logins(run: &Run) -> Vec<Login> {
+  let requests = proxy(run).records.requests.iter();
+  let logins = requests.filter_map(|request| match &request.exchange {
+    Exchange::Connect { login, .. } | Exchange::Socks5 { login, .. } => *login,
+  });
+  logins.collect()
+}
+
+/// The tunnel came up through the proxy, every connection of the gateway
+/// came from there, and the client ran to the end and logged out.
+fn assert_works(run: &Run) {
+  assert_running(slice::from_ref(run));
+  assert!(run.measures.answers > 20, "{}", run.summary());
+  assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
+  assert_eq!(
+    proxy(run).records.opened.len(),
+    run.records.connections.len(),
+    "{}",
+    run.summary()
+  );
+}
+
+/// The setup failed at the proxy between `from` and `to` seconds, after
+/// `errors` and openconnect's two lines without a reason.
+fn assert_fails_within(run: &Run, errors: &[&str], from: f64, to: f64) {
+  assert_end(run, &exited(libc::EIO), from, to);
+  let (reasons, last) = run.errors.split_at(run.errors.len().saturating_sub(2));
+  assert_eq!(reasons, errors, "{}", run.summary());
+  assert!(
+    last[0].starts_with("Failed to open HTTPS connection to "),
+    "{last:?}: {}",
+    run.summary()
+  );
+  assert_eq!(last[1], "openconnect_make_cstp_connection failed: -5");
+  let requests = run.records.requests_per_connection();
+  assert_eq!(requests.concat(), [], "{}", run.summary());
+}
+
+fn assert_fails(run: &Run, errors: &[&str]) {
+  assert_fails_within(run, errors, 0.0, 1.0);
+}
+
+/// A disconnect at 2 s ends an attempt that waits for the proxy, without a
+/// word to the gateway.
+fn assert_ends_at_the_disconnect(run: &Run) {
+  assert_end(run, "Cancelled", 2.0, 2.5);
+  assert!(!logged(run, "SSL negotiation"), "{}", run.summary());
+  assert_eq!(run.records.requests_per_connection().concat(), [], "{}", run.summary());
+}
+
+/// The HIP check and the rekey stop the traffic for the 2 s the gateway takes
+/// (design §3.17, row 23).
+fn assert_works_inline(run: &Run) {
+  assert_works(run);
+  assert_gap_within(slice::from_ref(run), 1.9, 3.0);
+  assert_eq!(
+    run.records.requests_per_connection(),
+    [
+      vec![GETCONFIG, HIP_CHECK, HIP_REPORT, TUNNEL_GET],
+      vec![HIP_CHECK, HIP_REPORT, TUNNEL_GET],
+      vec![GETCONFIG, HIP_CHECK, HIP_REPORT, TUNNEL_GET],
+      vec![LOGOUT]
+    ],
+    "{}",
+    run.summary()
+  );
+  assert_eq!(proxy(run).records.datagrams.len(), 0, "{}", run.summary());
+}
+
+/// What an HTTP proxy that asks for the login sees on `connections`
+/// connections it keeps open.
+fn asked_each_time(connections: usize) -> Vec<(usize, Option<bool>, Option<u16>)> {
+  let asked = |conn| [(conn, None, Some(407)), (conn, Some(true), Some(200))];
+  (0..connections).flat_map(asked).collect()
+}
+
+/// What a SOCKS5 proxy sees that takes the login, or no login.
+fn granted(login: bool) -> Socks {
+  let methods = if login { vec![0, 2] } else { vec![0] };
+  (methods, login.then_some(true), Some(3), Some(0))
+}
+
+#[test]
+#[ignore = "L4, 30 s"]
+fn proxy_http() {
+  let runs = row("proxy_http");
+  runs.iter().for_each(assert_works_inline);
+  let open: Vec<_> = (0..4).map(|conn| (conn, None, Some(200))).collect();
+  assert_eq!(connects(&runs[0]), open);
+  assert_eq!(connects(&runs[1]), asked_each_time(4));
+
+  let seen = proxy(&runs[1]);
+  let sent = seen.records.requests.iter().map(|request| match &request.exchange {
+    Exchange::Connect { request, .. } => seen.without_ports(request),
+    Exchange::Socks5 { .. } => panic!("SOCKS5 to an HTTP proxy"),
+  });
+  let sent: Vec<String> = sent.collect();
+  let head = "CONNECT gateway.gp-testgw.test:<gateway port> HTTP/1.1\r\nHost: gateway.gp-testgw.test:<gateway port>\r\n\
+              User-Agent: PAN GlobalProtect\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\
+              Accept-Encoding: identity\r\n";
+  for pair in sent.chunks(2) {
+    assert_eq!(pair[0], format!("{head}\r\n"));
+    assert_eq!(
+      pair[1],
+      format!("{head}Proxy-Authorization: Basic {{credentials}}\r\n\r\n")
+    );
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 30 s"]
+fn proxy_socks5() {
+  let runs = row("proxy_socks5");
+  runs.iter().for_each(assert_works_inline);
+  assert_eq!(socks(&runs[0]), vec![granted(false); 4]);
+  assert_eq!(socks(&runs[1]), vec![granted(true); 4]);
+  runs.passed();
+}
+
+/// A name and an address alike go to the proxy as they stand in the URL.
+/// SOCKS5 gets an address as a name, an IPv6 address with its brackets, which
+/// no resolver takes.
+#[test]
+#[ignore = "L4, 20 s"]
+fn proxy_addresses() {
+  let runs = row("proxy_addresses");
+  let targets = |run: &Run| -> Vec<String> {
+    let seen = proxy(run);
+    let targets = seen.records.requests.iter().map(|request| match &request.exchange {
+      Exchange::Connect { target, .. } => target.clone(),
+      Exchange::Socks5 { target, .. } => target.as_ref().expect("no CONNECT").1.clone(),
+    });
+    targets.map(|target| seen.without_ports(&target)).collect()
+  };
+  for (name, host) in [
+    ("proxy_http_for_an_ipv4_address", "127.0.0.1"),
+    ("proxy_http_for_an_ipv6_address", "[::1]"),
+    ("proxy_socks5_for_an_ipv4_address", "127.0.0.1"),
+    ("proxy_http_on_ipv6", "gateway.gp-testgw.test"),
+    ("proxy_socks5_on_ipv6", "gateway.gp-testgw.test"),
+  ] {
+    let run = named(&runs, name);
+    assert_works(run);
+    assert_eq!(targets(run), vec![format!("{host}:<gateway port>"); 2], "{name}");
+  }
+  let run = named(&runs, "proxy_socks5_for_an_ipv4_address");
+  assert_eq!(socks(run), vec![granted(false); 2]);
+  let run = named(&runs, "proxy_socks5_for_an_ipv6_address");
+  assert_fails(run, &["SOCKS proxy error 04: host unreachable"]);
+  assert_eq!(socks(run), [(vec![0], None, Some(3), Some(4))]);
+  assert_eq!(targets(run), ["[::1]:<gateway port>"]);
+  runs.passed();
+}
+
+/// The login goes on the same connection, or on a new one when the 407 says
+/// that this one closes. Without a length of its body the 407 ends the
+/// attempt, also when the connection closes behind the body.
+#[test]
+#[ignore = "L4, 15 s"]
+fn proxy_407_forms() {
+  let runs = row("proxy_407_forms");
+  let run = named(&runs, "proxy_407_in_chunks");
+  assert_works(run);
+  assert_eq!(connects(run), asked_each_time(2));
+  for name in ["proxy_407_closes", "proxy_407_closes_by_proxy_connection"] {
+    let run = named(&runs, name);
+    assert_works(run);
+    let on_a_new_one = [
+      (0, None, Some(407)),
+      (1, Some(true), Some(200)),
+      (2, None, Some(407)),
+      (3, Some(true), Some(200)),
+    ];
+    assert_eq!(connects(run), on_a_new_one, "{name}");
+  }
+  for (name, errors) in [
+    (
+      "proxy_407_without_length",
+      &["Cannot receive HTTP 1.0 body without closing connection"][..],
+    ),
+    ("proxy_407_closes_without_length", &[]),
+    (
+      "proxy_407_closes_unsaid",
+      &["Error reading HTTP response: Connection reset by peer"],
+    ),
+    (
+      "proxy_407_of_http_1_0",
+      &["Error reading HTTP response: Connection reset by peer"],
+    ),
+  ] {
+    let run = named(&runs, name);
+    assert_fails(run, errors);
+    assert_eq!(connects(run), [(0, None, Some(407))], "{name}");
+  }
+  runs.passed();
+}
+
+/// A cookie of the proxy goes on to the gateway, from the second request on:
+/// the first one was written before the proxy answered. The length of a name in the
+/// SOCKS5 answer is read as a signed byte, so from 128 on openconnect waits
+/// for bytes that never come.
+#[test]
+#[ignore = "L4, 20 s"]
+fn proxy_answer_forms() {
+  let runs = row("proxy_answer_forms");
+  let run = named(&runs, "proxy_http_byte_by_byte");
+  assert_works(run);
+  assert_eq!(connects(run), asked_each_time(2));
+  let run = named(&runs, "proxy_socks5_byte_by_byte");
+  assert_works(run);
+  assert_eq!(socks(run), vec![granted(true); 2]);
+  assert_works(named(&runs, "proxy_http_answers_in_http_1_0"));
+  for name in ["proxy_socks5_bound_to_ipv6", "proxy_socks5_bound_to_a_name_of_127"] {
+    let run = named(&runs, name);
+    assert_works(run);
+    assert_eq!(socks(run), vec![granted(false); 2], "{name}");
+  }
+  let run = named(&runs, "proxy_socks5_bound_to_a_name_of_128");
+  assert_ends_at_the_disconnect(run);
+  assert_eq!(socks(run), [granted(false)]);
+
+  let run = named(&runs, "proxy_http_answers_with_a_cookie");
+  assert_works(run);
+  let requests = run
+    .records
+    .connections
+    .iter()
+    .flat_map(|connection| &connection.requests);
+  let cookies: Vec<_> = requests
+    .map(|request| (request.kind, request.http.header("Cookie")))
+    .collect();
+  let visited = Some("proxy=visited");
+  assert_eq!(
+    cookies,
+    [
+      (GETCONFIG, None),
+      (HIP_CHECK, visited),
+      (TUNNEL_GET, None),
+      (LOGOUT, visited)
+    ]
+  );
+  runs.passed();
+}
+
+/// The bytes go to TLS, which fails on them.
+#[test]
+#[ignore = "L4, 1 s"]
+fn proxy_bytes_behind_the_answer() {
+  let runs = row("proxy_bytes_behind_the_answer");
+  for run in runs.iter() {
+    assert_fails(run, &["SSL connection failure: An unexpected TLS packet was received."]);
+    assert_eq!(proxy(run).records.opened.len(), 1, "{}", run.summary());
+  }
+  runs.passed();
+}
+
+/// No line of the HTTP proxy's refusal names the password.
+#[test]
+#[ignore = "L4, 1 s"]
+fn proxy_wrong_password() {
+  let runs = row("proxy_wrong_password");
+  let run = named(&runs, "proxy_http_wrong_password");
+  assert_fails(run, &[]);
+  assert!(
+    logged(run, "No more authentication methods to try"),
+    "{}",
+    run.summary()
+  );
+  assert_eq!(
+    connects(run),
+    [(0, None, Some(407)), (0, Some(false), Some(407)), (1, None, Some(407))]
+  );
+  let run = named(&runs, "proxy_socks5_wrong_password");
+  assert_fails(run, &["Password authentication to SOCKS server failed"]);
+  assert_eq!(socks(run), [(vec![0, 2], Some(false), None, None)]);
+  for run in runs.iter() {
+    let given: Vec<_> = logins(run).into_iter().map(|login| login.hash).collect();
+    assert_eq!(given, [proxies::wrong_login().hash()], "{}", run.summary());
+  }
+  runs.passed();
+}
+
+/// No password goes out: there is none, or the proxy offers no scheme for it.
+#[test]
+#[ignore = "L4, 5 s"]
+fn proxy_asks_for_a_login() {
+  let runs = row("proxy_asks_for_a_login");
+  for name in ["proxy_http_asks_for_a_password", "proxy_http_asks_for_ntlm_or_digest"] {
+    let run = named(&runs, name);
+    assert_fails(run, &[]);
+    assert!(
+      logged(run, "No more authentication methods to try"),
+      "{}",
+      run.summary()
+    );
+    assert_eq!(connects(run), [(0, None, Some(407))], "{name}");
+  }
+  for (name, methods) in [
+    ("proxy_socks5_asks_for_a_password", vec![0]),
+    ("proxy_socks5_takes_no_method", vec![0, 2]),
+  ] {
+    let run = named(&runs, name);
+    assert_fails(run, &["SOCKS server requires authentication"]);
+    assert_eq!(socks(run), [(methods, None, None, None)], "{name}");
+  }
+  let run = named(&runs, "proxy_http_asks_for_basic_among_others");
+  assert_works(run);
+  assert_eq!(connects(run), asked_each_time(2));
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 1 s"]
+fn proxy_refuses() {
+  let runs = row("proxy_refuses");
+  let run = named(&runs, "proxy_http_answers_502");
+  assert_fails(run, &["Proxy CONNECT request failed: 502"]);
+  assert_eq!(connects(run), [(0, None, Some(502))]);
+  let run = named(&runs, "proxy_socks5_answers_5");
+  assert_fails(run, &["SOCKS proxy error 05: connection refused by destination host"]);
+  assert_eq!(socks(run), [(vec![0], None, Some(3), Some(5))]);
+  runs.passed();
+}
+
+/// One connection, and no second try.
+#[test]
+#[ignore = "L4, 1 s"]
+fn proxy_closes() {
+  let runs = row("proxy_closes");
+  for (name, error) in [
+    (
+      "proxy_http_closes_at_accept",
+      "Error reading HTTP response: Connection reset by peer",
+    ),
+    (
+      "proxy_socks5_closes_at_accept",
+      "Error reading auth response from SOCKS proxy: Connection reset by peer",
+    ),
+    (
+      "proxy_http_closes_at_the_request",
+      "Error reading HTTP response: Connection reset by peer",
+    ),
+    (
+      "proxy_socks5_closes_at_the_request",
+      "Error reading connect response from SOCKS proxy: Connection reset by peer",
+    ),
+  ] {
+    let run = named(&runs, name);
+    assert_fails(run, &[error]);
+    assert_eq!(proxy(run).records.connections.len(), 1, "{name}");
+  }
+  runs.passed();
+}
+
+/// The 30 s of the request cover the proxy's handshake.
+#[test]
+#[ignore = "L4, 65 s"]
+fn proxy_silent() {
+  let runs = row("proxy_silent");
+  for (name, error) in [
+    ("proxy_http_silent", "Error reading HTTP response: Input/output error"),
+    (
+      "proxy_socks5_silent",
+      "Error reading auth response from SOCKS proxy: Input/output error",
+    ),
+  ] {
+    let run = named(&runs, name);
+    let timed_out = "Failed select() for socket recv: Connection timed out";
+    assert_fails_within(run, &[timed_out, error], 29.5, 31.5);
+    assert_eq!(proxy(run).records.connections.len(), 1, "{name}");
+  }
+  for name in [
+    "proxy_http_silent_and_a_disconnect",
+    "proxy_socks5_silent_and_a_disconnect",
+  ] {
+    assert_ends_at_the_disconnect(named(&runs, name));
+  }
+  runs.passed();
+}
+
+/// The tries of the reconnect, at 3, 13 and 33 s: two are refused, and the
+/// third one brings the tunnel back.
+#[test]
+#[ignore = "L4, 40 s"]
+fn proxy_gone_for_18_s() {
+  let runs = row("proxy_gone_for_18_s");
+  assert_gap_within(&runs, 29.5, 31.0);
+  for run in runs.iter() {
+    assert_works(run);
+    let refused = logged_at(run, "Failed to reconnect to proxy 127.0.0.2: Connection refused");
+    assert_times(run, &refused, &[3.0, 13.0], 0.5);
+    assert_eq!(connects(run), asked_each_time(3), "{}", run.summary());
+    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
+    assert!(within(run.reconnects[0], 32.5, 34.0), "{}", run.summary());
+  }
+  runs.passed();
+}
+
+/// Once an HTTP proxy has refused the password, openconnect never sends it
+/// again, so the session ends though the proxy takes it from 8 s on. A SOCKS5
+/// proxy gets it at each try.
+#[test]
+#[ignore = "L4, 55 s"]
+fn proxy_password_refused_once() {
+  let runs = row("proxy_password_refused_once");
+  let run = named(&runs, "proxy_http_password_refused_once");
+  let unanswered = |conn| (conn, None, Some(407));
+  assert_eq!(
+    connects(run),
+    [
+      unanswered(0),
+      (0, Some(true), Some(200)),
+      unanswered(1),
+      (1, Some(false), Some(407)),
+      unanswered(2),
+      unanswered(3),
+      unanswered(4),
+      unanswered(5)
+    ],
+    "{}",
+    run.summary()
+  );
+  assert!(run.errors.iter().any(|error| error == "Reconnect failed"));
+  assert_end(run, &exited(libc::EIO), 32.5, 34.5);
+  assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
+
+  let run = named(&runs, "proxy_socks5_password_refused_once");
+  assert_works(run);
+  assert_gap_within(slice::from_ref(run), 9.5, 11.0);
+  let refused = (vec![0, 2], Some(false), None, None);
+  assert_eq!(socks(run), [granted(true), refused, granted(true), granted(true)]);
+  runs.passed();
+}
+
+/// With ESP on, openconnect sends its probes to the proxy's address, never to
+/// the gateway's, and only then takes TLS.
+#[test]
+#[ignore = "L4, 20 s"]
+fn proxy_esp() {
+  let runs = row("proxy_esp");
+  for run in runs.iter() {
+    assert_works(run);
+    let transports: Vec<Transport> = run.transports.iter().map(|(_, transport)| *transport).collect();
+    assert_eq!(
+      transports,
+      [Transport::Negotiating, Transport::Tls],
+      "{}",
+      run.summary()
+    );
+    let to_the_gateway = run
+      .records
+      .arrivals
+      .iter()
+      .filter(|arrival| arrival.carrier == Carrier::Esp);
+    assert_eq!(to_the_gateway.count(), 0, "{}", run.summary());
+    assert_eq!(run.records.esp, Default::default(), "{}", run.summary());
+    let first_answer = run.measures.first_answer.expect("no answer at all");
+    assert!(within(first_answer, 5.0, 6.5), "{}", run.summary());
+    let given_up = logged_at(run, "Failed to connect ESP tunnel; using HTTPS instead.");
+    assert_eq!(given_up.len(), 1, "{}", run.summary());
+  }
+  assert!(proxy(&runs[0]).records.datagrams.len() >= 5, "{}", runs[0].summary());
+  assert!(
+    logged(&runs[1], "ESP receive error: Connection refused"),
+    "{}",
+    runs[1].summary()
+  );
   runs.passed();
 }

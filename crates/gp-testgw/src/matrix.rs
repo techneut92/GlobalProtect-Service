@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use tunnel_types::RekeyPolicy;
 
+pub mod proxies;
+
 use crate::{
   Answer, At, ConfigTemplate, Conns, Fault, Location, Nlb, RequestKind, Scenario, Setup, nlb::Line,
   scenario::ClientAction,
@@ -70,6 +72,25 @@ pub const ROWS: &[&str] = &[
 
 /// The rows of what openconnect does not have.
 pub const ENGINE_ROWS: &[&str] = &["rekey_policy_lifetime", "rekey_policy_interval", "rekey_policy_off"];
+
+/// The rows through a proxy. They run on loopback only: a proxy is no part of
+/// the core.
+pub const PROXY_ROWS: &[&str] = &[
+  "proxy_http",
+  "proxy_socks5",
+  "proxy_addresses",
+  "proxy_407_forms",
+  "proxy_answer_forms",
+  "proxy_bytes_behind_the_answer",
+  "proxy_wrong_password",
+  "proxy_asks_for_a_login",
+  "proxy_refuses",
+  "proxy_closes",
+  "proxy_silent",
+  "proxy_gone_for_18_s",
+  "proxy_password_refused_once",
+  "proxy_esp",
+];
 
 /// The seeds of the loss rows.
 const LOSS_SEEDS: [u64; 3] = [1, 2, 3];
@@ -495,7 +516,7 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
         ),
       ]
     }
-    _ => panic!("no row {row}"),
+    _ => proxies::scenarios(row).unwrap_or_else(|| panic!("no row {row}")),
   }
 }
 
@@ -538,9 +559,10 @@ fn hip_check_on_later_connections(row: &str, answer: Answer) -> Scenario {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::proxy::ProxyFault;
 
   fn rows() -> impl Iterator<Item = &'static str> {
-    ROWS.iter().chain(ENGINE_ROWS).copied()
+    ROWS.iter().chain(ENGINE_ROWS).chain(PROXY_ROWS).copied()
   }
 
   #[test]
@@ -550,14 +572,15 @@ mod tests {
       assert!(!scenarios.is_empty(), "{row}");
       for scenario in scenarios {
         assert!(!scenario.seeds.is_empty(), "{}", scenario.name);
-        assert!(scenario.duration >= secs(10), "{}", scenario.name);
+        let shortest = if scenario.proxy.is_some() { 3 } else { 10 };
+        assert!(scenario.duration >= secs(shortest), "{}", scenario.name);
       }
     }
   }
 
   /// Whether the scenario loses pings by design: the gateway drops some, or
-  /// leaves them unanswered, or takes no connection again, or the client
-  /// disconnects.
+  /// leaves them unanswered, or takes no connection again, or the proxy is
+  /// gone, or the client disconnects.
   fn loses_pings(scenario: &Scenario) -> bool {
     let fault = scenario.gateway.faults.iter().any(|fault| {
       matches!(
@@ -573,11 +596,13 @@ mod tests {
           | Fault::ListenerRefuses { until: None, .. }
       )
     });
+    let mut proxy = scenario.proxy.iter().flat_map(|proxy| &proxy.faults);
+    let gone = proxy.any(|fault| matches!(fault, ProxyFault::Gone { .. }));
     let action = scenario
       .actions
       .iter()
       .any(|(_, action)| *action == ClientAction::Disconnect);
-    fault || action
+    fault || gone || action
   }
 
   /// Design §8.6 holds the engine to no loss outside the fault windows.
@@ -586,6 +611,16 @@ mod tests {
     for scenario in rows().flat_map(scenarios) {
       if loses_pings(&scenario) {
         assert!(scenario.window.is_some(), "{}", scenario.name);
+      }
+    }
+  }
+
+  #[test]
+  fn the_proxy_rows_and_no_others_have_a_proxy() {
+    for row in rows() {
+      for scenario in scenarios(row) {
+        let has_one = scenario.proxy.is_some();
+        assert_eq!(has_one, PROXY_ROWS.contains(&row), "{}", scenario.name);
       }
     }
   }

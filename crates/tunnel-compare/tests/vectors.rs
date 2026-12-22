@@ -50,7 +50,7 @@ fn every_baseline_is_from_the_openconnect_of_this_tree() {
     &build_id::root().join("crates/tunnel-compare/baseline/openconnect"),
     "txt",
   );
-  assert_eq!(recordings.len(), matrix::ROWS.len());
+  assert_eq!(recordings.len(), matrix::ROWS.len() + matrix::PROXY_ROWS.len());
   let stale = stale(recordings);
   assert!(
     stale.is_empty(),

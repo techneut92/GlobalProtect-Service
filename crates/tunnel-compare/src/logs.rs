@@ -34,8 +34,8 @@ static LINES: Mutex<Vec<(String, Line)>> = Mutex::new(Vec::new());
 struct Capture;
 
 impl Log for Capture {
-  fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-    metadata.level() <= Level::Debug
+  fn enabled(&self, _: &Metadata<'_>) -> bool {
+    true
   }
 
   fn log(&self, record: &Record<'_>) {
@@ -43,9 +43,6 @@ impl Log for Capture {
     let Some(name) = thread.name().filter(|name| name.starts_with(THREAD_PREFIX)) else {
       return;
     };
-    if !self.enabled(record.metadata()) {
-      return;
-    }
     let line = Line {
       at: Instant::now(),
       level: record.level(),
@@ -60,11 +57,12 @@ impl Log for Capture {
   fn flush(&self) {}
 }
 
-/// Keeps the lines of the threads named with [`THREAD_PREFIX`], up to debug.
+/// Keeps the lines of the threads named with [`THREAD_PREFIX`], at every
+/// level.
 pub fn install() {
   static CAPTURE: Capture = Capture;
   if log::set_logger(&CAPTURE).is_ok() {
-    log::set_max_level(LevelFilter::Debug);
+    log::set_max_level(LevelFilter::Trace);
   }
 }
 

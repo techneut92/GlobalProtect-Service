@@ -10,6 +10,7 @@ use crate::{
   certs::CertKind,
   esp::Suite,
   nlb::{Framing, Line, ResponseFault},
+  proxy::{Credentials, ProxySetup},
   records::{Records, RequestKind},
 };
 
@@ -466,6 +467,11 @@ pub struct ClientKnobs {
   pub rekey_floor: Option<u32>,
   /// The cookie the client starts from; `None` for the runner's own.
   pub cookie: Option<String>,
+  /// The host in the gateway's URL; `None` for its address. The proxy of the
+  /// scenario knows the gateway by any of them.
+  pub host: Option<String>,
+  /// What the client has for the proxy.
+  pub proxy_login: Option<Credentials>,
 }
 
 impl Default for ClientKnobs {
@@ -478,6 +484,8 @@ impl Default for ClientKnobs {
       rekey: RekeyPolicy::Openconnect,
       rekey_floor: None,
       cookie: None,
+      host: None,
+      proxy_login: None,
     }
   }
 }
@@ -513,6 +521,8 @@ pub struct Scenario {
   /// The fault window the measures count from and to: `time_to_tls` from
   /// its start, `time_back_to_esp` from its end.
   pub window: Option<(At, Option<At>)>,
+  /// The proxy between the client and the gateway.
+  pub proxy: Option<ProxySetup>,
 }
 
 impl Scenario {
@@ -526,6 +536,7 @@ impl Scenario {
       actions: Vec::new(),
       seeds: vec![7],
       window: None,
+      proxy: None,
     }
   }
 
