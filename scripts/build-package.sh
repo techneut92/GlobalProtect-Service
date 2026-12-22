@@ -10,8 +10,19 @@ usage='usage: build-package.sh <deb|ubuntu-rolling|pkg|rpm|apk|binary> <dir>'
 package=${1:?$usage}
 dir=$(realpath "${2:?$usage}")
 
+# Runs the image $1. The pull has a few tries, because a registry can be out of
+# reach for a moment.
 run() {
-  docker run --pull=always --rm -e LIBXML2_STATIC=1 -v "$dir:/workspace" "$@"
+  local try
+  for try in 1 2 3 4; do
+    docker pull --quiet "$1" && break
+    if [ "$try" = 4 ]; then
+      echo "build-package.sh: cannot pull $1" >&2
+      return 1
+    fi
+    sleep $((try * 15))
+  done
+  docker run --rm -e LIBXML2_STATIC=1 -v "$dir:/workspace" "$@"
 }
 
 # The end of the builds that run as root: the packages, owned as the tarball.
