@@ -3,6 +3,7 @@
 //! with the model behind a mutex.
 
 use std::{
+  env,
   io::{self, Read, Write},
   net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
   os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -27,6 +28,7 @@ use crate::{
   certs::Certificates,
   esp::{EspCodec, OpensslEsp},
   model::{Addresses, GatewayModel, Input, ListenerState, Output},
+  proxy::is_proxy_variable,
   records::Records,
   scenario::{Fault, Setup},
 };
@@ -76,10 +78,7 @@ struct Listener {
 
 impl Listener {
   fn new(acceptor: SslAcceptor, rcvbuf: Option<libc::c_int>) -> Listener {
-    let socket = reuseport_socket(0, rcvbuf);
-    listen(&socket, 128);
-    let socket = TcpListener::from(socket);
-    socket.set_nonblocking(true).unwrap();
+    let socket = listening_socket(loopback(0), rcvbuf);
     Listener {
       port: socket.local_addr().unwrap().port(),
       state: ListenerState::Open,
@@ -98,21 +97,15 @@ impl Listener {
     let placeholder = self
       .placeholder
       .take()
-      .unwrap_or_else(|| reuseport_socket(self.port, self.rcvbuf));
+      .unwrap_or_else(|| reuseport_socket(loopback(self.port), self.rcvbuf));
     self.socket = None;
     self.filler = None;
     match state {
-      ListenerState::Open => {
-        let socket = reuseport_socket(self.port, self.rcvbuf);
-        listen(&socket, 128);
-        let socket = TcpListener::from(socket);
-        socket.set_nonblocking(true).unwrap();
-        self.socket = Some(socket);
-      }
+      ListenerState::Open => self.socket = Some(listening_socket(loopback(self.port), self.rcvbuf)),
       ListenerState::Full => {
         // With a backlog of 0 the kernel queues one connection, and drops
         // the SYN of the next.
-        let socket = reuseport_socket(self.port, self.rcvbuf);
+        let socket = reuseport_socket(loopback(self.port), self.rcvbuf);
         listen(&socket, 0);
         self.socket = Some(TcpListener::from(socket));
         self.filler = TcpStream::connect_timeout(&loopback(self.port), FILLER_TIMEOUT).ok();
@@ -127,34 +120,77 @@ fn loopback(port: u16) -> SocketAddr {
   SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
 
-/// A TCP socket on 127.0.0.1:`port` with `SO_REUSEPORT`, bound, not
-/// listening.
-fn reuseport_socket(port: u16, rcvbuf: Option<libc::c_int>) -> OwnedFd {
-  let address = libc::sockaddr_in {
-    sin_family: libc::AF_INET as libc::sa_family_t,
-    sin_port: port.to_be(),
-    sin_addr: libc::in_addr {
-      s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
-    },
-    sin_zero: [0; 8],
-  };
-  // SAFETY: a new socket this function owns, and an address that lives
-  // across the call.
-  unsafe {
-    let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+/// A TCP socket on `address` that takes connections and shares its port, as
+/// [`reuseport_socket`] does.
+pub(crate) fn listening_socket(address: SocketAddr, rcvbuf: Option<libc::c_int>) -> TcpListener {
+  let socket = reuseport_socket(address, rcvbuf);
+  listen(&socket, 128);
+  let socket = TcpListener::from(socket);
+  socket.set_nonblocking(true).unwrap();
+  socket
+}
+
+/// A TCP socket on `address` with `SO_REUSEPORT`, bound, not listening.
+pub(crate) fn reuseport_socket(address: SocketAddr, rcvbuf: Option<libc::c_int>) -> OwnedFd {
+  // SAFETY: a new socket this function owns.
+  let socket = unsafe {
+    let family = if address.is_ipv4() {
+      libc::AF_INET
+    } else {
+      libc::AF_INET6
+    };
+    let fd = libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
     assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
-    let socket = OwnedFd::from_raw_fd(fd);
-    set_option(&socket, libc::SO_REUSEPORT, 1);
-    if let Some(rcvbuf) = rcvbuf {
-      set_option(&socket, libc::SO_RCVBUF, rcvbuf);
-    }
-    let bound = libc::bind(
-      fd,
-      (&address as *const libc::sockaddr_in).cast(),
-      size_of::<libc::sockaddr_in>() as libc::socklen_t,
-    );
-    assert_eq!(bound, 0, "bind to port {port}: {}", io::Error::last_os_error());
-    socket
+    OwnedFd::from_raw_fd(fd)
+  };
+  set_option(&socket, libc::SO_REUSEPORT, 1);
+  if let Some(rcvbuf) = rcvbuf {
+    set_option(&socket, libc::SO_RCVBUF, rcvbuf);
+  }
+  let bound = match address {
+    SocketAddr::V4(address) => bind(
+      &socket,
+      &libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: address.port().to_be(),
+        sin_addr: libc::in_addr {
+          s_addr: u32::from(*address.ip()).to_be(),
+        },
+        sin_zero: [0; 8],
+      },
+    ),
+    SocketAddr::V6(address) => bind(
+      &socket,
+      &libc::sockaddr_in6 {
+        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+        sin6_port: address.port().to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr {
+          s6_addr: address.ip().octets(),
+        },
+        sin6_scope_id: 0,
+      },
+    ),
+  };
+  bound.unwrap_or_else(|error| panic!("bind to {address}: {error}"));
+  socket
+}
+
+/// Binds `socket` to `address`, a C socket address of the socket's family.
+fn bind<T>(socket: &OwnedFd, address: &T) -> io::Result<()> {
+  // SAFETY: a socket the caller owns, and an address that lives across the
+  // call and is as long as it says.
+  let bound = unsafe {
+    libc::bind(
+      socket.as_raw_fd(),
+      (address as *const T).cast(),
+      size_of::<T>() as libc::socklen_t,
+    )
+  };
+  if bound == 0 {
+    Ok(())
+  } else {
+    Err(io::Error::last_os_error())
   }
 }
 
@@ -277,6 +313,10 @@ impl Gateway {
 
   /// A gateway that seals and opens ESP with `codec` instead of its own.
   pub fn with_codec(setup: Setup, certificates: Arc<Certificates>, codec: Box<dyn EspCodec>) -> Gateway {
+    assert!(
+      !env::vars_os().any(|(name, _)| is_proxy_variable(&name)),
+      "a test with a variable that names a proxy of this machine"
+    );
     let refuse_renegotiation = setup.faults.contains(&Fault::RefuseRenegotiation);
     let hellos = refuse_renegotiation.then(|| Ssl::new_ex_index::<u32>().unwrap());
     let rcvbuf = setup

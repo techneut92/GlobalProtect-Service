@@ -1,7 +1,7 @@
 //! A GlobalProtect gateway for tests: a sans-IO model of the gateway with
 //! faults on a timeline, a shell that runs it on loopback sockets with
-//! OpenSSL, a device that pings through the client's tun, and the measures
-//! of a run.
+//! OpenSSL, a proxy in front of it, a device that pings through the client's
+//! tun, and the measures of a run.
 
 pub mod certs;
 pub mod device;
@@ -14,6 +14,7 @@ pub mod matrix;
 pub mod measures;
 pub mod model;
 pub mod nlb;
+pub mod proxy;
 pub mod records;
 pub mod rng;
 pub mod scenario;

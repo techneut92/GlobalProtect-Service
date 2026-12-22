@@ -100,15 +100,21 @@ pub fn form_value(form: &[u8], name: &str) -> Option<String> {
   let value = form
     .split(|byte| *byte == b'&')
     .find_map(|field| field.strip_prefix(name.as_bytes())?.strip_prefix(b"="))?;
-  let mut decoded = Vec::with_capacity(value.len());
-  let mut rest = value;
+  Some(String::from_utf8_lossy(&percent_decoded(value)).into_owned())
+}
+
+/// `text` with every `%` and two hexadecimal digits as the byte they stand
+/// for.
+pub fn percent_decoded(text: &[u8]) -> Vec<u8> {
+  let mut decoded = Vec::with_capacity(text.len());
+  let mut rest = text;
   while let [byte, after @ ..] = rest {
     let escape = (*byte == b'%').then(|| after.get(..2)).flatten();
     let escape = escape.and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok());
     decoded.push(escape.unwrap_or(*byte));
     rest = if escape.is_some() { &after[2..] } else { after };
   }
-  Some(String::from_utf8_lossy(&decoded).into_owned())
+  decoded
 }
 
 fn reason(status: u16) -> &'static str {
