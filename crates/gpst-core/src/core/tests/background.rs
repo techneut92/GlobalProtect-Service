@@ -1372,6 +1372,44 @@ fn no_configuration_comes_while_the_device_comes_up() {
   }
 }
 
+/// A script that waits still is taken back with the rekey that a pause stops.
+#[test]
+fn a_rekey_that_is_stopped_never_runs_the_script_that_waited() {
+  // Over ESP the keys stay, and the rekey is prepared again.
+  let (mut tunnel, conn, connect) = prepared_as_the_device_comes_up(Esp);
+  // With a packet just before it, the pause starts a new attempt.
+  tunnel.tun(packet(1));
+  assert_eq!(tunnel.sent(), [packet(1)]);
+  tunnel.input(Input::Pause);
+  tunnel.closes(conn);
+  tunnel.closes_udp();
+  tunnel.opens();
+  tunnel.probes();
+  tunnel.answer_probe();
+  let conn = tunnel.connect_beside();
+  tunnel.script_done(connect);
+  tunnel.quiet();
+  tunnel.connected(conn, FIRST);
+  tunnel.request(conn, HIP_CHECK);
+  tunnel.answer(conn, NO_HIP);
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  tunnel.leaves_the_tunnel();
+  tunnel.sets_up(conn);
+  assert_eq!((tunnel.count(PREPARING), tunnel.count(REKEY)), (2, 1));
+
+  // Over TLS the reconnect has a script of its own.
+  let (mut tunnel, conn, connect) = prepared_as_the_device_comes_up(Tls);
+  tunnel.input(Input::Pause);
+  tunnel.leaves_the_tunnel();
+  tunnel.closes(conn);
+  tunnel.quiet();
+  tunnel.script_done(connect);
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  let conn = tunnel.open(FIRST);
+  tunnel.sets_up(conn);
+  assert_eq!((tunnel.count(PREPARING), tunnel.count(REKEY)), (1, 0));
+}
+
 /// The script that waits serves the rekey that goes on without the tunnel.
 #[test]
 fn a_tunnel_that_fails_as_the_device_comes_up_leaves_the_rekey_its_script() {

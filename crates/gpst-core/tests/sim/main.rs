@@ -778,6 +778,26 @@ fn gateway_gone_after_the_first_connection() {
   }
 }
 
+/// When the HIP checks beside the tunnel are due: `every` so often from the
+/// end of each setup's own check, until that of the next setup.
+fn hip_checks_due(run: &Run, every: Duration) -> Vec<Duration> {
+  let ended = run.logged("Gateway says no HIP report submission is needed.");
+  let of_setups: Vec<Duration> = configured(run)
+    .into_iter()
+    .filter_map(|at| ended.iter().copied().find(|end| *end > at))
+    .collect();
+  let mut due = Vec::new();
+  for (nth, from) in of_setups.iter().enumerate() {
+    let until = of_setups.get(nth + 1).unwrap_or(&run.device.until);
+    let mut next = *from + every;
+    while next < *until {
+      due.push(next);
+      next += every;
+    }
+  }
+  due
+}
+
 /// The rekeys and the HIP checks beside the tunnel, by the second in which
 /// they are due after the first configuration.
 fn rekey_policy(name: &str, rekeys: &[u64], checks: &[u64], every: Option<u64>) {
@@ -798,7 +818,9 @@ fn rekey_policy(name: &str, rekeys: &[u64], checks: &[u64], every: Option<u64>) 
       }
     };
     started(&preparing, rekeys);
-    started(&run.logged(HIP_DUE), checks);
+    let due = run.logged(HIP_DUE);
+    started(&due, checks);
+    assert_eq!(due, hip_checks_due(run, secs(20)), "{run}");
     if rekeys.is_empty() {
       unnoticed(run);
     } else {
