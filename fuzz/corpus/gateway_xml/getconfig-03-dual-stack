@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<response status="success">
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
+  <gw-address>10.99.0.1</gw-address>
+  <gw-address-v6>fd00:99::1</gw-address-v6>
+  <ip-address>10.0.0.2</ip-address>
+  <netmask>255.255.255.255</netmask>
+  <ip-address-v6>fd00::2</ip-address-v6>
+  <mtu>1300</mtu>
+  <dns>
+    <member>10.0.0.53</member>
+  </dns>
+  <dns-v6>
+    <member>fd00::53</member>
+  </dns-v6>
+  <dns-suffix>
+    <member>corp.example.com</member>
+  </dns-suffix>
+  <access-routes>
+    <member>10.20.0.0/16</member>
+  </access-routes>
+  <access-routes-v6>
+    <member>fd00:20::/48</member>
+    <member>fd00:30::1/64</member>
+  </access-routes-v6>
+  <exclude-access-routes-v6>
+    <member>fd00:20:5::/64</member>
+  </exclude-access-routes-v6>
+</response>

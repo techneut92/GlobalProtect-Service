@@ -1,0 +1,66 @@
+[package]
+name = "gpst-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gpst-core = { path = "../crates/gpst-core" }
+
+# Its own workspace: the repository's takes crates/* and the apps only.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "http_response"
+path = "fuzz_targets/http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpst_stream"
+path = "fuzz_targets/gpst_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tunnel_get_answer"
+path = "fuzz_targets/tunnel_get_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_xml"
+path = "fuzz_targets/gateway_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookie"
+path = "fuzz_targets/cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "script_env"
+path = "fuzz_targets/script_env.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "configuration"
+path = "fuzz_targets/configuration.rs"
+test = false
+doc = false
+bench = false

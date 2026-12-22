@@ -1,0 +1,480 @@
+//! One pure entry point per fuzz target (design §8.8). cargo-fuzz calls them
+//! from `fuzz/fuzz_targets/`, and fuzz-lite below runs them in every
+//! `cargo test` over the committed corpus and seeded inputs.
+
+use tunnel_types::configuration::{self, IpInfo, MAX_ENTRIES, MAX_TEXT, MAX_TOTAL};
+
+use crate::{
+  Cookie, Packet,
+  codec::{
+    gpst::{self, Frame, FrameDecoder},
+    http::{HttpError, MAX_BODY, Response, ResponseParser},
+    tunnel_get::{AnswerDecoder, Progress},
+    xml::{self, Context},
+  },
+  cookie::filter_opts,
+  esp::PathInfo,
+  script_env,
+  settings::{self, Attempt, Settings},
+};
+
+/// The read sizes that split `len` bytes, from a small generator seeded by
+/// `seed`: arbitrary, but the same for the same input.
+fn splits(seed: u8, len: usize) -> Vec<usize> {
+  let mut state = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(1);
+  let mut sizes = Vec::new();
+  let mut left = len;
+  while left > 0 {
+    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let size = 1 + (state >> 16) as usize % 17;
+    let size = size.min(left);
+    sizes.push(size);
+    left -= size;
+  }
+  sizes
+}
+
+fn chunks<'a>(data: &'a [u8], sizes: &[usize]) -> Vec<&'a [u8]> {
+  let mut rest = data;
+  sizes
+    .iter()
+    .map(|size| {
+      let (chunk, after) = rest.split_at(*size);
+      rest = after;
+      chunk
+    })
+    .collect()
+}
+
+fn read_response(data: &[u8], sizes: &[usize]) -> Result<(Response, Vec<u8>), HttpError> {
+  let mut parser = ResponseParser::new();
+  let mut lines = Vec::new();
+  let mut response = None;
+  for chunk in chunks(data, sizes) {
+    if let Some(whole) = parser.feed(chunk, &mut lines)? {
+      response.get_or_insert(whole);
+    }
+  }
+  let response = match response {
+    Some(response) => response,
+    None => parser.eof(&mut lines)?,
+  };
+  Ok((response, parser.surplus().to_vec()))
+}
+
+/// `http_response`: the first byte chooses the reads. The answer does not
+/// depend on them, and its body stays within the bound.
+pub fn http_response(data: &[u8]) {
+  let Some((seed, data)) = data.split_first() else {
+    return;
+  };
+  let whole = read_response(data, &[data.len()]);
+  let split = read_response(data, &splits(*seed, data.len()));
+  match (&whole, &split) {
+    (Ok(whole), Ok(split)) => assert_eq!(whole, split, "the reads changed the answer"),
+    (Err(_), Err(_)) => {}
+    _ => panic!("the reads changed the outcome: {whole:?} against {split:?}"),
+  }
+  if let Ok((response, _)) = &whole {
+    assert!(response.body.len() <= MAX_BODY);
+  }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decoded {
+  Keepalive,
+  Data(Vec<u8>),
+}
+
+fn decode_frames(data: &[u8], sizes: &[usize]) -> (Vec<Decoded>, Option<[u8; gpst::HEADER_LEN]>) {
+  let mut decoder = FrameDecoder::new();
+  let mut lines = Vec::new();
+  let mut frames = Vec::new();
+  for chunk in chunks(data, sizes) {
+    decoder.feed(chunk);
+    loop {
+      match decoder.next_frame(&mut lines) {
+        Ok(Some(Frame::Keepalive)) => frames.push(Decoded::Keepalive),
+        Ok(Some(Frame::Data(packet))) => {
+          assert!(packet.len() <= usize::from(u16::MAX));
+          frames.push(Decoded::Data(packet.to_vec()));
+        }
+        Ok(None) => break,
+        Err(unknown) => return (frames, Some(unknown.header)),
+      }
+    }
+  }
+  (frames, None)
+}
+
+/// `gpst_stream`: the frames of arbitrary bytes do not depend on the reads,
+/// and packets cut from the input come back whole after encoding.
+pub fn gpst_stream(data: &[u8]) {
+  let Some((seed, data)) = data.split_first() else {
+    return;
+  };
+  let sizes = splits(*seed, data.len());
+  assert_eq!(decode_frames(data, &[data.len()]), decode_frames(data, &sizes));
+
+  let mut packets = Vec::new();
+  let mut rest = data;
+  while let Some((len, after)) = rest.split_first() {
+    let (packet, after) = after.split_at(usize::from(*len).min(after.len()));
+    packets.push(packet.to_vec());
+    rest = after;
+  }
+  let stream: Vec<u8> = packets
+    .iter()
+    .flat_map(|packet| gpst::encode(Packet::new(packet)).to_vec())
+    .collect();
+  let (frames, unknown) = decode_frames(&stream, &splits(*seed, stream.len()));
+  assert_eq!(unknown, None);
+  let packets: Vec<Decoded> = packets.into_iter().map(Decoded::Data).collect();
+  assert_eq!(frames, packets);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+  Started(Vec<u8>),
+  Failed(crate::Failure),
+  Closed(crate::Failure),
+}
+
+fn answer(data: &[u8], sizes: &[usize]) -> Answer {
+  let mut decoder = AnswerDecoder::new();
+  let mut lines = Vec::new();
+  let mut fed = 0usize;
+  for chunk in chunks(data, sizes) {
+    fed += chunk.len();
+    match decoder.feed(chunk, &mut lines) {
+      Progress::Pending => {}
+      Progress::Started(mut first) => {
+        first.extend_from_slice(&data[fed..]);
+        return Answer::Started(first);
+      }
+      Progress::Failed(failure) => return Answer::Failed(failure),
+    }
+  }
+  Answer::Closed(decoder.eof(&mut lines))
+}
+
+/// `tunnel_get_answer`: only `START_TUNNEL` starts the tunnel, with every
+/// byte after it kept, whatever the reads.
+pub fn tunnel_get_answer(data: &[u8]) {
+  let Some((seed, data)) = data.split_first() else {
+    return;
+  };
+  let whole = answer(data, &[data.len()]);
+  assert_eq!(whole, answer(data, &splits(*seed, data.len())));
+  match &whole {
+    Answer::Started(rest) => {
+      assert!(data.starts_with(b"START_TUNNEL"));
+      assert_eq!(rest.as_slice(), &data[12..]);
+    }
+    _ => assert!(!data.starts_with(b"START_TUNNEL")),
+  }
+}
+
+/// `gateway_xml`: every gateway answer parser, and the settings of a
+/// getconfig that parses.
+pub fn gateway_xml(data: &[u8]) {
+  let mut lines = Vec::new();
+  let _ = xml::hip_check(Some(data), &mut lines);
+  let _ = xml::any_document(Some(data), &mut lines);
+  for (ipv6, esp) in [(true, true), (false, false)] {
+    let context = Context {
+      ipv6,
+      esp,
+      peer: Some("192.0.2.1"),
+    };
+    if let Ok(config) = xml::getconfig_answer(Some(data), context, &mut lines) {
+      let inputs = settings::Inputs {
+        peer: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        esp,
+        user_mtu: None,
+        path: PathInfo::default(),
+        dpd: None,
+      };
+      let mut attempt = Attempt::default();
+      if let Ok(applied) = settings::apply(&mut attempt, config.clone(), &inputs, &mut lines) {
+        let _ = applied.settings.configuration("tun0", Some("192.0.2.1"));
+        let _ = settings::apply(&mut attempt, config, &inputs, &mut lines);
+      }
+    }
+  }
+}
+
+/// `cookie`: the md5 and `filter_opts` over arbitrary cookies and names.
+pub fn cookie(data: &[u8]) {
+  let cookie = Cookie::new(data);
+  assert_eq!(cookie.csd_token().len(), 32);
+  let mut out = Vec::new();
+  cookie.filter(&mut out, "user,authcookie", true);
+  cookie.filter(&mut out, "preferred-ip,preferred-ipv6", false);
+  if let Some(at) = data.iter().position(|byte| *byte == 0xff) {
+    filter_opts(&mut out, &data[at + 1..], &data[..at], at % 2 == 0);
+  }
+}
+
+/// The fields of `data`, split at 0xff, as text.
+fn fields(data: &[u8]) -> Vec<String> {
+  data
+    .split(|byte| *byte == 0xff)
+    .map(|field| String::from_utf8_lossy(field).into_owned())
+    .collect()
+}
+
+/// `script_env`: arbitrary settings strings; no NUL reaches the
+/// environment.
+pub fn script_env(data: &[u8]) {
+  let fields = fields(data);
+  let field = |index: usize| fields.get(index).cloned();
+  let list = |from: usize| fields.iter().skip(from).step_by(3).cloned().collect::<Vec<_>>();
+  let settings = Settings {
+    addr: field(0),
+    netmask: field(1),
+    addr6: field(2),
+    netmask6: field(3),
+    mtu: (data.len() as i32).wrapping_sub(64),
+    dns: fields.iter().skip(4).take(3).cloned().collect(),
+    nbns: [field(5), field(6), field(7)],
+    domain: field(8),
+    split_includes: list(9),
+    split_excludes: list(10),
+    options: fields
+      .iter()
+      .skip(11)
+      .map(|value| ("opt".to_owned(), value.clone()))
+      .collect(),
+    idle_timeout: data.first().map(|byte| i32::from(*byte) - 1),
+    ..Settings::default()
+  };
+  let (gateway_ip, tundev, dns_domains) = (field(1), field(3), field(4));
+  let inputs = script_env::Inputs {
+    gateway_ip: gateway_ip.as_deref(),
+    pid: 1,
+    tundev: tundev.as_deref(),
+    dns_domains: dns_domains.as_deref(),
+  };
+  let env = script_env::build(&settings, &inputs, &mut Vec::new());
+  for (name, value) in env.vars() {
+    assert!(!name.contains('\0'));
+    assert!(value.as_ref().is_none_or(|value| !value.contains('\0')), "{name}");
+  }
+}
+
+/// `configuration`: arbitrary settings, lists made long by repetition; the
+/// budget holds.
+pub fn configuration(data: &[u8]) {
+  let Some((&repeat, data)) = data.split_first() else {
+    return;
+  };
+  let fields = fields(data);
+  let long = |index: usize| {
+    fields
+      .get(index)
+      .map(|field| field.repeat(usize::from(repeat % 8).saturating_mul(150).max(1)))
+  };
+  let routes: Vec<String> = fields
+    .iter()
+    .cycle()
+    .take(fields.len() * usize::from(repeat))
+    .cloned()
+    .collect();
+  let (addr, netmask, addr6, netmask6, domain, gateway) = (long(0), long(1), long(2), long(3), long(4), long(5));
+  let info = IpInfo {
+    addr: addr.as_deref(),
+    netmask: netmask.as_deref(),
+    addr6: addr6.as_deref(),
+    netmask6: netmask6.as_deref(),
+    dns: [fields.get(6), fields.get(7), fields.get(8)].map(|field| field.map(String::as_str)),
+    domain: domain.as_deref(),
+    mtu: i64::from(repeat) * 10 - 100,
+    split_dns: &routes,
+    split_includes: &routes,
+    split_excludes: &fields,
+    gateway_addr: gateway.as_deref(),
+  };
+  let built = configuration::build("tun0", &info);
+  let mut texts: Vec<&String> = vec![&built.interface];
+  texts.extend(built.ipv4.iter().map(|address| &address.address));
+  texts.extend(built.ipv6.iter().map(|address| &address.address));
+  texts.extend(built.gateway_ip.iter());
+  for list in [
+    &built.dns,
+    &built.search_domains,
+    &built.split_dns,
+    &built.included_routes,
+    &built.excluded_routes,
+  ] {
+    assert!(list.len() <= MAX_ENTRIES);
+    texts.extend(list.iter());
+  }
+  assert!(texts.iter().all(|text| text.len() <= MAX_TEXT));
+  assert!(texts.iter().map(|text| text.len()).sum::<usize>() <= MAX_TOTAL);
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use super::*;
+
+  /// An in-tree splitmix64.
+  struct SplitMix64(u64);
+
+  impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+      self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+      let mut z = self.0;
+      z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+      z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+      (self.next() % bound.max(1) as u64) as usize
+    }
+  }
+
+  const SEEDED: usize = 20_000;
+
+  fn corpus(target: &str) -> Vec<Vec<u8>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("../../fuzz/corpus")
+      .join(target);
+    let mut files: Vec<_> = std::fs::read_dir(&path)
+      .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+      .map(|entry| entry.unwrap().path())
+      .collect();
+    files.sort();
+    let inputs: Vec<Vec<u8>> = files.iter().map(|file| std::fs::read(file).unwrap()).collect();
+    assert!(!inputs.is_empty(), "no corpus in {}", path.display());
+    inputs
+  }
+
+  /// A corpus input with a few random edits.
+  fn mutate(rng: &mut SplitMix64, input: &[u8], other: &[u8]) -> Vec<u8> {
+    let mut data = input.to_vec();
+    for _ in 0..=rng.below(4) {
+      let at = rng.below(data.len() + 1);
+      match rng.below(6) {
+        0 if at < data.len() => data[at] ^= 1 << rng.below(8),
+        1 if at < data.len() => data[at] = rng.next() as u8,
+        2 => data.insert(at, rng.next() as u8),
+        3 if at < data.len() => {
+          data.remove(at);
+        }
+        4 => {
+          let from = rng.below(other.len() + 1);
+          let len = rng.below(other.len() - from + 1);
+          data.splice(at..at, other[from..from + len].iter().copied());
+        }
+        _ => {
+          let tokens: [&[u8]; 8] = [b"<", b">", b"</", b"&", b"\r\n", b"\0", b"/", b"\xff"];
+          data.splice(at..at, tokens[rng.below(tokens.len())].iter().copied());
+        }
+      }
+    }
+    data
+  }
+
+  fn fuzz_lite(target: &str, seed: u64, run: fn(&[u8])) {
+    let corpus = corpus(target);
+    for input in &corpus {
+      run(input);
+    }
+    let mut rng = SplitMix64(seed);
+    for round in 0..SEEDED {
+      let input = if round % 2 == 0 {
+        let len = rng.below(512);
+        (0..len).map(|_| rng.next() as u8).collect()
+      } else {
+        let input = &corpus[rng.below(corpus.len())];
+        let other = &corpus[rng.below(corpus.len())];
+        mutate(&mut rng, input, other)
+      };
+      run(&input);
+    }
+  }
+
+  #[test]
+  fn http_response_lite() {
+    fuzz_lite("http_response", 1, http_response);
+  }
+
+  #[test]
+  fn gpst_stream_lite() {
+    fuzz_lite("gpst_stream", 2, gpst_stream);
+  }
+
+  #[test]
+  fn tunnel_get_answer_lite() {
+    fuzz_lite("tunnel_get_answer", 3, tunnel_get_answer);
+  }
+
+  #[test]
+  fn gateway_xml_lite() {
+    fuzz_lite("gateway_xml", 4, gateway_xml);
+  }
+
+  #[test]
+  fn cookie_lite() {
+    fuzz_lite("cookie", 5, cookie);
+  }
+
+  #[test]
+  fn script_env_lite() {
+    fuzz_lite("script_env", 6, script_env);
+  }
+
+  #[test]
+  fn configuration_lite() {
+    fuzz_lite("configuration", 7, configuration);
+  }
+
+  /// Known getconfig elements, each with a value openconnect reads.
+  const ELEMENTS: [&str; 12] = [
+    "<ip-address>10.0.0.2</ip-address>",
+    "<netmask>255.255.0.0</netmask>",
+    "<ip-address-v6>fd00::2</ip-address-v6>",
+    "<mtu>1400</mtu>",
+    "<timeout>3600</timeout>",
+    "<dns><member>10.0.0.53</member><member>fd00::53</member></dns>",
+    "<wins><member>0.0.0.0</member></wins>",
+    "<dns-suffix><member>a.example.com</member></dns-suffix>",
+    "<access-routes><member>10.20.0.0/16</member><member>10.30.0.0/16</member></access-routes>",
+    "<exclude-access-routes><member>10.20.5.0/24</member></exclude-access-routes>",
+    "<gw-address>10.99.0.1</gw-address>",
+    "<ssl-tunnel-url>/other</ssl-tunnel-url>",
+  ];
+
+  const UNKNOWN: [&str; 4] = [
+    "<unknown-tag>x</unknown-tag>",
+    "<valid-period>60</valid-period>",
+    "<need-tunnel>yes</need-tunnel>",
+    "<something><nested>y</nested></something>",
+  ];
+
+  #[test]
+  fn parsing_does_not_depend_on_where_unknown_tags_sit() {
+    let mut rng = SplitMix64(8);
+    let context = Context {
+      ipv6: true,
+      esp: true,
+      peer: Some("192.0.2.1"),
+    };
+    for _ in 0..2_000 {
+      let known: Vec<&str> = (0..rng.below(8)).map(|_| ELEMENTS[rng.below(ELEMENTS.len())]).collect();
+      let mut with_unknown = known.clone();
+      for _ in 0..=rng.below(4) {
+        let at = rng.below(with_unknown.len() + 1);
+        with_unknown.insert(at, UNKNOWN[rng.below(UNKNOWN.len())]);
+      }
+      let document = |elements: &[&str]| format!("<response status=\"success\">{}</response>", elements.concat());
+      let plain = xml::getconfig_answer(Some(document(&known).as_bytes()), context, &mut Vec::new());
+      let mixed = xml::getconfig_answer(Some(document(&with_unknown).as_bytes()), context, &mut Vec::new());
+      assert_eq!(plain, mixed, "{}", document(&with_unknown));
+    }
+  }
+}

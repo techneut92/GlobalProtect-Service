@@ -10,6 +10,8 @@ pub mod cookie;
 pub mod esp;
 pub mod failure;
 pub mod form;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 pub mod ids;
 pub mod line;
 pub mod packet;

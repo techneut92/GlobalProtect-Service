@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<response status="success">
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
+  <ip-address>10.0.0.9</ip-address>
+  <netmask>255.255.255.0</netmask>
+  <mtu>1200</mtu>
+  <ip-address>10.0.0.2</ip-address>
+  <netmask>255.255.255.255</netmask>
+  <mtu>1400</mtu>
+  <dns-suffix>
+    <member>first.example.com</member>
+  </dns-suffix>
+  <dns-suffix>
+    <member>second.example.com</member>
+  </dns-suffix>
+</response>
