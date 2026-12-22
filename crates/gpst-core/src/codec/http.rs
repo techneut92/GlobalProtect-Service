@@ -672,6 +672,15 @@ impl std::fmt::Debug for Answer<'_> {
 /// openconnect's rules for the status of an answer to a GlobalProtect
 /// request, which follows no redirect (`oc/http.c:961-996`).
 pub fn answer<'a>(response: &'a Response, host: &str, port: u16, lines: &mut Vec<Line>) -> Answer<'a> {
+  // openconnect authenticates before it looks at a redirect, and has nothing
+  // to authenticate with.
+  if response.status == 401 {
+    lines.push(Line::error("Unexpected 401 result from server"));
+    return Answer {
+      body: Err(Failure::Invalid),
+      redirect: None,
+    };
+  }
   if response.status != 200
     && let Some(location) = &response.location
   {
@@ -696,7 +705,7 @@ pub fn answer<'a>(response: &'a Response, host: &str, port: u16, lines: &mut Vec
       )));
     }
     let failure = match response.status {
-      401 | 403 => Failure::Refused,
+      403 => Failure::Refused,
       512 => Failure::BadCredentials,
       405 => Failure::NotSupported("HTTP 405".into()),
       _ => Failure::Invalid,
@@ -1128,7 +1137,7 @@ Content-Length: 1\r\n 2\r\n\r\nx";
   fn status_rules_are_openconnects() {
     let mut lines = Vec::new();
     for (status, failure) in [
-      (401, Failure::Refused),
+      (401, Failure::Invalid),
       (403, Failure::Refused),
       (512, Failure::BadCredentials),
       (405, Failure::NotSupported("HTTP 405".into())),
@@ -1145,8 +1154,8 @@ Content-Length: 1\r\n 2\r\n\r\nx";
     let empty = response(200, None, b"");
     assert_eq!(answer_of(&empty, &mut lines), Err(Failure::Invalid));
     assert_eq!(lines.pop().unwrap().text, "Unexpected empty response body from server");
-    let empty_401 = response(401, None, b"");
-    assert_eq!(answer_of(&empty_401, &mut lines), Err(Failure::Refused));
+    let empty_403 = response(403, None, b"");
+    assert_eq!(answer_of(&empty_403, &mut lines), Err(Failure::Refused));
     assert_eq!(lines.pop().unwrap().text, "Unexpected empty response body from server");
     let ok = response(200, Some("https://other/"), b"<x/>");
     assert_eq!(
@@ -1172,7 +1181,7 @@ Content-Length: 1\r\n 2\r\n\r\nx";
   #[test]
   fn a_location_on_any_other_status_is_a_redirect_that_fails() {
     let mut lines = Vec::new();
-    for status in [401, 403, 512, 302] {
+    for status in [403, 512, 302] {
       let response = response(status, Some("/elsewhere"), b"x");
       let answer = answer(&response, "gw", 443, &mut lines);
       assert_eq!(answer.body, Ok(None), "{status}: no body, so an empty response");
@@ -1182,6 +1191,26 @@ Content-Length: 1\r\n 2\r\n\r\nx";
     let answer = answer(&response, "gw", 443, &mut lines);
     assert_eq!(answer.body, Err(Failure::Invalid));
     assert!(lines.is_empty() || lines.iter().all(|line| line.text.starts_with("Cannot follow")));
+  }
+
+  #[test]
+  fn a_401_is_invalid_and_its_location_has_no_effect() {
+    let elsewhere = Some("https://other.example.com/");
+    for location in [None, Some("/elsewhere"), Some("ftp://x/"), elsewhere] {
+      for body in [&b""[..], b"x"] {
+        let mut lines = Vec::new();
+        let unauthorized = response(401, location, body);
+        let answer = answer(&unauthorized, "gw", 443, &mut lines);
+        assert_eq!(answer.body, Err(Failure::Invalid), "{location:?}");
+        assert_eq!(answer.redirect, None, "{location:?}");
+        assert_eq!(lines, [Line::error("Unexpected 401 result from server")]);
+      }
+    }
+    let forbidden = response(403, elsewhere, b"x");
+    assert!(matches!(
+      answer(&forbidden, "gw", 443, &mut Vec::new()).redirect,
+      Some(Redirect::SwitchHost { .. })
+    ));
   }
 
   #[test]
