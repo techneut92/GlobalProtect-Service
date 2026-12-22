@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use super::*;
 use crate::{
   esp::Opened,
-  scenario::{Conns, Setup},
+  scenario::{ConfigTemplate, Conns, Setup},
 };
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
@@ -231,6 +231,72 @@ fn every_configuration_names_the_tunnel_path() {
     answers[0].contains("<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>"),
     "{}",
     answers[0]
+  );
+}
+
+/// openconnect without a tunnel path sent "GET (null)?...". The latest
+/// configuration names the path: the template's, or the one in a body served
+/// instead, and one without it keeps the path.
+#[test]
+fn a_tunnel_get_off_the_tunnel_path_is_a_violation() {
+  let get = |target: &str| format!("GET {target} HTTP/1.1\r\n\r\n").into_bytes();
+  let mut gateway = configured(Setup::tls_only().strict());
+  open(&mut gateway, SECOND, 1);
+  assert_eq!(
+    sent(&bytes(&mut gateway, SECOND, 1, &get("(null)?user=u&authcookie=c"))).len(),
+    1
+  );
+  let violations = &gateway.records().violations;
+  assert_eq!(violations.len(), 1, "{violations:?}");
+  assert!(violations[0].contains("(null)"), "{violations:?}");
+  assert_eq!(gateway.records().requests_on(1), [RequestKind::TunnelGet]);
+
+  let mut unnamed = configured(Setup::tls_only().config(|config| ConfigTemplate {
+    ssl_tunnel_url: None,
+    ..config
+  }));
+  open(&mut unnamed, SECOND, 1);
+  bytes(&mut unnamed, SECOND, 1, TUNNEL);
+  assert_eq!(unnamed.records().violations.len(), 1, "no configuration named a path");
+
+  let body = |path: &str| format!("<response status=\"success\">{path}<ip-address>10.0.0.2</ip-address></response>");
+  let served = [
+    body("<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn?tunnel=2&amp;x=y</ssl-tunnel-url>"),
+    body(""),
+  ];
+  let mut setup = Setup::tls_only().strict();
+  for (conn, served) in served.into_iter().enumerate() {
+    setup = setup.fault(Fault::Answer {
+      request: RequestKind::Getconfig,
+      connections: Conns::Only(conn),
+      opening_only: false,
+      times: None,
+      answer: Answer::Body(served),
+    });
+  }
+  let mut served = model(setup);
+  for conn in 0..2 {
+    open(&mut served, SECOND, conn);
+    bytes(&mut served, SECOND, conn, &post(GETCONFIG));
+  }
+  open(&mut served, SECOND, 2);
+  bytes(
+    &mut served,
+    SECOND,
+    2,
+    &get("/ssl-tunnel-connect.sslvpn?tunnel=2&x=y?user=u&authcookie=c"),
+  );
+  assert!(
+    served.records().violations.is_empty(),
+    "{:?}",
+    served.records().violations
+  );
+  open(&mut served, SECOND, 3);
+  bytes(&mut served, SECOND, 3, TUNNEL);
+  assert_eq!(
+    served.records().violations.len(),
+    1,
+    "the standard path instead of the one named"
   );
 }
 

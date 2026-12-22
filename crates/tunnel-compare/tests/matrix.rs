@@ -1,26 +1,78 @@
 //! L4 for openconnect alone: every row of the scenario matrix of design
 //! §8.5 in real time, through `Vpn::connect` with `script_tun`, as gpservice
-//! runs it. Each run writes a report under `target/tmp/tunnel-compare/`;
-//! with `RECORD_BASELINE=1` a row also writes its baseline to
-//! `crates/tunnel-compare/baseline/openconnect/<row>.txt`.
+//! runs it. Each run writes a report under `target/tmp/tunnel-compare/`.
 //!
-//! The rows are slow: run one at a time, as
-//! `cargo test -p tunnel-compare --test matrix -- --ignored --exact <row>`.
-//! The assertions hold what openconnect is known to do; a row marked as
-//! recorded in §8.5 only records.
+//! Each test asserts what the openconnect column of §8.5 states for its row.
+//! With `RECORD_BASELINE=1`, a row whose assertions held writes its baseline
+//! to `crates/tunnel-compare/baseline/openconnect/<row>.txt`.
+//!
+//! The rows measure time, so they run one at a time, also under
+//! `cargo test -p tunnel-compare --test matrix -- --ignored`; one row runs
+//! with `--exact <row>`.
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+  fs,
+  ops::Deref,
+  path::Path,
+  sync::{Mutex, MutexGuard, PoisonError},
+  time::Duration,
+};
 
 use gp_testgw::{Carrier, RequestKind};
+use openconnect::Transport;
 use tunnel_compare::{
   build_id::{self, build_id},
   matrix,
   run::{self, Openconnect, Run, Tools},
 };
 
-use RequestKind::{Getconfig as GETCONFIG, HipCheck as HIP_CHECK, TunnelGet as TUNNEL_GET};
+use RequestKind::{Getconfig as GETCONFIG, HipCheck as HIP_CHECK, Logout as LOGOUT, TunnelGet as TUNNEL_GET};
 
-fn row(name: &str) -> Vec<Run> {
+/// Held by the row that runs: design §8.6 has runs never overlap.
+static MATRIX: Mutex<()> = Mutex::new(());
+
+/// The runs of a row, which has the matrix to itself until it is dropped.
+struct Row {
+  name: &'static str,
+  build: String,
+  runs: Vec<Run>,
+  _alone: MutexGuard<'static, ()>,
+}
+
+impl Deref for Row {
+  type Target = [Run];
+
+  fn deref(&self) -> &[Run] {
+    &self.runs
+  }
+}
+
+impl Row {
+  /// To be called once the row's assertions held: with `RECORD_BASELINE=1`,
+  /// writes the row's baseline.
+  fn passed(self) {
+    if std::env::var_os("RECORD_BASELINE").is_none_or(|value| value != "1") {
+      return;
+    }
+    let dir = build_id::root().join("crates/tunnel-compare/baseline/openconnect");
+    fs::create_dir_all(&dir).unwrap();
+    let mut text = format!(
+      "# Design §8.5, row {}: openconnect through Vpn::connect with script_tun.\n",
+      self.name
+    );
+    text.push_str(&format!("# build: {}\n", self.build));
+    for run in &self.runs {
+      text.push_str(&run.summary());
+      text.push('\n');
+    }
+    let path = dir.join(format!("{}.txt", self.name));
+    fs::write(&path, text).unwrap();
+    println!("recorded {}", path.display());
+  }
+}
+
+fn row(name: &'static str) -> Row {
+  let alone = MATRIX.lock().unwrap_or_else(PoisonError::into_inner);
   let tools = Tools::new(
     Path::new(env!("CARGO_BIN_EXE_tun-recorder")),
     &Path::new(env!("CARGO_TARGET_TMPDIR")).join("tunnel-compare"),
@@ -35,22 +87,21 @@ fn row(name: &str) -> Vec<Run> {
       runs.push(run);
     }
   }
-  if std::env::var_os("RECORD_BASELINE").is_some_and(|value| value == "1") {
-    let dir = build_id::root().join("crates/tunnel-compare/baseline/openconnect");
-    fs::create_dir_all(&dir).unwrap();
-    let mut text = format!("# Design §8.5, row {name}: openconnect through Vpn::connect with script_tun.\n");
-    text.push_str(&format!("# build: {build}\n"));
-    for run in &runs {
-      text.push_str(&run.summary());
-      text.push('\n');
-    }
-    fs::write(dir.join(format!("{name}.txt")), text).unwrap();
+  Row {
+    name,
+    build,
+    runs,
+    _alone: alone,
   }
-  runs
 }
 
 fn secs(seconds: f64) -> Duration {
   Duration::from_secs_f64(seconds)
+}
+
+/// Whether `duration` lies within `from..to` seconds.
+fn within(duration: Duration, from: f64, to: f64) -> bool {
+  (secs(from)..secs(to)).contains(&duration)
 }
 
 fn gap(run: &Run) -> Duration {
@@ -60,6 +111,12 @@ fn gap(run: &Run) -> Duration {
 fn assert_gap_below(runs: &[Run], limit: f64) {
   for run in runs {
     assert!(gap(run) < secs(limit), "{}", run.summary());
+  }
+}
+
+fn assert_gap_within(runs: &[Run], from: f64, to: f64) {
+  for run in runs {
+    assert!(within(gap(run), from, to), "{}", run.summary());
   }
 }
 
@@ -83,12 +140,15 @@ fn end(run: &Run) -> (&str, Duration) {
   (code.as_str(), *at)
 }
 
-fn exited_negative(code: &str) -> bool {
-  code
-    .strip_prefix("Exited(")
-    .and_then(|rest| rest.strip_suffix(')'))
-    .and_then(|code| code.parse::<i32>().ok())
-    .is_some_and(|code| code < 0)
+fn exited(errno: i32) -> String {
+  format!("Exited({})", -errno)
+}
+
+/// The attempt ended with `code` within `from..to` seconds.
+fn assert_end(run: &Run, code: &str, from: f64, to: f64) {
+  let (ended, at) = end(run);
+  assert_eq!(ended, code, "{}", run.summary());
+  assert!(within(at, from, to), "{}", run.summary());
 }
 
 fn requests(run: &Run, conn: usize) -> Vec<RequestKind> {
@@ -97,6 +157,28 @@ fn requests(run: &Run, conn: usize) -> Vec<RequestKind> {
 
 fn logged(run: &Run, text: &str) -> bool {
   run.log.iter().any(|line| line.contains(text))
+}
+
+/// When openconnect logged `text`, in seconds from the gateway's start.
+fn logged_at(run: &Run, text: &str) -> Vec<f64> {
+  run
+    .log
+    .iter()
+    .filter(|line| line.contains(text))
+    .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+    .collect()
+}
+
+/// `times` are `expected`, each within `slack` seconds.
+fn assert_times(run: &Run, times: &[f64], expected: &[f64], slack: f64) {
+  assert_eq!(times.len(), expected.len(), "{times:?}: {}", run.summary());
+  for (time, expected) in times.iter().zip(expected) {
+    assert!((time - expected).abs() < slack, "{times:?}: {}", run.summary());
+  }
+}
+
+fn accepted(run: &Run, conn: usize) -> Duration {
+  run.records.connections[conn].accepted
 }
 
 /// P0020 leaves ESP only once six probes went unanswered and one probe was
@@ -114,12 +196,24 @@ fn assert_lossy_verdicts_stay_on_tls(runs: &[Run]) {
   }
 }
 
+/// Each HIP check after the first ran on a connection of its own, beside
+/// the tunnel.
+fn assert_hip_checks_beside_the_tunnel(runs: &[Run]) {
+  for run in runs {
+    assert!(run.records.count(HIP_CHECK) >= 2, "{}", run.summary());
+    assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
+    assert!(logged(run, "GlobalProtect HIP check done"), "{}", run.summary());
+  }
+}
+
 #[test]
 #[ignore = "L4, 40 s"]
 fn hip_check_beside_esp() {
   let runs = row("hip_check_beside_esp");
   assert_gap_below(&runs, 0.5);
   assert_stays_on_esp(&runs);
+  assert_hip_checks_beside_the_tunnel(&runs);
+  runs.passed();
 }
 
 #[test]
@@ -128,6 +222,8 @@ fn hip_check_beside_tls() {
   let runs = row("hip_check_beside_tls");
   assert_gap_below(&runs, 0.5);
   assert_running(&runs);
+  assert_hip_checks_beside_the_tunnel(&runs);
+  runs.passed();
 }
 
 #[test]
@@ -137,26 +233,31 @@ fn rekey_beside_tls() {
   assert_gap_below(&runs, 0.5);
   assert_running(&runs);
   assert!(runs[0].configs().len() >= 2, "{}", runs[0].summary());
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 15 s"]
 fn rekey_beside_esp_with_a_slow_gateway() {
   let runs = row("rekey_beside_esp_with_a_slow_gateway");
-  for run in &runs {
+  assert_gap_below(&runs, 0.5);
+  for run in runs.iter() {
     assert!(run.measures.longest_gap_up.unwrap() < secs(1.0), "{}", run.summary());
     assert_eq!(requests(run, 0)[..2], [GETCONFIG, HIP_CHECK]);
     assert_eq!(requests(run, 1)[..3], [HIP_CHECK, GETCONFIG, HIP_CHECK]);
   }
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 30 s"]
 fn total_silence() {
-  for run in row("total_silence") {
+  let runs = row("total_silence");
+  for run in runs.iter() {
     let to_tls = run.measures.time_to_tls.expect("no TLS");
-    assert!((secs(5.0)..secs(9.0)).contains(&to_tls), "{}", run.summary());
+    assert!(within(to_tls, 5.0, 9.0), "{}", run.summary());
   }
+  runs.passed();
 }
 
 #[test]
@@ -164,9 +265,12 @@ fn total_silence() {
 fn outage_18_s() {
   let runs = row("outage_18_s");
   assert_running(&runs);
-  for run in &runs {
-    assert!((secs(18.0)..secs(25.0)).contains(&gap(run)), "{}", run.summary());
+  assert_gap_within(&runs, 18.0, 25.0);
+  for run in runs.iter() {
+    let back = run.measures.time_back_to_esp.expect("ESP not back");
+    assert!(back < secs(1.5), "{}", run.summary());
   }
+  runs.passed();
 }
 
 #[test]
@@ -174,9 +278,8 @@ fn outage_18_s() {
 fn outage_right_after_a_rekey() {
   let runs = row("outage_right_after_a_rekey");
   assert_running(&runs);
-  for run in &runs {
-    assert!((secs(12.0)..secs(20.0)).contains(&gap(run)), "{}", run.summary());
-  }
+  assert_gap_within(&runs, 12.0, 20.0);
+  runs.passed();
 }
 
 #[test]
@@ -185,6 +288,7 @@ fn loss_25_percent() {
   let runs = row("loss_25_percent");
   assert_stays_on_esp(&runs);
   assert_gap_below(&runs, 1.0);
+  runs.passed();
 }
 
 #[test]
@@ -194,6 +298,7 @@ fn loss_60_percent() {
   assert_running(&runs);
   assert_lossy_verdicts_stay_on_tls(&runs);
   assert_gap_below(&runs, 1.5);
+  runs.passed();
 }
 
 #[test]
@@ -204,6 +309,7 @@ fn loss_90_percent() {
   assert!(runs.iter().any(|run| run.measures.switches > 0), "no lossy verdict");
   assert_lossy_verdicts_stay_on_tls(&runs);
   assert_gap_below(&runs, 5.0);
+  runs.passed();
 }
 
 #[test]
@@ -211,7 +317,14 @@ fn loss_90_percent() {
 fn loss_95_percent() {
   let runs = row("loss_95_percent");
   assert_running(&runs);
+  for run in runs.iter() {
+    assert_eq!(run.measures.switches, 1, "a verdict in every seed: {}", run.summary());
+    assert!(logged(run, "ESP loses most packets"), "{}", run.summary());
+    let to_tls = run.measures.time_to_tls.expect("no TLS");
+    assert!(within(to_tls, 5.0, 30.0), "{}", run.summary());
+  }
   assert_gap_below(&runs, 6.0);
+  runs.passed();
 }
 
 #[test]
@@ -219,7 +332,7 @@ fn loss_95_percent() {
 fn loss_answered_with_an_unknown_spi() {
   let runs = row("loss_answered_with_an_unknown_spi");
   assert_running(&runs);
-  for run in &runs {
+  for run in runs.iter() {
     if run.measures.switches > 0 {
       assert!(
         logged(run, "with an unknown SPI (last 0x00000bad)"),
@@ -229,20 +342,44 @@ fn loss_answered_with_an_unknown_spi() {
     }
   }
   assert_gap_below(&runs, 5.0);
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 40 s"]
 fn one_way_traffic() {
-  assert_stays_on_esp(&row("one_way_traffic"));
+  let runs = row("one_way_traffic");
+  assert_stays_on_esp(&runs);
+  runs.passed();
+}
+
+/// The ESP answers the gateway sent under the inbound SPI of a configuration
+/// before the latest one.
+fn strays(run: &Run) -> usize {
+  let configs = &run.records.configs;
+  run
+    .records
+    .departures
+    .iter()
+    .filter(|departure| departure.carrier == Carrier::Esp)
+    .filter(|departure| {
+      let latest = configs.iter().rev().find(|config| config.at <= departure.at);
+      latest.is_some_and(|config| config.s2c.as_ref().map(|sa| sa.spi) != departure.spi)
+    })
+    .count()
 }
 
 #[test]
 #[ignore = "L4, 30 s"]
 fn stray_packets_on_old_spis() {
   let runs = row("stray_packets_on_old_spis");
-  assert_running(&runs);
+  assert_stays_on_esp(&runs);
   assert_gap_below(&runs, 0.5);
+  for run in runs.iter() {
+    assert!(run.configs().len() >= 2, "{}", run.summary());
+    assert!(strays(run) > 0, "no stray: {}", run.summary());
+  }
+  runs.passed();
 }
 
 #[test]
@@ -251,17 +388,21 @@ fn upload_with_few_answers() {
   let runs = row("upload_with_few_answers");
   assert_stays_on_esp(&runs);
   assert_gap_below(&runs, 1.0);
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 40 s"]
 fn probes_answered_only_while_esp_comes_up() {
-  for run in row("probes_answered_only_while_esp_comes_up") {
-    assert_eq!(requests(&run, 0), [GETCONFIG, HIP_CHECK]);
-    assert_eq!(requests(&run, 1), [HIP_CHECK, GETCONFIG, HIP_CHECK], "the first rekey");
-    assert_eq!(requests(&run, 2), [TUNNEL_GET], "instead of ESP");
+  let runs = row("probes_answered_only_while_esp_comes_up");
+  assert_running(&runs);
+  assert_gap_below(&runs, 3.0);
+  for run in runs.iter() {
+    assert_eq!(requests(run, 0), [GETCONFIG, HIP_CHECK]);
+    assert_eq!(requests(run, 1), [HIP_CHECK, GETCONFIG, HIP_CHECK], "the first rekey");
+    assert_eq!(requests(run, 2), [TUNNEL_GET], "instead of ESP");
     assert_eq!(
-      requests(&run, 3),
+      requests(run, 3),
       [HIP_CHECK, GETCONFIG, HIP_CHECK, TUNNEL_GET],
       "the second rekey"
     );
@@ -271,25 +412,57 @@ fn probes_answered_only_while_esp_comes_up() {
       carriers[first_tls..].iter().all(|carrier| *carrier == Carrier::Tls),
       "ESP came back"
     );
+    assert_eq!(run.measures.switches, 1, "{}", run.summary());
+  }
+  runs.passed();
+}
+
+/// The background HIP check failed, its retry 60 s later failed too, and the
+/// session ended with a logout and -EINVAL at about 74.5 s.
+fn assert_hip_check_retried_then_given_up(runs: &[Run]) {
+  for run in runs {
+    assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
+    assert_eq!(requests(run, 2), [HIP_CHECK], "{}", run.summary());
+    assert_eq!(requests(run, 3), [LOGOUT], "{}", run.summary());
+    let retry = accepted(run, 2) - accepted(run, 1);
+    assert!(within(retry, 59.5, 60.5), "{retry:?}: {}", run.summary());
+    assert!(
+      logged(run, "GlobalProtect HIP check failed; trying again in 60 seconds"),
+      "{}",
+      run.summary()
+    );
+    assert_end(run, &exited(libc::EINVAL), 73.0, 77.0);
+    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
   }
 }
 
 #[test]
-#[ignore = "L4, 90 s, recorded"]
+#[ignore = "L4, 90 s"]
 fn hip_check_dropped() {
-  assert!(row("hip_check_dropped")[0].measures.answers > 0);
+  let runs = row("hip_check_dropped");
+  assert_hip_check_retried_then_given_up(&runs);
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 90 s, recorded"]
+#[ignore = "L4, 90 s"]
 fn hip_check_redirected() {
-  assert!(row("hip_check_redirected")[0].measures.answers > 0);
+  let runs = row("hip_check_redirected");
+  assert_hip_check_retried_then_given_up(&runs);
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 90 s, recorded"]
+#[ignore = "L4, 90 s"]
 fn hip_check_refused() {
-  assert!(row("hip_check_refused")[0].measures.answers > 0);
+  let runs = row("hip_check_refused");
+  for run in runs.iter() {
+    assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
+    assert_eq!(requests(run, 2), [LOGOUT], "no retry: {}", run.summary());
+    assert_end(run, &exited(libc::EPERM), 13.0, 16.0);
+    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
+  }
+  runs.passed();
 }
 
 #[test]
@@ -297,83 +470,117 @@ fn hip_check_refused() {
 fn hip_report_needed() {
   let runs = row("hip_report_needed");
   assert_running(&runs);
-  assert!(runs[0].records.count(RequestKind::HipReport) >= 1);
+  assert_gap_below(&runs, 0.5);
+  for run in runs.iter() {
+    assert_eq!(run.records.count(RequestKind::HipReport), 1, "{}", run.summary());
+  }
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 80 s"]
 fn gateway_gone_after_the_first_connection() {
-  assert!(row("gateway_gone_after_the_first_connection")[0].measures.answers > 0);
+  let runs = row("gateway_gone_after_the_first_connection");
+  assert_running(&runs);
+  assert_gap_below(&runs, 0.5);
+  for run in runs.iter() {
+    let failed = logged_at(run, "GlobalProtect HIP check failed; trying again in 60 seconds");
+    assert_eq!(failed.len(), 2, "{failed:?}: {}", run.summary());
+    assert!((13.0..17.0).contains(&failed[0]), "{failed:?}: {}", run.summary());
+    assert!((failed[1] - failed[0] - 60.0).abs() < 0.5, "{failed:?}");
+    assert_eq!(run.measures.gateway_load.connections, 1, "{}", run.summary());
+  }
+  runs.passed();
 }
 
 fn assert_given_up_after_30_s(runs: &[Run]) {
   for run in runs {
-    let (code, at) = end(run);
-    assert!(exited_negative(code), "{}", run.summary());
-    assert!((secs(30.0)..secs(33.0)).contains(&at), "{}", run.summary());
+    assert_end(run, &exited(libc::EIO), 30.0, 33.0);
   }
 }
 
 #[test]
 #[ignore = "L4, 35 s"]
 fn silent_at_handshake() {
-  assert_given_up_after_30_s(&row("silent_at_handshake"));
+  let runs = row("silent_at_handshake");
+  assert_given_up_after_30_s(&runs);
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 35 s"]
 fn silent_at_getconfig() {
-  assert_given_up_after_30_s(&row("silent_at_getconfig"));
+  let runs = row("silent_at_getconfig");
+  assert_given_up_after_30_s(&runs);
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 35 s"]
 fn silent_at_hip_check() {
-  assert_given_up_after_30_s(&row("silent_at_hip_check"));
+  let runs = row("silent_at_hip_check");
+  assert_given_up_after_30_s(&runs);
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 1 s"]
 fn no_listener() {
-  for run in row("no_listener") {
-    let (code, at) = end(&run);
-    assert!(exited_negative(code), "{}", run.summary());
-    assert!(at < secs(2.0), "{}", run.summary());
+  let runs = row("no_listener");
+  for run in runs.iter() {
+    assert_end(run, &exited(libc::EIO), 0.0, 2.0);
   }
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 12 s"]
 fn full_backlog() {
-  for run in row("full_backlog") {
-    let (code, at) = end(&run);
-    assert_eq!(code, format!("Exited({})", -libc::EIO), "{}", run.summary());
-    assert!((secs(10.0)..secs(13.0)).contains(&at), "{}", run.summary());
+  let runs = row("full_backlog");
+  for run in runs.iter() {
+    assert_end(run, &exited(libc::EIO), 10.0, 13.0);
   }
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 40 s, recorded"]
+#[ignore = "L4, 40 s"]
 fn udp_port_unreachable() {
-  assert!(row("udp_port_unreachable")[0].measures.answers > 0);
+  let runs = row("udp_port_unreachable");
+  assert_running(&runs);
+  for run in runs.iter() {
+    assert!(logged(run, "ESP receive error"), "{}", run.summary());
+    let to_tls = run.measures.time_to_tls.expect("no TLS");
+    assert!(to_tls < secs(1.0), "{}", run.summary());
+    assert_eq!(run.measures.switches, 1, "ESP not back: {}", run.summary());
+    assert_eq!(
+      run.transports.last().map(|(_, transport)| *transport),
+      Some(Transport::Tls)
+    );
+    assert!(run.measures.lost <= 2, "{}", run.summary());
+  }
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 17 s"]
 fn unanswered_logout() {
-  for run in row("unanswered_logout") {
-    let (code, at) = end(&run);
-    assert_eq!(code, "Cancelled", "{}", run.summary());
-    assert!((secs(15.0)..secs(17.5)).contains(&at), "{}", run.summary());
+  let runs = row("unanswered_logout");
+  for run in runs.iter() {
+    assert_end(run, "Cancelled", 15.0, 17.5);
+    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
+    assert!(logged(run, "Logout failed."), "{}", run.summary());
   }
+  runs.passed();
 }
 
 #[test]
 #[ignore = "L4, 8 x 10 to 15 s"]
 fn pause_and_disconnect_at_each_stage() {
-  let eio = format!("Exited({})", -libc::EIO);
-  let eintr = format!("Exited({})", -libc::EINTR);
-  for run in row("pause_and_disconnect_at_each_stage") {
+  let runs = row("pause_and_disconnect_at_each_stage");
+  let eio = exited(libc::EIO);
+  let eintr = exited(libc::EINTR);
+  for run in runs.iter() {
     let expected = match run.scenario.as_str() {
       "pause_at_handshake" | "pause_at_hip_check" => Some(eio.as_str()),
       "pause_at_getconfig" => Some(eintr.as_str()),
@@ -390,26 +597,42 @@ fn pause_and_disconnect_at_each_stage() {
       assert!(!run.reconnects.is_empty(), "{}", run.summary());
     }
   }
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 2 x 35 s, recorded"]
+#[ignore = "L4, 2 x 35 s"]
 fn pause_on_esp() {
   let runs = row("pause_on_esp");
   assert_running(&runs);
-  for run in &runs {
-    assert!(!run.reconnects.is_empty(), "{}", run.summary());
+  for run in runs.iter() {
+    let reconnect = *run.reconnects.first().expect("no reconnect");
+    assert!(within(reconnect, 20.0, 20.5), "reconnected at once: {}", run.summary());
+    if run.scenario == "pause_on_esp" {
+      assert_eq!(run.measures.switches, 0, "ESP again: {}", run.summary());
+      assert!(gap(run) < secs(0.5), "{}", run.summary());
+    } else {
+      assert_eq!(run.measures.switches, 1, "onto TLS: {}", run.summary());
+      assert!(
+        logged(run, "Failed to connect ESP tunnel; using HTTPS instead"),
+        "{}",
+        run.summary()
+      );
+      assert!(within(gap(run), 2.9, 3.5), "{}", run.summary());
+      let to_tls = run.measures.time_to_tls.expect("no TLS");
+      assert!(within(to_tls, 2.5, 4.0), "{}", run.summary());
+    }
   }
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 20 s, recorded"]
+#[ignore = "L4, 20 s"]
 fn getconfig_redirected_to_another_host() {
   // openconnect asks for the configuration without following redirects.
-  for run in row("getconfig_redirected_to_another_host") {
-    let (code, at) = end(&run);
-    assert_eq!(code, format!("Exited({})", -libc::EINVAL), "{}", run.summary());
-    assert!(at < secs(1.0), "{}", run.summary());
+  let runs = row("getconfig_redirected_to_another_host");
+  for run in runs.iter() {
+    assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
     assert!(
       run
         .records
@@ -420,47 +643,126 @@ fn getconfig_redirected_to_another_host() {
       run.summary()
     );
   }
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 45 s, recorded"]
+#[ignore = "L4, 45 s"]
 fn outage_on_tls() {
-  assert!(row("outage_on_tls")[0].measures.answers > 0);
+  let runs = row("outage_on_tls");
+  assert_running(&runs);
+  assert_gap_within(&runs, 25.0, 28.0);
+  for run in runs.iter() {
+    let dead_peer = logged_at(run, "GPST Dead Peer Detection detected dead peer!");
+    assert_eq!(dead_peer.len(), 1, "{dead_peer:?}: {}", run.summary());
+    assert!((15.0..17.5).contains(&dead_peer[0]), "{dead_peer:?}");
+    let timed_out = logged_at(run, "Connection timed out");
+    assert_times(run, &timed_out, &[dead_peer[0] + 10.0], 0.5);
+    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
+    assert!(within(run.reconnects[0], 35.5, 37.5), "{}", run.summary());
+  }
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 100 s, recorded"]
+#[ignore = "L4, 100 s"]
 fn reconnect_budget_spent() {
   let runs = row("reconnect_budget_spent");
-  assert!(exited_negative(end(&runs[0]).0), "{}", runs[0].summary());
+  for run in runs.iter() {
+    let tries = logged_at(run, "/ssl-vpn/getconfig.esp");
+    assert_times(run, &tries[1..], &[10.0, 20.0, 40.0, 70.0], 0.5);
+    for wait in [
+      "sleep 10s, remaining timeout 60s",
+      "sleep 20s, remaining timeout 50s",
+      "sleep 30s, remaining timeout 30s",
+    ] {
+      assert!(logged(run, wait), "{wait}: {}", run.summary());
+    }
+    assert!(logged(run, "Reconnect failed"), "{}", run.summary());
+    assert!(logged(run, "Logout failed."), "{}", run.summary());
+    assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
+    assert_end(run, &exited(libc::EIO), 69.5, 72.0);
+  }
+  runs.passed();
 }
 
 #[test]
-#[ignore = "L4, 30 s, recorded"]
+#[ignore = "L4, 30 s"]
 fn refused_at_a_reconnect() {
   let runs = row("refused_at_a_reconnect");
-  assert!(exited_negative(end(&runs[0]).0), "{}", runs[0].summary());
-}
-
-#[test]
-#[ignore = "L4, 40 s, recorded"]
-fn bad_credentials_at_a_reconnect() {
-  assert!(row("bad_credentials_at_a_reconnect")[0].measures.answers > 0);
-}
-
-#[test]
-#[ignore = "L4, 30 s, recorded"]
-fn pause_during_the_reconnect_loop() {
-  assert!(row("pause_during_the_reconnect_loop")[0].measures.answers > 0);
-}
-
-#[test]
-#[ignore = "L4, 55 s, recorded"]
-fn rekey_policy_openconnect() {
-  for run in row("rekey_policy_openconnect") {
-    let configs = run.configs();
-    assert_eq!(configs.len(), 4, "three rekeys: {}", run.summary());
-    let first_rekey = configs[1] - configs[0];
-    assert!((secs(14.0)..secs(17.0)).contains(&first_rekey), "{first_rekey:?}");
+  for run in runs.iter() {
+    assert!(
+      logged(run, "Cookie is no longer valid, ending session"),
+      "{}",
+      run.summary()
+    );
+    assert_eq!(run.measures.gateway_load.getconfigs, 2, "one try: {}", run.summary());
+    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
+    assert_end(run, &exited(libc::EPERM), 10.0, 11.0);
   }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 40 s"]
+fn bad_credentials_at_a_reconnect() {
+  let runs = row("bad_credentials_at_a_reconnect");
+  assert_running(&runs);
+  assert_gap_within(&runs, 9.5, 11.0);
+  for run in runs.iter() {
+    assert_eq!(
+      requests(run, 1),
+      [GETCONFIG, GETCONFIG, HIP_CHECK, TUNNEL_GET],
+      "{}",
+      run.summary()
+    );
+    let tries = &run.records.connections[1].requests;
+    assert!(
+      within(tries[1].at - tries[0].at, 9.5, 11.0),
+      "the second try 10 s after the first: {}",
+      run.summary()
+    );
+    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
+    assert!(within(run.reconnects[0], 19.5, 21.0), "{}", run.summary());
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 30 s"]
+fn pause_during_the_reconnect_loop() {
+  let runs = row("pause_during_the_reconnect_loop");
+  assert_running(&runs);
+  assert_gap_within(&runs, 4.5, 6.0);
+  for run in runs.iter() {
+    let tunnel = run.records.connections[1].tunnel.expect("no tunnel");
+    assert!(within(tunnel, 15.0, 15.5), "up at the pause: {}", run.summary());
+    assert_eq!(
+      run.measures.gateway_load.getconfigs,
+      2,
+      "no try at 20 s: {}",
+      run.summary()
+    );
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 55 s"]
+fn rekey_policy_openconnect() {
+  let runs = row("rekey_policy_openconnect");
+  assert_running(&runs);
+  for run in runs.iter() {
+    let configs = run.configs();
+    let rekeys: Vec<f64> = configs[1..].iter().map(|at| (*at - configs[0]).as_secs_f64()).collect();
+    // openconnect keeps the rekey time in whole seconds.
+    assert_times(run, &rekeys, &[15.0, 30.0, 45.0], 1.2);
+    let connections = run.records.connections.len();
+    assert!(
+      (0..connections).all(|conn| requests(run, conn) != [HIP_CHECK]),
+      "no HIP check beside the tunnel: {}",
+      run.summary()
+    );
+  }
+  runs.passed();
 }

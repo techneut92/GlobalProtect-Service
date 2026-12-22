@@ -175,6 +175,9 @@ pub struct GatewayModel {
   used: Vec<u32>,
   frozen: Vec<Frozen>,
   in_outage: bool,
+  /// The path of the tunnel GET, as the latest configuration that named one
+  /// gave it.
+  tunnel_path: Option<String>,
 }
 
 impl GatewayModel {
@@ -200,6 +203,7 @@ impl GatewayModel {
       udp_open: true,
       frozen: Vec::new(),
       in_outage: false,
+      tunnel_path: None,
     };
     model.on_time();
     model
@@ -525,6 +529,12 @@ impl GatewayModel {
 
   fn on_request(&mut self, conn: usize, request: HttpRequest) {
     let kind = RequestKind::of(&request);
+    if kind == RequestKind::TunnelGet && !self.is_tunnel_target(&request.target) {
+      self.violation(format!(
+        "connection {conn}: a tunnel GET for {:?}, while the tunnel path is {:?}",
+        request.target, self.tunnel_path
+      ));
+    }
     let opening = self.records.connections[conn].requests.is_empty();
     self.records.connections[conn].requests.push(Request {
       at: self.now,
@@ -532,9 +542,19 @@ impl GatewayModel {
       http: request,
     });
     match self.answer_fault(kind, conn, opening) {
-      Some(answer) => self.answer_with(conn, answer),
+      Some(answer) => self.answer_with(conn, kind, answer),
       None => self.answer(conn, kind),
     }
+  }
+
+  /// Whether `target` is the tunnel path followed by a query, as the tunnel
+  /// GET reads `GET <ssl-tunnel-url>?<cookie fields>`.
+  fn is_tunnel_target(&self, target: &str) -> bool {
+    self
+      .tunnel_path
+      .as_deref()
+      .and_then(|path| target.strip_prefix(path))
+      .is_some_and(|rest| rest.starts_with('?'))
   }
 
   fn answer_fault(&mut self, kind: RequestKind, conn: usize, opening: bool) -> Option<Answer> {
@@ -558,7 +578,7 @@ impl GatewayModel {
     None
   }
 
-  fn answer_with(&mut self, conn: usize, answer: Answer) {
+  fn answer_with(&mut self, conn: usize, kind: RequestKind, answer: Answer) {
     match answer {
       Answer::Drop => self.queue(conn, Output::Close { conn }),
       Answer::Silent => self.records.connections[conn].silent = Some(self.now),
@@ -578,7 +598,14 @@ impl GatewayModel {
         );
         self.send(conn, http::response(200, &[], body.as_bytes()));
       }
-      Answer::Body(body) => self.send(conn, http::response(200, &[], body.as_bytes())),
+      Answer::Body(body) => {
+        if kind == RequestKind::Getconfig
+          && let Some(path) = element_text(&body, "ssl-tunnel-url")
+        {
+          self.tunnel_path = Some(path);
+        }
+        self.send(conn, http::response(200, &[], body.as_bytes()));
+      }
     }
   }
 
@@ -639,6 +666,9 @@ impl GatewayModel {
     let n = self.records.configs.len() as u32 + 1;
     let keys = self.setup.esp.map(|suite| self.new_keys(suite));
     self.previous = mem::replace(&mut self.keys, keys);
+    if let Some(path) = &self.setup.config.ssl_tunnel_url {
+      self.tunnel_path = Some(path.clone());
+    }
     self.records.configs.push(ConfigRecord {
       n,
       at: self.now,
@@ -1015,6 +1045,23 @@ fn describe(packet: &[u8]) -> String {
 
 fn escape(text: &str) -> String {
   text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The text of the first `<name>` element of `xml`, with the predefined
+/// entities decoded.
+fn element_text(xml: &str, name: &str) -> Option<String> {
+  let open = format!("<{name}>");
+  let start = xml.find(&open)? + open.len();
+  let end = start + xml[start..].find(&format!("</{name}>"))?;
+  let text = &xml[start..end];
+  Some(
+    text
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&quot;", "\"")
+      .replace("&apos;", "'")
+      .replace("&amp;", "&"),
+  )
 }
 
 /// A key for the loss of a packet that is no echo.

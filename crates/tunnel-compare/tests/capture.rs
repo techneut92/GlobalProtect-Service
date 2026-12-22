@@ -206,30 +206,70 @@ fn capture_frames(tools: &Tools, build: &str) -> (PathBuf, String) {
 
 type Prepare = fn(VpnBuilder) -> VpnBuilder;
 
-/// The requests of three clients, with the gateway's address as
-/// `{gateway}`.
+/// [`run::COOKIE`] with the keys openconnect copies from the cookie to the
+/// end of each getconfig: `serialno`, `clientgpversion` and `host-id`.
+const COOKIE_WITH_CLIENT_FIELDS: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=\
+                                         fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&\
+                                         domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&\
+                                         serialno=PA0123456789&clientgpversion=6.2.8-223&\
+                                         host-id=deadbeef-0000-4000-8000-0000000000c0&computer=host";
+
+/// A client whose requests are captured.
+struct Variant {
+  name: &'static str,
+  description: &'static str,
+  setup: Setup,
+  seconds: u64,
+  cookie: &'static str,
+  /// The getconfig requests the run must have, the first one included.
+  getconfigs: usize,
+  prepare: Prepare,
+}
+
+/// The requests of four clients, with the gateway's address as
+/// `{gateway}`. The Linux clients rekey over TLS, so their captures hold the
+/// getconfig of a rekey too, which filters the cookie.
 fn capture_requests(tools: &Tools, build: &str) -> Vec<(PathBuf, String)> {
-  let variants: [(&str, &str, Setup, u64, Prepare); 3] = [
-    (
-      "linux",
-      "Linux, TLS only, a HIP report on each check, a rekey every 4 s; the run ends with a disconnect",
-      Setup::tls_only()
-        .fault(Fault::HipReportNeeded)
-        .config(|config| config.rekey_every(Duration::from_secs(4))),
-      10,
-      |builder| {
+  let rekeying = || Setup::tls_only().config(|config| config.rekey_every(Duration::from_secs(4)));
+  let variants = [
+    Variant {
+      name: "linux",
+      description: "Linux, TLS only, a HIP report on each check, a rekey every 4 s; the run ends with a disconnect",
+      setup: rekeying().fault(Fault::HipReportNeeded),
+      seconds: 10,
+      cookie: run::COOKIE,
+      getconfigs: 2,
+      prepare: |builder| {
         builder
           .os("linux".to_owned())
           .client_version("6.3.0-33".to_owned())
           .local_hostname("host".to_owned())
       },
-    ),
-    (
-      "windows",
-      "Windows with host id, ESP; the run ends with a disconnect",
-      Setup::default(),
-      4,
-      |builder| {
+    },
+    Variant {
+      name: "linux-cookie-fields",
+      description: "Linux with a host id, a cookie that also carries serialno, clientgpversion and host-id, \
+                    TLS only, a rekey every 4 s; the run ends with a disconnect",
+      setup: rekeying(),
+      seconds: 6,
+      cookie: COOKIE_WITH_CLIENT_FIELDS,
+      getconfigs: 2,
+      prepare: |builder| {
+        builder
+          .os("linux".to_owned())
+          .client_version("6.3.0-33".to_owned())
+          .host_id("deadbeef-0000-4000-8000-000000000002".to_owned())
+          .local_hostname("host".to_owned())
+      },
+    },
+    Variant {
+      name: "windows",
+      description: "Windows with host id, ESP; the run ends with a disconnect",
+      setup: Setup::default(),
+      seconds: 4,
+      cookie: run::COOKIE,
+      getconfigs: 1,
+      prepare: |builder| {
         builder
           .os("win".to_owned())
           .os_version("Microsoft Windows 11 Pro , 64-bit".to_owned())
@@ -237,36 +277,45 @@ fn capture_requests(tools: &Tools, build: &str) -> Vec<(PathBuf, String)> {
           .host_id("deadbeef-0000-4000-8000-000000000001".to_owned())
           .local_hostname("host".to_owned())
       },
-    ),
-    (
-      "mac",
-      "macOS, ESP; the run ends with a disconnect",
-      Setup::default(),
-      4,
-      |builder| {
+    },
+    Variant {
+      name: "mac",
+      description: "macOS, ESP; the run ends with a disconnect",
+      setup: Setup::default(),
+      seconds: 4,
+      cookie: run::COOKIE,
+      getconfigs: 1,
+      prepare: |builder| {
         builder
           .os("mac-intel".to_owned())
           .os_version("Apple Mac OS X 14.5.0".to_owned())
           .client_version("6.3.0-33".to_owned())
           .local_hostname("host".to_owned())
       },
-    ),
+    },
   ];
   variants
     .into_iter()
-    .map(|(name, description, setup, seconds, prepare)| {
-      let scenario = Scenario::new(&format!("requests-{name}"), Duration::from_secs(seconds), setup);
+    .map(|variant| {
+      let name = variant.name;
+      let mut scenario = Scenario::new(
+        &format!("requests-{name}"),
+        Duration::from_secs(variant.seconds),
+        variant.setup,
+      );
+      scenario.client.cookie = Some(variant.cookie.to_owned());
       let gateway = Gateway::start(scenario.gateway_for(7).strict());
       let address = format!("127.0.0.1:{}", gateway.port());
-      let run = run::run_on(gateway, &scenario, 7, Openconnect::Mainloop, tools, prepare);
+      let run = run::run_on(gateway, &scenario, 7, Openconnect::Mainloop, tools, variant.prepare);
       run.write_report(&tools.reports, build);
       let mut text = header(
         &format!(
-          "Requests from openconnect to the gateway: {description}. The gateway's address reads {{gateway}}, \
-           the cookie is tunnel_compare::run::COOKIE."
+          "Requests from openconnect to the gateway: {}. The gateway's address reads {{gateway}}.",
+          variant.description
         ),
         build,
       );
+      let _ = write!(text, "\ncookie {}\n", variant.cookie);
       for (conn, connection) in run.records.connections.iter().enumerate() {
         for (index, request) in connection.requests.iter().enumerate() {
           let raw = replace(&request.http.raw, address.as_bytes(), b"{gateway}");
@@ -285,6 +334,11 @@ fn capture_requests(tools: &Tools, build: &str) -> Vec<(PathBuf, String)> {
       for kind in [RequestKind::Getconfig, RequestKind::HipCheck, RequestKind::Logout] {
         assert!(kinds.contains(&kind), "{name}: no {kind:?}: {}", run.summary());
       }
+      assert!(
+        run.records.count(RequestKind::Getconfig) >= variant.getconfigs,
+        "{name}: {}",
+        run.summary()
+      );
       (PathBuf::from(format!("requests/{name}.txt")), text)
     })
     .collect()

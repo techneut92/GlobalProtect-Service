@@ -106,6 +106,16 @@ fn with_actions(mut scenario: Scenario, actions: &[(u64, ClientAction)]) -> Scen
   scenario
 }
 
+/// A disconnect at `seconds`. The pings after it go unanswered, so the fault
+/// window starts there.
+fn disconnect_at(scenario: Scenario, seconds: u64) -> Scenario {
+  with_window(
+    with_actions(scenario, &[(seconds, ClientAction::Disconnect)]),
+    At::secs(seconds),
+    None,
+  )
+}
+
 /// The gateway closes the tunnel connection at 10 s.
 fn tunnel_closed_at_10_s() -> Fault {
   Fault::CloseTunnel { at: At::secs(10) }
@@ -217,10 +227,14 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
         None,
       )]
     }
-    "stray_packets_on_old_spis" => vec![scenario(
-      row,
-      30,
-      esp().config(rekey(12)).fault(Fault::StraysOnOldSpi { every: 5 }),
+    "stray_packets_on_old_spis" => vec![with_window(
+      scenario(
+        row,
+        30,
+        esp().config(rekey(12)).fault(Fault::StraysOnOldSpi { every: 5 }),
+      ),
+      At::Config(2, Duration::ZERO),
+      None,
     )],
     "upload_with_few_answers" => {
       let setup = esp()
@@ -242,7 +256,7 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
           first_answered: true,
         })
         .fault(Fault::DataAnsweredOneIn { from: At::START, k: 50 });
-      vec![scenario(row, 40, setup)]
+      vec![with_window(scenario(row, 40, setup), At::START, None)]
     }
     "hip_check_dropped" => vec![hip_check_on_later_connections(row, Answer::Drop)],
     "hip_check_redirected" => vec![hip_check_on_later_connections(
@@ -277,9 +291,9 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
         None,
       )]
     }
-    "unanswered_logout" => vec![with_actions(
+    "unanswered_logout" => vec![disconnect_at(
       scenario(row, 25, esp().fault(Fault::silent_at(RequestKind::Logout))),
-      &[(10, ClientAction::Disconnect)],
+      10,
     )],
     "pause_and_disconnect_at_each_stage" => {
       let stages = [
@@ -294,23 +308,29 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
       ];
       let mut scenarios = Vec::new();
       for (stage, fault) in stages {
-        for (verb, action) in [("pause", ClientAction::Pause), ("disconnect", ClientAction::Disconnect)] {
-          scenarios.push(with_actions(
-            scenario(&format!("{verb}_at_{stage}"), 10, tls().fault(fault.clone())),
-            &[(2, action)],
-          ));
-        }
-      }
-      for (verb, action) in [("pause", ClientAction::Pause), ("disconnect", ClientAction::Disconnect)] {
         scenarios.push(with_actions(
-          scenario(&format!("{verb}_on_a_running_tunnel"), 15, esp()),
-          &[(5, action)],
+          scenario(&format!("pause_at_{stage}"), 10, tls().fault(fault.clone())),
+          &[(2, ClientAction::Pause)],
+        ));
+        scenarios.push(disconnect_at(
+          scenario(&format!("disconnect_at_{stage}"), 10, tls().fault(fault)),
+          2,
         ));
       }
+      scenarios.push(with_actions(
+        scenario("pause_on_a_running_tunnel", 15, esp()),
+        &[(5, ClientAction::Pause)],
+      ));
+      scenarios.push(disconnect_at(scenario("disconnect_on_a_running_tunnel", 15, esp()), 5));
       scenarios
     }
     "pause_on_esp" => {
-      let mut quiet = with_actions(scenario("pause_on_esp_quiet", 35, esp()), &[(20, ClientAction::Pause)]);
+      // From the quiet time on, so that the switch to TLS has a time_to_tls.
+      let mut quiet = with_window(
+        with_actions(scenario("pause_on_esp_quiet", 35, esp()), &[(20, ClientAction::Pause)]),
+        At::secs(18),
+        None,
+      );
       quiet.device.quiet = vec![(secs(18), secs(21))];
       vec![
         with_actions(scenario(row, 35, esp()), &[(20, ClientAction::Pause)]),
@@ -345,7 +365,7 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
         from: At::secs(10),
         until: None,
       });
-      let mut scenario = scenario(row, 100, setup);
+      let mut scenario = with_window(scenario(row, 100, setup), At::secs(10), None);
       scenario.client.reconnect_timeout = 60;
       vec![scenario]
     }
@@ -411,6 +431,41 @@ mod tests {
       for scenario in scenarios {
         assert!(!scenario.seeds.is_empty(), "{}", scenario.name);
         assert!(scenario.duration >= secs(10), "{}", scenario.name);
+      }
+    }
+  }
+
+  /// Whether the scenario loses pings by design: the gateway drops some, or
+  /// leaves them unanswered, or takes no connection again, or the client
+  /// disconnects.
+  fn loses_pings(scenario: &Scenario) -> bool {
+    let fault = scenario.gateway.faults.iter().any(|fault| {
+      matches!(
+        fault,
+        Fault::Outage { .. }
+          | Fault::EspLoss { .. }
+          | Fault::DataAnsweredOneIn { .. }
+          | Fault::DataUnanswered { .. }
+          | Fault::StraysOnOldSpi { .. }
+          | Fault::EspIgnored { .. }
+          | Fault::UdpClosed { .. }
+          | Fault::TunnelNotRead { .. }
+          | Fault::ListenerRefuses { until: None, .. }
+      )
+    });
+    let action = scenario
+      .actions
+      .iter()
+      .any(|(_, action)| *action == ClientAction::Disconnect);
+    fault || action
+  }
+
+  /// Design §8.6 holds the engine to no loss outside the fault windows.
+  #[test]
+  fn every_scenario_that_loses_pings_has_a_fault_window() {
+    for scenario in ROWS.iter().flat_map(|row| scenarios(row)) {
+      if loses_pings(&scenario) {
+        assert!(scenario.window.is_some(), "{}", scenario.name);
       }
     }
   }

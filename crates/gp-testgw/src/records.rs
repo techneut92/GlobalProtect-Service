@@ -11,7 +11,9 @@ pub enum RequestKind {
   HipCheck,
   HipReport,
   Logout,
-  /// The GET that opens the tunnel over TLS, the only GET of a tunnel.
+  /// The GET that opens the tunnel over TLS, the only GET of a tunnel. The
+  /// model takes any GET for one, and records a violation when it does not
+  /// ask for the tunnel path of the latest configuration.
   TunnelGet,
   Other,
 }

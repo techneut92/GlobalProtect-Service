@@ -370,6 +370,8 @@ pub struct ClientKnobs {
   pub hip_interval: Option<u32>,
   pub reconnect_timeout: u32,
   pub no_esp: bool,
+  /// The cookie the client starts from; `None` for the runner's own.
+  pub cookie: Option<String>,
 }
 
 impl Default for ClientKnobs {
@@ -379,6 +381,7 @@ impl Default for ClientKnobs {
       hip_interval: None,
       reconnect_timeout: 300,
       no_esp: false,
+      cookie: None,
     }
   }
 }

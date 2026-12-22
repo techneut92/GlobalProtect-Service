@@ -32,9 +32,12 @@ use crate::{
   tun::TunRecorder,
 };
 
-/// The cookie of every run: no secret of anyone.
-pub const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&\
-                          domain=EXAMPLE&computer=host";
+/// The cookie of a run whose scenario names none, shaped as gpapi builds it
+/// (`crates/gpapi/src/gateway/login.rs`), with the keys openconnect filters:
+/// no secret of anyone.
+pub const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=\
+                          fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&\
+                          preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host";
 /// What the HIP wrapper of the runs reports.
 const HIP_REPORT: &str = "<hip-report name=\"hip-report\"><md5-sum>0123456789abcdef0123456789abcdef</md5-sum>\
                           <user-name>jdoe</user-name><domain>EXAMPLE</domain><host-name>host</host-name>\
@@ -89,7 +92,7 @@ impl Tools {
     let knobs = &scenario.client;
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    let builder = Vpn::builder(&gateway.url(), COOKIE)
+    let builder = Vpn::builder(&gateway.url(), knobs.cookie.as_deref().unwrap_or(COOKIE))
       .user_agent("PAN GlobalProtect".to_owned())
       .local_hostname("host".to_owned())
       .ignore_tls_errors(true)
@@ -416,6 +419,28 @@ impl Run {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_cookie_has_gpapis_keys_in_gpapis_order() {
+    let keys: Vec<&str> = COOKIE
+      .split('&')
+      .map(|field| field.split_once('=').unwrap().0)
+      .collect();
+    assert_eq!(
+      keys,
+      [
+        "authcookie",
+        "persistent-cookie",
+        "portal",
+        "user",
+        "domain",
+        "preferred-ip",
+        "preferred-ipv6",
+        "computer"
+      ]
+    );
+    assert!(!COOKIE.contains(' '));
+  }
 
   #[test]
   fn switches_are_moves_between_esp_and_tls() {
