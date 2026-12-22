@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 3 of §9 (`crates/tunnel-types`, `crates/gp-testgw`, and `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 4 of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, and the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 

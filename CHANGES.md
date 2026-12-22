@@ -1342,6 +1342,42 @@ The third step of `docs/native-tunnel.md`, for tests only:
   build of the whole workspace shows every test feature the guard looks for,
   now that tunnel-compare turns the openconnect crate's `testing` on.
 
+## 2026-12-22 - gpst-core codecs (#86)
+
+The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core` (new, `#![forbid(unsafe_code)]`):** the pure parts of
+  the native engine. The time, id, packet, cookie and configuration types; the
+  request bodies of getconfig, the HIP check and report, the logout and the
+  tunnel GET, which equal openconnect's captured requests byte for byte; an
+  HTTP/1.1 response parser and POST encoder in openconnect's header order; the
+  GPST frame encoder and stream decoder; the decoder of the tunnel GET answer;
+  the gateway's XML, its error forms and JavaScript answers, the HIP check
+  answer and the getconfig document, parsed with `xml` (xml-rs, already in
+  the lock) through an iterative, depth-limited tree builder; the ESP suites,
+  the keys a configuration brings and the MTU; the settings of a
+  configuration, with openconnect's address-change rule; the vpnc-script
+  environment as openconnect's `script.c` builds it; and the certificate
+  verdict after a failed WebPKI check. The modules that read gateway input
+  deny unwrap, expect, panic, indexing and unchecked arithmetic. New
+  dependencies: `md-5` 0.11, and `httparse`, `xml` and `zeroize` from the
+  lock.
+- **`crates/tunnel-types`:** `configuration` builds a `Configuration` from the
+  gateway's settings within the openconnect crate's budget, with a Rust port
+  of the route normalisation of `vpn_split_route`; `cparse` holds glibc's
+  number and address parsers that the ports need; `Engine` and `RekeyPolicy`
+  join the public types.
+- **`crates/tunnel-compare`:** the MTU, ESP and TLS, against openconnect's C
+  oracle for every suite and path MTU from 576 to 9000, and the route
+  normalisation against the openconnect crate's C, in default `cargo test`.
+- **`fuzz/` (new, outside the workspace):** cargo-fuzz targets for the HTTP
+  response, the GPST stream, the tunnel GET answer, the gateway's XML, the
+  cookie, the script environment and the configuration, with a synthetic
+  corpus. Each target also runs in gpst-core's default `cargo test` over the
+  corpus and 20,000 seeded inputs.
+- **Workspace:** `crates/gpst-core`, which held only the golden vectors, is
+  now a member.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
