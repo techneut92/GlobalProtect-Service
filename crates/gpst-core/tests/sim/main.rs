@@ -693,7 +693,9 @@ fn stray_packets_on_old_spis() {
   row("stray_packets_on_old_spis", |run| {
     running(run, &[Negotiating, Esp].repeat(3), 2);
     let gap = run.measures.longest_gap_rtt.unwrap();
-    assert!(gap < millis(160), "{gap:?}: {run}");
+    // The control exchange of the rekey takes a round trip more.
+    let limit = if run.has_nlb() { millis(160) } else { millis(150) };
+    assert!(gap < limit, "{gap:?}: {run}");
     let configs = &run.records.configs;
     let current = |at: Duration| configs.iter().rfind(|config| config.at <= at).unwrap();
     let strays = run

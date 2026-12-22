@@ -10,9 +10,10 @@ use super::{
   },
   *,
 };
-use crate::fuzzing::CountingRng;
+use crate::{codec::nlb::REQUEST, esp::probe::PAYLOAD, fuzzing::CountingRng};
 
 const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
+const HIP_CHECK: &str = "/ssl-vpn/hipreportcheck.esp";
 const OWN: &str = "10.0.0.2";
 const BURST: &str = "Sent NLB ESP activation burst (3 keepalives)";
 const RESTORED: &str = "NLB tunnel restored by ESP keepalive; tunnel-control exchange not required";
@@ -730,6 +731,41 @@ fn a_plain_start_tunnel_leaves_the_client_its_address() {
   assert_eq!(started(&getconfig_with_keys(1)), (false, 0), "without NLB");
 }
 
+/// N8 in a `110 ` line: a VIP of zeros is none, and a private gateway of zeros
+/// has no route. Each counts for itself.
+#[test]
+fn zeros_in_the_110_line_are_left_out_and_the_tunnel_runs() {
+  let zeros = "0.0.0.0";
+  for (vip, gateway) in [
+    (VIP, PRIVATE_GATEWAY),
+    (VIP, zeros),
+    (zeros, PRIVATE_GATEWAY),
+    (zeros, zeros),
+  ] {
+    let config = CoreConfig { esp: false, ..config() };
+    let (mut esp, conn) = set_up_with(config, CountingRng(1), &configuration(1));
+    esp.request(conn, TUNNEL);
+    esp.data(conn, format!("110 {vip:<15}{gateway:<15}START_TUNNEL"));
+    let (env, script) = Env::of(&mut esp, ScriptReason::PreInit);
+    let address = if vip == zeros { OWN } else { VIP };
+    assert_eq!(env.get("INTERNAL_IP4_ADDRESS"), Some(address), "{vip} {gateway}");
+    let routes = ["CISCO_SPLIT_INC_0_ADDR", "CISCO_SPLIT_INC_1_ADDR"].map(|route| env.get(route));
+    let expected = if gateway == zeros {
+      [Some("10.99.0.0"), None]
+    } else {
+      [Some(PRIVATE_GATEWAY), Some("10.99.0.0")]
+    };
+    assert_eq!(routes, expected, "{vip} {gateway}");
+    esp.script_done(script);
+    assert_eq!(esp.next(), Action::CreateTun);
+    esp.input(Input::TunUp { name: DEVICE.into() });
+    esp.runs(ScriptReason::Connect);
+    esp.data(conn, frame(100));
+    assert_eq!(esp.written(), [100]);
+    assert!(esp.is_running());
+  }
+}
+
 /// N13: what comes behind the line is the tunnel's, however it is cut.
 #[test]
 fn frames_behind_the_110_line_reach_the_device() {
@@ -811,10 +847,85 @@ fn reconnects(esp: &mut Esp, conn: ConnId) -> ConnId {
   esp.open(FIRST)
 }
 
-/// N1, N2 and N5: each configuration starts from its own elements, and the
-/// one after a `110 ` line needs none.
+/// A rekey that brings `configuration`, the gateway's number `n`, up to the
+/// first actions over UDP. The connection of its setup.
+fn rekeys(esp: &mut Esp, n: u32, configuration: &str) -> ConnId {
+  esp.secs(100);
+  let conn = esp.connect_with(FIRST, &VerifyPolicy::KnownKey(KEY));
+  esp.connected(conn, FIRST);
+  esp.request(conn, HIP_CHECK);
+  Rig::answer(esp, conn, NO_HIP);
+  esp.runs(ScriptReason::AttemptReconnect);
+  esp.closes_udp();
+  esp.configure(conn, configuration);
+  esp.takes_keys(n);
+  esp.runs(ScriptReason::Reconnect);
+  conn
+}
+
+/// N1 over ESP: a configuration without the elements asks nothing with those
+/// of the one before, and one that has them again starts an exchange of its
+/// own.
 #[test]
 fn nlb_may_come_and_go_between_configurations() {
+  let every_100_s = |addr: &str, n| {
+    let configuration = with_ipsec(&getconfig(addr), CBC, n);
+    configuration.replace("<timeout>10800<", "<timeout>160<")
+  };
+  // Either address that a getconfig may name now.
+  for names in [OWN, VIP] {
+    let config = CoreConfig {
+      dpd: Some(100_000),
+      ..config()
+    };
+    let mut esp = Esp::up_with(config, &with_nlb(&every_100_s(OWN, 1), 1));
+    let requests = has(&esp, "Sent NLB tunnel-control request");
+    assert_eq!(requests, 1);
+
+    let conn = rekeys(&mut esp, 2, &every_100_s(names, 2));
+    esp.opens();
+    let datagrams = esp.actions.iter().map(|action| match action {
+      Action::SendUdp { datagram, .. } => datagram.data(),
+      other => panic!("{other:?}"),
+    });
+    let datagrams: Vec<&[u8]> = datagrams.collect();
+    assert_eq!(datagrams.len(), 3);
+    for datagram in datagrams {
+      assert!(!datagram.starts_with(REQUEST), "a request with the old elements");
+      assert_eq!(datagram[..4], esp::spis(2).0.to_be_bytes());
+    }
+    let ends = [names, "192.0.2.10"].map(|addr| addr.parse::<std::net::Ipv4Addr>().unwrap());
+    (esp.nlb, esp.ends) = (false, ends);
+    for (seq, probe) in (0..).zip(esp.sent()) {
+      assert_eq!(probe[12..20], ends.map(|end| end.octets()).concat());
+      assert_eq!((probe[20], probe[27], &probe[28..]), (8, seq, &PAYLOAD[..]));
+    }
+    // The repeat, a second later, is one too.
+    esp.secs(1);
+    assert_eq!(esp.probes(), [3]);
+    esp.answer();
+    esp.closes(conn);
+    assert!(esp.is_up());
+    assert_eq!(has(&esp, "Sent NLB tunnel-control request"), requests);
+    esp.tun(packet(1));
+    assert_eq!(esp.sent(), [packet(1)]);
+
+    let conn = rekeys(&mut esp, 3, &with_nlb(&every_100_s(names, 3), 3));
+    esp.nlb = true;
+    esp.begins();
+    esp.answer();
+    esp.closes(conn);
+    assert!(esp.is_up());
+    assert_eq!(has(&esp, "Sent NLB tunnel-control request"), requests + 1);
+    assert_eq!(esp.reconnected(), 2);
+    assert_eq!(esp.count(FALLBACK), 0);
+  }
+}
+
+/// N1, N2 and N5 over TLS: each configuration starts from its own elements,
+/// and the one after a `110 ` line needs none.
+#[test]
+fn nlb_may_come_and_go_over_tls_too() {
   let config = CoreConfig { esp: false, ..config() };
   let plain = getconfig(OWN);
   let (mut esp, mut conn) = set_up_with(config, CountingRng(1), &plain);
@@ -848,7 +959,7 @@ fn nlb_may_come_and_go_between_configurations() {
       assert!(esp.logged(refusal), "{:?}", esp.texts());
       return;
     }
-    esp.request(conn, "/ssl-vpn/hipreportcheck.esp");
+    esp.request(conn, HIP_CHECK);
     Rig::answer(&mut esp, conn, NO_HIP);
     let request = esp.request(conn, TUNNEL);
     assert_eq!(

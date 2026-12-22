@@ -706,6 +706,16 @@ mod tests {
     assert_eq!(settings.routes, ["0.0.0.0/32"]);
     assert_eq!(settings.dns, ["not an address", "line\nfeed"]);
     assert_eq!(settings.wins, ["", "b"], "two at most");
+
+    // In a `110 ` line too, where the VIP counts whatever the gateway is.
+    let mut client = NlbClient::new(IPV4);
+    client.prepare().unwrap();
+    let line = nlb::Line::Ipv4.text();
+    let line = line.replacen(&format!("{PRIVATE_GATEWAY:<15}"), &format!("{:<15}", "0.0.0.0"), 1);
+    assert_eq!(client.tunnel_answer(line.as_bytes()), Ok(()));
+    let settings = client.settings();
+    assert_eq!(settings.ip.as_deref(), Some(VIP));
+    assert_eq!(settings.routes, ["0.0.0.0/32"]);
   }
 
   #[test]

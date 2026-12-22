@@ -428,7 +428,10 @@ mod tests {
   use super::*;
   use crate::{
     Level,
-    codec::xml::{Context, getconfig_answer},
+    codec::{
+      nlb,
+      xml::{Context, getconfig_answer},
+    },
     esp::Suite,
   };
 
@@ -887,6 +890,42 @@ mod tests {
       assert_eq!(had, wanted, "{routes}");
       assert_eq!(values(&settings, "split-include"), settings.split_includes, "{routes}");
       assert_eq!(lines, told.iter().map(|ip| line(ip)).collect::<Vec<_>>(), "{routes}");
+    }
+  }
+
+  /// N8 of design §3.18, in a `110 ` line: a VIP of zeros leaves the getconfig's
+  /// address, and a private gateway of zeros only gets no route.
+  #[test]
+  fn zeros_in_a_110_line_count_for_nothing_else() {
+    let inner =
+      format!("{BOTH}<access-routes><member>10.1.0.0/16</member><member>fd00:1::/64</member></access-routes>");
+    for given in 0..16 {
+      let [vip, gateway, vip6, gateway6] = [1, 2, 4, 8].map(|bit| given & bit != 0);
+      let text = |given: bool, addr: &'static str, zeros| if given { addr } else { zeros };
+      let line = format!(
+        "110 {:<15}{:<15}{:<64}{:<39}{:<39}",
+        text(vip, VIP, "0.0.0.0"),
+        text(gateway, "10.107.0.1", "0.0.0.0"),
+        "",
+        text(vip6, VIP6, "::"),
+        text(gateway6, "fd00:107::1", "::"),
+      );
+      let assigned = nlb::line(line.as_bytes()).unwrap();
+      let (settings, _) = assigned_to(&mut Attempt::default(), &inner, &assigned);
+      let addresses = (text(vip, VIP, "10.0.0.2"), text(vip6, VIP6, "fd00::2"));
+      assert_eq!(settings.addresses(), (Some(addresses.0), Some(addresses.1)), "{line}");
+      let routes = [
+        ("10.1.0.0/16", true),
+        ("fd00:1::/64", true),
+        ("10.107.0.1/32", gateway),
+        ("fd00:107::1/128", gateway6),
+      ];
+      for (route, routed) in routes {
+        let has = settings.split_includes.iter().any(|include| include == route);
+        assert_eq!(has, routed, "{route}: {line}");
+      }
+      let expected = routes.iter().filter(|(_, routed)| *routed).count();
+      assert_eq!(settings.split_includes.len(), expected, "{line}");
     }
   }
 
