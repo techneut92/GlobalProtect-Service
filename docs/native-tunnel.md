@@ -537,11 +537,11 @@ Two more help the engine with the first:
 | a certificate URI whose label finds no key | the key is looked up by the certificate's `CKA_ID` (`oc/gnutls.c:1247-1342`) | the label only, or the first key on the token | by the URI, then by the certificate's `CKA_ID`, unless the key has a URI of its own; of several keys the one with the certificate's modulus or `CKA_ID`, never simply the first |
 | the issuing CAs | added from the token and the system store, without the root (`oc/gnutls.c:1712-1793`) | the leaf alone (`:672-748`) | the same as openconnect |
 | a key with `CKA_ALWAYS_AUTHENTICATE` (PIV slot 9c) | GnuTLS asks the PIN callback again (GnuTLS's documentation; its source was not read) | fails while signing | a context-specific login with the same PIN before each signature |
-| a token that needs no login | no PIN asked | "a PIN is required" (`:654-667`) | no PIN needed when the token reports no `CKF_LOGIN_REQUIRED` |
-
+| a token that needs no login | no PIN asked | "a PIN is required" (`:654-667`) | no PIN needed when the token reports no `CKF_LOGIN_REQUIRED`, and one that is given is not used |
+| several tokens in the readers | the ones that the `token`, `manufacturer`, `model` and `serial` of the URI fit, and of those the one with the certificate, first without a login (`oc/gnutls.c:1116-1119`) | the first with the label of the URI, or the first of all when it has none (`:312-326`), and the PIN went there | as openconnect, except rows 41 and 42 of §3.17 |
 | a session that ended: the card was pulled and put back, or the module was finalized | left to GnuTLS (not checked) | every later signature with the same `ClientConfig` fails | a new session on the same token, by its serial number and label, with a login and the signature again, once. A PIN that is refused is never tried again by the same identity |
 
-The schemes on offer come from the token's mechanism list (`C_GetMechanismList`), so the engine never offers one the token cannot sign. A token that lists nothing gets the mechanisms with SHA-256, as before.
+The schemes on offer come from what the token says of each mechanism the signer can use (`C_GetMechanismInfo`), so the engine offers none that the token says it lacks. A token that says it has none of them gets the mechanisms with SHA-256, as before, and one that says it signs with none of those it has gets them all. An RSA key on either is then tried for one PSS signature, as openconnect tries every RSA key, and gets TLS 1.2 alone when that fails (row 43 of §3.17). The signer does not read the list itself (`C_GetMechanismList`), as cryptoki logs an error for each entry it does not know.
 
 `build_client_config` stays `pub(crate)` (`pkcs11.rs:751-778`). The engine builds its own `ClientConfig`, because its verifier differs (§3.16).
 
@@ -1299,7 +1299,9 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 38 | an Ed448 key on a token can sign in, as GnuTLS has Ed448 for TLS (not checked with a token) | `Unsupported("client key: Ed448 is not supported")` before any connection (§4.7) | rustls has no such scheme |
 | 39 | a key with `CKA_ALWAYS_AUTHENTICATE` signs however the token takes the message (GnuTLS, not checked) | through `C_SignUpdate` and `C_SignFinal`; a token without these for its mechanism refuses, and the handshake fails with that error | cryptoki has no login between `C_SignInit` and `C_Sign` |
 | 40 | a reader with a PIN pad of its own asks for the PIN there, `CKF_PROTECTED_AUTHENTICATION_PATH` (GnuTLS, not checked) | "a PIN is required", as the sign-in before the tunnel | the sign-in never knew such readers, so no session gets as far as the tunnel |
-| 41 | the `serial`, `model` and `manufacturer` of a `pkcs11:` URI choose the token | its `token` label alone does, as in the sign-in | the sign-in and the tunnel must take the same card. It differs only with two cards of one label in the readers |
+| 41 | when the URI fits several tokens and none shows the certificate without a login, it logs in to one after the other until it finds it (GnuTLS, not checked) | the first of them that opens gets the PIN, and no other | a card locks after a few wrong PINs. A `serial` in the URI chooses the token |
+| 42 | the certificate and its key can be on two tokens (`oc/gnutls.c:1247-1342`) | "no PKCS#11 token matching ..." before any login, when their URIs name two | the signer has one session and one login, and a card holds a certificate with its key |
+| 43 | one trial signature decides whether an RSA key can do PSS (`oc/gnutls.c:1899-1922`) | the word of the token decides, and a trial only when it gives none. If the token says it has PSS and refuses it, the handshake fails with a gateway that takes PSS | each trial can ask for a touch on the card, and the sign-in opens the card again for each of its requests |
 
 ---
 
