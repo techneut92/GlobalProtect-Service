@@ -326,9 +326,11 @@ fn random_numbers_with_too_few_digits_send_no_request() {
   esp.takes_request();
 }
 
+/// The next one goes out a second after the last datagram that left.
 #[test]
 fn an_activation_burst_that_fails_half_way_is_repeated_in_full() {
   let (mut esp, conn) = asking();
+  esp.pass(Duration::from_millis(900));
   esp.no_sending = unreachable();
   esp.leaving = 1;
   esp.responds();
@@ -355,6 +357,24 @@ fn an_activation_burst_that_fails_half_way_is_repeated_in_full() {
   esp.closes(conn);
   assert!(esp.is_up());
   assert_eq!(esp.count(RESTORED), 0);
+}
+
+#[test]
+fn each_keepalive_of_the_burst_that_left_puts_off_the_next_try() {
+  // Without any, the request is what left last, 900 ms before.
+  for (leaving, wait) in [(0, 100), (1, 1_000), (2, 1_000)] {
+    let (mut esp, _) = asking();
+    esp.pass(Duration::from_millis(900));
+    esp.no_sending = unreachable();
+    esp.leaving = leaving;
+    esp.responds();
+    assert_eq!(esp.probes().len(), leaving + 1);
+    esp.no_sending = None;
+    esp.pass(Duration::from_millis(wait - 1));
+    esp.quiet();
+    esp.pass(Duration::from_millis(1));
+    assert_eq!(esp.probes().len(), 3, "{leaving} left");
+  }
 }
 
 #[test]

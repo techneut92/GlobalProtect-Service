@@ -259,23 +259,24 @@ impl Core {
     }
   }
 
-  /// The exchange, now that the driver told of its datagram for `socket`;
-  /// None if that socket is closed since.
-  fn sent_on(&mut self, socket: UdpGen) -> Option<&mut NlbControl> {
+  /// The exchange, now that the driver told of its datagram for `socket`, and
+  /// the time that the last datagram left; None if that socket is closed since.
+  fn sent_on(&mut self, socket: UdpGen) -> Option<(&mut NlbControl, &mut Time)> {
     let Plane::Esp(esp) = &mut self.plane else {
       return None;
     };
     let nlb = esp.nlb.as_mut().filter(|_| esp.socket == Some(socket))?;
     nlb.sending = false;
-    Some(nlb)
+    Some((nlb, &mut esp.last_tx))
   }
 
   /// A request or keepalive left this machine.
   pub(super) fn nlb_left(&mut self, socket: UdpGen, cargo: Cargo) {
     let (now, limits) = (self.now, self.config.limits.nlb);
-    let Some(nlb) = self.sent_on(socket) else {
+    let Some((nlb, last_tx)) = self.sent_on(socket) else {
       return;
     };
+    *last_tx = now;
     let line = match cargo {
       Cargo::Request(len) => {
         nlb.state = State::Waiting(now);
@@ -299,9 +300,6 @@ impl Core {
       Cargo::Data | Cargo::Probe | Cargo::HealthProbe => return,
     };
     self.out.line(Line::debug(line));
-    if let Plane::Esp(esp) = &mut self.plane {
-      esp.last_tx = now;
-    }
   }
 
   /// It did not.
