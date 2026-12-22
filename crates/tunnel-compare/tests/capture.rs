@@ -87,7 +87,8 @@ fn capture_nlb_vectors() {
     file(
       "responses",
       "Datagrams to a client that sent its control request, and what openconnect makes of them: its error and info \
-       lines, and with a valid response the client's settings after it, the latest route first.",
+       lines, and with a valid response the client's settings after it, the latest route first. Before the cases: the \
+       key they are sealed under, and what the getconfig gave every client.",
       vectors::nlb::response_blocks(),
     ),
     file(

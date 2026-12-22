@@ -19,6 +19,9 @@ const TUNNEL_OPAQUE: &str = "dGVzdC10dW5uZWwtb3BhcXVl";
 const TIME: u32 = 0x6789_0abc;
 const IP: &str = "10.0.0.2";
 const IPV6: &str = "fd00::2";
+/// The VIP candidate, and the getconfig's DNS server.
+const GW_ADDRESS: &str = "10.99.0.1";
+const DNS: &str = "10.0.0.53";
 const ROUTE: &str = "10.1.0.0/16";
 const ROUTE6: &str = "fd00:1::/64";
 
@@ -35,15 +38,14 @@ fn iv() -> [u8; 12] {
   array::from_fn(|index| 0xa0 + index as u8)
 }
 
-/// The client after a getconfig that gave it these addresses and its
-/// `gw-address`, the VIP candidate.
+/// The client after a getconfig that gave it these addresses.
 fn given<'a>(key: &'a [u8], enc_hs_key: &'a str, ip: Option<&'a str>, ipv6: Option<&'a str>) -> Given<'a> {
   Given {
     elements: Some((key, enc_hs_key, TUNNEL_OPAQUE)),
-    vip: Some("10.99.0.1"),
+    vip: Some(GW_ADDRESS),
     ip,
     ipv6,
-    dns: Some("10.0.0.53"),
+    dns: Some(DNS),
     routes: &[],
   }
 }
@@ -428,10 +430,16 @@ fn blocks(cases: Vec<Case>, name: &str, run: impl Fn(&mut NlbClient, &[u8]) -> (
   text
 }
 
+/// What the getconfig gave the client of every case, beside the elements,
+/// the addresses and the access routes.
+fn head() -> String {
+  format!("gw-address {GW_ADDRESS}\ndns {DNS}\n")
+}
+
 /// The blocks of `nlb/responses.txt`, sealed under the `hs-key` of its first
 /// one.
 pub fn response_blocks() -> String {
-  let head = format!("\nhs-key {}\n", hex(&hs_key()));
+  let head = format!("\nhs-key {}\n{}", hex(&hs_key()), head());
   let blocks = blocks(responses(), "response", |client, response| {
     let before = client.settings();
     match client.response(response) {
@@ -447,12 +455,13 @@ pub fn response_blocks() -> String {
 /// `in-tunnel-gw-cert-chksum`.
 pub fn answer_blocks() -> String {
   assert!(Line::Ipv4.text().contains(CERT_CHECKSUM));
-  blocks(answers(), "answer", |client, answer| {
+  let blocks = blocks(answers(), "answer", |client, answer| {
     match client.tunnel_answer(answer) {
       Ok(()) => ("accepted", true),
       Err(_) => ("refused", false),
     }
-  })
+  });
+  format!("\n{}{blocks}", head())
 }
 
 #[cfg(test)]
@@ -482,6 +491,39 @@ mod tests {
         let results = results.iter().filter_map(|name| value(case, name)).count();
         assert_eq!(results, 1, "{case:?}");
       }
+    }
+  }
+
+  /// What a client keeps of its getconfig can be told from the file alone.
+  #[test]
+  fn the_head_has_what_every_client_was_given() {
+    let given = |text: &str, name: &str| {
+      let head = super::super::blocks(text).remove(0);
+      assert_eq!(value(&head, "case"), None);
+      value(&head, name).map(str::to_owned)
+    };
+    let kept = |text: &str, case: &str, name: &str| {
+      let cases = cases(text);
+      let case = cases.iter().find(|block| value(block, "case") == Some(case)).unwrap();
+      value(case, name).map(str::to_owned)
+    };
+    let (responses, answers) = (response_blocks(), answer_blocks());
+    for (text, name) in [
+      (&responses, "hs-key"),
+      (&responses, "gw-address"),
+      (&responses, "dns"),
+      (&answers, "gw-address"),
+      (&answers, "dns"),
+    ] {
+      assert!(given(text, name).is_some(), "{name}");
+    }
+    for case in ["ipv6-alone", "at-any-depth-the-last-valid-value"] {
+      assert_eq!(kept(&responses, case, "dns"), given(&responses, "dns"), "{case}");
+    }
+    assert_eq!(kept(&answers, "ipv4", "dns"), given(&answers, "dns"));
+    for name in ["new-ip", "esp-target"] {
+      let address = kept(&answers, "start-tunnel-alone", name);
+      assert_eq!(address, given(&answers, "gw-address"), "{name}");
     }
   }
 
