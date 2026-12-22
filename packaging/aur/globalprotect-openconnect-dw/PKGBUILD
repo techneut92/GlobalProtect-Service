@@ -1,7 +1,7 @@
 # Maintainer: Dylan Westra <dylanwestra@gmail.com>
 
 pkgname=globalprotect-openconnect-dw
-pkgver=1.7.0
+pkgver=1.7.1
 pkgrel=1
 pkgdesc="GlobalProtect VPN backend and CLI (gpservice, gpclient, gpauth) with smart-card (PKCS#11), SAML and certificate sign-in, based on OpenConnect"
 arch=('x86_64' 'aarch64')

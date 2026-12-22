@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-22
+
 ### Fixed
 
 - **The tunnel stood still for seconds every hour.** Some gateways take
@@ -13,10 +15,11 @@
 - **Nothing came through the tunnel for up to two minutes** when a gateway
   stopped carrying ESP some hours after the login. A stray packet now and then
   was enough to take ESP for a working tunnel. The service now probes the
-  gateway when few packets come in, and moves to TLS within about 10 seconds
-  when most probes go unanswered. ESP then came up and failed again after every
-  renewal of the keys, some 40 seconds each time: the tunnel now stays on TLS
-  until the next login. The log tells what came in when ESP failed.
+  gateway when few packets come in, and moves to TLS when most probes go
+  unanswered. On a real gateway the tunnel was back after about 15 seconds.
+  ESP then came up and failed again after every renewal of the keys, some 40
+  seconds each time: the tunnel now stays on TLS until the next login. The log
+  tells what came in when ESP failed.
 - **One stray ESP packet could cut off the tunnel.** The sequence number of a
   packet counted before the packet was known to come from the gateway, so one
   with a high number made all later ones too old.

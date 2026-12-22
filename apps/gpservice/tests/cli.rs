@@ -51,11 +51,13 @@ fn protocol_prints_5_6() {
 }
 
 #[test]
-fn gp_client_1_6_1_reads_1_7_0_from_the_version() {
+fn gp_client_1_6_1_reads_the_version() {
+  let expected = env!("CARGO_PKG_VERSION");
   let output = run("--version");
+  let prefix = format!("gpservice {expected} (");
   let commit = output
     .trim_end()
-    .strip_prefix("gpservice 1.7.0 (")
+    .strip_prefix(prefix.as_str())
     .and_then(|rest| rest.strip_suffix(')'))
     .unwrap_or_else(|| panic!("{output}"));
   assert!(
@@ -63,6 +65,11 @@ fn gp_client_1_6_1_reads_1_7_0_from_the_version() {
     "{output}"
   );
   let version = parse_version(&output).unwrap();
-  assert_eq!(version, "1.7.0");
-  assert_eq!(version_parts(&version), [1, 7, 0]);
+  assert_eq!(version, expected);
+  let parts = [
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    env!("CARGO_PKG_VERSION_MINOR"),
+    env!("CARGO_PKG_VERSION_PATCH"),
+  ];
+  assert_eq!(version_parts(&version), parts.map(|part| part.parse::<u64>().unwrap()));
 }
