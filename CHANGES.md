@@ -1350,7 +1350,9 @@ The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   the native engine. The time, id, packet, cookie and configuration types; the
   request bodies of getconfig, the HIP check and report, the logout and the
   tunnel GET, which equal openconnect's captured requests byte for byte; an
-  HTTP/1.1 response parser and POST encoder in openconnect's header order; the
+  HTTP/1.1 response parser, which joins folded headers and skips lines that
+  are no header as openconnect does, and names no byte of a body in an error;
+  a POST encoder in openconnect's header order; the
   GPST frame encoder and stream decoder; the decoder of the tunnel GET answer;
   the gateway's XML, its error forms and JavaScript answers, the HIP check
   answer and the getconfig document, parsed with `xml` (xml-rs, already in

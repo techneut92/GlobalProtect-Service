@@ -127,7 +127,7 @@ impl std::fmt::Debug for Response {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
   /// The answer broke the protocol; the line says how, as openconnect says
-  /// it where it has a line for it.
+  /// it where it has a line for it, but never with bytes of the body.
   Malformed(String),
   /// The connection closed before the whole answer arrived.
   Closed,
@@ -168,11 +168,20 @@ enum State {
 
 /// Reads one answer from the bytes of a connection, whatever reads they
 /// arrive in.
-#[derive(Debug)]
 pub struct ResponseParser {
   buf: Vec<u8>,
   state: State,
   response: Response,
+}
+
+impl std::fmt::Debug for ResponseParser {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ResponseParser")
+      .field("buf", &self.buf.len())
+      .field("state", &self.state)
+      .field("response", &self.response)
+      .finish()
+  }
 }
 
 impl Default for ResponseParser {
@@ -274,6 +283,7 @@ impl ResponseParser {
     let mut parsed = httparse::Response::new(&mut headers);
     let mut config = httparse::ParserConfig::default();
     config.allow_obsolete_multiline_headers_in_responses(true);
+    config.ignore_invalid_headers_in_responses(true);
     let len = match config.parse_response(&mut parsed, &self.buf) {
       Ok(httparse::Status::Complete(len)) => len,
       Ok(httparse::Status::Partial) => {
@@ -296,7 +306,14 @@ impl ResponseParser {
     let mut location = None;
     let mut cookies = Vec::new();
     for header in parsed.headers.iter() {
-      let value = header.value;
+      // httparse leaves the line breaks of a folded value in it.
+      let value: Vec<u8> = header
+        .value
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+        .collect();
+      let value = value.as_slice();
       if header.name.eq_ignore_ascii_case("Set-Cookie") {
         let (name, value) = set_cookie(value, lines)?;
         cookies.push((name, value));
@@ -376,8 +393,8 @@ impl ResponseParser {
         };
         if used == 0 || rest.first().is_some_and(|byte| *byte != b';') {
           return Err(HttpError::Malformed(format!(
-            "Error in chunked decoding. Expected hexadecimal chunk length, got: '{}'",
-            String::from_utf8_lossy(&line)
+            "Error in chunked decoding. Expected hexadecimal chunk length, got {} bytes",
+            line.len()
           )));
         }
         if len == 0 {
@@ -409,8 +426,8 @@ impl ResponseParser {
         };
         if !line.is_empty() {
           return Err(HttpError::Malformed(format!(
-            "Error in chunked decoding. Expected '', got: '{}'",
-            String::from_utf8_lossy(&line)
+            "Error in chunked decoding. Expected '', got {} bytes",
+            line.len()
           )));
         }
         if chunk == Chunk::Trailer {
@@ -685,6 +702,80 @@ X-Pad: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 
     assert!(parse(&[format!("HTTP/1.1 200 OK\r\n{many}\r\n").as_bytes()]).is_err());
     let long = format!("HTTP/1.1 200 OK\r\nX: {}", "v".repeat(MAX_HEAD));
     assert!(matches!(parse(&[long.as_bytes()]), Err(HttpError::Malformed(_))));
+  }
+
+  #[test]
+  fn a_folded_header_is_read_as_one_line() {
+    let folded = b"HTTP/1.1 302 Found\r\nSet-Cookie: SESSID=ab\r\n cd; Path=/\r\nLocation: ftp://x\n\ttext\r\n\
+Content-Length: 1\r\n 2\r\n\r\nx";
+    let response = parse(&[folded]).unwrap();
+    assert_eq!(response.cookies, [("SESSID".into(), "ab cd".into())]);
+    assert_eq!(response.location.as_deref(), Some("ftp://x\ttext"));
+    assert_eq!(response.body, b"x", "the length is atoi's, up to the fold");
+
+    let mut jar = CookieJar::default();
+    for (name, value) in &response.cookies {
+      jar.set(name, value);
+    }
+    let request = String::from_utf8(post("gw", 443, "UA", &jar, "x", b"")).unwrap();
+    assert!(request.contains("\r\nCookie: SESSID=ab cd\r\nX-Pad: "), "{request:?}");
+    let mut lines = Vec::new();
+    redirect(&response.location.unwrap(), "gw", 443, &mut lines);
+    assert_eq!(
+      lines[0].text,
+      "Cannot follow redirection to non-https URL 'ftp://x\ttext'"
+    );
+  }
+
+  #[test]
+  fn a_line_that_is_no_header_is_skipped() {
+    for odd in [
+      "some text without colon",
+      "X-Foo : bar",
+      ": no name",
+      "bad line\r\n folded: x",
+    ] {
+      let answer = format!("HTTP/1.1 200 OK\r\n{odd}\r\nContent-Length: 2\r\n\r\nok");
+      for size in [1, answer.len()] {
+        let response = parse(&split_every(answer.as_bytes(), size));
+        assert_eq!(response.map(|response| response.body), Ok(b"ok".to_vec()), "{odd}");
+      }
+    }
+    let nul = b"HTTP/1.1 200 OK\r\nodd\0line\r\nContent-Length: 2\r\n\r\nok";
+    assert!(matches!(parse(&[nul]), Err(HttpError::Malformed(_))));
+  }
+
+  #[test]
+  fn neither_an_error_nor_the_parsers_debug_shows_the_body() {
+    const KEY: &str = "00112233445566778899aabbccddeeff";
+    let head = "HTTP/1.1 200 OK\r\nSet-Cookie: SESSID=secret\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (chunks, error) in [
+      (
+        format!("10\r\n<response><ipsec><val>{KEY}</val>\r\n"),
+        "Error in chunked decoding. Expected '', got 44 bytes",
+      ),
+      (
+        format!("{KEY}</val>\r\n"),
+        "Error in chunked decoding. Expected hexadecimal chunk length, got 38 bytes",
+      ),
+    ] {
+      assert_eq!(
+        parse(&[head.as_bytes(), chunks.as_bytes()]),
+        Err(HttpError::Malformed(error.into()))
+      );
+    }
+    let mut parser = ResponseParser::new();
+    let partial = format!("{head}40\r\n<val>{KEY}");
+    assert_eq!(parser.feed(partial.as_bytes(), &mut Vec::new()), Ok(None));
+    assert_eq!(parser.feed(b"</val>", &mut Vec::new()), Ok(None));
+    let mut unread = ResponseParser::new();
+    unread
+      .feed(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=secret", &mut Vec::new())
+      .unwrap();
+    for shown in [format!("{parser:?}"), format!("{unread:?}")] {
+      assert!(!shown.contains("secret") && !shown.contains(KEY), "{shown}");
+      assert!(!shown.contains("115, 101, 99"), "{shown}");
+    }
   }
 
   #[test]

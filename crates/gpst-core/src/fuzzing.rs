@@ -62,7 +62,8 @@ fn read_response(data: &[u8], sizes: &[usize]) -> Result<(Response, Vec<u8>), Ht
 }
 
 /// `http_response`: the first byte chooses the reads. Neither the answer nor
-/// the bytes after it depend on them, and its body stays within the bound.
+/// the bytes after it depend on them, its body stays within the bound, and
+/// nothing taken from a header breaks a line of a later request.
 pub fn http_response(data: &[u8]) {
   let Some((seed, data)) = data.split_first() else {
     return;
@@ -76,6 +77,10 @@ pub fn http_response(data: &[u8]) {
   }
   if let Ok((response, _)) = &whole {
     assert!(response.body.len() <= MAX_BODY);
+    let cookies = response.cookies.iter().flat_map(|(name, value)| [name, value]);
+    for text in cookies.chain(&response.location) {
+      assert!(!text.contains(['\r', '\n', '\0']), "{text:?}");
+    }
   }
 }
 

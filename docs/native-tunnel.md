@@ -600,7 +600,9 @@ A failure ends the run with a `Failure` (§3.15):
 **Parsing the response:**
 
 - `httparse` reads the status line and at most 64 headers in 16 KiB.
-- The body is read by `Content-Length`, as chunks, or until the connection closes; in each case at most 1 MiB.
+- The line breaks inside a folded header value are dropped, as openconnect drops them (`oc/http.c:179-229`), so none reaches a later request or a log line.
+- A line without a colon, or with a name that HTTP does not allow, is skipped, as openconnect skips it (`oc/http.c:291-297`), but without a log line. One with a NUL is refused.
+- The body is read by `Content-Length`, as chunks, or until the connection closes; in each case at most 1 MiB. The error line for a chunk of the wrong size gives the number of bytes that came instead, never the bytes, which may be a key (§7.5).
 - `Set-Cookie` values go into the session's jar, `name=value` only.
 - `Connection: close` closes the connection after the answer.
 
@@ -1160,7 +1162,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 1 | `no_dtls` applies after the first setup (`crates/openconnect/src/ffi/vpn.c:511-512`), so that setup sends no tunnel GET while ESP has keys, and a computed MTU is sized for ESP from the first getconfig's keys (`oc/esp.c:36-44`): for example 1422 for AES-CBC with SHA-1 on a 1500-byte IPv4 path | ESP is off before the first getconfig, the first setup sends the tunnel GET, and a computed MTU comes from the TLS calculation: 1455 there, the MSS of 1460 minus `TLS_OVERHEAD`, 5 bytes (`oc/gpst.c:1002`, `oc/openconnect-internal.h:375`, `oc/mtucalc.c:42-120`) | no detour through the fallback; the MTU fits the transport that carries the tunnel. A gateway `<mtu>` other than 0 is used as given by both. A user MTU is not: both take it as the payload budget and subtract the overhead (`oc/mtucalc.c:45`, `:112-114`), so it differs too, for example 1358 against 1395 for a user MTU of 1400 with AES-CBC and SHA-1 |
 | 2 | one GPST frame per TLS record; bytes after `START_TUNNEL` dropped | stream decoder; those bytes kept | rustls does not expose records |
 | 3 | `memcmp` for MAC and ICV | constant time | side channels |
-| 4 | ESP keys at trace (`oc/esp.c:61-122`, with trace set at `crates/openconnect/src/ffi/vpn.c:377`); the getconfig answer at debug (`oc/gpst.c:970-973`) | no secret and no XML body at any level | logs leave the machine |
+| 4 | ESP keys at trace (`oc/esp.c:61-122`, with trace set at `crates/openconnect/src/ffi/vpn.c:377`); the getconfig answer at debug (`oc/gpst.c:970-973`); up to 15 bytes of a body whose chunks have the wrong size at error (`oc/http.c:440-444`, `:480-488`) | no secret and no XML body at any level | logs leave the machine |
 | 5 | `time(NULL)` seconds for most timers | one boot clock, in milliseconds | suspend and clock steps |
 | 6 | the 32-bit sequence number wraps | rekey before it wraps; TLS at the limit | RFC 4303 |
 | 7 | a `<timeout>` of 60 s or less, 0, a negative value and text that is not a number included, rekeys on every pass of the main loop (`oc/gpst.c:584-589`, `oc/mainloop.c:476-484`) | `0 < T <= 60` rekeys every 60 s; `T <= 0` means no timed rekey, as a missing element does; both with a warning (§3.11) | no rekey storm |
