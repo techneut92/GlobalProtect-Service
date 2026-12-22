@@ -115,6 +115,9 @@ pub struct EspDrops {
   pub last_unknown_spi: Option<u32>,
   pub forged: u64,
   pub malformed: u64,
+  /// Authentic, with a sequence number that came before or is too old for
+  /// the replay window.
+  pub replayed: u64,
   /// Not looked at: during an outage, or once ESP is ignored.
   pub ignored: u64,
   /// Lost to a loss fault.

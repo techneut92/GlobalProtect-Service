@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-  esp::{EspCodec, OpenError, OpensslEsp, Sa, Suite},
+  esp::{EspCodec, OpenError, OpensslEsp, ReplayWindow, Sa, Suite},
   frame::{self, Frame, FrameDecoder},
   http::{self, HttpRequest},
   icmp::Echo,
@@ -145,6 +145,8 @@ struct Conn {
 struct Keys {
   c2s: Sa,
   s2c: Sa,
+  /// The client's sequence numbers under `c2s`.
+  c2s_window: ReplayWindow,
   s2c_seq: u32,
   answered_probes: u32,
 }
@@ -676,6 +678,7 @@ impl GatewayModel {
     Keys {
       c2s,
       s2c,
+      c2s_window: ReplayWindow::default(),
       s2c_seq: 0,
       answered_probes: 0,
     }
@@ -785,7 +788,13 @@ impl GatewayModel {
         self.records.connections[conn].keepalives += 1;
         self.send(conn, header.to_vec());
       }
-      Frame::Data { packet, .. } => {
+      Frame::Data { ethertype, packet } => {
+        if self.setup.strict && protocol(&packet).is_none_or(|(_, expected)| expected != ethertype) {
+          self.violation(format!(
+            "connection {conn}: ethertype {ethertype:#06x} on {}",
+            describe(&packet)
+          ));
+        }
         let echo = Echo::parse(&packet).filter(|echo| echo.request);
         self.records.arrivals.push(Arrival {
           at: self.now,
@@ -876,6 +885,26 @@ impl GatewayModel {
         }
       }
     }
+    if let Some(keys) = &mut self.keys
+      && !keys.c2s_window.accept(opened.seq)
+    {
+      self.records.esp.replayed += 1;
+      if self.setup.strict {
+        self.violation(format!(
+          "ESP sequence number {} under SPI {:#010x} is repeated or too old",
+          opened.seq, opened.spi
+        ));
+      }
+      return;
+    }
+    if self.setup.strict && protocol(&opened.inner).is_none_or(|(expected, _)| expected != opened.next_header) {
+      self.violation(format!(
+        "ESP sequence number {}: next header {} on {}",
+        opened.seq,
+        opened.next_header,
+        describe(&opened.inner)
+      ));
+    }
     self.records.arrivals.push(Arrival {
       at: self.now,
       carrier: Carrier::Esp,
@@ -932,7 +961,7 @@ impl GatewayModel {
     };
     let iv = self.rng.bytes(sa.suite.iv_len());
     let reply = echo.reply().packet();
-    let next_header = if reply[0] >> 4 == 6 { 41 } else { 4 };
+    let (next_header, _) = protocol(&reply).expect("an echo reply is an IP packet");
     let mut datagram = self.codec.seal(&sa, seq, &iv, &reply, next_header);
     if let Some(bad_spi) = bad_spi {
       datagram[..4].copy_from_slice(&bad_spi.to_be_bytes());
@@ -961,6 +990,22 @@ fn points(fault: &Fault) -> Vec<At> {
     | Fault::EspIgnored { from } => vec![*from],
     Fault::UdpClosed { at } | Fault::TunnelNotRead { at } | Fault::CloseTunnel { at } => vec![*at],
     _ => Vec::new(),
+  }
+}
+
+/// The ESP next header and the GPST ethertype of an IP packet.
+fn protocol(packet: &[u8]) -> Option<(u8, u16)> {
+  match packet.first()? >> 4 {
+    4 => Some((4, 0x0800)),
+    6 => Some((41, 0x86dd)),
+    _ => None,
+  }
+}
+
+fn describe(packet: &[u8]) -> String {
+  match packet.first() {
+    Some(byte) => format!("a packet of IP version {}", byte >> 4),
+    None => "an empty packet".to_owned(),
   }
 }
 

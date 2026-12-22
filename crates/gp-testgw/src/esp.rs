@@ -166,6 +166,38 @@ pub struct Opened {
   pub inner: Vec<u8>,
 }
 
+/// The sequence numbers that came under one SA, in the 64-packet window RFC
+/// 4303 prefers (§3.4.3). An SA counts from 1 (§3.3.3), so 0 is never new.
+#[derive(Debug, Clone)]
+pub struct ReplayWindow {
+  highest: u32,
+  /// Bit n stands for `highest - n`.
+  seen: u64,
+}
+
+impl Default for ReplayWindow {
+  fn default() -> Self {
+    ReplayWindow { highest: 0, seen: 1 }
+  }
+}
+
+impl ReplayWindow {
+  /// Whether `seq`, of an authentic datagram, is new; if so, it is taken.
+  pub fn accept(&mut self, seq: u32) -> bool {
+    if seq > self.highest {
+      self.seen = self.seen.checked_shl(seq - self.highest).unwrap_or(0) | 1;
+      self.highest = seq;
+      return true;
+    }
+    let Some(bit) = 1u64.checked_shl(self.highest - seq) else {
+      return false;
+    };
+    let new = self.seen & bit == 0;
+    self.seen |= bit;
+    new
+  }
+}
+
 /// Seals and opens ESP for the gateway. The gateway's own implementation is
 /// [`OpensslEsp`]; a test may plug in another one.
 pub trait EspCodec: Send {

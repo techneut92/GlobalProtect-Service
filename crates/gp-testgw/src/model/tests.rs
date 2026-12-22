@@ -88,12 +88,23 @@ fn echo(seq: u16, destination: [u8; 4]) -> Echo {
 const PROBE: [u8; 4] = [10, 99, 0, 1];
 const PEER_HOST: [u8; 4] = [10, 99, 0, 9];
 
-/// Sends `echo` over ESP at `at`, and opens what came back with the
-/// client's inbound SA.
+/// Sends `echo` over ESP at `at`, with its number as the ESP sequence
+/// number, and opens what came back with the client's inbound SA. A number
+/// goes out once per configuration, or the gateway drops it as a replay.
 fn esp(model: &mut GatewayModel, at: Duration, echo: &Echo) -> Vec<Result<Opened, OpenError>> {
+  esp_labelled(model, at, echo, echo.seq.into(), 4)
+}
+
+fn esp_labelled(
+  model: &mut GatewayModel,
+  at: Duration,
+  echo: &Echo,
+  seq: u32,
+  next_header: u8,
+) -> Vec<Result<Opened, OpenError>> {
   let (c2s, s2c) = model.keys().map(|(c2s, s2c)| (c2s.clone(), s2c.clone())).unwrap();
   let iv = vec![0x42; c2s.suite.iv_len()];
-  let datagram = OpensslEsp.seal(&c2s, echo.seq.into(), &iv, &echo.packet(), 4);
+  let datagram = OpensslEsp.seal(&c2s, seq, &iv, &echo.packet(), next_header);
   model.handle(
     at,
     Input::Datagram {
@@ -285,6 +296,119 @@ fn esp_on_an_old_spi_or_with_a_bad_mac_is_counted_not_answered() {
   );
 }
 
+/// RFC 4303, 3.4.3: each number is taken once under an SA, a late one only
+/// within the window of 64, and only an authentic datagram moves the window.
+#[test]
+fn a_repeated_or_too_old_esp_number_is_dropped() {
+  for strict in [false, true] {
+    let mut model = configured(Setup {
+      strict,
+      ..Setup::default()
+    });
+    let (c2s, _) = model.keys().unwrap();
+    let mut forged = OpensslEsp.seal(c2s, 1000, &[0; 16], &echo(1, PROBE).packet(), 4);
+    forged[20] ^= 1;
+    model.handle(
+      SECOND,
+      Input::Datagram {
+        from: PEER,
+        data: &forged,
+      },
+    );
+    let taken = |model: &mut GatewayModel, seq| !esp_labelled(model, SECOND, &echo(1, PEER_HOST), seq, 4).is_empty();
+    let sent = [
+      (0, false),
+      (1, true),
+      (1, false),
+      (3, true),
+      (2, true),
+      (2, false),
+      (3, false),
+      (100, true),
+      (37, true),
+      (37, false),
+      (36, false),
+      (99, true),
+      (164, true),
+      (100, false),
+      (101, true),
+    ];
+    for (index, (seq, expected)) in sent.into_iter().enumerate() {
+      assert_eq!(taken(&mut model, seq), expected, "number {seq} at {index}");
+    }
+    let refused = sent.iter().filter(|(_, taken)| !taken).count();
+    let records = model.records();
+    assert_eq!((records.esp.replayed, records.esp.forged), (refused as u64, 1));
+    assert_eq!(records.arrivals.len(), sent.len() - refused);
+    let violations = &records.violations;
+    assert_eq!(violations.len(), if strict { refused } else { 0 }, "{violations:?}");
+
+    bytes(&mut model, SECOND, 0, &post(GETCONFIG));
+    assert!(taken(&mut model, 1), "new keys count from 1 again");
+    assert_eq!(model.records().esp.replayed, refused as u64);
+  }
+}
+
+#[test]
+fn a_datagram_lost_on_the_way_leaves_its_number_free() {
+  let mut model = configured(Setup::default().strict().fault(Fault::EspIgnored { from: At::secs(5) }));
+  let mut lossy = configured(Setup::default().strict().fault(Fault::EspLoss {
+    from: At::START,
+    rate: 1.0,
+    bad_spi: None,
+  }));
+  for model in [&mut model, &mut lossy] {
+    for _ in 0..2 {
+      assert!(!answered(model, SECOND * 5, &echo(1, PEER_HOST)));
+    }
+    let records = model.records();
+    assert_eq!((records.esp.ignored + records.esp.lost, records.esp.replayed), (2, 0));
+    assert!(records.violations.is_empty(), "{:?}", records.violations);
+  }
+}
+
+#[test]
+fn strict_mode_records_a_packet_labelled_as_another_protocol() {
+  let v4 = echo(1, PEER_HOST);
+  let v6 = Echo {
+    source: "fd00::2".parse().unwrap(),
+    destination: "fd00::9".parse().unwrap(),
+    ..v4.clone()
+  };
+  for strict in [false, true] {
+    let mut model = configured(Setup {
+      strict,
+      ..Setup::default()
+    });
+    open(&mut model, SECOND, 1);
+    bytes(&mut model, SECOND, 1, TUNNEL);
+    let mut expected = 0;
+    let labels = [
+      (&v4, 4, 0x0800u16, true),
+      (&v6, 41, 0x86dd, true),
+      (&v4, 41, 0x86dd, false),
+      (&v6, 4, 0x0800, false),
+    ];
+    for (seq, (echo, next_header, ethertype, right)) in (1..).zip(labels) {
+      if strict && !right {
+        expected += 1;
+      }
+      assert_eq!(esp_labelled(&mut model, SECOND, echo, seq, next_header).len(), 1);
+      let violations = &model.records().violations;
+      assert_eq!(violations.len(), expected, "next header {next_header}: {violations:?}");
+
+      if strict && !right {
+        expected += 1;
+      }
+      let mut frame = frame::data(&echo.packet());
+      frame[4..6].copy_from_slice(&ethertype.to_be_bytes());
+      assert_eq!(bytes(&mut model, SECOND, 1, &frame).len(), 1);
+      let violations = &model.records().violations;
+      assert_eq!(violations.len(), expected, "ethertype {ethertype:#06x}: {violations:?}");
+    }
+  }
+}
+
 #[test]
 fn a_first_answer_delay_holds_the_answers_of_later_connections() {
   let delay = Duration::from_secs(3);
@@ -347,7 +471,7 @@ fn esp_loss_is_keyed_on_the_content_and_the_seed() {
       rate: 0.3,
       bad_spi: None,
     }));
-    (0..200)
+    (1..=200)
       .filter(|seq| !answered(&mut model, SECOND, &echo(*seq, PEER_HOST)))
       .collect::<Vec<_>>()
   };
@@ -386,11 +510,11 @@ fn data_is_answered_one_in_k_or_not_at_all_after_a_time() {
     k: 4,
   }));
   assert!(answered(&mut model, SECOND, &echo(1, PEER_HOST)));
-  let answered_seqs: Vec<u16> = (1..=8)
+  let answered_seqs: Vec<u16> = (2..=9)
     .filter(|seq| answered(&mut model, SECOND * 5, &echo(*seq, PEER_HOST)))
     .collect();
   assert_eq!(answered_seqs, [4, 8]);
-  assert!(answered(&mut model, SECOND * 5, &echo(1, PROBE)));
+  assert!(answered(&mut model, SECOND * 5, &echo(10, PROBE)));
 
   let mut model = configured(Setup::default().fault(Fault::DataUnanswered { from: At::secs(5) }));
   assert!(answered(&mut model, SECOND, &echo(1, PEER_HOST)));

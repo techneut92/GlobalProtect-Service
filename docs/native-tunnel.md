@@ -1691,6 +1691,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 
 - **`GatewayModel`.** Inputs: accept, bytes and close per connection, datagram, tick. Outputs: send, close, datagram, records.
   - It parses HTTP and GPST frames as byte streams. A strict mode asserts openconnect's one message per record, for the openconnect runs.
+  - It drops an authentic ESP datagram whose sequence number is repeated or behind a 64-packet window, as RFC 4303 asks of a receiver (§3.4.3 there), and counts it as `replayed`. Strict mode makes that a violation, and also a next header or an ethertype that does not match the packet's IP version. So an engine that starts its numbers again under the same keys fails every run in strict mode.
   - Keys and SPIs are random and distinct per direction and per configuration, for every suite.
   - It echoes ICMP over ESP and over TLS.
   - It records every request in full, and every arrival as `(time, transport, spi, seq, inner id and seq)`.

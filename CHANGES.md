@@ -1279,7 +1279,10 @@ The second step of `docs/native-tunnel.md`, for tests only:
   NLB elements, a closed UDP socket and a refused renegotiation. A shell runs
   the model on loopback sockets with OpenSSL; a device pings through a tun
   socketpair; the measures of a run are computed from both. Its ESP and
-  framing are its own, on OpenSSL.
+  framing are its own, on OpenSSL. It drops repeated and too old ESP sequence
+  numbers, as a gateway with replay protection does. In strict mode that is a
+  violation, and so is a next header or an ethertype that does not match the
+  packet's IP version.
 - **openconnect crate:** its tests run against gp-testgw, in strict mode, and
   `src/test_gateway.rs` is removed. A `testing` feature exposes
   `testing::run_mainloop`, `testing::split_route` and a HIP interval option

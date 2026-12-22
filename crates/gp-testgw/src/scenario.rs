@@ -267,8 +267,10 @@ pub struct Setup {
   /// The ESP suite of every configuration; `None` for a tunnel over TLS only.
   pub esp: Option<Suite>,
   pub faults: Vec<Fault>,
-  /// Record a request or a frame that does not come in a TLS record of its
-  /// own as a violation, which openconnect never causes.
+  /// Record as a violation what openconnect never does: a request or a
+  /// frame that does not come in a TLS record of its own, an ESP sequence
+  /// number the replay window refuses, and an ESP next header or a GPST
+  /// ethertype that does not match the IP version of the packet.
   pub strict: bool,
   pub seed: u64,
   /// What the listener presents.
