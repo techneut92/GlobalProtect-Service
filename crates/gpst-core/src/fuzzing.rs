@@ -15,7 +15,8 @@ use crate::{
     xml::{self, Context},
   },
   cookie::filter_opts,
-  esp::PathInfo,
+  esp::{PathInfo, Suite, keys::DirectionKeys},
+  rng::{Rng, RngError},
   script_env,
   settings::{self, Attempt, Settings},
 };
@@ -363,6 +364,53 @@ pub fn configuration(data: &[u8]) {
   }
   assert!(texts.iter().all(|text| text.len() <= MAX_TEXT));
   assert!(texts.iter().map(|text| text.len()).sum::<usize>() <= MAX_TOTAL);
+}
+
+/// Bytes from a counter, so that a run repeats.
+pub struct CountingRng(pub u64);
+
+impl Rng for CountingRng {
+  fn fill(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+    for byte in out {
+      self.0 = self
+        .0
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+      *byte = (self.0 >> 56) as u8;
+    }
+    Ok(())
+  }
+}
+
+/// Fixed test keys for `suite`.
+pub fn test_keys(suite: Suite) -> DirectionKeys {
+  DirectionKeys {
+    enc: (0..suite.key_len()).map(|at| at as u8).collect(),
+    salt: [0xca, 0xfe, 0xba, 0xbe],
+    mac: (0..suite.mac_key_len()).map(|at| 0x40 + at as u8).collect(),
+  }
+}
+
+/// The replay window's meaning without its bitmap: a set of the numbers
+/// seen, judged against the highest.
+#[derive(Debug, Default)]
+pub struct ReplayReference {
+  seen: BTreeSet<u32>,
+  highest: Option<u32>,
+}
+
+impl ReplayReference {
+  pub fn accept(&mut self, seq: u32) -> bool {
+    let fresh = match self.highest {
+      None => true,
+      Some(highest) => seq > highest || (highest - seq <= 64 && !self.seen.contains(&seq)),
+    };
+    if fresh {
+      self.seen.insert(seq);
+      self.highest = self.highest.max(Some(seq));
+    }
+    fresh
+  }
 }
 
 #[cfg(test)]
