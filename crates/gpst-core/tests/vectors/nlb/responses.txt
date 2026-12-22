@@ -1,9 +1,11 @@
-# Datagrams to a client that sent its control request, and what openconnect makes of them: its error and info lines, and with a valid response the client's settings after it, the latest route first.
+# Datagrams to a client that sent its control request, and what openconnect makes of them: its error and info lines, and with a valid response the client's settings after it, the latest route first. Before the cases: the key they are sealed under, and what the getconfig gave every client.
 # A line `difference` names the points of design §3.18 where the engine does otherwise.
 # Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-111-g5ea7e9fc2736, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# build: tree v1.5.0-117-g718de5e3d619, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
 
 hs-key 404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+gw-address 10.99.0.1
+dns 10.0.0.53
 
 case ipv4
 ip 10.0.0.2
