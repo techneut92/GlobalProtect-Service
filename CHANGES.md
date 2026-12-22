@@ -1418,6 +1418,29 @@ The fifth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   ciphers and hashes, while the rest of the build stays optimised for size.
   The build cost and the throughput are recorded in the design, §8.10.
 
+## 2026-12-22 - gpst-core LZO (#86)
+
+Pull request 5b of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core`:** `esp::lzo`, a port to safe Rust of openconnect's LZO
+  1x decoder, `lzo.c`, which is FFmpeg's; the file keeps the original's notice
+  and licence (below). `esp::sa` takes ESP packets with next header 5 and
+  gives them as they came, for the probe check, and `Inbound::unpack`
+  decompresses the data packets into at most `max(2048, mtu + 256)` bytes, as
+  openconnect does. One that fails, or that holds nothing, counts as malformed,
+  with an error line for the first of an association. The growth tests cover
+  the decoder.
+- **`crates/gp-testgw`:** `Fault::EspCompressed` sends every answer over ESP
+  but a probe's as an LZO stream, from a small encoder of its own, and
+  `Departure::compressed` records it.
+- **`crates/tunnel-compare`:** openconnect's `lzo.c` as a third C oracle. The
+  engine's decoder gives the same errors, output and unread input over
+  generated streams, valid and broken, in default `cargo test`. The scenario
+  matrix has the row `lzo_from_the_gateway`, with openconnect's baseline, and
+  the golden vectors gain `lzo.txt`.
+- **`fuzz/`:** the target `lzo`, with a synthetic corpus, and `esp_open` also
+  unpacks what it opens; both run in gpst-core's default `cargo test`.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
@@ -1427,6 +1450,11 @@ manifest (both GPL-compatible):
 
 - **pcsc-lite** — BSD-3-Clause — <https://pcsclite.apdu.fr/>
 - **OpenSC** — LGPL-2.1-or-later — <https://github.com/OpenSC/OpenSC>
+
+`crates/gpst-core/src/esp/lzo.rs` is a Rust port of the LZO 1x decoder of
+FFmpeg (Copyright (c) 2006 Reimar Doeffinger), as openconnect ships it in
+`lzo.c`, and is licensed LGPL-2.1-or-later. The text of that licence is
+`COPYING.LGPL` in the openconnect submodule.
 
 Rust dependencies are MIT/Apache-2.0 (e.g. `reqwest`, `keyring`, `ksni`, `zbus`,
 `png`, `gtk`), all compatible with GPL-3.0.
