@@ -19,7 +19,7 @@ pub mod shell;
 pub use certs::{CertKind, Certificates};
 pub use device::{Device, DeviceLog};
 pub use esp::Suite;
-pub use measures::{ClientReport, Measures};
+pub use measures::{ClientEspDrops, ClientReport, Measures};
 pub use model::GatewayModel;
 pub use records::{Carrier, Records, RequestKind};
 pub use scenario::{Answer, At, ConfigTemplate, Conns, Fault, Location, NlbElement, Scenario, Setup};

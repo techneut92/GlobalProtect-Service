@@ -49,6 +49,9 @@ pub struct DeviceLog {
   pub answers: Vec<Answer>,
   /// Packets from the tun that were no answer to a ping of the device.
   pub other: usize,
+  /// When the log ends: when the device was stopped, or when the log of a
+  /// running device was taken.
+  pub until: Duration,
 }
 
 struct Shared {
@@ -109,7 +112,11 @@ impl Device {
   }
 
   pub fn log(&self) -> DeviceLog {
-    self.shared.log.lock().unwrap().clone()
+    let mut log = self.shared.log.lock().unwrap().clone();
+    if !self.shared.stop.load(Ordering::Relaxed) {
+      log.until = self.shared.start.elapsed();
+    }
+    log
   }
 
   /// Stops pinging and returns the log.
@@ -119,6 +126,10 @@ impl Device {
   }
 
   fn shut_down(&mut self) {
+    if self.shared.stop.load(Ordering::Relaxed) {
+      return;
+    }
+    self.shared.log.lock().unwrap().until = self.shared.start.elapsed();
     self.shared.stop.store(true, Ordering::Relaxed);
     for thread in self.threads.drain(..) {
       let _ = thread.join();
@@ -146,9 +157,12 @@ fn send_pings(shared: &Shared, tun: &UnixDatagram, knobs: &DeviceKnobs) {
     if knobs.quiet.iter().any(|(from, until)| (*from..*until).contains(&at)) {
       continue;
     }
+    // Logged before it leaves, so that its answer finds it.
+    shared.log.lock().unwrap().sent.push(at);
     if tun.send(&ping(number).packet()).is_ok() {
-      shared.log.lock().unwrap().sent.push(at);
       number += 1;
+    } else {
+      shared.log.lock().unwrap().sent.pop();
     }
   }
 }
@@ -190,7 +204,8 @@ mod tests {
       interval: Duration::from_millis(5),
       quiet: Vec::new(),
     };
-    let device = Device::start(device, Instant::now(), &knobs).unwrap();
+    let start = Instant::now();
+    let device = Device::start(device, start, &knobs).unwrap();
     tun.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut buffer = [0; 2048];
     for n in 0..30u16 {
@@ -203,8 +218,10 @@ mod tests {
     }
     tun.send(b"\x45 not a ping").unwrap();
     thread::sleep(Duration::from_millis(50));
+    let stopping = start.elapsed();
     let log = device.stop();
     assert!(log.sent.len() >= 30);
+    assert!(log.until >= stopping && log.until <= start.elapsed());
     assert_eq!(log.answers.len(), 20);
     assert_eq!(log.other, 1);
     assert!(log.answers.iter().all(|answer| answer.received >= answer.sent));

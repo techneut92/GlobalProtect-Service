@@ -8,6 +8,10 @@ use crate::{
   records::{Carrier, EspDrops, Records, RequestKind},
 };
 
+/// A ping sent within this time before the end of the device's log is not
+/// counted as lost: its answer may still be on the way.
+pub const ANSWER_GRACE: Duration = Duration::from_secs(1);
+
 /// The requests and connections a client cost the gateway.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GatewayLoad {
@@ -20,17 +24,19 @@ pub struct GatewayLoad {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Measures {
-  /// The longest time between two answers at the device, after the first.
+  /// The longest time between two answers at the device, after the first,
+  /// or from the last answer to the end of the device's log.
   pub longest_gap_rtt: Option<Duration>,
-  /// The longest time between two pings arriving at the gateway.
+  /// The longest time between two pings arriving at the gateway, or from
+  /// the last one to the end of the device's log.
   pub longest_gap_up: Option<Duration>,
   pub first_answer: Option<Duration>,
   /// From the start of the fault window to the first ping over TLS.
   pub time_to_tls: Option<Duration>,
   /// From the end of the fault window to the first ping over ESP.
   pub time_back_to_esp: Option<Duration>,
-  /// Pings sent and not answered. Pings after the last answered one are
-  /// left out, as their answers may still be on their way.
+  /// Pings sent and not answered, but for those sent within
+  /// [`ANSWER_GRACE`] of the end of the device's log.
   pub lost: usize,
   /// The lost pings sent outside the fault window.
   pub lost_outside_window: usize,
@@ -42,7 +48,21 @@ pub struct Measures {
   pub end: Option<(String, Duration)>,
   pub gateway_load: GatewayLoad,
   pub requests_per_connection: Vec<Vec<RequestKind>>,
-  pub esp_drops: EspDrops,
+  /// The ESP datagrams the client dropped.
+  pub esp_drops: ClientEspDrops,
+  /// The ESP datagrams the gateway dropped.
+  pub gateway_esp_drops: EspDrops,
+}
+
+/// The ESP datagrams a client dropped, by the reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientEspDrops {
+  pub unknown_spi: u64,
+  /// Not authentic: the MAC or the ICV did not match.
+  pub forged: u64,
+  /// Old or repeated, by the replay window.
+  pub replayed: u64,
+  pub malformed: u64,
 }
 
 /// What the client reported in a run.
@@ -52,11 +72,14 @@ pub struct ClientReport {
   pub switches: Vec<Duration>,
   /// How it ended, and when.
   pub end: Option<(String, Duration)>,
+  pub esp_drops: ClientEspDrops,
 }
 
 impl Measures {
   /// The measures of a run; `window` is the fault window, from and until,
-  /// in the gateway's time.
+  /// in the gateway's time. The run ends with the device's log: stop the
+  /// device before the client, or the pings sent while the client shuts down
+  /// count as lost.
   pub fn of(
     device: &DeviceLog,
     records: &Records,
@@ -85,11 +108,10 @@ impl Measures {
 
     let in_window =
       |at: Duration| window.is_some_and(|(from, until)| at >= from && until.is_none_or(|until| at < until));
-    let last_answered = answered.last().map_or(0, |answer| answer.ping as usize + 1);
     let mut answered_pings = answered.iter().map(|answer| answer.ping as usize).peekable();
     let (mut lost, mut lost_outside_window) = (0, 0);
-    for (ping, sent) in device.sent.iter().enumerate().take(last_answered) {
-      if answered_pings.next_if_eq(&ping).is_some() {
+    for (ping, sent) in device.sent.iter().enumerate() {
+      if answered_pings.next_if_eq(&ping).is_some() || *sent + ANSWER_GRACE > device.until {
         continue;
       }
       lost += 1;
@@ -100,8 +122,8 @@ impl Measures {
 
     let connections = &records.connections;
     Measures {
-      longest_gap_rtt: longest_gap(&received),
-      longest_gap_up: longest_gap(&arrivals),
+      longest_gap_rtt: longest_silence(&received, device.until),
+      longest_gap_up: longest_silence(&arrivals, device.until),
       first_answer: received.first().copied(),
       time_to_tls: window.and_then(|(from, _)| first_on(Carrier::Tls, from)),
       time_back_to_esp: window
@@ -125,7 +147,8 @@ impl Measures {
         logouts: records.count(RequestKind::Logout),
       },
       requests_per_connection: records.requests_per_connection(),
-      esp_drops: records.esp.clone(),
+      esp_drops: client.esp_drops,
+      gateway_esp_drops: records.esp.clone(),
     }
   }
 }
@@ -133,6 +156,13 @@ impl Measures {
 /// The longest time between two of `times`, in order.
 pub fn longest_gap(times: &[Duration]) -> Option<Duration> {
   times.windows(2).map(|pair| pair[1].saturating_sub(pair[0])).max()
+}
+
+/// The longest time between two of `times`, in order, or from the last of
+/// them to `end`.
+fn longest_silence(times: &[Duration], end: Duration) -> Option<Duration> {
+  let last = times.last()?;
+  longest_gap(times).max(Some(end.saturating_sub(*last)))
 }
 
 /// The `percent`th percentile of `sorted`, by the nearest rank.
@@ -166,33 +196,42 @@ mod tests {
     }
   }
 
-  #[test]
-  fn the_measures_of_a_run_with_a_fault_window() {
-    let sent: Vec<Duration> = (0..10).map(|n| ms(n * 100)).collect();
-    let answers = [0, 1, 2, 6, 7, 8]
+  /// A ping every 100 ms, `count` of them; those in `answered` come back
+  /// after `10 + ping` ms.
+  fn device(count: u64, answered: impl IntoIterator<Item = u64>, until: u64) -> DeviceLog {
+    let sent: Vec<Duration> = (0..count).map(|n| ms(n * 100)).collect();
+    let answers = answered
+      .into_iter()
       .map(|ping| Answer {
         ping,
         sent: sent[ping as usize],
         received: sent[ping as usize] + ms(10 + ping),
       })
-      .to_vec();
-    let device = DeviceLog {
+      .collect();
+    DeviceLog {
       sent,
       answers,
       other: 0,
-    };
+      until: ms(until),
+    }
+  }
+
+  #[test]
+  fn the_measures_of_a_run_with_a_fault_window() {
+    let device = device(20, (0..19).filter(|ping| !(3..6).contains(ping)), 1950);
+    let mut arrivals = vec![
+      arrival(5, Carrier::Esp, 0),
+      arrival(105, Carrier::Esp, 1),
+      arrival(205, Carrier::Esp, 2),
+      arrival(450, Carrier::Tls, 4),
+      arrival(605, Carrier::Tls, 6),
+    ];
+    arrivals.extend((7..20).map(|ping| arrival(ping * 100 + 5, Carrier::Esp, ping as u16)));
     let mut records = Records {
-      arrivals: vec![
-        arrival(5, Carrier::Esp, 0),
-        arrival(105, Carrier::Esp, 1),
-        arrival(205, Carrier::Esp, 2),
-        arrival(450, Carrier::Tls, 4),
-        arrival(605, Carrier::Tls, 6),
-        arrival(705, Carrier::Esp, 7),
-        arrival(805, Carrier::Esp, 8),
-      ],
+      arrivals,
       ..Records::default()
     };
+    records.esp.forged = 1;
     let request = |kind| Request {
       at: Duration::ZERO,
       kind,
@@ -206,6 +245,11 @@ mod tests {
     let client = ClientReport {
       switches: vec![ms(450), ms(705)],
       end: None,
+      esp_drops: ClientEspDrops {
+        unknown_spi: 2,
+        replayed: 1,
+        ..ClientEspDrops::default()
+      },
     };
     let measures = Measures::of(&device, &records, &client, Some((ms(250), Some(ms(650)))));
     assert_eq!(measures.longest_gap_rtt, Some(ms(600 + 16 - 212)));
@@ -213,10 +257,11 @@ mod tests {
     assert_eq!(measures.first_answer, Some(ms(10)));
     assert_eq!(measures.time_to_tls, Some(ms(200)));
     assert_eq!(measures.time_back_to_esp, Some(ms(55)));
+    // Ping 19 is unanswered, but within the grace before the end.
     assert_eq!((measures.lost, measures.lost_outside_window), (3, 0));
-    assert_eq!(measures.answers, 6);
-    assert_eq!(measures.rtt_p50, Some(ms(12)));
-    assert_eq!(measures.rtt_p99, Some(ms(18)));
+    assert_eq!(measures.answers, 16);
+    assert_eq!(measures.rtt_p50, Some(ms(20)));
+    assert_eq!(measures.rtt_p99, Some(ms(28)));
     assert_eq!(measures.switches, 2);
     assert_eq!(
       measures.gateway_load,
@@ -228,9 +273,27 @@ mod tests {
         logouts: 0,
       }
     );
+    assert_eq!(measures.esp_drops, client.esp_drops);
+    assert_eq!(measures.gateway_esp_drops, records.esp);
 
     let measures = Measures::of(&device, &records, &client, None);
     assert_eq!((measures.lost, measures.lost_outside_window), (3, 3));
     assert_eq!(measures.time_to_tls, None);
+  }
+
+  /// The tunnel carries 4 s of a 6 s run and then never again.
+  #[test]
+  fn a_tunnel_that_dies_before_the_end_loses_the_pings_after_it() {
+    let device = device(60, 0..40, 6000);
+    let records = Records {
+      arrivals: (0..40)
+        .map(|ping| arrival(ping * 100 + 5, Carrier::Esp, ping as u16))
+        .collect(),
+      ..Records::default()
+    };
+    let measures = Measures::of(&device, &records, &ClientReport::default(), None);
+    assert_eq!((measures.lost, measures.lost_outside_window), (11, 11));
+    assert_eq!(measures.longest_gap_rtt, Some(ms(6000 - 3949)));
+    assert_eq!(measures.longest_gap_up, Some(ms(6000 - 3905)));
   }
 }

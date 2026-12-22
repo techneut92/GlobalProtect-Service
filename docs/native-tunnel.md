@@ -1768,19 +1768,19 @@ The measures, per scenario and seed:
 
 | Measure | Definition |
 |---|---|
-| `longest_gap_rtt` | the longest time between two answers at the device, after the first answer |
-| `longest_gap_up` | the longest time between two pings arriving at the gateway |
+| `longest_gap_rtt` | the longest time between two answers at the device, after the first answer, or from the last answer to the end of the run |
+| `longest_gap_up` | the longest time between two pings arriving at the gateway, or from the last one to the end of the run |
 | `first_answer` | from the start to the first answer |
 | `time_to_tls` | from the start of the fault to the first ping over TLS at the gateway |
 | `time_back_to_esp` | from the end of the fault to the first ping over ESP |
-| `lost` | pings sent minus answered, in total and outside fault windows |
+| `lost` | pings sent minus answered, in total and outside fault windows; pings sent in the last second of the run are left out, as their answers may still be on the way |
 | `answers` | total answers |
 | `rtt_p50`, `rtt_p99` | round trips |
 | `switches` | transport changes reported |
 | `end` | the `ConnectEnd` and when, or still running |
 | `gateway_load` | TLS connections, getconfig requests, HIP checks and reports, logouts |
 | `requests_per_connection` | the request sequence per connection |
-| `esp_drops` | unknown SPI, not authentic, old or repeated, malformed |
+| `esp_drops` | the client's drops: unknown SPI, not authentic, old or repeated, malformed |
 
 The engine passes a scenario and seed when:
 
