@@ -305,14 +305,22 @@ fn assert_loopback(gateway: &Gateway) {
   );
 }
 
-/// When the transport changed within the run: every report after the first,
-/// which only gives the transport the main loop starts with.
+/// When the tunnel moved between ESP and TLS within the run. `Negotiating`
+/// only says that ESP is being set up, so the first carrier is no switch,
+/// and neither is ESP that comes back up after a rekey.
 fn switches(transports: &[(Duration, Transport)], until: Duration) -> Vec<Duration> {
-  transports
-    .windows(2)
-    .filter(|pair| pair[0].1 != pair[1].1 && pair[1].0 <= until)
-    .map(|pair| pair[1].0)
-    .collect()
+  let mut carrier = None;
+  let mut switches = Vec::new();
+  for (at, transport) in transports.iter().filter(|(at, _)| *at <= until) {
+    if *transport == Transport::Negotiating {
+      continue;
+    }
+    if carrier.is_some_and(|carrier| carrier != *transport) {
+      switches.push(*at);
+    }
+    carrier = Some(*transport);
+  }
+  switches
 }
 
 fn secs(duration: Option<Duration>) -> String {
@@ -402,5 +410,28 @@ impl Run {
     let path = dir.join(format!("{}-{}.txt", self.scenario, self.seed));
     fs::write(&path, self.report(build)).unwrap();
     path
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn switches_are_moves_between_esp_and_tls() {
+    use Transport::{Esp, Negotiating, Tls};
+    let at = Duration::from_secs;
+    let reported = [
+      (at(0), Negotiating),
+      (at(1), Esp),
+      (at(5), Negotiating),
+      (at(6), Esp),
+      (at(9), Tls),
+      (at(12), Negotiating),
+      (at(13), Esp),
+      (at(20), Tls),
+    ];
+    assert_eq!(switches(&reported, at(15)), [at(9), at(13)]);
+    assert_eq!(switches(&reported[..2], at(15)), []);
   }
 }
