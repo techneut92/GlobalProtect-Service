@@ -634,6 +634,11 @@ impl VpnBuilder {
       check_peer_cert_pin(pin)?;
     }
     let proxy = proxy_url(self.proxy.as_deref(), self.proxy_login.as_ref())?;
+    if proxy.as_ref().is_some_and(|proxy| proxy.starts_with("socks5")) && host_of(&self.server).len() > 255 {
+      return Err(VpnError::new(String::from(
+        "The gateway's name is longer than the 255 bytes of SOCKS5",
+      )));
+    }
     let script = self.determine_script()?.to_owned();
     let csd_wrapper = self.determine_csd_wrapper()?.map(|s| s.to_owned());
     let csd_gid = match csd_wrapper {
@@ -743,6 +748,16 @@ fn proxy_url(proxy: Option<&str>, login: Option<&(String, String)>) -> Result<Op
   }
   let (user, password) = (percent_encoded(user), percent_encoded(password));
   Ok(Some(format!("{scheme}://{user}:{password}@{host}:{port}")))
+}
+
+/// The host of `server`, a gateway's name or URL, as openconnect reads it.
+fn host_of(server: &str) -> &str {
+  let address = server.split_once("://").map_or(server, |(_, address)| address);
+  let address = address.split('/').next().unwrap_or_default();
+  match address.rsplit_once(':') {
+    Some((host, port)) if port.bytes().all(|c| c.is_ascii_digit()) => host,
+    _ => address,
+  }
 }
 
 /// A host name, an IPv4 address or an IPv6 address in brackets.
@@ -978,6 +993,22 @@ mod tests {
       );
     }
     refused(builder().proxy_login("jdoe".to_owned(), secret.to_owned()));
+  }
+
+  /// openconnect copies the name into a buffer without looking at its length.
+  #[test]
+  fn a_gateway_name_that_socks5_cannot_carry_is_refused() {
+    let builds = |server: &str, proxy: &str| {
+      let builder = Vpn::builder(server, "authcookie=x").script("/bin/sh".to_string());
+      builder.proxy(proxy.to_owned()).build().is_ok()
+    };
+    for (before, after) in [("", ""), ("https://", ""), ("https://", ":4433/path"), ("", ":4433")] {
+      for (len, fits) in [(255, true), (256, false)] {
+        let server = format!("{before}{}{after}", "n".repeat(len));
+        assert_eq!(builds(&server, "socks5://proxy:1080"), fits, "{before}{len}{after}");
+        assert!(builds(&server, "http://proxy:3128"), "{before}{len}{after}");
+      }
+    }
   }
 
   #[test]
