@@ -1,5 +1,8 @@
 //! Reading the captured vectors of `tests/vectors/`.
 
+// Each test uses a part of these.
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 
 /// The vector files of one directory, sorted.
@@ -67,4 +70,24 @@ pub fn blocks(text: &str) -> Vec<Vec<&str>> {
     blocks.push(block);
   }
   blocks
+}
+
+/// The value of the line of `block` that starts with `name`, empty for the
+/// name alone.
+pub fn field<'a>(block: &[&'a str], name: &str) -> &'a str {
+  block
+    .iter()
+    .find_map(|line| match line.strip_prefix(name)? {
+      "" => Some(""),
+      rest => rest.strip_prefix(' '),
+    })
+    .unwrap_or_else(|| panic!("no {name} in {block:?}"))
+}
+
+pub fn hex(text: &str) -> Vec<u8> {
+  assert!(text.len().is_multiple_of(2), "half a byte in {text}");
+  (0..text.len())
+    .step_by(2)
+    .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+    .collect()
 }
