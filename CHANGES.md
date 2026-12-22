@@ -1498,6 +1498,42 @@ Pull request 6b of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   TLS that leave ESP on now start on ESP.
 - **`fuzz/`:** `core_inputs` has a gateway with ESP, and more of a corpus.
 
+## 2026-12-22 - gpst-core, background HIP check and rekey (#86)
+
+Pull request 6c of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core`:** the core now does the periodic HIP check and the
+  preparation of a rekey on a connection of their own, over ESP and over TLS,
+  while the tunnel goes on, by the rules of `gpst.c` with the patches of this
+  fork. A gateway that is slow with its first answer, a slow signature or a
+  slow HIP wrapper no longer holds up the traffic. A check that fails is tried
+  again after a minute, and ends the session only when the gateway refuses it
+  or it fails twice. A pause, a dead peer and a reconnect stop the work and
+  make it due again. The attempt-reconnect script of a prepared rekey runs
+  before the old transport closes, so the gap of a rekey is one round of its
+  requests.
+  `CoreConfig::rekey` takes effect: as openconnect, a minute before the
+  session's `<lifetime>`, at a fixed interval, or off. Under each of them the
+  core rekeys before the ESP sequence numbers run out. Each configuration and
+  each rekey has a log line with the policy and the reason. `HipConfig` gives
+  the time between HIP checks. The device comes up with the last
+  configuration, and no other one comes while its scripts run.
+- **`crates/tunnel-types`:** `RekeyPolicy` prints as `tunnel.conf` writes it.
+- **`crates/gp-testgw`:** the scenarios can set the rekey policy, with the rows
+  `rekey_policy_lifetime`, `rekey_policy_interval` and `rekey_policy_off`,
+  which openconnect cannot run.
+- **`crates/gpst-core/tests/sim`:** the rows with work beside the tunnel run at
+  100 seeds each: `hip_check_beside_esp`, `hip_check_beside_tls`,
+  `rekey_beside_tls`, `rekey_beside_esp_with_a_slow_gateway`,
+  `outage_right_after_a_rekey`, `loss_60_percent`, `loss_90_percent`,
+  `stray_packets_on_old_spis`, `probes_answered_only_while_esp_comes_up`,
+  `hip_check_dropped`, `hip_check_redirected`, `hip_check_refused`,
+  `gateway_gone_after_the_first_connection` and the four `rekey_policy_*`. More
+  runs disconnect and pause at any moment of that work, and one session of
+  seven hours stays on ESP through its rekeys.
+- **`fuzz/`:** `core_inputs` has rekeys and HIP checks beside the tunnel, and
+  more of a corpus.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
