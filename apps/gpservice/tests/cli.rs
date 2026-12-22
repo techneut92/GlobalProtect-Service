@@ -55,7 +55,7 @@ fn gp_client_1_6_1_reads_1_7_0_from_the_version() {
   let output = run("--version");
   let commit = output
     .trim_end()
-    .strip_prefix("gpservice 1.7.0 (")
+    .strip_prefix("gpservice 1.7.1 (")
     .and_then(|rest| rest.strip_suffix(')'))
     .unwrap_or_else(|| panic!("{output}"));
   assert!(
@@ -63,6 +63,6 @@ fn gp_client_1_6_1_reads_1_7_0_from_the_version() {
     "{output}"
   );
   let version = parse_version(&output).unwrap();
-  assert_eq!(version, "1.7.0");
+  assert_eq!(version, "1.7.1");
   assert_eq!(version_parts(&version), [1, 7, 0]);
 }

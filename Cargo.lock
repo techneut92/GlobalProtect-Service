@@ -158,7 +158,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "common",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "1.7.0"
+version = "1.7.1"
 
 [[package]]
 name = "compile-time"
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "gpapi"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "gpauth"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "auth",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "gpclient"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "askama",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "gpservice"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "openconnect"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "autotools",
  "cc",

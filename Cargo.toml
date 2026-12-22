@@ -10,7 +10,7 @@ members = [
 
 [workspace.package]
 rust-version = "1.95"
-version = "1.7.0"
+version = "1.7.1"
 authors = ["Dylan Westra <dylanwestra@gmail.com>"]
 homepage = "https://github.com/techneut92/GlobalProtect-openconnect-dw"
 edition = "2024"
