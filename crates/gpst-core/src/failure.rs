@@ -24,6 +24,8 @@ pub enum Failure {
   TokenGone,
   /// The token refused the PIN: another try could lock it.
   PinRefused,
+  /// The program in the place of the tun device ended.
+  TunProgramExited,
   /// A failure on this machine.
   Local,
 }
@@ -44,7 +46,7 @@ impl Failure {
       Failure::NotSupported(_) => -libc_errno::EOPNOTSUPP,
       Failure::Invalid => -libc_errno::EINVAL,
       Failure::OutOfReach => -libc_errno::EIO,
-      Failure::GatewayClosed => -libc_errno::EPIPE,
+      Failure::GatewayClosed | Failure::TunProgramExited => -libc_errno::EPIPE,
       Failure::Interrupted => -libc_errno::EINTR,
       Failure::HipTooBig => -libc_errno::E2BIG,
       Failure::TokenGone => -libc_errno::ENODEV,
@@ -68,6 +70,7 @@ impl fmt::Display for Failure {
       Failure::HipTooBig => "the HIP report is too large",
       Failure::TokenGone => "the smart card is gone",
       Failure::PinRefused => "the smart card refused the PIN",
+      Failure::TunProgramExited => "the tunnel program ended",
       Failure::Local => "a failure on this machine",
     })
   }
@@ -105,6 +108,7 @@ mod tests {
     assert_eq!(Failure::HipTooBig.errno(), -7);
     assert_eq!(Failure::TokenGone.errno(), -19);
     assert_eq!(Failure::PinRefused.errno(), -129);
+    assert_eq!(Failure::TunProgramExited.errno(), -32);
     assert_eq!(Failure::Local.errno(), 1);
   }
 

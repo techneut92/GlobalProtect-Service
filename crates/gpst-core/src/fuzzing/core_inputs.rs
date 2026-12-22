@@ -520,10 +520,11 @@ impl Run<'_> {
         let conn = self.conn();
         self.connected(conn);
       }
-      18 => match self.byte() % 4 {
+      18 => match self.byte() % 5 {
         0 => self.no_device = true,
         1 => self.tell(Input::TunFailed { error: "gone".into() }),
         2 => self.tell(Input::TunUp { name: "tun1".into() }),
+        3 => self.tell(Input::TunProgramExited),
         _ => {
           let task = self.task();
           self.tell(Input::ResolveFailed { task });

@@ -160,6 +160,16 @@ impl Core {
     self.quit("Set up tun device failed", Some(Failure::Local));
   }
 
+  /// As `oc/mainloop.c:208-213`.
+  pub(super) fn tun_program_exited(&mut self) {
+    if self.scripts.device().is_none() {
+      return;
+    }
+    const EXITED: &str = "Tunnel script exited";
+    self.out.line(Line::error(EXITED));
+    self.quit(EXITED, Some(Failure::TunProgramExited));
+  }
+
   pub(super) fn script_done(&mut self, task: TaskId, status: &ScriptStatus) {
     let Some((_, reason)) = self.scripts.running.take_if(|(running, _)| *running == task) else {
       return;

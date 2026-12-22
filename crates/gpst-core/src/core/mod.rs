@@ -290,6 +290,7 @@ impl Core {
       Input::Tun(packet) => self.tun_packet(packet),
       Input::TunUp { name } => self.tun_up(name),
       Input::TunFailed { error } => self.tun_failed(&error),
+      Input::TunProgramExited => self.tun_program_exited(),
       Input::ScriptDone { task, status } => {
         if self.out.finished(task, Work::Script) {
           self.script_done(task, &status);

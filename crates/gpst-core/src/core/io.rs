@@ -92,6 +92,8 @@ pub enum Input {
   TunFailed {
     error: String,
   },
+  /// The program in the place of the device ended.
+  TunProgramExited,
   ScriptDone {
     task: TaskId,
     status: ScriptStatus,

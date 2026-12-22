@@ -109,6 +109,7 @@ fn nothing_comes_after_the_end() {
     Input::Start { unix: 0 },
     Input::Tun(Packet::new(&[0x45; 20])),
     Input::TunFailed { error: "x".into() },
+    Input::TunProgramExited,
   ] {
     rig.input(input);
   }

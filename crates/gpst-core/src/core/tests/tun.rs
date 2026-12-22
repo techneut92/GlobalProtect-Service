@@ -174,6 +174,16 @@ fn a_device_that_goes_away_ends_the_attempt_and_is_taken_down() {
 }
 
 #[test]
+fn a_program_that_ends_in_the_place_of_the_device_ends_the_attempt() {
+  let (mut rig, conn) = Rig::up(config());
+  rig.input(Input::TunProgramExited);
+  rig.closes(conn);
+  rig.serve_logout(true);
+  assert_eq!(rig.last_error(), Some("Tunnel script exited"));
+  assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(-32));
+}
+
+#[test]
 fn a_cancel_waits_for_the_script_that_runs() {
   // During pre-init no device is made; during connect it is taken down.
   for reason in [ScriptReason::PreInit, ScriptReason::Connect] {
