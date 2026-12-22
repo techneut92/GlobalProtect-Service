@@ -1441,6 +1441,34 @@ Pull request 5b of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
 - **`fuzz/`:** the target `lzo`, with a synthetic corpus, and `esp_open` also
   unpacks what it opens; both run in gpst-core's default `cargo test`.
 
+## 2026-12-22 - gpst-core, the core over TLS (#86)
+
+Pull request 6a of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core`:** `core::Core`, the state machine of one attempt, with
+  ESP off for now: the first setup, requests with deadlines, keep-alive and one
+  retry, redirects, the HIP check, the tunnel over TLS, the reconnect loop,
+  pause, cancel and logout, and the tun with its scripts, by the rules of
+  openconnect's `gpst.c`, `ssl.c`, `http.c` and `mainloop.c`. It has no socket
+  and no clock: a driver tells it what happened and does what it asks.
+  `timers` has openconnect's keepalive and the waits between reconnect tries.
+  In `codec::http` a 401 is now `Invalid`, as in openconnect, so that a
+  reconnect goes on after one.
+- **`crates/gpst-core/tests/sim`:** the core against gp-testgw's gateway model
+  in virtual time. The rows of the scenario matrix that need TLS alone run at
+  100 seeds each: `hip_report_needed`, `silent_at_handshake`,
+  `silent_at_getconfig`, `silent_at_hip_check`, `no_listener`, `full_backlog`,
+  `unanswered_logout`, `pause_and_disconnect_at_each_stage`,
+  `getconfig_redirected_to_another_host`, `outage_on_tls`,
+  `reconnect_budget_spent`, `refused_at_a_reconnect`,
+  `bad_credentials_at_a_reconnect`, `unauthorized_at_a_reconnect` and
+  `pause_during_the_reconnect_loop`.
+- **`crates/gp-testgw`:** the scenario matrix, moved here from
+  `crates/tunnel-compare`, with the new row `unauthorized_at_a_reconnect`,
+  whose openconnect baseline is recorded.
+- **`fuzz/`:** the target `core_inputs`, with a synthetic corpus; it also runs
+  in gpst-core's default `cargo test`.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

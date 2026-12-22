@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 5b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 6a of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over TLS with its virtual-time harness) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -206,14 +206,17 @@ gpst-core/src/
   verify.rs        decide(): the certificate verdict as a pure function of facts and policy
   core/
     mod.rs         Core: handle, poll_action, poll_deadline, accessors, invariants
-    conn.rs        connection table, exchanges, keep-alive, retry once, redirects
-    setup.rs       SetupRun: one gpst_setup
-    data.rs        DataPlane: transport state, security associations, UDP generation, the 32-packet queue
+    io.rs          Input, Action, Event, End and what they carry
+    out.rs         the action queue, the identifiers, and the account the invariants are checked against
+    conn.rs        Link: one role's connection and the exchange on it; keep-alive, retry once, redirects
+    setup.rs       the steps of one gpst_setup
+    data.rs        Plane: transport state, security associations, UDP generation, the 32-packet queue
+    tun.rs         the tun device and the runs of the vpnc-script, one at a time
     background.rs  Background: a HIP check or a rekey preparation beside the tunnel
     nlb.rs         NlbControl: the states of the NLB control exchange (§3.18)
     hip.rs         HIP steps and wrapper requests
-    reconnect.rs   ReconnectLoop
-    end.rs         quit, logout, disconnect script
+    reconnect.rs   the reconnect loop and the pause
+    end.rs         cancel, quit, logout
   fuzzing.rs       one pure entry point per fuzz target (cfg(any(test, fuzzing)))
 ```
 
@@ -248,6 +251,7 @@ pub struct CoreConfig {
     pub ip_family: IpFamily,
     pub hip: Option<HipConfig>,            // interval, 3600 s by default
     pub dns_domains: Option<String>,       // GP_DNS_DOMAINS for the script
+    pub pid: u32,                          // VPNPID for the script
     pub rekey: RekeyPolicy,                // from tunnel-types (§3.11)
     pub verify: VerifyPolicy,              // ignore_errors, pin
     pub proxy: Option<Proxy>,              // §3.19; with one, `esp` is false
@@ -266,6 +270,8 @@ impl Core {
     pub fn check_invariants(&self) -> Result<(), Violation>;   // tests and the structured fuzzer
 }
 ```
+
+PR 6a builds the core with ESP off, whatever `esp` says, and without `proxy`, which comes with PR 11c. The ESP counts of `Counters` come with PR 6b.
 
 `Limits::OPENCONNECT` holds every number openconnect uses, plus the engine's one guard of its own. Tests shrink them through `CoreConfig::limits` in L1 and L2, and through gpst's `TestHooks` above that (§2.8); production never does.
 
@@ -292,13 +298,13 @@ The handshake has no limit of its own. Every connection is opened by an exchange
 
 ```rust
 pub enum Input {
-    Start { unix: u64 }, Cancel, Pause, Tick,              // unix: wall-clock seconds, for the NLB request's time field (§3.18)
+    Start { unix: u64 }, Cancel, Pause, Tick,              // unix: wall-clock seconds, for the end of the login (`user_expires`) and the NLB request's time field (§3.18)
     Resolved { task: TaskId, addrs: Vec<SocketAddr> },
     ResolveFailed { task: TaskId },
     TcpConnected { conn: ConnId },                         // the TLS handshake starts now
     Connected { conn: ConnId, local: SocketAddr, peer: SocketAddr, spki: [u8; 32], path: PathInfo, accepted: Acceptance },
     ConnectFailed { conn: ConnId, error: ConnError },
-    TlsData { conn: ConnId, data: Vec<u8> },
+    TlsData { conn: ConnId, data: Bytes },                 // Bytes and Packet show only their length in Debug
     TlsClosed { conn: ConnId, error: Option<NetError> },
     UdpOpened { gen: UdpGen },
     UdpOpenFailed { gen: UdpGen, error: NetError },
@@ -308,14 +314,14 @@ pub enum Input {
     Tun(Packet),
     TunUp { name: String },
     TunFailed { error: String },
-    ScriptDone { task: TaskId, status: ExitStatus },
-    HipDone { task: TaskId, result: Result<Vec<u8>, HipError> },
+    ScriptDone { task: TaskId, status: ScriptStatus },     // Exited(i32), Killed(i32), NotStarted(String)
+    HipDone { task: TaskId, result: Result<Bytes, HipError> },   // TooBig, Exited, Killed or NotStarted
 }
 
 pub enum ConnError {
     Refused, Unreachable, TimedOut, Reset,
     Tls(String),                                           // any other handshake failure
-    CertRejected { pin: String, reason: String },
+    CertRejected(Rejection),                               // the pin and the reason
     Unsupported(String),                                   // only as §4.7 classifies a first-setup handshake
     Proxy(String),                                         // the proxy refused, and why (§3.19)
     TokenGone,                                             // the signer failed and the token is absent
@@ -326,8 +332,8 @@ pub enum Acceptance { WebPki, ErrorsIgnored(String), Pinned(String), KnownKey } 
 pub enum Action {
     Resolve { task: TaskId, host: String, port: u16 },
     Connect { conn: ConnId, addr: SocketAddr, server_name: String, port: u16, proxy: Option<Proxy>, verify: VerifyPolicy }, // with a proxy, addr is the proxy's
-    SendTls { conn: ConnId, data: Vec<u8> },               // one TLS record each
-    Close { conn: ConnId },
+    SendTls { conn: ConnId, data: Packet },                // one TLS record each, or as few as its size allows
+    Close { conn: ConnId },                                // once per Connect, also after ConnectFailed or TlsClosed
     OpenUdp { gen: UdpGen, local: Option<IpAddr>, remote: SocketAddr, send_buffer: usize },
     SendUdp { gen: UdpGen, datagram: Packet },
     CloseUdp { gen: UdpGen },
@@ -336,7 +342,7 @@ pub enum Action {
     RunScript { task: TaskId, reason: ScriptReason, env: Vec<(String, Option<String>)> },
     RunHip { task: TaskId, args: Vec<String>, app_version: String },
     Abandon { task: TaskId },                              // kill a child, drop a lookup
-    Log { level: Level, text: String, cause: bool },       // openconnect's four levels (§6.1); cause: may become the last error line (§6.6)
+    Log(Line),                                             // openconnect's four levels (§6.1); its `cause`: may become the last error line (§6.6)
     Event(Event),
     End(End),
 }
@@ -344,7 +350,7 @@ pub enum Action {
 pub enum Event {
     Transport(Transport),
     Settings(Configuration),
-    TunnelUp(SessionReport),
+    TunnelUp(VpnSessionInfo),              // from tunnel-types: what gpservice's on_connected takes
     Reconnected,
 }
 
@@ -353,8 +359,11 @@ pub struct End {
     pub cancelled: bool,
     pub never_up: bool,
     pub unsupported: Option<String>,       // what the engine cannot serve; only at an end before the main loop (§4.7)
+    pub rejected: Option<Rejection>,       // the gateway's certificate, when its refusal failed the first setup
 }
 ```
+
+- `End::connect_end()` maps an end to `ConnectEnd` (§3.15).
 
 - `PathInfo` carries the TCP path MTU and the MSS of the connection, from `TCP_INFO`, which the MTU calculation needs (`oc/mtucalc.c:42-120`).
 - `VerifyPolicy` has two forms. `Main { ignore_errors, pin }` applies to the main and logout connections. `KnownKey([u8; 32])` applies to background connections (§3.16).
@@ -621,7 +630,7 @@ A failure ends the run with a `Failure` (§3.15):
 **Opening a connection.**
 
 1. On first use, the core resolves the gateway and orders the addresses with the preferred family first (`gateway_ip_family`). With a proxy it resolves the proxy instead (§3.19).
-2. It keeps that list. From the first successful connection on, it uses that one address, which is openconnect's same-address reconnect (`oc/ssl.c:343`).
+2. The list serves the exchange that opened the connection. When all of it failed, the next exchange looks the name up again, as openconnect does. From the first successful connection on, it uses that one address, which is openconnect's same-address reconnect (`oc/ssl.c:343`).
 3. `Connect { addr }` starts a 10 s timer for the address. The driver sets `TCP_NODELAY` before it connects, as `oc/ssl.c:361` and `:518` do. `TcpConnected` stops it; the handshake then runs within the exchange's deadline.
 4. If the timer expires or `ConnectFailed` arrives with a TCP error (`Refused`, `Unreachable`, `TimedOut`, `Reset`), the core sends `Close` and tries the next address under a new `ConnId`. When every address has failed, the result is `OutOfReach`: openconnect turns every open failure into -EIO (`oc/http.c:915-924`).
 5. A handshake failure does not try the next address. openconnect's handshake runs once, after `connect_https_socket` has picked an address (`oc/gnutls.c:2274`, `:2485-2487`). The exchange fails: `Tls` as `OutOfReach`, `CertRejected` as §3.15 says, `Proxy` as §3.19 says, `TokenGone` as §3.12 says, and `Unsupported` as §4.7 says.
@@ -651,7 +660,8 @@ A failure ends the run with a `Failure` (§3.15):
 **Keep-alive:**
 
 - A connection that closed while idle is not reused; the request opens a new one. This is openconnect's 0-byte `MSG_PEEK` check (`oc/http.c:787-801`).
-- A request that fails on a reused connection is retried once on a new connection, within the same 30 s deadline (`oc/http.c:907-957`). "Fails" means the connection closed or errored before the whole answer arrived.
+- A request that fails on a reused connection is retried once on a new connection, within the same 30 s deadline (`oc/http.c:907-957`). "Fails" means that the connection closed or errored before the whole answer arrived, or that the answer broke the protocol: openconnect retries on every negative result of `process_http_response`. An error status is an answer, and is not retried. The tunnel GET has no retry (`oc/gpst.c:1041-1129`).
+- Bytes that no request asked for, after an answer or on an idle connection, close the connection, so that the next request does not take them for its answer (§3.17, row 30).
 
 **Answer status** (`oc/http.c:961-996`), checked in this order:
 
@@ -1255,6 +1265,8 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 27 | libxml2 also recovers from what the recovery pass of §3.4 leaves alone, and connects with what it kept (`oc/gpst.c:245-247`) | `Invalid`, with "Failed to parse non-XML server response", for a document that is cut short, with a comment, CDATA section or instruction without its end included; an end tag that is wrong or not whole; an attribute given twice, also through two prefixes of one namespace; a start tag, with its end tag, in which an attribute has no value, a `<` in it or a name that starts with a colon, since the pass makes text of the start tag alone; a name that ends with a colon or has two; a namespace prefix without a declaration, or declared as empty; the prefix `xml` or `xmlns` on an element, or declared as another namespace, and a default namespace that is one of the two; more than 256 levels, or more attributes, longer values or more namespaces than §7.1 allows; and a declared encoding other than UTF-8, US-ASCII, ISO-8859-1 and windows-125x | a document in which an element is missing or in the wrong place may lack a route or a key, so it is not applied in part; the rest is not worth a parser of our own. What the pass repairs it repairs everywhere, so a few documents that libxml2 gives up on are read, such as one with a control character before its root |
 | 28 | the status line and each header are read up to their line feed whatever they hold, so a cookie with a control character goes back in the next request, and a NUL ends the value; any number of headers is read (`oc/http.c:179-229`, `:253-386`) | `Invalid`, with "Failed to parse HTTP response: %s" or "HTTP response headers too large", for a control character other than a tab in the status line or in the value of a header the engine reads; for a NUL, or a CR without a LF, in any header; and for more than 64 headers or 16 KiB (§3.4) | HTTP allows none of these characters, no gateway is known to send one, and none may reach a later request or a log line; skipping the header instead would lose a cookie, or the length of the body, without a sign |
 | 29 | a text of the gateway goes into the log with its line feeds and escape sequences (`oc/gpst.c:334-350`) | every control character in a log line other than a tab becomes a space (§6.1) | a gateway must not write log lines of its own |
+| 30 | bytes that no request asked for stay on the connection; the next request takes them for its answer, fails on them, and is retried on a new connection (`oc/http.c:907-957`) | the connection closes as they arrive or when the answer before them is done, and the next request opens a new one (§3.4) | the same request succeeds without the detour, and an answer that nobody asked for is never read as one, the tunnel GET's included, which openconnect does not retry |
+| 31 | a vpnc-script that cannot be started is logged and ignored, so the tunnel comes up without routes or DNS (`oc/script.c:709-719`, `oc/library.c:1853-1855`, `:1883`) | while the tun comes up it ends the attempt with `Local`, after a logout; later it is logged and ignored | a tunnel without routes looks connected and carries nothing; `/bin/sh` that does not start is a failure of this machine |
 
 ---
 
@@ -1829,7 +1841,7 @@ There is no release with the engine before stage 1 has passed, and none with the
 
 - the environment is gpservice's own, with the core's list applied on top (each name set or removed) and `reason`;
 - stdin is null; stdout and stderr are inherited, so they reach the journal;
-- `ScriptDone` reports the exit. A non-zero exit logs "Script '%s' returned error %d" and is otherwise ignored, as in openconnect without `configure_tun` (`oc/library.c:1883-1884`).
+- `ScriptDone` reports the exit. A non-zero exit logs "The vpnc-script returned error %d (%s)" (error), with the reason, and is otherwise ignored, as in openconnect without `configure_tun` (`oc/library.c:1883-1884`). A script that does not even start while the tun comes up ends the attempt with `Local` (§3.17, row 31).
 
 **Order.** Scripts run strictly one after another, and a cancel never kills a running script. The disconnect script runs after the running one ends. openconnect sets no time limit either. A script still running after 10 s logs "The vpnc-script still runs (reason {reason}) after 10 s", once.
 
@@ -1847,7 +1859,7 @@ ESP coming up, the fallback to TLS and a pause run no script.
 
 **The environment** comes from `script_env::build(settings, gateway_ip, mtu, tundev, dns_domains)`, a port of `oc/script.c:303-454`:
 
-- It is computed once, from the first setup, and reused for every reason; only `TUNDEV` changes.
+- It is computed once, from the configuration the tun comes up with, as openconnect prepares it in `openconnect_setup_tun_device` (`oc/library.c:1844`), and reused for every reason; only `TUNDEV` changes. That is the first setup's, unless a tunnel was lost before the tun was up.
 - It keeps openconnect's quirks: IPv6 servers in `INTERNAL_IP4_DNS`; `INTERNAL_IP4_NBNS` only for `0.0.0.0`; the reversed route indices; `CISCO_CSTP_OPTIONS` in reverse parse order. The scripts in use read them that way.
 - A value that contains a NUL cannot be passed, so it is dropped with a warning. No other filtering applies.
 
@@ -2042,7 +2054,7 @@ std applies the gid, the groups and the uid before it sets the process group, wh
 | Level | What | Crate and place | Runs |
 |---|---|---|---|
 | L1 | codecs and components | `gpst-core` unit tests, `tunnel-types` tests | `cargo test`, CI |
-| L2 | the core in virtual time against `SimGateway`, every scenario | `gpst-core/tests/sim/` | `cargo test`, CI |
+| L2 | the core in virtual time against gp-testgw's gateway model, every scenario | `gpst-core/tests/sim/` | `cargo test`, CI |
 | L3 | the driver on loopback: both TLS libraries, UDP, proxies, a socketpair tun, child processes | `gpst/tests/`, with gp-testgw's real shell | `cargo test`, CI; slow ones `#[ignore]` |
 | L4 | openconnect and the engine through the same real-time scenarios | `tunnel-compare` | `#[ignore]`, by hand, or a manually started workflow |
 | L5 | gpservice with each engine behind `Link` | `apps/gpservice` tests | `cargo test`, CI |
@@ -2075,9 +2087,9 @@ Each row names the tests a module must have; the source in parentheses is what t
 | `esp::mtu` | for every suite, IPv4 and IPv6, path MTU 1280 to 9000: an MTU packet fits the path and MTU + 1 does not (`oc/tests/gp-esp-mtu.c:46-55`, which checks 1500); a path below 1280, 576 included, gives the MTU of a 1280-byte path, as openconnect raises the base to 1280 (`oc/mtucalc.c:83-88`), so such a packet does not fit that path; a user MTU is a payload budget from which the overhead is subtracted; the TLS MTU is the MSS minus 5, or without an MSS the path less the TCP and IP headers and 5. Equality with the C oracle over 576 to 9000 runs in tunnel-compare (§8.7) |
 | `timers` | rekey due at last + interval; DPD at `last_rx + dpd`; repeated after `dpd/2` in whole seconds, 1 s for DPD 3 and DPD 2 (`oc/mainloop.c:498`); dead after `2*dpd`; keepalive after silence, not while data waits; HIP hourly unless forced; `poll_deadline` is the earliest due time; each rekey policy of §3.11 with `T` and `L` of 61, 120, 60, 30, 1, 0, -5, `abc` and absent: `T - 60` without the floor above 60, the floor with a warning from 1 to 60, no timed rekey with a warning at 0 and below and for text, no warning when absent; `max(L - 60, floor)`; `Interval` as given; a remaining-lifetime gateway (each `L` smaller by the time elapsed) gets one rekey 60 s before the end and then the floor, never a shrinking series; `Backoff`: waits of 10, 20, ... s up to 100 s and then 100 s, each taken from the budget after the wait, and the end once a try fails with the budget at 0 or below (`oc/ssl.c:1328-1357`) |
 | `core::data` (transport) | the burst of three on entering `Probing`; a repeat 1 s after `esp_last_tx` while the counter is at most 5, so up to sequence 6, with a data packet that left also setting `esp_last_tx`, and DPD and health probes raising the counter without setting it (`oc/esp.c:444-470`, `:595`); a new attempt every 60 s, counter 1; a probe answer goes to `Esp` and closes the main connection; the fallback at `attempt_started + 5 s`; a lossy verdict falls back at once; ESP dead at `last_rx + 2*dpd` goes to `Probing` with the same keys; a TLS start drops the SA; `transport_events_follow_openconnects_order`; `new_keys_restart_the_bring_up_probe_count` (P0020); `a_pause_keeps_the_probe_count_and_last_tx` (the counter at most 5 and nothing sent over ESP in the last 1 s: one probe and the fallback in the same `handle`; ESP data sent within the last 1 s, or the counter above 5: a new attempt with counter 1, and `Esp` again on an answer) (§3.13); `a_udp_receive_error_falls_back_without_counting_a_failure` (from `Esp` after 5 s: the line, `CloseUdp`, TLS in the same `handle`, no `failed()`; within 5 s: a new socket at the next probe); `deadline()` arms no window timer below 5 sends |
-| `core::reconnect` | `reconnects_wait_10_20_and_so_on_up_to_100_s_within_the_budget` (a 300 s budget and every try refused at TCP: tries at 0, 10, 30, 60, 100, 150, 210, 280 and 360 s, "sleep %ds, remaining timeout %ds" before each wait, then "Reconnect failed", a logout and `Exited(-EIO)`; a 1000 s budget reaches waits of 100 s and keeps them; the time a try takes is not taken from the budget) (`oc/ssl.c:1328-1357`); `a_refused_cookie_ends_the_reconnects` (each source of `Refused` at a reconnect try: 403, the four texts in `<error>` and in a prelogin `<msg>`, "errors getting SSL/VPN config", a changed address, 502 on the tunnel GET: "Cookie is no longer valid, ending session", no further try, a logout, `Exited(-EPERM)`) (`oc/ssl.c:1340-1343`); `a_401_or_512_at_a_reconnect_is_tried_again` (either one, then 200 after the 10 s wait: up again, `Event::Reconnected`); `a_pause_during_the_reconnect_loop_restarts_it` (a pause during a wait: "Resuming after a pause; reconnecting" and `Event::Reconnected` at once, with the tun up and with it not yet up, then a try at once with a fresh budget and a 10 s interval) (`oc/ssl.c:1351-1352`, `crates/openconnect/src/ffi/vpn.c:519-539`); `a_tls_dead_peer_reconnects` (in `Tls`, a silent gateway: the dead peer line at `last_rx + 2*dpd`, the tunnel connection closed, `attempt-reconnect`, a setup, `reconnect`, "Tunnel re-established" and `Event::Reconnected`); `a_closed_tunnel_connection_reconnects`; `out_of_reach_means_reconnect_not_the_end` (-EIO from the tunnel GET of a fallback); `a_cancel_during_the_reconnect_loop_quits_with_a_logout`; `nlb_may_come_and_go_between_configurations` (elements only in the second getconfig start an exchange there; without them in the third, ESP comes up without one) (§3.18, N1); `a_vanished_token_ends_the_reconnects_at_once` (`ConnectFailed { TokenGone }` at a try: no further try, `Exited(-ENODEV)`) |
+| `core::reconnect` | `reconnects_wait_10_20_and_so_on_up_to_100_s_within_the_budget` (a 300 s budget and every try refused at TCP: tries at 0, 10, 30, 60, 100, 150, 210, 280 and 360 s, "sleep %ds, remaining timeout %ds" before each wait, then "Reconnect failed", a logout and `Exited(-EIO)`; a 1000 s budget reaches waits of 100 s and keeps them; the time a try takes is not taken from the budget) (`oc/ssl.c:1328-1357`); `a_refused_cookie_ends_the_reconnects` (each source of `Refused` at a reconnect try: 403, the four texts in `<error>` and in a prelogin `<msg>`, "errors getting SSL/VPN config", a changed address, 502 on the tunnel GET: "Cookie is no longer valid, ending session", no further try, a logout, `Exited(-EPERM)`) (`oc/ssl.c:1340-1343`); `a_401_or_512_at_a_reconnect_is_tried_again` (either one, then 200 after the 10 s wait: up again, `Event::Reconnected`); `a_pause_during_the_reconnect_loop_restarts_it` (a pause during a wait: "Resuming after a pause; reconnecting" and `Event::Reconnected` at once, with the tun up and with it not yet up, then a try at once with a fresh budget and a 10 s interval) (`oc/ssl.c:1351-1352`, `crates/openconnect/src/ffi/vpn.c:519-539`); `a_tls_dead_peer_reconnects` (in `Tls`, a silent gateway: the dead peer line at `last_rx + 2*dpd`, the tunnel connection closed, `attempt-reconnect`, a setup, `reconnect`, "Tunnel re-established" and `Event::Reconnected`); `a_closed_tunnel_connection_reconnects`; `out_of_reach_means_reconnect_not_the_end` (-EIO from the tunnel GET of a fallback; PR 6b); `a_cancel_during_the_reconnect_loop_quits_with_a_logout`; `nlb_may_come_and_go_between_configurations` (elements only in the second getconfig start an exchange there; without them in the third, ESP comes up without one) (§3.18, N1); `a_vanished_token_ends_the_reconnects_at_once` (`ConnectFailed { TokenGone }` at a try: no further try, `Exited(-ENODEV)`) |
 | `core::conn` | `each_address_gets_10_s_to_connect` (two addresses, the first silent: `Close` at 10 s, then the second under a new `ConnId`) (`oc/ssl.c:136-170`); `refused_moves_to_the_next_address_at_once`; `a_handshake_failure_tries_no_next_address` (`Tls` gives `OutOfReach`, the second address untouched) (`oc/gnutls.c:2274`); every address failed gives `OutOfReach`; the address that connected serves every later connection and the UDP target; the exchange's 30 s deadline includes the connect |
-| `core::setup`, `core::hip` | `no_dtls_sends_the_tunnel_get_in_the_first_setup` (no SA, the GET on the main connection, the TLS MTU) (§3.17, row 1); `ConnectFailed { Unsupported }` in the first setup's first handshake ends the attempt with `unsupported` set, no logout, no tun and no script, and the same one after a completed handshake is `OutOfReach` (§4.7); a proxy turns ESP off before the first getconfig (§3.19); each row of the wrapper-failure table of §3.9 gives its failure, a spawn failure `Invalid` (§3.17, row 8), none `OutOfReach`; the 60 s wrapper timer sends `Abandon` |
+| `core::setup`, `core::hip` | `no_dtls_sends_the_tunnel_get_in_the_first_setup` (no SA, the GET on the main connection, the TLS MTU) (§3.17, row 1); `ConnectFailed { Unsupported }` in the first setup's first handshake ends the attempt with `unsupported` set, no logout, no tun and no script, and the same one after a completed handshake is `OutOfReach` (§4.7); a proxy turns ESP off before the first getconfig (§3.19; PR 11c); each row of the wrapper-failure table of §3.9 gives its failure, a spawn failure `Invalid` (§3.17, row 8), none `OutOfReach`; the 60 s wrapper timer sends `Abandon` |
 | `core::background` | `a_pause_or_cancel_stops_the_background_work_and_makes_it_due_again`, and the same on entering `Probing` and at a reconnect: the connection closed, the HIP task abandoned, a prepared connection freed except the one the rekey takes, the stopped check or rekey due at the next check (`oc/gpst.c:1993-2013`, `:2374-2377`); `a_rekey_due_during_a_hip_only_run_joins_it` (the run's `rekey` flag set, §3.10: one connection with [hipreportcheck, getconfig, hipreportcheck], then the reconnect on it); `out_of_reach_between_two_other_failures_resets_the_count` (other, out of reach, other: three retries 60 s apart and no quit; other, other: the quit with a logout) (`oc/gpst.c:2069-2081`); `Refused` and `BadCredentials` quit; `TokenGone` counts as out of reach; the check order in `Esp` and in `Tls` (§3.10); a rekey under NLB takes the new keys and runs a new exchange (§3.18); `the_sequence_numbers_never_wrap` (a counter started near the end: a rekey at 2^32 - 2^20 under every policy, `off` included, logged with the reason "ESP sequence numbers used up"; at 2^32 - 1 the fallback to TLS) (§3.17, row 6) |
 | `esp::health` | the P0020 rules one by one: window of 2 s with at least 5 sent and ratio 2; five answers end probing for 10 s; six unanswered leave ESP only with `answers_probes`; a 5 s silence is left to DPD; one silence forgiven; a probe that did not leave does not count; lossy within 10 min of a rekey keeps TLS until the next login; a silent failure after a rekey counts only the second time; ESP that lived 10 min forgets failed rekeys; `answers_probes` survives a rekey; the failure report names what came in and what was dropped; a window that spans a suspend; no deadline after a failure |
 | `verify` | each row of §3.16; the pin as gpapi computes it; `KnownKey` only on WebPKI failure; the `Acceptance` each verdict gives |
@@ -2092,9 +2104,11 @@ Each row names the tests a module must have; the source in parentheses is what t
 
 ### 8.3 L2: the core in virtual time
 
-`SimGateway` is the sans-IO `GatewayModel` of gp-testgw, described below, in a virtual-time shell. The harness drives a `Core` and the model with one virtual clock and a `Device` that pings every 50 ms.
+The harness, `crates/gpst-core/tests/sim`, runs a `Core` against the sans-IO `GatewayModel` of gp-testgw, described below, in a virtual-time shell. It drives both with one virtual clock and a device that pings every 50 ms. The scenarios are those of `gp_testgw::matrix`, which L4 runs too.
 
-- **Signer time.** The model can delay a handshake to stand in for a slow PKCS#11 signature.
+- **Seeds.** The seed gives the latency and the jitter of the network, the time a script, the HIP wrapper and the lookup take, and how a read cuts the gateway's bytes. A result under way when the core drops its connection or its task still arrives.
+- **Signer time.** A handshake in four takes up to 400 ms longer, to stand in for a slow PKCS#11 signature.
+- **Controls.** The harness can lose packets and join two records; the ping measure and strict mode must notice.
 - **Rows.** Every row of the matrix of §8.5 with an L2 expectation runs at 100 seeds, in well under a second per seed, with that exact expectation.
 - **Invariants.** After every step, `check_invariants()` holds and `End` is final.
 - **Limits.** The harness uses `Limits::OPENCONNECT` with the scenario's DPD, rekey and HIP intervals, which are compressed as the existing tests compress them.
@@ -2145,7 +2159,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 
 ### 8.5 The scenario matrix
 
-Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three seeds for the loss rows), unless its L2 column says otherwise. The openconnect column of `unauthorized_at_a_reconnect` and of the `nlb_*` and `proxy_*` rows is recorded in PRs 6a, 6d and 11b. For every other row it is the baseline recorded on 2026-12-22, `lzo_from_the_gateway` in PR 5b and the rest in PR 3, through `Vpn::connect` with `script_tun`, built from openconnect d5094312d26a with patches 5d74e94ecbc51d67 and GnuTLS 3.8.13. `crates/tunnel-compare/baseline/openconnect/<row>.txt` holds every run of a row with its build id. Each row's test asserts this column, that the row's fault took effect, and that no ping was lost outside the fault window (§8.6). With `RECORD_BASELINE=1` a row whose assertions held writes its file again; the rows run one at a time. DPD is 2 to 3 s, the rekey 15 to 20 s and HIP 12 to 15 s, compressed as the existing tests are (`crates/openconnect/src/vpn.rs:1111`). With whole-second halves, DPD 2 and DPD 3 both repeat after 1 s (§3.6).
+Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three seeds for the loss rows), unless its L2 column says otherwise. The openconnect column of the `nlb_*` and `proxy_*` rows is recorded in PRs 6d and 11b. For every other row it is the baseline recorded on 2026-12-22, `lzo_from_the_gateway` in PR 5b, `unauthorized_at_a_reconnect` in PR 6a and the rest in PR 3, through `Vpn::connect` with `script_tun`, built from openconnect d5094312d26a with patches 5d74e94ecbc51d67 and GnuTLS 3.8.13. `crates/tunnel-compare/baseline/openconnect/<row>.txt` holds every run of a row with its build id. Each row's test asserts this column, that the row's fault took effect, and that no ping was lost outside the fault window (§8.6). With `RECORD_BASELINE=1` a row whose assertions held writes its file again; the rows run one at a time. DPD is 2 to 3 s, the rekey 15 to 20 s and HIP 12 to 15 s, compressed as the existing tests are (`crates/openconnect/src/vpn.rs:1111`). With whole-second halves, DPD 2 and DPD 3 both repeat after 1 s (§3.6).
 
 | Scenario | Setup | openconnect | The engine must also | L2 expectation | Green from |
 |---|---|---|---|---|---|
@@ -2180,7 +2194,7 @@ Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three
 | `reconnect_budget_spent` | TLS only, `reconnect_timeout` 60 s; the gateway closes the tunnel connection at 10 s and refuses every connection from then on | tries at 10, 20, 40 and 70 s, after logged waits of 10, 20 and 30 s; "Reconnect failed", a logout that fails, `Exited(-EIO)` at 70.06 s | the same tries and the same end | tries at 10, 20, 40 and 70 s, after logged waits of 10, 20 and 30 s; then "Reconnect failed", a logout that fails, `Exited(-EIO)` | 6a |
 | `refused_at_a_reconnect` | TLS only; the gateway closes the tunnel connection at 10 s and answers the next getconfig with `<error>Invalid authentication cookie</error>` | "Cookie is no longer valid, ending session" at the first try, one logout, `Exited(-EPERM)` at 10.11 s | the same end; one logout | "Cookie is no longer valid, ending session" after the first try, no second try, `Exited(-EPERM)` | 6a |
 | `bad_credentials_at_a_reconnect` | as `refused_at_a_reconnect`, but HTTP 512 for the first reconnect getconfig and 200 after it | up again at the second try, 10 s after the first; gap 10.08 s | the same | up again at the second try, 10 s after the first, with `Event::Reconnected` | 6a |
-| `unauthorized_at_a_reconnect` | as `bad_credentials_at_a_reconnect`, but HTTP 401 | recorded in PR 6a; expected to be up again at the second try (§3.4) | the same | up again at the second try, 10 s after the first, with `Event::Reconnected` | 6a |
+| `unauthorized_at_a_reconnect` | as `bad_credentials_at_a_reconnect`, but HTTP 401 | up again at the second try, 10 s after the first, on the same connection; gap 10.07 s | the same | up again at the second try, 10 s after the first, with `Event::Reconnected` | 6a |
 | `pause_during_the_reconnect_loop` | TLS only; the gateway closes the tunnel connection at 10 s and refuses connections from 10 to 14 s; a pause at 15 s | a try at once at the pause, up at 15.05 s; gap 5.07 s | `on_reconnected` and the tunnel up no later | "Resuming after a pause; reconnecting" and `Event::Reconnected` at 15 s, then a try at once with a fresh budget, which succeeds, instead of the try at 20 s | 6a |
 | `rekey_policy_*` | 55 s run, `<timeout>` 75, `<lifetime>` 85 in every configuration, HIP 20 s, the floor shrunk to 10 s (`TestHooks::limits` in L4), `Interval` 12 s; times from the first configuration | `rekey_policy_openconnect` only, as openconnect has no other policy: 3 rekeys, at 15.1, 30.1 and 45.1 s; no HIP check beside the tunnel | rekeys, and the first one: `openconnect` 3, at 15 s; `lifetime` 2, at 25 s; `interval` 4, at 12 s; `off` none. HIP checks beside the tunnel: `off` at 20 and 40 s, `lifetime` at 20 and 45 s, none under the others, since each rekey's setup restarts the HIP clock (§3.9). No session end | those times exactly | 6c |
 | `lzo_from_the_gateway` | ESP, every answer LZO-compressed, those to probes excepted | stayed on ESP; 398 answers, none lost; gap 0.05 s; no failed decompression | the same; no `malformed` | every answer arrives | 6b |
