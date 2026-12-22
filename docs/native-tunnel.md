@@ -1774,7 +1774,7 @@ The measures, per scenario and seed:
 | `first_answer` | from the start to the first answer |
 | `time_to_tls` | from the start of the fault to the first ping over TLS at the gateway |
 | `time_back_to_esp` | from the end of the fault to the first ping over ESP |
-| `lost` | pings sent minus answered, in total and outside fault windows; pings sent in the last second of the run are left out, as their answers may still be on the way |
+| `lost` | pings sent minus answered, in total and outside fault windows; pings sent in the last second of the run are left out, as their answers may still be on the way. A ping sent within 10 ms before the fault window, a reconnect (every rekey is one) or the gateway's close of the tunnel does not count as outside the window: it can be cut off on its way in any client |
 | `answers` | total answers |
 | `rtt_p50`, `rtt_p99` | round trips |
 | `switches` | moves between ESP and TLS that the client reported; `Negotiating`, while ESP is set up, is none |

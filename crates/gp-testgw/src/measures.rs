@@ -11,6 +11,10 @@ use crate::{
 /// A ping sent within this time before the end of the device's log is not
 /// counted as lost: its answer may still be on the way.
 pub const ANSWER_GRACE: Duration = Duration::from_secs(1);
+/// How long a ping and its answer can be on their way. A ping sent within
+/// this time before the fault window, a reconnect or the gateway's close of
+/// the tunnel may be cut off by it, also in a client that loses nothing.
+pub const IN_FLIGHT: Duration = Duration::from_millis(10);
 
 /// The requests and connections a client cost the gateway.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,7 +42,8 @@ pub struct Measures {
   /// Pings sent and not answered, but for those sent within
   /// [`ANSWER_GRACE`] of the end of the device's log.
   pub lost: usize,
-  /// The lost pings sent outside the fault window.
+  /// The lost pings sent outside the fault window, but for those cut off on
+  /// their way ([`IN_FLIGHT`]).
   pub lost_outside_window: usize,
   pub answers: usize,
   pub rtt_p50: Option<Duration>,
@@ -70,6 +75,9 @@ pub struct ClientEspDrops {
 pub struct ClientReport {
   /// When it reported a change of transport.
   pub switches: Vec<Duration>,
+  /// When it reported a reconnect: a rekey or a pause that replaced the
+  /// transport, or the return after a failure.
+  pub reconnects: Vec<Duration>,
   /// How it ended, and when.
   pub end: Option<(String, Duration)>,
   pub esp_drops: ClientEspDrops,
@@ -108,6 +116,17 @@ impl Measures {
 
     let in_window =
       |at: Duration| window.is_some_and(|(from, until)| at >= from && until.is_none_or(|until| at < until));
+    let tunnels = records
+      .connections
+      .iter()
+      .filter(|connection| connection.tunnel.is_some());
+    let cuts: Vec<Duration> = window
+      .iter()
+      .map(|(from, _)| *from)
+      .chain(client.reconnects.iter().copied())
+      .chain(tunnels.filter_map(|connection| connection.closed_by_gateway))
+      .collect();
+    let cut_off = |at: Duration| cuts.iter().any(|cut| (at..at + IN_FLIGHT).contains(cut));
     let mut answered_pings = answered.iter().map(|answer| answer.ping as usize).peekable();
     let (mut lost, mut lost_outside_window) = (0, 0);
     for (ping, sent) in device.sent.iter().enumerate() {
@@ -115,7 +134,7 @@ impl Measures {
         continue;
       }
       lost += 1;
-      if !in_window(*sent) {
+      if !in_window(*sent) && !cut_off(*sent) {
         lost_outside_window += 1;
       }
     }
@@ -244,6 +263,7 @@ mod tests {
     });
     let client = ClientReport {
       switches: vec![ms(450), ms(705)],
+      reconnects: Vec::new(),
       end: None,
       esp_drops: ClientEspDrops {
         unknown_spi: 2,
@@ -279,6 +299,30 @@ mod tests {
     let measures = Measures::of(&device, &records, &client, None);
     assert_eq!((measures.lost, measures.lost_outside_window), (3, 3));
     assert_eq!(measures.time_to_tls, None);
+  }
+
+  /// Pings 3, 6 and 9 are on their way as the fault window starts, the
+  /// client reconnects and the gateway closes the tunnel. Pings 12 and 15
+  /// are not: one is 50 ms ahead of a reconnect, and the connection that
+  /// closes just after the other is not the tunnel's.
+  #[test]
+  fn a_ping_cut_off_on_its_way_is_not_lost_outside_the_window() {
+    let device = device(40, (0..40).filter(|ping| ![3, 6, 9, 12, 15].contains(ping)), 5000);
+    let closed = |tunnel: Option<Duration>, at: u64| Connection {
+      tunnel,
+      closed_by_gateway: Some(ms(at)),
+      ..Connection::default()
+    };
+    let records = Records {
+      connections: vec![closed(Some(Duration::ZERO), 905), closed(None, 1502)],
+      ..Records::default()
+    };
+    let client = ClientReport {
+      reconnects: vec![ms(601), ms(1250)],
+      ..ClientReport::default()
+    };
+    let measures = Measures::of(&device, &records, &client, Some((ms(302), Some(ms(350)))));
+    assert_eq!((measures.lost, measures.lost_outside_window), (5, 2));
   }
 
   /// The tunnel carries 4 s of a 6 s run and then never again.

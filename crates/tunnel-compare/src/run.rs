@@ -265,6 +265,7 @@ pub fn run_on(
   let reconnects = reconnects.lock().unwrap().clone();
   let report = ClientReport {
     switches: switches(&transports, device_log.until),
+    reconnects: reconnects.clone(),
     end: end.map(|(code, at)| (format!("{code:?}"), at)),
     esp_drops: Default::default(),
   };
