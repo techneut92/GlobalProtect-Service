@@ -341,7 +341,8 @@ fn answers() -> Vec<Case> {
       "an-ipv6-vip-that-is-no-address",
       &both.replacen(VIP6, "fd00:107:::08", 1),
     )
-    .both_families(),
+    .both_families()
+    .difference("N13"),
     of(
       "spaces-before-the-vip",
       &ipv4.replacen(&format!("{VIP:<15}"), &format!("{VIP:>15}"), 1),
