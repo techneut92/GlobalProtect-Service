@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use tunnel_types::RekeyPolicy;
+
 use crate::{
   certs::CertKind,
   esp::Suite,
@@ -373,6 +375,11 @@ pub struct ClientKnobs {
   pub hip_interval: Option<u32>,
   pub reconnect_timeout: u32,
   pub no_esp: bool,
+  /// openconnect has only its own.
+  pub rekey: RekeyPolicy,
+  /// The shortest timed rekey of the other policies, in seconds; `None` for
+  /// the client's own.
+  pub rekey_floor: Option<u32>,
   /// The cookie the client starts from; `None` for the runner's own.
   pub cookie: Option<String>,
 }
@@ -384,6 +391,8 @@ impl Default for ClientKnobs {
       hip_interval: None,
       reconnect_timeout: 300,
       no_esp: false,
+      rekey: RekeyPolicy::Openconnect,
+      rekey_floor: None,
       cookie: None,
     }
   }

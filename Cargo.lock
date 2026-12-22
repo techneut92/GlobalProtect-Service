@@ -992,6 +992,7 @@ dependencies = [
  "gpapi",
  "libc",
  "openssl",
+ "tunnel-types",
 ]
 
 [[package]]

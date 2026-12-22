@@ -25,7 +25,7 @@ use std::{
 
 use gp_testgw::{ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario, scenario::ClientAction};
 use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, Transport, Vpn, VpnBuilder};
-use tunnel_types::Configuration;
+use tunnel_types::{Configuration, RekeyPolicy};
 
 use crate::{
   logs::{self, Line},
@@ -90,6 +90,12 @@ impl Tools {
   /// A builder for a client of `gateway` with the scenario's knobs.
   pub fn builder(&self, gateway: &Gateway, scenario: &Scenario) -> VpnBuilder {
     let knobs = &scenario.client;
+    assert_eq!(
+      knobs.rekey,
+      RekeyPolicy::Openconnect,
+      "{}: a policy openconnect does not have",
+      scenario.name
+    );
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let builder = Vpn::builder(&gateway.url(), knobs.cookie.as_deref().unwrap_or(COOKIE))

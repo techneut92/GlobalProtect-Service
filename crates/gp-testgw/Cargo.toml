@@ -10,5 +10,6 @@ publish = false
 
 [dependencies]
 gpapi = { path = "../gpapi", features = ["test-support"] }
+tunnel-types = { path = "../tunnel-types" }
 openssl.workspace = true
 libc = "0.2"

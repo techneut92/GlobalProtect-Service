@@ -6,9 +6,11 @@
 
 use std::time::Duration;
 
+use tunnel_types::RekeyPolicy;
+
 use crate::{Answer, At, ConfigTemplate, Conns, Fault, Location, RequestKind, Scenario, Setup, scenario::ClientAction};
 
-/// The rows, in the order of §8.5.
+/// The rows that both engines run, in the order of §8.5.
 pub const ROWS: &[&str] = &[
   "hip_check_beside_esp",
   "hip_check_beside_tls",
@@ -50,6 +52,9 @@ pub const ROWS: &[&str] = &[
   "rekey_policy_openconnect",
   "lzo_from_the_gateway",
 ];
+
+/// The rows of what openconnect does not have.
+pub const ENGINE_ROWS: &[&str] = &["rekey_policy_lifetime", "rekey_policy_interval", "rekey_policy_off"];
 
 /// The seeds of the loss rows.
 const LOSS_SEEDS: [u64; 3] = [1, 2, 3];
@@ -389,17 +394,28 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
       });
       vec![with_actions(scenario(row, 30, setup), &[(15, ClientAction::Pause)])]
     }
-    "rekey_policy_openconnect" => {
-      let setup = esp().config(|config| ConfigTemplate {
-        timeout: Some("75".to_owned()),
-        lifetime: Some("85".to_owned()),
-        ..config
-      });
-      vec![with_hip(scenario(row, 55, setup), 20)]
-    }
+    "rekey_policy_openconnect" => vec![with_rekey_policy(row, RekeyPolicy::Openconnect)],
+    "rekey_policy_lifetime" => vec![with_rekey_policy(row, RekeyPolicy::Lifetime)],
+    "rekey_policy_interval" => vec![with_rekey_policy(row, RekeyPolicy::Interval(secs(12)))],
+    "rekey_policy_off" => vec![with_rekey_policy(row, RekeyPolicy::Off)],
     "lzo_from_the_gateway" => vec![scenario(row, 20, esp().fault(Fault::EspCompressed))],
     _ => panic!("no row {row}"),
   }
+}
+
+/// A gateway that gives both times, for a client that takes one of them.
+fn with_rekey_policy(row: &str, policy: RekeyPolicy) -> Scenario {
+  let setup = Setup::default().config(|config| ConfigTemplate {
+    timeout: Some("75".to_owned()),
+    lifetime: Some("85".to_owned()),
+    ..config
+  });
+  let mut scenario = with_hip(scenario(row, 55, setup), 20);
+  scenario.client.rekey = policy;
+  if policy != RekeyPolicy::Openconnect {
+    scenario.client.rekey_floor = Some(10);
+  }
+  scenario
 }
 
 /// The tunnel closes at 10 s, and the first getconfig after that gets
@@ -427,9 +443,13 @@ fn hip_check_on_later_connections(row: &str, answer: Answer) -> Scenario {
 mod tests {
   use super::*;
 
+  fn rows() -> impl Iterator<Item = &'static str> {
+    ROWS.iter().chain(ENGINE_ROWS).copied()
+  }
+
   #[test]
   fn every_row_has_scenarios_with_seeds() {
-    for row in ROWS {
+    for row in rows() {
       let scenarios = scenarios(row);
       assert!(!scenarios.is_empty(), "{row}");
       for scenario in scenarios {
@@ -467,7 +487,7 @@ mod tests {
   /// Design §8.6 holds the engine to no loss outside the fault windows.
   #[test]
   fn every_scenario_that_loses_pings_has_a_fault_window() {
-    for scenario in ROWS.iter().flat_map(|row| scenarios(row)) {
+    for scenario in rows().flat_map(scenarios) {
       if loses_pings(&scenario) {
         assert!(scenario.window.is_some(), "{}", scenario.name);
       }
@@ -475,8 +495,19 @@ mod tests {
   }
 
   #[test]
+  fn openconnect_runs_no_policy_but_its_own() {
+    let policies = |rows: &[&str]| -> Vec<bool> {
+      let scenarios = rows.iter().flat_map(|row| scenarios(row));
+      let own = scenarios.map(|scenario| scenario.client.rekey == RekeyPolicy::Openconnect);
+      own.collect()
+    };
+    assert!(policies(ROWS).into_iter().all(|own| own));
+    assert!(!policies(ENGINE_ROWS).into_iter().any(|own| own));
+  }
+
+  #[test]
   fn scenario_names_are_unique() {
-    let mut names: Vec<String> = ROWS.iter().flat_map(|row| scenarios(row)).map(|s| s.name).collect();
+    let mut names: Vec<String> = rows().flat_map(scenarios).map(|s| s.name).collect();
     let count = names.len();
     names.sort();
     names.dedup();
