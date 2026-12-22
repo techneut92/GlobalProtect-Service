@@ -206,40 +206,25 @@ mod tests {
   }
 
   #[test]
-  fn certificate_problems_are_named_from_openconnects_reasons() {
-    let problem = |reason: &str| {
-      PeerCertRejection {
+  fn openconnect_still_gives_every_reason_that_names_a_certificate_problem() {
+    let gnutls_c = include_str!("../deps/openconnect/gnutls.c");
+    for reason in [
+      "signer not found",
+      "signer not a CA certificate",
+      "certificate expired",
+      "certificate not yet activated",
+      "certificate does not match hostname",
+      "certificate does not match SNI",
+    ] {
+      let rejection = PeerCertRejection {
         pin: String::new(),
         reason: reason.to_string(),
-      }
-      .problem()
-    };
-    let named = [
-      ("signer not found", CertificateProblem::Untrusted),
-      ("signer not a CA certificate", CertificateProblem::Untrusted),
-      ("certificate expired", CertificateProblem::Expired),
-      ("certificate not yet activated", CertificateProblem::NotYetValid),
-      (
-        "certificate does not match hostname",
-        CertificateProblem::HostnameMismatch,
-      ),
-      ("certificate does not match SNI", CertificateProblem::HostnameMismatch),
-    ];
-    let gnutls_c = include_str!("../deps/openconnect/gnutls.c");
-    for (reason, expected) in named {
-      assert_eq!(problem(reason), expected, "{reason}");
+      };
+      assert_ne!(rejection.problem(), CertificateProblem::Invalid, "{reason}");
       assert!(
         gnutls_c.contains(&format!("_(\"{reason}\")")),
         "openconnect no longer says {reason}"
       );
-    }
-    for reason in [
-      "certificate revoked",
-      "insecure algorithm",
-      "signature verification failed",
-      "",
-    ] {
-      assert_eq!(problem(reason), CertificateProblem::Invalid, "{reason}");
     }
   }
 

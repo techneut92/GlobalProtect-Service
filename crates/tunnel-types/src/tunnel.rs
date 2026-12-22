@@ -89,3 +89,45 @@ impl PeerCertRejection {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn problem(reason: &str) -> CertificateProblem {
+    PeerCertRejection {
+      pin: String::new(),
+      reason: reason.to_string(),
+    }
+    .problem()
+  }
+
+  #[test]
+  fn certificate_problems_are_named_from_openconnects_reasons() {
+    for (reason, expected) in [
+      ("signer not found", CertificateProblem::Untrusted),
+      ("signer not a CA certificate", CertificateProblem::Untrusted),
+      ("certificate expired", CertificateProblem::Expired),
+      ("certificate not yet activated", CertificateProblem::NotYetValid),
+      (
+        "certificate does not match hostname",
+        CertificateProblem::HostnameMismatch,
+      ),
+      ("certificate does not match SNI", CertificateProblem::HostnameMismatch),
+    ] {
+      assert_eq!(problem(reason), expected, "{reason}");
+    }
+  }
+
+  #[test]
+  fn any_other_reason_is_an_invalid_certificate() {
+    for reason in [
+      "certificate revoked",
+      "insecure algorithm",
+      "signature verification failed",
+      "",
+    ] {
+      assert_eq!(problem(reason), CertificateProblem::Invalid, "{reason}");
+    }
+  }
+}
