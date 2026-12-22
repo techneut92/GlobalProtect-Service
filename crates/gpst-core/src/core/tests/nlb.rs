@@ -503,6 +503,33 @@ fn a_pause_before_any_response_starts_the_exchange_over() {
   assert_eq!(has(&esp, "Sent NLB tunnel-control request 3 ("), 1);
 }
 
+/// The rule of when a request may go out (design §2.7) is one that can fail.
+#[test]
+fn a_request_in_a_state_that_sends_none_breaks_a_rule() {
+  let ready = || {
+    let (mut esp, _) = asking();
+    esp.responds();
+    esp
+  };
+  let failed = || {
+    let (mut esp, _) = asking();
+    esp.secs(3);
+    esp
+  };
+  let states = [
+    ("Waiting", asking().0, true),
+    ("Ready", ready(), false),
+    ("Ready, with ESP up", up(), false),
+    ("Restoring", paused(|_| {}), false),
+    ("Failed", failed(), false),
+  ];
+  for (state, mut esp, sends) in states {
+    assert_eq!(esp.core.check_invariants(), Ok(()), "{state}");
+    esp.core.send_request();
+    assert_eq!(esp.core.check_invariants().is_ok(), sends, "{state}");
+  }
+}
+
 /// The line before the fallback tells how far the exchange was.
 #[test]
 fn the_reason_of_the_fallback_goes_by_the_state() {

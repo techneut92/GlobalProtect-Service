@@ -289,7 +289,6 @@ impl Core {
   /// `oc/esp.c:124-151`).
   pub(super) fn start_esp(&mut self, association: Association) {
     self.out.spi = Some(association.spi());
-    self.out.nlb = association.nlb.is_some();
     self.plane = Plane::Esp(Box::new(association));
     self.setup_succeeded();
     self.out.line(Line::debug("Send ESP probes"));
@@ -758,7 +757,6 @@ impl Core {
       return None;
     };
     self.out.spi = None;
-    self.out.nlb = false;
     self.out.retire(esp.retired(self.now, why));
     self.counters.esp = self.counters.esp.plus(esp.counts());
     Some(esp.applied)

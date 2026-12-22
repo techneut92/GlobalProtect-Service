@@ -191,7 +191,7 @@ impl Core {
     false
   }
 
-  fn send_request(&mut self) {
+  pub(super) fn send_request(&mut self) {
     // openconnect cuts the wall clock to 32 bits too.
     let time = self.unix.saturating_add(self.now.since(self.started).as_secs()) as u32;
     let limit = self.config.limits.nlb.request;
@@ -205,6 +205,7 @@ impl Core {
     match nlb.exchange.request(addresses, time, &mut *self.rng, limit) {
       Ok(request) => {
         nlb.sending = true;
+        self.out.asking = matches!(nlb.state, State::Pending | State::Waiting(_));
         let cargo = Cargo::Request(request.len());
         self.out.send(socket, Packet::new(&request), cargo);
       }

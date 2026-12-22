@@ -63,8 +63,9 @@ pub(super) struct Out {
   socket: Option<UdpGen>,
   /// The SPI of the outbound association: no other datagram goes out.
   pub spi: Option<u32>,
-  /// But for the control requests of an association with an NLB gateway.
-  pub nlb: bool,
+  /// But for one control request, which the state of the exchange with an NLB
+  /// gateway has to allow.
+  pub asking: bool,
   ended: bool,
   violation: Option<Violation>,
 }
@@ -179,7 +180,7 @@ impl Out {
         Action::SendUdp { socket, datagram } => {
           let spi = datagram.data().first_chunk().copied().map(u32::from_be_bytes);
           let sound = match cargo {
-            Some(Cargo::Request(_)) => self.nlb && datagram.data().starts_with(nlb::REQUEST),
+            Some(Cargo::Request(_)) => std::mem::take(&mut self.asking) && datagram.data().starts_with(nlb::REQUEST),
             _ => spi.is_some() && spi == self.spi,
           };
           self.socket == Some(*socket) && sound
@@ -360,12 +361,12 @@ mod tests {
   }
 
   #[test]
-  fn only_a_control_request_goes_out_beside_esp_and_only_with_nlb() {
+  fn only_a_control_request_goes_out_beside_esp_and_only_when_it_may() {
     let request = [&nlb::REQUEST[..], b"\x01\x01"].concat();
-    let sent = |nlb, datagram: &[u8], cargo| {
+    let sent = |asking, datagram: &[u8], cargo| {
       let mut out = Out {
         spi: Some(SPI),
-        nlb,
+        asking,
         ..Out::default()
       };
       out.push(open(UdpGen(1)));
@@ -375,9 +376,20 @@ mod tests {
     let cargo = Cargo::Request(request.len());
     assert!(sent(true, &request, cargo));
     assert!(sent(true, &SPI.to_be_bytes(), Cargo::Probe));
-    assert!(!sent(false, &request, cargo), "without NLB");
+    assert!(!sent(false, &request, cargo), "in a state that sends none");
     assert!(!sent(true, &request, Cargo::Probe), "as a probe");
     assert!(!sent(true, &SPI.to_be_bytes(), cargo), "a probe as a request");
+
+    let mut out = Out {
+      spi: Some(SPI),
+      asking: true,
+      ..Out::default()
+    };
+    out.push(open(UdpGen(1)));
+    out.send(UdpGen(1), Packet::new(&request), cargo);
+    assert!(out.violation.is_none());
+    out.send(UdpGen(1), Packet::new(&request), cargo);
+    assert!(out.violation.is_some(), "each one has to be allowed");
   }
 
   #[test]
