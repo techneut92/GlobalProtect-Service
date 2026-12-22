@@ -1609,6 +1609,21 @@ all of it, so it changes how a smart card signs in:
   `create_identity_from_bytes` uses it, and so takes keys in the older PEM
   forms and certificates in any order.
 
+## 2026-12-23 - openconnect's proxy baseline (#86)
+
+Pull request 11b of `docs/native-tunnel.md`. gpservice sets no proxy yet:
+
+- **`crates/gp-testgw`:** `proxy`, an HTTP CONNECT or SOCKS5 proxy on loopback
+  in front of one test gateway, with the faults of a proxy; it connects to
+  nothing else, and records a hash in place of a user name and password. The
+  scenario matrix has fourteen `proxy_*` rows. A process with this crate drops
+  the variables that name a proxy of the machine before `main`.
+- **`crates/openconnect`:** `VpnBuilder::proxy` and `proxy_login`, which only
+  the tests use.
+- **`crates/tunnel-compare`:** openconnect's baseline of the `proxy_*` rows. Of
+  every run through a proxy, the log at every level, the requests, the command
+  lines and the environments are searched for the password.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
