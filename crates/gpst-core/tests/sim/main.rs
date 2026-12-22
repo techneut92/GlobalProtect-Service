@@ -1114,19 +1114,22 @@ fn health_probes(run: &Run) -> Vec<Duration> {
   asked
 }
 
-/// When the rule of design §3.8 first calls for a verdict, from what the run
-/// shows: a probe is due, six are lost since the first packet or the one that
-/// ended a silence, the gateway was heard within 5 s, and it answers probes.
-fn verdict_due(run: &Run) -> Option<Duration> {
-  let answers_probes = answers_probes(run)?;
+/// When the rule of design §3.8 calls for a verdict, from what the run shows:
+/// a probe is due, six are lost since the first packet or the one that ended a
+/// silence, the gateway was heard within 5 s, and it answers probes.
+fn verdicts_due(run: &Run) -> Vec<Duration> {
+  let Some(answers_probes) = answers_probes(run) else {
+    return Vec::new();
+  };
   let asked = health_probes(run);
   let rekeys = run.logged(REKEY);
   let episodes = asked.chunk_by(|probe, next| *next == *probe + secs(1));
   let due = episodes.filter_map(|episode| {
     let last_probe = *episode.last().unwrap();
-    // A rekey ends the episode, and the keys it was about.
+    // A rekey ends the episode, and the keys it was about. One that a verdict
+    // starts comes at the same time as that.
     let end = Some(last_probe + secs(1));
-    let end = end.filter(|end| !rekeys.iter().any(|rekey| (last_probe..=*end).contains(rekey)));
+    let end = end.filter(|end| !rekeys.iter().any(|rekey| (last_probe..*end).contains(rekey)));
     let (mut heard, mut silence) = (false, false);
     let (mut probes, mut answers) = (0, 0);
     let mut last = run.last_heard(episode[0]);
@@ -1151,23 +1154,26 @@ fn verdict_due(run: &Run) -> Option<Duration> {
     }
     None
   });
-  due.min().filter(|due| *due < run.device.until)
+  due.filter(|due| *due < run.device.until).collect()
 }
 
-/// ESP makes way for TLS at a verdict, with exactly the probes of design §3.8
-/// before it: one a second, until six of them are lost.
+/// ESP makes way for TLS at a verdict.
 #[track_caller]
 fn leaves_esp_at_a_verdict(run: &Run) {
   let lossy = run.once(LOSSY);
   falls_back(run, lossy);
-  assert_eq!(verdict_due(run), Some(lossy), "{run}");
-  let mut lines = run.lines.iter().map(|(_, line)| &line.text);
-  let counts = lines.find(|text| text.starts_with("Since few packets came in: "));
-  let counts: Vec<u64> = counts
-    .unwrap_or_else(|| panic!("{run}"))
-    .split(' ')
-    .filter_map(|word| word.parse().ok())
-    .collect();
+  assert_eq!(verdicts_due(run), [lossy], "{run}");
+  six_probes_lost(run, lossy);
+}
+
+/// The verdict at `lossy` has exactly the probes of design §3.8 before it: one
+/// a second, until six of them are lost.
+#[track_caller]
+fn six_probes_lost(run: &Run, lossy: Duration) {
+  let mut lines = run.lines.iter().filter(|(at, _)| *at == lossy);
+  let counts = lines.find(|(_, line)| line.text.starts_with("Since few packets came in: "));
+  let (_, counts) = counts.unwrap_or_else(|| panic!("{run}"));
+  let counts: Vec<u64> = counts.text.split(' ').filter_map(|word| word.parse().ok()).collect();
   let (answered, probes) = (counts[0], counts[1]);
   assert_eq!(probes - answered, 6, "{run}");
 
@@ -1185,6 +1191,8 @@ struct Ends {
   verdicts: Cell<u32>,
   dead: Cell<u32>,
   stayed: Cell<u32>,
+  /// The verdicts during the script of a rekey, which end nothing.
+  rekeyed: Cell<u32>,
 }
 
 fn count(cell: &Cell<u32>) {
@@ -1193,7 +1201,8 @@ fn count(cell: &Cell<u32>) {
 
 /// A run with a loss that starts after its first rekey. A verdict comes when
 /// it is due and only then, and means TLS until the next login; a dead peer
-/// means TLS until the next rekey.
+/// means TLS until the next rekey. During the script of a prepared rekey a
+/// verdict starts that rekey instead, and its keys get their chance.
 fn loss_after_a_rekey(run: &Run, ends: &Ends) {
   assert_eq!(run.end, None, "{run}");
   let mut preparing = run.logged(PREPARING);
@@ -1212,10 +1221,17 @@ fn loss_after_a_rekey(run: &Run, ends: &Ends) {
   // The third one is due as the run ends.
   assert!((2..=3).contains(&rekeys.len()), "{run}");
   assert!(run.measures.gateway_esp_drops.lost > 10, "{run}");
+  assert_eq!(verdicts_due(run), lossy, "{run}");
+  let (rekeyed, lossy): (Vec<_>, Vec<_>) = lossy.into_iter().partition(|at| rekeys.contains(at));
+  for at in &rekeyed {
+    count(&ends.rekeyed);
+    six_probes_lost(run, *at);
+  }
   if let [lossy] = lossy[..] {
     count(&ends.verdicts);
     assert!(lossy > rekeys[0] + secs(6), "{run}");
-    leaves_esp_at_a_verdict(run);
+    falls_back(run, lossy);
+    six_probes_lost(run, lossy);
     assert!(run.once(UNTIL_LOGIN) > lossy, "{run}");
     assert_eq!(run.carriers().last(), Some(&Tls), "{run}");
     assert_eq!(run.measures.switches, 1, "{run}");
@@ -1224,7 +1240,7 @@ fn loss_after_a_rekey(run: &Run, ends: &Ends) {
       assert!(requests.iter().any(|requests| *requests == REKEY_REQUESTS), "{run}");
     }
   } else {
-    assert_eq!(verdict_due(run), None, "{run}");
+    assert_eq!(lossy, [], "{run}");
     assert_eq!(run.logged(UNTIL_LOGIN), [], "{run}");
     let dead = run.logged(ESP_DEAD);
     count(if dead.is_empty() { &ends.stayed } else { &ends.dead });
@@ -1238,7 +1254,13 @@ fn loss_after_a_rekey(run: &Run, ends: &Ends) {
     // Every rekey gives ESP its chance.
     let up = run.logged(ESP_UP);
     for rekey in &rekeys[..2] {
-      assert!(up.iter().any(|up| (*rekey..*rekey + ROUND).contains(up)), "{run}");
+      let script = if rekeyed.contains(rekey) {
+        SCRIPT
+      } else {
+        Duration::ZERO
+      };
+      let back = *rekey..*rekey + script + ROUND;
+      assert!(up.iter().any(|up| back.contains(up)), "{run}");
     }
   }
 }
@@ -1253,7 +1275,7 @@ fn loss_60_percent() {
     if run.logged(LOSSY).is_empty() {
       count(&before.stayed);
       stays_on_esp(run);
-      assert_eq!(verdict_due(run), None, "{run}");
+      assert_eq!(verdicts_due(run), [], "{run}");
     } else {
       count(&before.verdicts);
       running(run, &[Negotiating, Esp, Tls], 0);
@@ -1267,6 +1289,7 @@ fn loss_60_percent() {
       "{before:?} {after:?}"
     );
   }
+  assert!(after.rekeyed.get() > 0, "{after:?}");
 }
 
 #[test]
@@ -1274,6 +1297,7 @@ fn loss_90_percent() {
   let ends = Ends::default();
   row("loss_90_percent", |run| loss_after_a_rekey(run, &ends));
   assert!(ends.verdicts.get() > 50 && ends.stayed.get() > 0, "{ends:?}");
+  assert!(ends.rekeyed.get() > 0, "{ends:?}");
 }
 
 #[test]
@@ -1289,12 +1313,12 @@ fn loss_95_percent() {
       running(run, &[Negotiating, Esp, Tls], 0);
       assert_eq!(at, run.last_heard(at) + secs(6) + NANO, "{run}");
       falls_back(run, at);
-      assert_eq!(verdict_due(run), None, "{run}");
+      assert_eq!(verdicts_due(run), [], "{run}");
     } else {
       count(&ends.stayed);
       stays_on_esp(run);
       // The gateway answered no probe, or the run ended too soon after that.
-      assert_eq!(verdict_due(run), None, "{run}");
+      assert_eq!(verdicts_due(run), [], "{run}");
     }
   });
   assert!(ends.verdicts.get() > 50 && ends.dead.get() > 0, "{ends:?}");
@@ -1307,7 +1331,7 @@ fn loss_answered_with_an_unknown_spi() {
     if run.logged(LOSSY).is_empty() {
       stayed.set(stayed.get() + 1);
       stays_on_esp(run);
-      assert_eq!(verdict_due(run), None, "{run}");
+      assert_eq!(verdicts_due(run), [], "{run}");
       let strays = run.records.departures.iter().filter(|packet| packet.spi == Some(0xbad));
       let strays = u64::try_from(strays.count()).unwrap();
       // The run may end with the last one on its way.

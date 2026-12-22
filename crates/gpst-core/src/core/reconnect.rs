@@ -30,22 +30,25 @@ pub(super) enum Step {
 impl Core {
   /// The tunnel is gone. The tun stays, and its packets wait in the queue.
   pub(super) fn start_reconnect(&mut self) {
+    if self.rekey_goes_on() {
+      return;
+    }
     self.leave_tunnel("a reconnect", false);
     self.begin_try();
   }
 
   /// The tunnel makes way for a rekey, on the connection that is prepared for
-  /// it. When `ready`, the script of the first try is done already.
-  pub(super) fn reconnect_for_a_rekey(&mut self, prepared: Option<(Link, Gateway)>, ready: bool) {
+  /// it. The first try goes on from `begun`, if it has.
+  pub(super) fn reconnect_for_a_rekey(&mut self, prepared: Option<(Link, Gateway)>, begun: Option<Step>) {
     self.leave_tunnel("a rekey", true);
     if let Some((link, gateway)) = prepared {
       self.main = link;
       self.site.gateway = Some(gateway);
     }
-    if ready {
-      self.next_try();
-    } else {
-      self.begin_try();
+    match begun {
+      None => self.begin_try(),
+      Some(Step::Setup) => self.next_try(),
+      Some(step) => self.set_step(step),
     }
   }
 

@@ -121,8 +121,10 @@ impl Core {
         }
         Err(unknown) => {
           self.out.lines(unknown.lines());
-          // openconnect's main loop makes -EIO of an end without a code.
-          self.quit("Unknown packet received", Some(Failure::OutOfReach));
+          if !self.rekey_goes_on() {
+            // openconnect's main loop makes -EIO of an end without a code.
+            self.quit("Unknown packet received", Some(Failure::OutOfReach));
+          }
         }
       }
     }

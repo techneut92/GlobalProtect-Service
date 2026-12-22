@@ -195,6 +195,13 @@ impl Association {
     matches!(self.state, State::Up(_))
   }
 
+  /// Notes `why` it no longer carries the tunnel, if it did.
+  fn note_stop(&mut self, why: &'static str) {
+    if self.is_up() {
+      self.stopped = Some(why);
+    }
+  }
+
   /// As if the gateway had sent something now.
   pub fn heard(&mut self, now: Time) {
     if let State::Up(timers) = &mut self.state {
@@ -357,7 +364,9 @@ impl Core {
     {
       esp.stopped = Some("sequence numbers used up");
       self.out.line(Line::info(SealError::Exhausted.to_string()));
-      self.fall_back();
+      if !self.rekey_goes_on() {
+        self.fall_back();
+      }
     }
   }
 
@@ -434,7 +443,7 @@ impl Core {
     self.out.line(Line::error(format!("ESP receive error: {error}")));
     count(&mut esp.counts.receive_errors);
     esp.resting = Some(self.now);
-    self.stop_esp("receive error");
+    self.lose_esp("receive error");
   }
 
   /// Another step begins, so the probes go on.
@@ -444,15 +453,23 @@ impl Core {
     }
   }
 
+  /// ESP failed: a prepared rekey goes on without it, or else its probes do.
+  fn lose_esp(&mut self, why: &'static str) {
+    if let Plane::Esp(esp) = &mut self.plane {
+      esp.note_stop(why);
+    }
+    if !self.rekey_goes_on() {
+      self.stop_esp(why);
+    }
+  }
+
   /// ESP goes back to its probes, with the same keys and counter, and the
   /// next one opens a new socket.
   fn stop_esp(&mut self, why: &'static str) {
     self.stop_background();
     self.close_udp();
     if let Plane::Esp(esp) = &mut self.plane {
-      if esp.is_up() {
-        esp.stopped = Some(why);
-      }
+      esp.note_stop(why);
       esp.state = State::Probing;
     }
   }
@@ -594,7 +611,7 @@ impl Core {
     let mut lines = vec![Line::error(line)];
     self.health.failed(self.now, lossy, &mut lines);
     self.out.lines(lines);
-    self.stop_esp(why);
+    self.lose_esp(why);
   }
 
   /// The three rules while no probe is answered: a repeat, else a new

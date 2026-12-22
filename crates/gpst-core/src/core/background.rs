@@ -12,6 +12,7 @@ use super::{
   data::Plane,
   hip::{self, HipStep},
   io::{HipError, ScriptReason},
+  reconnect,
 };
 use crate::{
   Bytes, ConnId, Failure, Line, TaskId, Time, VerifyPolicy,
@@ -40,7 +41,8 @@ enum Step {
   /// The check ended; the next look at the background takes the result.
   Ended(Result<(), Failure>),
   /// A rekey is prepared. The attempt-reconnect script runs, or waits for
-  /// the one before it; then the tunnel moves to this connection.
+  /// the one before it; then the tunnel moves to this connection, or sooner
+  /// if what carries it fails.
   Script(TaskId),
 }
 
@@ -249,7 +251,7 @@ impl Core {
           run.step = Step::Script(task);
         }
       }
-      (Some(reason), _) => self.start_rekey(reason),
+      (Some(reason), _) => self.start_rekey(reason, None),
       (None, Ok(())) => {
         self.out.line(Line::info("GlobalProtect HIP check done"));
         self.beside.hip_failed = false;
@@ -313,19 +315,39 @@ impl Core {
     self.beside.hip.again(self.now, wait);
   }
 
-  /// The attempt-reconnect script of a prepared rekey is done.
-  pub(super) fn rekey_script_done(&mut self, task: TaskId) {
-    if let Some(run) = &self.beside.run
-      && let (Some(reason), Step::Script(waits)) = (run.rekey, &run.step)
-      && *waits == task
-    {
-      self.start_rekey(reason);
+  /// The prepared rekey that waits for its attempt-reconnect script.
+  fn prepared(&self) -> Option<(Reason, TaskId)> {
+    let run = self.beside.run.as_ref()?;
+    match (run.rekey, &run.step) {
+      (Some(reason), Step::Script(task)) => Some((reason, *task)),
+      _ => None,
     }
   }
 
+  /// The attempt-reconnect script of a prepared rekey is done.
+  pub(super) fn rekey_script_done(&mut self, task: TaskId) {
+    if let Some((reason, waits)) = self.prepared()
+      && waits == task
+    {
+      self.start_rekey(reason, Some(reconnect::Step::Setup));
+    }
+  }
+
+  /// What carries the tunnel failed. A prepared rekey goes on all the same:
+  /// openconnect has closed the old transport before that script and never
+  /// sees it fail (`oc/ssl.c:1308-1330`). False without one.
+  pub(super) fn rekey_goes_on(&mut self) -> bool {
+    let Some((reason, task)) = self.prepared() else {
+      return false;
+    };
+    self.start_rekey(reason, Some(reconnect::Step::Script(task)));
+    true
+  }
+
   /// The tunnel makes way for the rekey, on the connection of the run beside
-  /// it if that is open, or else on a new one.
-  fn start_rekey(&mut self, reason: Reason) {
+  /// it if that is open, or else on a new one. `begun` is how far the first
+  /// try is, if its script began beside the tunnel.
+  fn start_rekey(&mut self, reason: Reason, begun: Option<reconnect::Step>) {
     let Some(mut run) = self.beside.run.take() else {
       return;
     };
@@ -352,8 +374,7 @@ impl Core {
         .filter(|_| run.link.is_open())
         .map(|gateway| (run.link, gateway)),
     };
-    let ready = matches!(run.step, Step::Script(_));
-    self.reconnect_for_a_rekey(prepared, ready);
+    self.reconnect_for_a_rekey(prepared, begun);
   }
 
   /// Stops the run beside the tunnel, if there is one, and makes its work due

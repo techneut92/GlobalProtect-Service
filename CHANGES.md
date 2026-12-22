@@ -1511,7 +1511,8 @@ Pull request 6c of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   or it fails twice. A pause, a dead peer and a reconnect stop the work and
   make it due again. The attempt-reconnect script of a prepared rekey runs
   before the old transport closes, so the gap of a rekey is one round of its
-  requests.
+  requests. If the old transport fails during that script, the rekey goes on
+  without it, on the connection that is prepared.
   `CoreConfig::rekey` takes effect: as openconnect, a minute before the
   session's `<lifetime>`, at a fixed interval, or off. Under each of them the
   core rekeys before the ESP sequence numbers run out. Each configuration and
