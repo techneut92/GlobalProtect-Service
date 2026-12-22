@@ -181,9 +181,10 @@ pub fn tunnel_get_answer(data: &[u8]) {
   }
 }
 
-/// `gateway_xml`: every gateway answer parser, and the settings of a
-/// getconfig that parses.
+/// `gateway_xml`: every gateway answer parser, the settings of a getconfig
+/// that parses, and the recovery pass over a document that needs none.
 pub fn gateway_xml(data: &[u8]) {
+  recovery_keeps(data);
   let mut lines = Vec::new();
   let _ = xml::hip_check(Some(data), &mut lines);
   let _ = xml::any_document(Some(data), &mut lines);
@@ -208,6 +209,48 @@ pub fn gateway_xml(data: &[u8]) {
       }
     }
   }
+}
+
+/// The recovery pass changes nothing of a document that parses without it,
+/// XML 1.1 aside: the pass reads 1.0.
+fn recovery_keeps(data: &[u8]) {
+  let newer = data.windows(3).any(|part| part == b"1.1");
+  let Ok(given) = std::str::from_utf8(data) else { return };
+  if newer || xml::declares_dtd(data) || tag_in_a_value(given) {
+    return;
+  }
+  if let Some(root) = xml::parse_strict(data) {
+    let text = xml::recovered(data).unwrap_or_else(|| panic!("no text of {given}"));
+    assert_eq!(xml::parse_strict(text.as_bytes()), Some(root), "{text}");
+  }
+}
+
+/// Whether an attribute's value has a `<` in it. That is no XML, but xml-rs
+/// lets a `</` and a `<!` pass there.
+fn tag_in_a_value(document: &str) -> bool {
+  let mut rest = document;
+  while let Some((_, tag)) = rest.split_once('<') {
+    let hidden = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
+    if let Some((start, end)) = hidden.iter().find(|(start, _)| tag.starts_with(start)) {
+      rest = tag[start.len()..].split_once(end).map_or("", |(_, after)| after);
+      continue;
+    }
+    rest = "";
+    let mut quote = None;
+    for (at, next) in tag.char_indices() {
+      match (quote, next) {
+        (Some(open), _) if open == next => quote = None,
+        (Some(_), '<') => return true,
+        (None, '"' | '\'') => quote = Some(next),
+        (None, '>') => {
+          rest = &tag[at..];
+          break;
+        }
+        _ => {}
+      }
+    }
+  }
+  false
 }
 
 /// `cookie`: the md5 and `filter_opts` over arbitrary cookies and names.

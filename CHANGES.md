@@ -1352,19 +1352,19 @@ The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   tunnel GET, which equal openconnect's captured requests byte for byte; an
   HTTP/1.1 response parser, which joins folded headers and skips lines that
   are no header as openconnect does, and names no byte of a body in an error;
-  a POST encoder in openconnect's header order; the
-  GPST frame encoder and stream decoder; the decoder of the tunnel GET answer;
-  the gateway's XML, its error forms and JavaScript answers, the HIP check
-  answer and the getconfig document, parsed with `xml` (xml-rs, already in
-  the lock) through an iterative tree builder that refuses a DTD and bounds
-  the depth, the attributes and the namespaces; the ESP suites, the keys a
-  configuration brings and the MTU; the settings of a configuration, with
+  a POST encoder in openconnect's header order; the GPST frame encoder and
+  stream decoder; the decoder of the tunnel GET answer; the gateway's XML, its
+  error forms and JavaScript answers, the HIP check answer and the getconfig
+  document, parsed with `xml` (xml-rs, already in the lock) through an
+  iterative tree builder that refuses a DTD and bounds the depth, the
+  attributes and the namespaces, with one recovery pass for broken text and
+  declarations that openconnect's libxml2 reads too; the ESP suites, the keys
+  a configuration brings and the MTU; the settings of a configuration, with
   openconnect's address-change rule; the vpnc-script environment as
   openconnect's `script.c` builds it; and the certificate verdict after a
-  failed WebPKI check. The modules that read
-  gateway input deny unwrap, expect, panic, indexing and unchecked
-  arithmetic. New dependencies: `md-5` 0.11, and `httparse`, `xml` and
-  `zeroize` from the lock.
+  failed WebPKI check. The modules that read gateway input deny unwrap,
+  expect, panic, indexing and unchecked arithmetic. New dependencies: `md-5`
+  0.11, and `httparse`, `xml` and `zeroize` from the lock.
 - **`crates/tunnel-types`:** `configuration` builds a `Configuration` from the
   gateway's settings within the openconnect crate's budget, with a Rust port
   of the route normalisation of `vpn_split_route`; `cparse` holds glibc's

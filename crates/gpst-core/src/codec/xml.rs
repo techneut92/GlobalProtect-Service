@@ -6,7 +6,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use xml::{
+  Encoding,
   attribute::OwnedAttribute,
+  common::{is_name_char, is_name_start_char, is_xml10_char},
   namespace::Namespace,
   reader::{EventReader, ParserConfig, XmlEvent},
 };
@@ -21,7 +23,8 @@ use tunnel_types::cparse::{atoi, atol, inet_pton4, inet_pton6, is_space, strtoul
 
 /// The deepest nesting read; the gateway's documents use four levels.
 const MAX_DEPTH: usize = 256;
-/// The most attributes of an element, and the most bytes of a value.
+/// The most attributes of an element, and the most bytes of a value. xml-rs
+/// does not count what is written as references.
 const MAX_ATTRIBUTES: usize = 256;
 const MAX_ATTRIBUTE: usize = 4 * 1024;
 /// The most xml-rs may copy of a document's namespaces. It copies every
@@ -99,7 +102,7 @@ fn namespace_copies(attributes: &[OwnedAttribute], scope: &Namespace) -> usize {
 
 /// The first root element of `body`, parsed strictly, with an explicit stack
 /// so that no nesting can exhaust the thread's.
-fn parse_strict(body: &[u8]) -> Option<Element> {
+pub(crate) fn parse_strict(body: &[u8]) -> Option<Element> {
   // Without a DTD no text outgrows the body; these limits only back that up.
   let config = ParserConfig::new()
     .whitespace_to_characters(true)
@@ -147,7 +150,10 @@ fn parse_strict(body: &[u8]) -> Option<Element> {
       }
       XmlEvent::Characters(text) | XmlEvent::CData(text) | XmlEvent::Whitespace(text) => {
         if let Some(parent) = stack.last_mut() {
-          parent.children.push(Node::Text(text));
+          match parent.children.last_mut() {
+            Some(Node::Text(before)) => before.push_str(&text),
+            _ => parent.children.push(Node::Text(text)),
+          }
         }
       }
       XmlEvent::EndDocument => return None,
@@ -159,7 +165,7 @@ fn parse_strict(body: &[u8]) -> Option<Element> {
 
 /// Whether `body` declares a DTD, in any case. No gateway document has one,
 /// and xml-rs expands the entities of an internal subset without a bound.
-fn declares_dtd(body: &[u8]) -> bool {
+pub(crate) fn declares_dtd(body: &[u8]) -> bool {
   body.split(|byte| *byte == b'<').skip(1).any(|after| {
     [&b"!doctype"[..], b"!entity"].iter().any(|keyword| {
       after
@@ -169,35 +175,136 @@ fn declares_dtd(body: &[u8]) -> bool {
   })
 }
 
-/// Whether `rest`, after an `&`, starts a character or entity reference. The
-/// scan ends at the first byte a reference cannot hold, at the latest at the
-/// next `&`, so the scans of one body never overlap.
-fn starts_reference(rest: &[u8]) -> bool {
-  fn is_name(byte: &u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.' | b'-')
+/// The white space of XML.
+const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// `body` as text for the recovery pass, or None when it declares an encoding
+/// the engine cannot read. Of windows-125x it reads the ASCII characters, all
+/// that an address, a number or a key has. A byte order mark overrides the
+/// declaration, as in libxml2.
+fn decoded(body: &[u8]) -> Option<String> {
+  if let Some(body) = body.strip_prefix(b"\xef\xbb\xbf") {
+    return Some(String::from_utf8_lossy(body).into_owned());
   }
-  let (tail, fits, least): (&[u8], fn(&u8) -> bool, usize) = match rest {
-    [b'#', b'x', hex @ ..] => (hex, u8::is_ascii_hexdigit, 1),
-    [b'#', decimal @ ..] => (decimal, u8::is_ascii_digit, 1),
-    [first, name @ ..] if first.is_ascii_alphabetic() || matches!(first, b'_' | b':') => (name, is_name, 0),
-    _ => return false,
-  };
-  let len = tail.iter().take_while(|byte| fits(byte)).count();
-  len >= least && tail.get(len) == Some(&b';')
+  let text = String::from_utf8_lossy(body);
+  let label = text
+    .strip_prefix("<?xml")
+    .filter(|rest| rest.starts_with(SPACE))
+    .and_then(|rest| rest.split_once("?>"))
+    .and_then(|(declaration, _)| declaration.split_once("encoding"))
+    .and_then(|(_, rest)| rest.trim_start().strip_prefix('='))
+    .map(str::trim_start)
+    .filter(|rest| rest.starts_with(['"', '\'']))
+    .and_then(|rest| rest.split(['"', '\'']).nth(1));
+  match label.map(str::parse) {
+    None | Some(Ok(Encoding::Utf8 | Encoding::Ascii)) => Some(text.into_owned()),
+    Some(Ok(Encoding::Latin1)) => Some(body.iter().copied().map(char::from).collect()),
+    Some(Err(_)) if label?.to_ascii_lowercase().starts_with("windows-125") => Some(text.into_owned()),
+    _ => None,
+  }
 }
 
-/// The one recovery pass: each `&` that starts no reference escaped.
-fn recovered(body: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(body.len());
-  for (at, byte) in body.iter().enumerate() {
-    let rest = body.get(at.saturating_add(1)..).unwrap_or_default();
-    if *byte == b'&' && !starts_reference(rest) {
-      out.extend_from_slice(b"&amp;");
-    } else {
-      out.push(*byte);
+/// Whether `rest`, after an `&`, starts a reference that can be resolved
+/// without a DTD.
+fn starts_reference(rest: &str) -> bool {
+  let Some(number) = rest.strip_prefix('#') else {
+    return ["amp;", "lt;", "gt;", "quot;", "apos;"]
+      .iter()
+      .any(|name| rest.starts_with(name));
+  };
+  let (digits, radix) = number.strip_prefix('x').map_or((number, 10), |hex| (hex, 16));
+  let mut code = 0u32;
+  for next in digits.chars() {
+    match next.to_digit(radix) {
+      Some(digit) => code = code.saturating_mul(radix).saturating_add(digit),
+      None => return next == ';' && char::from_u32(code).is_some_and(is_xml10_char),
     }
   }
-  out
+  false
+}
+
+/// Whether `rest`, after a `<`, starts a whole tag. The scan ends at the next
+/// `<`, so the scans of one body never overlap.
+fn starts_tag(rest: &str) -> bool {
+  fn after_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(|first| is_name_start_char(first) && first != ':')?;
+    Some(rest.trim_start_matches(is_name_char))
+  }
+  let after_attribute = |text| {
+    let value = after_name(text)?.trim_start_matches(SPACE).strip_prefix('=')?;
+    let value = value.trim_start_matches(SPACE);
+    let quote = value.chars().next().filter(|first| matches!(first, '"' | '\''))?;
+    value.splitn(3, quote).nth(2)
+  };
+  let tag = rest.split('<').next().unwrap_or_default();
+  if let Some(end) = tag.strip_prefix('/') {
+    return after_name(end).is_some_and(|rest| rest.trim_start_matches(SPACE).starts_with('>'));
+  }
+  let mut left = after_name(tag);
+  while let Some(attributes) = left {
+    let next = attributes.trim_start_matches(SPACE);
+    if next.starts_with('>') || next.starts_with("/>") {
+      return true;
+    }
+    left = if next.len() < attributes.len() {
+      after_attribute(next)
+    } else {
+      None
+    };
+  }
+  false
+}
+
+/// The one recovery pass, linear in the body, which makes text of what cannot
+/// be markup:
+///
+/// - an `&` that starts no reference and a `<` that starts no whole tag are
+///   escaped, and so is each `]`, since `]]>` may not stand in a text;
+/// - what is not in the encoding becomes U+FFFD, and a character that XML
+///   does not allow is dropped;
+/// - comments and processing instructions go, with any XML declaration, and
+///   a CDATA section becomes text.
+///
+/// The result ends where one of the last three has no end, so that its root
+/// element has none either.
+pub(crate) fn recovered(body: &[u8]) -> Option<String> {
+  const SECTION: &str = "![CDATA[";
+  let text = decoded(body)?;
+  let mut out = String::with_capacity(text.len());
+  let mut chars = text.chars();
+  while let Some(next) = chars.next() {
+    let rest = chars.as_str();
+    if next == '<'
+      && let Some((start, end)) = [("!--", "-->"), (SECTION, "]]>"), ("?", "?>")]
+        .into_iter()
+        .find(|(start, _)| rest.starts_with(start))
+    {
+      let Some((inner, after)) = rest.strip_prefix(start).and_then(|rest| rest.split_once(end)) else {
+        break;
+      };
+      if start == SECTION {
+        inner.chars().for_each(|next| push_text(&mut out, next));
+      }
+      chars = after.chars();
+      continue;
+    }
+    if next == '<' && starts_tag(rest) || next == '&' && starts_reference(rest) {
+      out.push(next);
+    } else {
+      push_text(&mut out, next);
+    }
+  }
+  Some(out)
+}
+
+fn push_text(out: &mut String, next: char) {
+  match next {
+    '<' => out.push_str("&lt;"),
+    '&' => out.push_str("&amp;"),
+    ']' => out.push_str("&#93;"),
+    _ if is_xml10_char(next) => out.push(next),
+    _ => {}
+  }
 }
 
 /// The root element of `body`, or None when it declares a DTD or is not XML
@@ -206,7 +313,7 @@ pub fn document(body: &[u8]) -> Option<Element> {
   if declares_dtd(body) {
     return None;
   }
-  parse_strict(body).or_else(|| parse_strict(&recovered(body)))
+  parse_strict(body).or_else(|| parse_strict(recovered(body)?.as_bytes()))
 }
 
 /// libxml2's view of a body: up to its first NUL.
@@ -1472,51 +1579,190 @@ mod tests {
   }
 
   #[test]
-  fn a_reference_is_a_name_or_a_number_up_to_a_semicolon() {
+  fn a_reference_is_a_predefined_name_or_the_number_of_a_character() {
     for (rest, reference) in [
-      (&b"amp;"[..], true),
-      (b"a;", true),
-      (b"_x.y-z:1;", true),
-      (b"#65;", true),
-      (b"#x4a;", true),
-      (b"#;", false),
-      (b"#x;", false),
-      (b"#X41;", false),
-      (b"#1x;", false),
-      (b"1a;", false),
-      (b"a b;", false),
-      (b"a&b;", false),
-      (b"a", false),
-      (b"", false),
+      ("amp;", true),
+      ("lt; ", true),
+      ("#65;", true),
+      ("#x4a;", true),
+      ("#x10FFFF;", true),
+      ("nbsp;", false),
+      ("AMP;", false),
+      ("amp", false),
+      ("#;", false),
+      ("#x;", false),
+      ("#X41;", false),
+      ("#1x;", false),
+      ("#65", false),
+      ("#0;", false),
+      ("#x1;", false),
+      ("#xD800;", false),
+      ("#4294967361;", false),
+      ("", false),
     ] {
-      assert_eq!(starts_reference(rest), reference, "{}", String::from_utf8_lossy(rest));
+      assert_eq!(starts_reference(rest), reference, "{rest}");
     }
   }
 
   #[test]
-  fn the_recovery_pass_escapes_bare_ampersands_and_nothing_more() {
-    let mut lines = Vec::new();
-    let body = format!(
-      "<response status=\"success\">{ADDRESS}<lifetime-notify-message>A & B &amp; C &#65;</lifetime-notify-message></response>"
-    );
-    let config = getconfig_answer(Some(body.as_bytes()), CONTEXT, &mut lines).unwrap();
-    assert_eq!(config.lifetime_notify_message.as_deref(), Some("A & B & C A"));
-    let (result, lines) = answer("<response><a>x</b></response>");
-    assert_eq!(result, Err(Failure::Invalid));
-    assert_eq!(lines[0].text, "Failed to parse non-XML server response");
-    assert!(document(b"<response><a>&nbsp;</a></response>").is_none());
+  fn a_tag_is_whole_before_the_next_one() {
+    for (rest, tag) in [
+      ("a>", true),
+      ("p:a-1.b />", true),
+      ("a b='>' c = \"'\"\n/>", true),
+      ("a b=''>", true),
+      ("/a \t>", true),
+      ("a", false),
+      ("a ", false),
+      ("a b", false),
+      ("a b=", false),
+      ("a b='", false),
+      ("a b='c>", false),
+      ("a b='c'd='e'>", false),
+      ("a b=c>", false),
+      ("a / >", false),
+      ("a <b>", false),
+      ("/a b='c'>", false),
+      ("/>", false),
+      (":a>", false),
+      ("1>", false),
+      (" a>", false),
+      (">", false),
+      ("", false),
+    ] {
+      assert_eq!(starts_tag(rest), tag, "{rest}");
+    }
+  }
+
+  /// A getconfig with `text` in an element before the address.
+  fn with_text(text: &[u8]) -> Vec<u8> {
+    [
+      b"<response><m>",
+      text,
+      b"</m><ip-address>10.0.0.2</ip-address></response>",
+    ]
+    .concat()
+  }
+
+  /// The text of `with_text`'s element, when the address survived too.
+  fn text_and_address(body: &[u8]) -> Option<String> {
+    let root = document(body)?;
+    let mut found = root.elements();
+    let text = found.find(|element| element.name == "m")?.content();
+    let address = found.find(|element| element.name == "ip-address")?.content();
+    (address == "10.0.0.2").then_some(text)
+  }
+
+  /// openconnect connects with each of these: libxml2 2.15 with its flags
+  /// keeps the address. Of the text it drops part, which the pass keeps.
+  #[test]
+  fn text_that_is_no_xml_is_repaired() {
+    for (text, read) in [
+      (&b"A & B &amp; C &#65;"[..], "A & B & C A"),
+      (b"a &b c&", "a &b c&"),
+      (b"a&nbsp;b", "a&nbsp;b"),
+      (
+        b"a&#0;&#1;&#xD800;&#99999999999;&#;b",
+        "a&#0;&#1;&#xD800;&#99999999999;&#;b",
+      ),
+      (b"caf\xe9", "caf\u{fffd}"),
+      (b"caf\xc3\xa9 \xff", "caf\u{e9} \u{fffd}"),
+      (b"a\x01\x1b[0mb\xef\xbf\xbe", "a[0mb"),
+      (b"a < b", "a < b"),
+      (b"a <3 <= << <", "a <3 <= << <"),
+      (b"mail <help@example.com>", "mail <help@example.com>"),
+      (b"at <https://help.example.com/>", "at <https://help.example.com/>"),
+      (b"a <b c", "a <b c"),
+      (b"a <!b> c", "a <!b> c"),
+      (b"a ]]> b", "a ]]> b"),
+      (b"a<!-- x -- <y> & -->b", "ab"),
+      (b"a<?x < & ?>b", "ab"),
+      (b"& <![CDATA[a\x01 < & <b> &amp; b]]>", "& a < & <b> &amp; b"),
+      (b"& <i a='1 & 2' b = \"x]]>\" >c</i ><i/>", "& c"),
+    ] {
+      let shown = String::from_utf8_lossy(text);
+      assert_eq!(text_and_address(&with_text(text)).as_deref(), Some(read), "{shown}");
+    }
+    let body = b"<response status='a & b'/>";
+    assert_eq!(document(body).unwrap().attribute("status"), Some("a & b"));
   }
 
   #[test]
-  fn the_recovery_pass_is_linear() {
-    let mut body = b"<r>".to_vec();
-    body.resize(MAX_BODY - 4, b'&');
-    body.extend_from_slice(b"</r>");
-    let started = std::time::Instant::now();
-    let root = document(&body).unwrap();
-    let took = started.elapsed();
-    assert_eq!(root.content().len(), MAX_BODY - 7);
-    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+  fn a_declaration_is_read_where_openconnect_reads_it() {
+    for (before, text, read) in [
+      (&b"\n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"[..], &b"x"[..], "x"),
+      (b"\xef\xbb\xbf \r\n<?xml version=\"1.0\"?>", b"x", "x"),
+      (b"<!-- c --><?xml version=\"1.0\"?>", b"x", "x"),
+      (b"<?xml encoding='UTF-8'?>", b"x", "x"),
+      (b"<?xml version='2.0' foo='1'?>", b"x", "x"),
+      (b"<?xml version=1.0 encoding=UTF-8 standalone='yes'?>", b"x", "x"),
+      (b"<?xml-stylesheet encoding='foo'?>", b"a & b", "a & b"),
+      (b"<?xml version='1.0' encoding='UTF-8'?>", b"caf\xe9", "caf\u{fffd}"),
+      (b"<?xml version='1.0' encoding='US-ASCII'?>", b"a & b", "a & b"),
+      (
+        b"<?xml version='1.0' encoding='ISO-8859-1'?>",
+        b"caf\xe9 & \x01",
+        "caf\u{e9} & ",
+      ),
+      (
+        b"\xef\xbb\xbf<?xml version='1.0' encoding='ISO-8859-1'?>",
+        b"\xc3\xa9 &",
+        "\u{e9} &",
+      ),
+      (
+        b"<?xml version='1.0' encoding = \"Windows-1252\"?>",
+        b"a\x93b",
+        "a\u{fffd}b",
+      ),
+    ] {
+      let shown = String::from_utf8_lossy(before);
+      let body = [before, &with_text(text)].concat();
+      assert_eq!(text_and_address(&body).as_deref(), Some(read), "{shown}");
+    }
+    assert_eq!(
+      text_and_address(&with_text(b"a<?xml version='1.0'?>b")).as_deref(),
+      Some("ab")
+    );
+  }
+
+  /// openconnect connects with the first seven. In the others libxml2 finds
+  /// no address, or not where openconnect looks for it.
+  #[test]
+  fn what_the_recovery_pass_leaves_is_refused() {
+    let whole = String::from_utf8(with_text(b"x")).unwrap();
+    let nested = "<a>".repeat(256) + &"</a>".repeat(256);
+    for (name, body) in [
+      ("cut short", whole.replace("</response>", "")),
+      (
+        "cut short in a comment",
+        whole.replace("</response>", "<!-- </response>"),
+      ),
+      ("a wrong end tag", whole.replace("</m>", "</n>")),
+      ("an attribute twice", whole.replace("<m>", "<m a='1' a='2'>")),
+      ("an undeclared prefix", whole.replace("<m>", "<m p:a='1'>")),
+      ("257 levels", whole.replace("</response>", &(nested + "</response>"))),
+      (
+        "a multibyte encoding",
+        format!("<?xml version='1.0' encoding='GB2312'?>{whole}"),
+      ),
+      (
+        "an unknown encoding",
+        format!("<?xml version='1.0' encoding='foo'?>{whole}"),
+      ),
+      ("a missing end tag", whole.replace("</m>", "")),
+      ("a tag in a text", whole.replace("x", "a <b> c")),
+      ("an unquoted attribute", whole.replace("<response>", "<response a=b>")),
+      (
+        "a tag in an attribute",
+        whole.replace("<response>", "<response a='<b>'>"),
+      ),
+      ("a text before the root", format!("x{whole}")),
+    ] {
+      let mut lines = Vec::new();
+      let result = getconfig_answer(Some(body.as_bytes()), CONTEXT, &mut lines);
+      assert_eq!(result, Err(Failure::Invalid), "{name}");
+      assert_eq!(texts(&lines)[0], "Failed to parse non-XML server response", "{name}");
+    }
   }
 
   #[test]
@@ -1536,6 +1782,12 @@ mod tests {
       assert!(document(body.as_bytes()).is_none(), "{body}");
     }
     assert!(document(b"<response>&lt;!DOCTYPE</response>").is_some());
+    let hidden = with_text(b"<!DOC\x01TYPE r [<!ENT\x01ITY e 'v'>]> &e;");
+    assert_eq!(
+      text_and_address(&hidden).as_deref(),
+      Some("<!DOCTYPE r [<!ENTITY e 'v'>]> &e;"),
+      "the repairs make no DTD"
+    );
   }
 
   #[test]

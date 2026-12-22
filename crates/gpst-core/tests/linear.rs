@@ -90,6 +90,18 @@ macro_rules! read_in_linear_time {
   )*};
 }
 
+/// Bodies the reader refuses, though each needs both parses.
+macro_rules! refused_in_linear_time {
+  ($($name:ident: $open:expr, $unit:expr, $close:expr;)*) => {$(
+    #[test]
+    fn $name() {
+      let make = |len| filled($open.as_ref(), $unit.as_ref(), $close.as_ref(), len);
+      assert!(document(&make(SIZES[1])).is_none(), "the shape is read");
+      assert_linear(make, |body| read(body));
+    }
+  )*};
+}
+
 const DEEP: usize = 100;
 
 read_in_linear_time! {
@@ -111,6 +123,37 @@ read_in_linear_time! {
   comments: "<r>", "<!--x-->", "</r>";
   instructions: "<r>", "<?a b?>", "</r>";
   bare_ampersands: "<r>", "&", "</r>";
+  ampersands_before_a_name: "<r>", "&a", "</r>";
+  unknown_entities: "<r>", "&nbsp;", "</r>";
+  numbers_of_no_character: "<r>", "&#0;&#xD800;", "</r>";
+  a_number_without_an_end: "<r>&#", "1", "</r>";
+  less_than_signs: "<r>", "<", "</r>";
+  tags_without_an_end: "<r>", "<a ", "</r>";
+  end_tags_without_an_end: "<r>", "</a ", "</r>";
+  attributes_without_an_end: "<r>", "<a b='", "</r>";
+  a_tag_of_attributes_without_an_end: "<r><a", " b='c'", "</r>";
+  quotes_after_a_tag: "<r><a b=", "\"'", "</r>";
+  declarations: "<r>", "<!", "</r>";
+  almost_a_dtd: "<r>", "<!doctyp", "</r>";
+  control_characters: "<r>", "\x01", "</r>";
+  bytes_that_are_not_utf8: "<r>", b"x\xe9x", "</r>";
+  ends_of_a_section: "<r>", "]]>", "</r>";
+  repaired_sections: "<r>&", "<![CDATA[<]]>", "</r>";
+  repaired_comments: "<r>&", "<!--<-->", "</r>";
+  repaired_instructions: "<r>&", "<?a <?>", "</r>";
+  repaired_elements: "<r>&", "<a b='&'>]</a>", "</r>";
+  latin_1: "<?xml version='1.0' encoding='ISO-8859-1'?><r>&", b"\xe9", "</r>";
+}
+
+refused_in_linear_time! {
+  comments_without_an_end: "<r>", "<!-", "-</r>";
+  a_comment_without_an_end: "<r>&<!--", "<!--", "</r>";
+  a_section_without_an_end: "<r>&<![CDATA[", "<![CDATA[]]", "</r>";
+  an_instruction_without_an_end: "<r>&<?a", "<?a ?", "</r>";
+  elements_without_an_end: "<r>", "<a>", "</r>";
+  end_tags: "<r>", "</a>", "</r>";
+  nothing_but_less_than_signs: "", "<", "";
+  javascript: "var respStatus = \"Error\";\nvar respMsg = \"", "\\\"<b>&", "\";\nthisForm.inputStr.value = \"\";\n";
 }
 
 /// Half of the body declares namespaces, the other half has elements in
@@ -149,6 +192,24 @@ fn a_long_namespace_of_every_attribute() {
     |len| {
       let open = format!("<r xmlns:p='{}'>", "u".repeat((len / 2).min(4000)));
       filled(open.as_bytes(), b"<a p:b='' p:c='' p:d=''/>", b"</r>", len)
+    },
+    |body| read(body),
+  );
+}
+
+/// A value written as references passes xml-rs' limit for one.
+#[test]
+fn a_namespace_of_references_of_every_attribute() {
+  let attributes: String = (0..250).map(|number| format!(" p:a{number}=''")).collect();
+  assert_linear(
+    |len| {
+      let open = format!("<r xmlns:p='{}'>", "&#65;".repeat(len / 10));
+      filled(
+        open.as_bytes(),
+        format!("<a{attributes}/>").as_bytes(),
+        b"</r>",
+        len.max(8192),
+      )
     },
     |body| read(body),
   );
