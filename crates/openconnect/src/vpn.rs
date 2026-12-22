@@ -95,6 +95,7 @@ pub struct Vpn {
   dns_domains: Option<CString>,
   ignore_tls_errors: bool,
   gateway_ip_family: u8,
+  hip_interval: u32,
 
   callback: OnConnectedCallback,
   reconnected_callback: OnReconnectedCallback,
@@ -139,7 +140,7 @@ impl Vpn {
     self.attempt(ffi::connect)
   }
 
-  fn attempt(&self, run: impl FnOnce(&ffi::ConnectOptions) -> i32) -> ConnectEnd {
+  pub(crate) fn attempt(&self, run: impl FnOnce(&ffi::ConnectOptions) -> i32) -> ConnectEnd {
     self.tunnel.reset();
     let options = self.build_connect_options();
     let code = {
@@ -314,6 +315,8 @@ impl Vpn {
       ignore_tls_errors: self.ignore_tls_errors as u32,
 
       gateway_ip_family: self.gateway_ip_family.into(),
+
+      hip_interval: self.hip_interval,
     }
   }
 
@@ -388,6 +391,7 @@ pub struct VpnBuilder {
   ignore_tls_errors: bool,
   gateway_ip_family: u8,
   peer_cert_pin: Option<String>,
+  hip_interval: u32,
 }
 
 impl VpnBuilder {
@@ -424,6 +428,7 @@ impl VpnBuilder {
       ignore_tls_errors: false,
       gateway_ip_family: 0,
       peer_cert_pin: None,
+      hip_interval: 0,
     }
   }
 
@@ -554,6 +559,13 @@ impl VpnBuilder {
     self
   }
 
+  /// The HIP check interval in seconds instead of openconnect's 3600.
+  #[cfg(any(test, feature = "testing"))]
+  pub fn hip_interval(mut self, seconds: u32) -> Self {
+    self.hip_interval = seconds;
+    self
+  }
+
   /// `pin-sha256:<base64>` of the public key of the gateway certificate that
   /// the sign-in verified. A tunnel certificate that fails verification is
   /// accepted when it has this key.
@@ -642,6 +654,7 @@ impl VpnBuilder {
       dns_domains: opt_c_string("DNS domains", self.dns_domains.as_deref())?,
       ignore_tls_errors: self.ignore_tls_errors,
       gateway_ip_family: self.gateway_ip_family,
+      hip_interval: self.hip_interval,
 
       callback: Default::default(),
       reconnected_callback: Default::default(),
@@ -701,7 +714,14 @@ fn csd_group_of(uid: u32, primary_gid: Option<u32>) -> Result<u32, VpnError> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use gp_testgw::{
+    At, Carrier, ConfigTemplate, Conns, Device, Fault, Gateway, Records, RequestKind, Setup, Suite, device::ECHO_ID,
+    scenario::DeviceKnobs,
+  };
   use std::ffi::{CString, c_void};
+  use std::os::fd::AsFd;
+  use std::os::unix::net::UnixDatagram;
+  use std::sync::mpsc;
   use tunnel_types::LOGOUT_TIMEOUT;
 
   fn builder() -> VpnBuilder {
@@ -906,42 +926,48 @@ mod tests {
     assert_eq!(vpn.statistics(), None, "no attempt runs");
   }
 
+  /// A gateway on 127.0.0.1 with `setup` in strict mode, and a builder for a
+  /// tunnel to it.
+  fn gateway(setup: Setup) -> (Gateway, VpnBuilder) {
+    let gateway = Gateway::start(setup.strict());
+    let builder = Vpn::builder(&gateway.url(), "authcookie=x").script("/bin/sh".to_string());
+    (gateway, builder)
+  }
+
+  /// Runs `vpn`'s main loop on one end of a socketpair; returns the other end,
+  /// the device's, and a receiver of the attempt's end.
+  fn run_on_tun(vpn: &Arc<Vpn>) -> (UnixDatagram, mpsc::Receiver<ConnectEnd>) {
+    let (tun, device) = UnixDatagram::pair().unwrap();
+    let (done, ended) = mpsc::channel();
+    let runner = Arc::clone(vpn);
+    std::thread::spawn(move || done.send(crate::testing::run_mainloop(&runner, tun.as_fd())));
+    (device, ended)
+  }
+
   /// A gateway that drops the tunnel's reconnect and never answers the logout
   /// that follows, as after a network loss.
   #[test]
   fn a_lost_session_keeps_its_cause_and_ends_once_the_logout_timed_out() {
-    use std::os::fd::AsRawFd;
     use std::time::Instant;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-      drop(listener.accept());
-      let unanswered = listener.accept();
-      std::thread::sleep(Duration::from_secs(60));
-      drop(unanswered);
-    });
-    let vpn = Arc::new(
-      Vpn::builder(&format!("https://127.0.0.1:{port}/"), "authcookie=x")
-        .script("/bin/sh".to_string())
-        .reconnect_timeout(0)
-        .build()
-        .unwrap(),
+    let (_gateway, builder) = gateway(
+      Setup::default()
+        .fault(Fault::ClosedAtAccept {
+          connections: Conns::Only(0),
+        })
+        .fault(Fault::SilentHandshake {
+          connections: Conns::From(1),
+        }),
     );
+    let vpn = Arc::new(builder.reconnect_timeout(0).build().unwrap());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     {
       let seen = Arc::clone(&seen);
       vpn.set_on_transport_changed(move |transport| seen.lock().unwrap().push(transport));
     }
 
-    let (tunnel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-    let (done, ended) = std::sync::mpsc::channel();
     let started = Instant::now();
-    let runner = Arc::clone(&vpn);
-    std::thread::spawn(move || {
-      let end = runner.attempt(|options| ffi::run_mainloop(options, tunnel.as_raw_fd()));
-      done.send(end)
-    });
+    let (_device, ended) = run_on_tun(&vpn);
     let end = ended
       .recv_timeout(Duration::from_secs(20))
       .expect("the logout was not given up");
@@ -972,66 +998,53 @@ mod tests {
   /// handshake, which GnuTLS alone would wait 40 s for.
   #[test]
   fn a_pause_is_reported_as_the_main_loop_resumes_before_the_gateway_answers() {
-    use crate::test_gateway::read_client_hello;
-    use std::os::fd::AsRawFd;
-    use std::sync::mpsc;
-
     for mute in [false, true] {
-      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-      let port = listener.local_addr().unwrap().port();
-      let (accepted, connections) = mpsc::channel();
-      std::thread::spawn(move || {
-        let mut unanswered = Vec::new();
-        for stream in listener.incoming().flatten() {
-          if mute {
-            if !read_client_hello(&stream) {
-              continue;
-            }
-            unanswered.push(stream);
-          }
-          if accepted.send(()).is_err() {
-            break;
-          }
+      let fault = if mute {
+        Fault::SilentHandshake {
+          connections: Conns::All,
         }
-      });
-      let vpn = Arc::new(
-        Vpn::builder(&format!("https://127.0.0.1:{port}/"), "authcookie=x")
-          .script("/bin/sh".to_string())
-          .reconnect_timeout(60)
-          .build()
-          .unwrap(),
-      );
+      } else {
+        Fault::ClosedAtAccept {
+          connections: Conns::All,
+        }
+      };
+      let (gateway, builder) = gateway(Setup::default().fault(fault));
+      // The connections on which the attempt waits for the gateway, or which
+      // the gateway dropped.
+      let reached = move |records: &Records| {
+        let connections = records.connections.iter();
+        connections
+          .filter(|connection| !mute || connection.client_hello.is_some())
+          .count()
+      };
+      let vpn = Arc::new(builder.reconnect_timeout(60).build().unwrap());
       let (reconnected, reconnects) = mpsc::channel();
       vpn.set_on_reconnected(move || {
         let _ = reconnected.send(());
       });
+      let (_device, ended) = run_on_tun(&vpn);
 
-      let (tunnel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-      let (done, ended) = mpsc::channel();
-      let runner = Arc::clone(&vpn);
-      std::thread::spawn(move || {
-        let end = runner.attempt(|options| ffi::run_mainloop(options, tunnel.as_raw_fd()));
-        done.send(end)
-      });
-
-      let gateway = if mute { "mute" } else { "dropping" };
-      connections
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| panic!("{gateway}: the attempt did not reconnect"));
+      let name = if mute { "mute" } else { "dropping" };
+      gateway
+        .wait(Duration::from_secs(10), |records| (reached(records) > 0).then_some(()))
+        .unwrap_or_else(|| panic!("{name}: the attempt did not reconnect"));
+      let before = reached(&gateway.records());
       vpn.pause();
       reconnects
         .recv_timeout(Duration::from_secs(5))
-        .unwrap_or_else(|_| panic!("{gateway}: the resume was not reported"));
-      connections
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| panic!("{gateway}: the attempt did not reconnect after the resume"));
+        .unwrap_or_else(|_| panic!("{name}: the resume was not reported"));
+      gateway
+        .wait(Duration::from_secs(10), |records| {
+          (reached(records) > before).then_some(())
+        })
+        .unwrap_or_else(|| panic!("{name}: the attempt did not reconnect after the resume"));
       vpn.disconnect();
       let end = ended
         .recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(2))
-        .unwrap_or_else(|_| panic!("{gateway}: the attempt did not end"));
+        .unwrap_or_else(|_| panic!("{name}: the attempt did not end"));
 
-      assert_eq!(end, ConnectEnd::Cancelled, "{gateway}");
-      assert!(reconnects.try_recv().is_err(), "{gateway}: reported twice");
+      assert_eq!(end, ConnectEnd::Cancelled, "{name}");
+      assert!(reconnects.try_recv().is_err(), "{name}: reported twice");
     }
   }
 
@@ -1039,21 +1052,13 @@ mod tests {
   /// reconnect keeps them, though the gateway then sends other ones.
   #[test]
   fn a_reconnect_keeps_the_settings_of_the_setup() {
-    use crate::test_gateway::tunnel_gateway;
-    use std::os::fd::AsRawFd;
-    use std::sync::mpsc;
-
-    let url = tunnel_gateway(
-      "<response><ip-address>10.0.0.2</ip-address><netmask>255.255.255.255</netmask>\
-       <dns><member>10.0.0.53</member></dns><access-routes><member>10.30.0.0/16</member></access-routes></response>",
-    );
-    let vpn = Arc::new(
-      Vpn::builder(&url, "authcookie=x")
-        .script("/bin/sh".to_string())
-        .ignore_tls_errors(true)
-        .build()
-        .unwrap(),
-    );
+    let (_gateway, builder) = gateway(Setup::tls_only().config(|config| ConfigTemplate {
+      gw_address: None,
+      dns: vec!["10.0.0.53".to_string()],
+      access_routes: vec!["10.30.0.0/16".to_string()],
+      ..config
+    }));
+    let vpn = Arc::new(builder.ignore_tls_errors(true).build().unwrap());
     let setup = Configuration {
       interface: "tun0".to_string(),
       included_routes: vec!["10.20.0.0/16".to_string()],
@@ -1076,13 +1081,7 @@ mod tests {
       let _ = reconnected.send(());
     });
 
-    let (tunnel, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-    let (done, ended) = mpsc::channel();
-    let runner = Arc::clone(&vpn);
-    std::thread::spawn(move || {
-      let end = runner.attempt(|options| ffi::run_mainloop(options, tunnel.as_raw_fd()));
-      done.send(end)
-    });
+    let (_device, ended) = run_on_tun(&vpn);
     reconnects
       .recv_timeout(Duration::from_secs(10))
       .expect("the tunnel did not come back");
@@ -1095,41 +1094,22 @@ mod tests {
     assert_eq!(end, ConnectEnd::Cancelled);
   }
 
-  /// Send packets through a tunnel to a gateway, 50 a second, until it saw the
-  /// request `last`. Returns the requests and packets the gateway got.
-  fn tunnel_until(
-    gateway: &crate::test_gateway::SlowGateway,
-    last: (usize, &str),
-  ) -> (Vec<crate::test_gateway::Request>, Vec<crate::test_gateway::Packet>) {
-    use std::os::fd::AsRawFd;
-    use std::sync::mpsc;
+  /// Pings through a tunnel to `gateway`, 50 a second, until connection
+  /// `conn` sent `last`, and a little longer. Returns what the gateway saw.
+  fn tunnel_until((gateway, builder): (Gateway, VpnBuilder), (conn, last): (usize, RequestKind)) -> Records {
+    let vpn = Arc::new(builder.ignore_tls_errors(true).dpd_interval(2).build().unwrap());
+    let (tun, ended) = run_on_tun(&vpn);
+    let knobs = DeviceKnobs {
+      interval: Duration::from_millis(20),
+      quiet: Vec::new(),
+    };
+    let device = Device::start(tun, gateway.started(), &knobs).unwrap();
 
-    let vpn = Arc::new(
-      Vpn::builder(&gateway.url, "authcookie=x")
-        .script("/bin/sh".to_string())
-        .ignore_tls_errors(true)
-        .dpd_interval(2)
-        .build()
-        .unwrap(),
-    );
-    let (tunnel, device) = std::os::unix::net::UnixDatagram::pair().unwrap();
-    let (done, ended) = mpsc::channel();
-    let runner = Arc::clone(&vpn);
-    std::thread::spawn(move || {
-      let end = runner.attempt(|options| ffi::run_mainloop(options, tunnel.as_raw_fd()));
-      done.send(end)
+    let found = gateway.wait(Duration::from_secs(60), |records| {
+      records.requests_on(conn).contains(&last).then_some(())
     });
-    std::thread::spawn(move || {
-      while device.send(b"E ping").is_ok() {
-        std::thread::sleep(Duration::from_millis(20));
-      }
-    });
-
-    let mut requests = Vec::new();
-    while requests.last() != Some(&(last.0, last.1.to_string())) {
-      let request = gateway.requests.recv_timeout(Duration::from_secs(20));
-      requests.push(request.unwrap_or_else(|_| panic!("no {last:?} after {requests:?}")));
-    }
+    let requests = gateway.records().requests_per_connection();
+    assert!(found.is_some(), "no {last:?} on connection {conn}: {requests:?}");
     // Long enough for packets after that request.
     std::thread::sleep(Duration::from_millis(500));
     vpn.disconnect();
@@ -1137,75 +1117,171 @@ mod tests {
       .recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(2))
       .expect("the attempt did not end");
     assert_eq!(end, ConnectEnd::Cancelled);
-    (requests, gateway.packets.try_iter().collect())
+    device.stop();
+    gateway.stop()
   }
 
-  /// The paths of the requests on one connection.
-  fn paths(requests: &[crate::test_gateway::Request], connection: usize) -> Vec<&str> {
-    let of_connection = requests.iter().filter(|(number, _)| *number == connection);
-    of_connection.map(|(_, path)| path.as_str()).collect()
+  /// When the device's pings came in at the gateway, and over what.
+  fn pings(records: &Records) -> Vec<(Duration, Carrier)> {
+    let pings = records
+      .data()
+      .filter(|arrival| arrival.echo.is_some_and(|(id, _)| id == ECHO_ID));
+    pings.map(|arrival| (arrival.at, arrival.carrier)).collect()
   }
 
-  fn longest_gap(packets: &[crate::test_gateway::Packet]) -> Duration {
-    packets.windows(2).map(|pair| pair[1].0 - pair[0].0).max().unwrap()
+  fn longest_gap(pings: &[(Duration, Carrier)]) -> Duration {
+    gp_testgw::measures::longest_gap(&pings.iter().map(|(at, _)| *at).collect::<Vec<_>>()).unwrap()
   }
 
-  const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
-  const HIP_CHECK: &str = "/ssl-vpn/hipreportcheck.esp";
+  /// A gateway with a rekey due `rekey` after each configuration, which takes
+  /// `delay` over the first answer on every connection after the first.
+  fn slow_gateway(setup: Setup, rekey: Duration, delay: Duration) -> (Gateway, VpnBuilder) {
+    let setup = setup.config(|config| config.rekey_every(rekey));
+    if delay.is_zero() {
+      gateway(setup)
+    } else {
+      gateway(setup.fault(Fault::FirstAnswerDelay {
+        from_connection: 1,
+        delay,
+      }))
+    }
+  }
+
+  use RequestKind::{Getconfig as GETCONFIG, HipCheck as HIP_CHECK, TunnelGet as TLS_TUNNEL};
 
   /// The gateway takes 3 s over the first answer on a new connection, and
   /// drops the old ESP keys as it hands out new ones.
   #[test]
   fn a_rekey_keeps_the_tunnel_going_while_the_gateway_takes_its_time() {
-    use crate::test_gateway::{Carrier, TLS_TUNNEL, slow_gateway};
-
     let delay = Duration::from_secs(3);
-    let tls = std::thread::spawn(move || {
-      let gateway = slow_gateway(Carrier::Tls, Duration::from_secs(1), delay);
-      tunnel_until(&gateway, (2, TLS_TUNNEL))
-    });
-    let gateway = slow_gateway(Carrier::Esp, Duration::from_secs(1), delay);
-    let esp = tunnel_until(&gateway, (2, HIP_CHECK));
+    let rekey = Duration::from_secs(1);
+    let tls = std::thread::spawn(move || tunnel_until(slow_gateway(Setup::tls_only(), rekey, delay), (2, TLS_TUNNEL)));
+    let esp = tunnel_until(slow_gateway(Setup::default(), rekey, delay), (2, HIP_CHECK));
 
-    for (requests, packets) in [&esp, &tls.join().unwrap()] {
-      let took = packets.last().unwrap().0 - packets[0].0;
+    for records in [&esp, &tls.join().unwrap()] {
+      let requests = records.requests_per_connection();
+      let pings = pings(records);
+      let took = pings.last().unwrap().0 - pings[0].0;
       assert!(took > delay, "the tunnel carried packets for {took:?}: {requests:?}");
-      let gap = longest_gap(packets);
+      let gap = longest_gap(&pings);
       assert!(
         gap < Duration::from_secs(1),
         "the tunnel stood still for {gap:?}: {requests:?}"
       );
-      assert_eq!(paths(requests, 0)[..2], [GETCONFIG, HIP_CHECK]);
-      assert_eq!(paths(requests, 1)[..3], [HIP_CHECK, GETCONFIG, HIP_CHECK], "the rekey");
+      assert_eq!(requests[0][..2], [GETCONFIG, HIP_CHECK]);
+      assert_eq!(requests[1][..3], [HIP_CHECK, GETCONFIG, HIP_CHECK], "the rekey");
     }
   }
 
-  /// Every second or so a packet still comes in, so the gateway is no dead
-  /// peer. The TLS tunnel then stays, also after the next rekey.
+  /// The gateway answers one ping in 50 over ESP, and every probe until the
+  /// first rekey, after which it answers only the first probe of each
+  /// configuration. Every second or so a packet still comes in, so the
+  /// gateway is no dead peer. The TLS tunnel then stays, also after the next
+  /// rekey.
   #[test]
   #[ignore = "takes 25 s"]
   fn a_gateway_that_loses_most_esp_packets_after_a_rekey_gets_a_tls_tunnel() {
-    use crate::test_gateway::{Carrier, TLS_TUNNEL, slow_gateway};
+    let lossy = Setup::default()
+      .fault(Fault::ProbesUnanswered {
+        from: At::Config(2, Duration::ZERO),
+        first_answered: true,
+      })
+      .fault(Fault::DataAnsweredOneIn { from: At::START, k: 50 });
+    let gateway = slow_gateway(lossy, Duration::from_secs(12), Duration::ZERO);
+    let records = tunnel_until(gateway, (3, TLS_TUNNEL));
 
-    let gateway = slow_gateway(Carrier::LossyEspAfterRekey, Duration::from_secs(12), Duration::ZERO);
-    let (requests, packets) = tunnel_until(&gateway, (3, TLS_TUNNEL));
-
-    assert_eq!(paths(&requests, 0), [GETCONFIG, HIP_CHECK]);
+    let requests = records.requests_per_connection();
+    assert_eq!(requests[0], [GETCONFIG, HIP_CHECK]);
+    assert_eq!(requests[1], [HIP_CHECK, GETCONFIG, HIP_CHECK], "the first rekey");
+    assert_eq!(requests[2], [TLS_TUNNEL], "instead of ESP");
     assert_eq!(
-      paths(&requests, 1),
-      [HIP_CHECK, GETCONFIG, HIP_CHECK],
-      "the first rekey"
-    );
-    assert_eq!(paths(&requests, 2), [TLS_TUNNEL], "instead of ESP");
-    assert_eq!(
-      paths(&requests, 3),
+      requests[3],
       [HIP_CHECK, GETCONFIG, HIP_CHECK, TLS_TUNNEL],
       "the second rekey"
     );
-    let first_tls = packets.iter().position(|(_, tls)| *tls).expect("no packet over TLS");
-    assert!(packets[first_tls..].iter().all(|(_, tls)| *tls), "ESP came back");
-    let gap = longest_gap(&packets);
+    let pings = pings(&records);
+    let first_tls = pings
+      .iter()
+      .position(|(_, carrier)| *carrier == Carrier::Tls)
+      .expect("no packet over TLS");
+    assert!(
+      pings[first_tls..].iter().all(|(_, carrier)| *carrier == Carrier::Tls),
+      "ESP came back"
+    );
+    let gap = longest_gap(&pings);
     assert!(gap < Duration::from_secs(1), "the tunnel stood still for {gap:?}");
+  }
+
+  /// gp-testgw's ESP on OpenSSL and openconnect's on GnuTLS agree in every
+  /// suite: the device's pings go over ESP and come back over it.
+  #[test]
+  fn every_esp_suite_of_the_test_gateway_carries_the_tunnel() {
+    let runs = Suite::ALL.map(|suite| {
+      std::thread::spawn(move || {
+        let (gateway, builder) = gateway(Setup::esp(suite));
+        let vpn = Arc::new(builder.ignore_tls_errors(true).build().unwrap());
+        let (tun, ended) = run_on_tun(&vpn);
+        let device = Device::start(tun, gateway.started(), &DeviceKnobs::default()).unwrap();
+        let over_esp = |records: &Records| {
+          let pings = records.data().filter(|arrival| arrival.carrier == Carrier::Esp);
+          pings.filter_map(|arrival| arrival.echo).collect::<Vec<_>>()
+        };
+        gateway.wait(Duration::from_secs(20), |records| {
+          (over_esp(records).len() >= 5).then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        vpn.disconnect();
+        let end = ended.recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(2));
+        let log = device.stop();
+        let records = gateway.stop();
+        let esp_pings = over_esp(&records);
+        let answered = log
+          .answers
+          .iter()
+          .filter(|answer| esp_pings.contains(&(ECHO_ID, answer.ping as u16)))
+          .count();
+        (suite, end, answered, records)
+      })
+    });
+    for run in runs {
+      let (suite, end, answered, records) = run.join().unwrap();
+      assert_eq!(end, Ok(ConnectEnd::Cancelled), "{suite:?}");
+      assert!(answered >= 5, "{suite:?}: {answered} pings answered over ESP");
+      assert!(
+        !records.requests_per_connection().concat().contains(&TLS_TUNNEL),
+        "{suite:?}"
+      );
+      assert_eq!((records.esp.forged, records.esp.malformed), (0, 0), "{suite:?}");
+    }
+  }
+
+  #[test]
+  fn the_hip_interval_reaches_openconnect() {
+    let (gateway, builder) = gateway(Setup::default());
+    let vpn = Arc::new(builder.ignore_tls_errors(true).hip_interval(2).build().unwrap());
+    let (_device, ended) = run_on_tun(&vpn);
+    let hip_checks = |records: &Records| {
+      let requests = records.connections.iter().flat_map(|connection| &connection.requests);
+      requests
+        .filter(|request| request.kind == HIP_CHECK)
+        .map(|request| request.at)
+        .collect::<Vec<_>>()
+    };
+    let checks = gateway.wait(Duration::from_secs(10), |records| {
+      let checks = hip_checks(records);
+      (checks.len() >= 2).then_some(checks)
+    });
+    vpn.disconnect();
+    assert_eq!(
+      ended.recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(2)),
+      Ok(ConnectEnd::Cancelled)
+    );
+    let checks = checks.expect("no second HIP check");
+    let interval = checks[1] - checks[0];
+    assert!(
+      (Duration::from_secs(1)..Duration::from_secs(4)).contains(&interval),
+      "{interval:?}"
+    );
   }
 
   /// The exit code of `child`, or `None` when it did not exit within `limit`,
@@ -1268,13 +1344,43 @@ mod tests {
     assert_eq!(vpn.last_error_line(), None, "openconnect never ran");
   }
 
+  /// Where a [`silent_gateway`] stops answering.
+  #[derive(Debug, Clone, Copy)]
+  enum Silence {
+    /// The TLS handshake is never answered, as behind a middlebox that lets
+    /// TCP through and drops the rest.
+    Handshake,
+    /// The tunnel's configuration request is never answered.
+    GetConfig,
+    /// The configuration request is answered, and the HIP check the tunnel
+    /// sends next on the same connection never is.
+    HipCheck,
+  }
+
+  /// A gateway that stops answering every connection at `silence`.
+  fn silent_gateway(silence: Silence) -> (Gateway, VpnBuilder) {
+    let fault = match silence {
+      Silence::Handshake => Fault::SilentHandshake {
+        connections: Conns::All,
+      },
+      Silence::GetConfig => Fault::silent_at(GETCONFIG),
+      Silence::HipCheck => Fault::silent_at(HIP_CHECK),
+    };
+    gateway(Setup::tls_only().fault(fault))
+  }
+
+  /// Whether the tunnel waits for the gateway at its silence within `limit`.
+  fn waits_for(gateway: &Gateway, limit: Duration) -> bool {
+    gateway
+      .wait(limit, |records| records.connections.first()?.silent)
+      .is_some()
+  }
+
   /// openconnect's code cannot tell them apart: a pause interrupts the same
   /// waits of the setup as a disconnect does. Either reaches the wait at once,
   /// also a TLS handshake, which GnuTLS alone would wait 40 s for.
   #[test]
   fn only_a_disconnect_ends_an_attempt_as_cancelled() {
-    use crate::test_gateway::{Silence, silent_gateway};
-
     let disconnect: fn(&Vpn) = Vpn::disconnect;
     let pause: fn(&Vpn) = Vpn::pause;
     for (silence, command, expected) in [
@@ -1285,18 +1391,13 @@ mod tests {
       (Silence::HipCheck, disconnect, ConnectEnd::Cancelled),
       (Silence::HipCheck, pause, ConnectEnd::Exited(-libc::EIO)),
     ] {
-      let (url, waits) = silent_gateway(silence);
-      let vpn = Arc::new(
-        Vpn::builder(&url, "authcookie=x")
-          .script("/bin/sh".to_string())
-          .ignore_tls_errors(true)
-          .build()
-          .unwrap(),
-      );
+      let (gateway, builder) = silent_gateway(silence);
+      let vpn = Arc::new(builder.ignore_tls_errors(true).build().unwrap());
       let ended = spawn_connect(Arc::clone(&vpn));
-      waits
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| panic!("{silence:?}, {expected:?}: the attempt did not reach the gateway"));
+      assert!(
+        waits_for(&gateway, Duration::from_secs(10)),
+        "{silence:?}, {expected:?}: the attempt did not reach the gateway"
+      );
       command(&vpn);
       let end = ended
         .recv_timeout(Duration::from_secs(5))
@@ -1308,22 +1409,18 @@ mod tests {
   #[test]
   #[ignore = "takes 30 s"]
   fn a_request_the_gateway_never_answers_fails_after_30_s() {
-    use crate::test_gateway::{Silence, silent_gateway};
     use std::time::Instant;
 
     let attempts = [Silence::Handshake, Silence::GetConfig, Silence::HipCheck].map(|silence| {
-      let (url, waits) = silent_gateway(silence);
-      let vpn = Vpn::builder(&url, "authcookie=x")
-        .script("/bin/sh".to_string())
-        .ignore_tls_errors(true)
-        .build()
-        .unwrap();
-      (silence, waits, spawn_connect(Arc::new(vpn)), Instant::now())
+      let (gateway, builder) = silent_gateway(silence);
+      let vpn = builder.ignore_tls_errors(true).build().unwrap();
+      (silence, spawn_connect(Arc::new(vpn)), Instant::now(), gateway)
     });
-    for (silence, waits, ended, started) in attempts {
-      waits
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| panic!("{silence:?}: the attempt did not reach the gateway"));
+    for (silence, ended, started, gateway) in attempts {
+      assert!(
+        waits_for(&gateway, Duration::from_secs(10)),
+        "{silence:?}: the attempt did not reach the gateway"
+      );
       let end = ended
         .recv_timeout(Duration::from_secs(40))
         .unwrap_or_else(|_| panic!("{silence:?}: the request was not given up"));
@@ -1343,19 +1440,10 @@ mod tests {
   #[test]
   #[ignore = "takes 10 s"]
   fn a_gateway_that_takes_no_connection_is_given_up_after_10_s() {
-    use std::os::fd::AsRawFd;
     use std::time::Instant;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    // SAFETY: shortens the queue of a listener this test holds, to one
-    // connection. With that one waiting, the kernel drops the next.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-    let _waiting = std::net::TcpStream::connect(address).unwrap();
-    let vpn = Vpn::builder(&format!("https://{address}/"), "authcookie=x")
-      .script("/bin/sh".to_string())
-      .build()
-      .unwrap();
+    let (_gateway, builder) = gateway(Setup::default().fault(Fault::BacklogFull));
+    let vpn = builder.build().unwrap();
 
     let started = Instant::now();
     let end = connect_within(Arc::new(vpn), Duration::from_secs(20));
@@ -1473,10 +1561,8 @@ mod tests {
   /// which also forgets `ssl_fd`. Closing it before closed it twice.
   #[test]
   fn a_refused_renegotiation_keeps_the_socket_until_the_connection_closes() {
-    use crate::test_gateway::renegotiation_refusing_gateway;
-
-    let (url, closes) = renegotiation_refusing_gateway();
-    let url = CString::new(url).unwrap();
+    let gateway = Gateway::start(Setup::default().strict().fault(Fault::RefuseRenegotiation));
+    let url = CString::new(gateway.url()).unwrap();
     let null = std::ptr::null();
     // SAFETY: a fresh vpninfo that logs nothing, takes the test gateway's
     // certificate and is freed after use.
@@ -1495,12 +1581,14 @@ mod tests {
       assert_eq!(openconnect_parse_url(vpninfo, url.as_ptr()), 0);
       assert_eq!(openconnect_open_https(vpninfo), 0);
       let renegotiated = cstp_handshake(vpninfo, 0);
-      let closed = closes.recv_timeout(Duration::from_secs(5));
+      let closed = gateway.wait(Duration::from_secs(5), |records| {
+        records.connections.first()?.renegotiation
+      });
       openconnect_vpninfo_free(vpninfo);
       (renegotiated, closed)
     };
     assert_eq!(renegotiated, -libc::EIO);
-    assert_eq!(closed, Ok(false), "the failed renegotiation closed the socket");
+    assert_eq!(closed, Some(false), "the failed renegotiation closed the socket");
   }
 
   #[test]

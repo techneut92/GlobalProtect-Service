@@ -1,7 +1,7 @@
 mod command;
 mod ffi;
-#[cfg(test)]
-mod test_gateway;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod tunnel;
 mod vpn;
 mod vpn_utils;

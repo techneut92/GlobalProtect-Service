@@ -480,6 +480,10 @@ static int start_attempt(struct vpn_context *context)
 		openconnect_set_dpd(vpninfo, options->dpd_interval);
 	}
 
+	if (options->hip_interval > 0) {
+		openconnect_set_trojan_interval(vpninfo, options->hip_interval);
+	}
+
 	context->cmd_fd = openconnect_setup_cmd_pipe(vpninfo);
 	if (context->cmd_fd < 0) {
 		attempt_error(context, "openconnect_setup_cmd_pipe failed");

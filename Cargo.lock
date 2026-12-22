@@ -2010,6 +2010,7 @@ dependencies = [
  "autotools",
  "cc",
  "fs_extra",
+ "gp-testgw",
  "is_executable",
  "libc",
  "log",

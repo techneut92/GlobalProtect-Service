@@ -137,7 +137,7 @@ unsafe extern "C" {
 /// The split route as openconnect hands it to the vpnc-script: an IPv4
 /// network with its host bits cleared, or an IPv6 address as given, each with
 /// a prefix length. None for a route openconnect discards.
-fn split_route(route: &CStr) -> Option<String> {
+pub(crate) fn split_route(route: &CStr) -> Option<String> {
   // Room for the route, or the longest IPv4 one that a short address such as
   // `10` becomes, a prefix length it lacks, and the terminator.
   let mut buf = vec![0u8; route.to_bytes().len().max("255.255.255.255".len()) + 8];

@@ -1,6 +1,9 @@
 mod gateway;
 mod tunnel;
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use tunnel::split_route;
+
 use crate::Vpn;
 use log::{debug, info, trace, warn};
 use std::borrow::Cow;
@@ -50,6 +53,8 @@ pub(crate) struct ConnectOptions {
   pub ignore_tls_errors: u32,
 
   pub gateway_ip_family: u32,
+
+  pub hip_interval: u32,
 }
 
 #[repr(C)]
@@ -81,7 +86,7 @@ unsafe extern "C" {
   #[link_name = "vpn_check_peer_cert"]
   fn vpn_check_peer_cert(options: *const ConnectOptions, reason: *const c_char) -> c_int;
 
-  #[cfg(test)]
+  #[cfg(any(test, feature = "testing"))]
   #[link_name = "vpn_run_mainloop"]
   fn vpn_run_mainloop(options: *const ConnectOptions, tun_fd: c_int) -> c_int;
 
@@ -129,7 +134,7 @@ pub(crate) fn check_peer_cert(options: &ConnectOptions, reason: &CStr) -> i32 {
 
 /// Run the main loop of an attempt whose tunnel is up on `tun_fd`, which the
 /// caller keeps open, but whose connection to the gateway is gone.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn run_mainloop(options: &ConnectOptions, tun_fd: RawFd) -> i32 {
   unsafe { vpn_run_mainloop(options, tun_fd) }
 }

@@ -12,7 +12,12 @@ is_executable.workspace = true
 uzers.workspace = true
 libc = "0.2"
 
+[features]
+# Test hooks for the tests of other crates; never in a normal build.
+testing = []
+
 [dev-dependencies]
+gp-testgw = { path = "../gp-testgw" }
 tempfile.workspace = true
 
 [build-dependencies]
