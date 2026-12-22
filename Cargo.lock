@@ -3140,6 +3140,7 @@ version = "1.7.1"
 dependencies = [
  "cc",
  "gp-testgw",
+ "gpst-core",
  "libc",
  "log",
  "openconnect",
