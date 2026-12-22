@@ -1,5 +1,5 @@
 //! A gateway's document, the HTTP answer it comes in, an LZO stream, the
-//! tunnel's frames and its datagrams are read in time linear in their size,
+//! tunnel's frames and its datagrams, those of a load balancer included, are read in time linear in their size,
 //! whatever shape a body's 1 MiB takes and however the reads cut it (design
 //! §7.1).
 //!
@@ -10,17 +10,20 @@
 
 use std::{hint::black_box, iter::once, net::SocketAddr, time::Duration};
 
+use gp_testgw::nlb;
 use gpst_core::{
   Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Packet, Rng, RngError, TaskId, Time,
   codec::{
     gpst,
     http::{MAX_BODY, MAX_HEAD, ResponseParser},
+    nlb::{Elements, Exchange, Families, is_response},
+    tunnel_get::{AnswerDecoder, Progress},
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
   core::{ScriptReason, ScriptStatus},
   esp::{
     PathInfo, Probe, Suite,
-    keys::{DirectionKeys, EspKeys},
+    keys::{DirectionKeys, EspKeys, Key},
     lzo, sa,
   },
   script_env,
@@ -387,6 +390,101 @@ applied_in_linear_time! {
   addresses: "", "<ip-address>10.0.0.2</ip-address>", "";
   keys: "", "<ipsec><ekey-c2s><bits>8</bits><val>00</val></ekey-c2s></ipsec>", "";
   unknown_elements: "", "<a>b</a>", "";
+}
+
+const HS_KEY: [u8; 32] = [7; 32];
+
+/// The secrets of a client that waits for an NLB gateway's response.
+fn exchange() -> Exchange {
+  let key = |bytes: &[u8]| Some(Key(bytes.to_vec()));
+  let elements = Elements {
+    hs_key: key(&HS_KEY),
+    enc_hs_key: key(b"enc"),
+    tunnel_opaque: key(b"opaque"),
+    ..Elements::default()
+  };
+  elements.exchange(&mut Vec::new()).unwrap()
+}
+
+/// A response that gives nobody anything, which the client reads all the
+/// same. `len` is that of the text before it is sealed.
+fn nlb_response(len: usize, open: &[u8], unit: &[u8], close: &[u8]) -> Vec<u8> {
+  let open = [b"<response status=\"success\">", open].concat();
+  let close = [close, b"</response>"].concat();
+  let field = nlb::seal(&HS_KEY, &[1; 12], &filled(&open, unit, &close, len));
+  nlb::datagram(nlb::Framing::ZeroPrefix, &[(4, field.as_bytes())])
+}
+
+/// The longest text that a datagram holds as base64.
+const MAX_TEXT: usize = 48_000;
+const TEXTS: [usize; 3] = [MAX_TEXT / 64, MAX_TEXT / 8, MAX_TEXT];
+
+/// Whether it opened, and the client only missed its addresses.
+fn opens(datagram: &[u8]) -> bool {
+  let client = Families { ipv4: true, ipv6: true };
+  let mut lines = Vec::new();
+  assert!(is_response(datagram));
+  assert_eq!(black_box(exchange().response(datagram, client, &mut lines)), None);
+  assert!(lines.len() < 5, "{} lines", lines.len());
+  lines.last().unwrap().text.contains("missing the IPv4 VIP")
+}
+
+macro_rules! nlb_responses_in_linear_time {
+  ($($name:ident: $open:expr, $unit:expr, $close:expr;)*) => {$(
+    #[test]
+    fn $name() {
+      let make = |len| nlb_response(len, $open.as_ref(), $unit.as_ref(), $close.as_ref());
+      assert!(opens(&make(MAX_TEXT)), "the shape is not read");
+      assert_linear_over(&TEXTS, make, |datagram: &Vec<u8>| {
+        black_box(opens(datagram));
+      });
+    }
+  )*};
+}
+
+nlb_responses_in_linear_time! {
+  nlb_addresses: "", "<ip-address>10.0.0.1</ip-address>", "";
+  nlb_addresses_in_each_other: "<ip-address>".repeat(200), "<a>1</a>", "</ip-address>".repeat(200);
+  nlb_an_address_of_many_parts: "<ip-address>", "1<!---->", "</ip-address>";
+  nlb_a_long_address: "<ipv6-address>", "f", "</ipv6-address>";
+  nlb_server_lists: "", "<dns><member>10.0.0.1</member></dns>", "";
+  nlb_servers: "<dns-v6>", "<member>no</member>", "</dns-v6>";
+  nlb_repairs: "", "&<", "";
+}
+
+/// Refused ones too, of any size a datagram can have.
+#[test]
+fn nlb_responses_that_do_not_open() {
+  type Make = fn(usize) -> Vec<u8>;
+  let shapes: [Make; 4] = [
+    |len| nlb::datagram(nlb::Framing::Ctpg, &[(4, &filled(b"", b"QUFB", b"", len))]),
+    |len| nlb::datagram(nlb::Framing::Ctpg, &[(4, &filled(b"", b" \n\t", b"", len))]),
+    |len| nlb::datagram(nlb::Framing::Ctpg, &[(4, &filled(b"QUFB", b"\0", b"", len))]),
+    |len| nlb::datagram(nlb::Framing::Ctpg, &[(1, &filled(b"", b"QUFB", b"", len))]),
+  ];
+  for make in shapes {
+    assert!(!opens(&make(MAX_TEXT)));
+    assert_linear_over(&TEXTS, make, |datagram| {
+      black_box(opens(datagram));
+    });
+  }
+}
+
+/// The answer to a tunnel GET ends at byte 512, however few come at a time.
+#[test]
+fn a_110_line_in_reads_of_one_byte() {
+  let make = |len| filled(b"110 10.107.0.108   10.107.0.1     ", b" ", b"", len);
+  let feed = |answer: &[u8]| {
+    let mut decoder = AnswerDecoder::new();
+    let mut lines = Vec::new();
+    let mut read = answer.chunks(1).map(|byte| decoder.feed(byte, &mut lines));
+    read.position(|progress| !matches!(progress, Progress::Pending))
+  };
+  assert_eq!(feed(&make(511)), None);
+  assert_eq!(feed(&make(100_000)), Some(511));
+  assert_linear_over(&[64, 512], make, |answer| {
+    black_box(feed(answer));
+  });
 }
 
 struct NoRng;

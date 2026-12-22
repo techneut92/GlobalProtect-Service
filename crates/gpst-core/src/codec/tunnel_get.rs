@@ -96,6 +96,9 @@ impl Text {
 #[derive(Debug, Default)]
 pub struct AnswerDecoder {
   buf: Bytes,
+  /// The bytes of a `110 ` line that earlier reads gave, whose end they did
+  /// not hold.
+  searched: usize,
 }
 
 impl AnswerDecoder {
@@ -119,11 +122,16 @@ impl AnswerDecoder {
     }
     if buf.starts_with(NLB) {
       let line = buf.get(..MAX_ANSWER).unwrap_or(buf);
+      // The word can have begun in an earlier read.
+      let from = self.searched.saturating_sub(START_TUNNEL.len());
+      let rest = line.get(from..).unwrap_or_default();
       // A NUL ends openconnect's string.
-      let end = line.iter().position(|byte| matches!(byte, b'\n' | 0));
-      let line = line.get(..end.unwrap_or(line.len())).unwrap_or_default();
-      let start = line.windows(START_TUNNEL.len()).position(|word| word == START_TUNNEL);
+      let end = rest.iter().position(|byte| matches!(byte, b'\n' | 0));
+      let rest = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
+      let start = rest.windows(START_TUNNEL.len()).position(|word| word == START_TUNNEL);
+      let start = start.and_then(|start| from.checked_add(start));
       if start.is_none() && end.is_none() && line.len() < MAX_ANSWER {
+        self.searched = line.len();
         return Progress::Pending;
       }
       if let Some(started) = start.and_then(|start| started_by_line(buf, start)) {
@@ -273,7 +281,7 @@ mod tests {
   fn the_debug_forms_show_no_content() {
     let mut decoder = AnswerDecoder::new();
     assert_eq!(decoder.feed(b"START", &mut Vec::new()), Progress::Pending);
-    assert_eq!(format!("{decoder:?}"), "AnswerDecoder { buf: Bytes(5) }");
+    assert_eq!(format!("{decoder:?}"), "AnswerDecoder { buf: Bytes(5), searched: 0 }");
     let started = decoder.feed(b"_TUNNELsecret", &mut Vec::new());
     let shown = format!("{started:?}");
     assert!(
