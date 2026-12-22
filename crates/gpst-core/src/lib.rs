@@ -19,6 +19,7 @@ pub mod rng;
 pub mod script_env;
 pub mod settings;
 pub mod time;
+pub mod timers;
 pub mod verify;
 
 pub use config::{ClientOs, CoreConfig, HipConfig, IpFamily, Limits, VerifyPolicy};
