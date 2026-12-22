@@ -24,8 +24,8 @@ use gp_testgw::{
   scenario::ClientAction,
 };
 use gpst_core::{
-  Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, HipConfig, Input, Line, Packet, RngError, TaskId, Time,
-  UdpGen, VerifyPolicy,
+  Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, HipConfig, Input, Limits, Line, Packet, RngError,
+  TaskId, Time, UdpGen, VerifyPolicy,
   config::ClientOs,
   core::{ConnError, EspCounts, NetError, ScriptReason, ScriptStatus},
   esp::PathInfo,
@@ -41,6 +41,8 @@ const CLIENT_UDP: u16 = 50_000;
 /// The length of a datagram with a probe or its answer, with AES-CBC and
 /// HMAC-SHA-1: no other packet here has it.
 pub const PROBE: usize = 84;
+/// The line with which the tunnel makes way for a rekey.
+pub const REKEY: &str = "GlobalProtect rekey due";
 const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&\
                       domain=EXAMPLE&preferred-ip=10.0.0.2&computer=host";
 const HIP_REPORT: &str = "<hip-report name=\"hip-report\"><host-name>host</host-name></hip-report>";
@@ -52,6 +54,13 @@ const TO_CORE: usize = 1;
 const RECORD: usize = 16 * 1024;
 /// When Linux sends a SYN again that got no answer.
 const SYN_AGAIN: [u64; 3] = [1, 3, 7];
+/// The gateway's key.
+const KEY: [u8; 32] = [7; 32];
+/// What the session's own connections check.
+const VERIFY: VerifyPolicy = VerifyPolicy::Main {
+  ignore_errors: true,
+  pin: None,
+};
 /// Packets the kernel keeps for a reader of the device.
 const TUN_QUEUE: usize = 500;
 /// The ICMP id of the packets of [`Plan::greeting`].
@@ -75,6 +84,8 @@ pub enum Sabotage {
   JoinRecords,
   /// The connect script ends before the device is up.
   DeviceUpLate,
+  /// Nothing of the tunnel is read while a connection beside it is open.
+  HoldTunnel,
 }
 
 /// Packets of 1000 bytes that the gateway sends behind each `START_TUNNEL`
@@ -93,7 +104,11 @@ pub struct Plan {
   pub addresses: u8,
   /// How long the gateway's UDP port is closed, from the first datagram on.
   pub udp_closed: Duration,
+  /// From when to when it is closed once more.
+  pub udp_closed_again: Option<(Duration, Duration)>,
   pub greeting: Greeting,
+  /// How much longer the connect script takes than the others.
+  pub connect_script: Duration,
   pub sabotage: Sabotage,
 }
 
@@ -103,7 +118,9 @@ impl Plan {
       scenario,
       addresses: 1,
       udp_closed: Duration::ZERO,
+      udp_closed_again: None,
       greeting: Greeting::default(),
+      connect_script: Duration::ZERO,
       sabotage: Sabotage::None,
     }
   }
@@ -129,6 +146,8 @@ pub struct Run {
   /// The scripts that ran: the start, the end and the reason.
   pub scripts: Vec<(Duration, Duration, ScriptReason)>,
   pub connects: Vec<(Duration, SocketAddr)>,
+  /// Those of the work beside the tunnel, which must show the session's key.
+  pub beside: Vec<Duration>,
   /// The numbers of the [`Plan::greeting`] that the device got.
   pub greeted: Vec<(Duration, u16)>,
   /// Reads of the tunnel that waited in the socket for the core.
@@ -270,6 +289,8 @@ enum What {
 /// One connection as the network sees it.
 struct Wire {
   addr: SocketAddr,
+  /// It carries work beside the tunnel.
+  beside: bool,
   /// The gateway's number for it, once accepted.
   gateway: Option<usize>,
   open: bool,
@@ -389,6 +410,7 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
       lines: Vec::new(),
       scripts: Vec::new(),
       connects: Vec::new(),
+      beside: Vec::new(),
       greeted: Vec::new(),
       left_in_the_socket: 0,
       sockets: Vec::new(),
@@ -411,13 +433,17 @@ fn config(scenario: &Scenario) -> CoreConfig {
     dpd: Some(knobs.dpd),
     esp: !knobs.no_esp,
     reconnect_timeout: secs(knobs.reconnect_timeout.into()),
+    rekey: knobs.rekey,
+    limits: Limits {
+      rekey_floor: knobs
+        .rekey_floor
+        .map_or(Limits::OPENCONNECT.rekey_floor, |floor| secs(floor.into())),
+      ..Limits::OPENCONNECT
+    },
     hip: Some(HipConfig {
       interval: secs(knobs.hip_interval.unwrap_or(3600).into()),
     }),
-    verify: VerifyPolicy::Main {
-      ignore_errors: true,
-      pin: None,
-    },
+    verify: VERIFY,
     ..CoreConfig::new("127.0.0.1", Cookie::new(knobs.cookie.as_deref().unwrap_or(COOKIE)))
   }
 }
@@ -457,7 +483,8 @@ impl World {
       let due = [next, core, self.gateway.deadline()].into_iter().flatten().min();
       let due = due.unwrap_or_else(|| panic!("nothing is left to wait for: {}", self.run));
       assert!(due >= self.now, "a deadline in the past");
-      assert!(due < secs(4000), "the run does not end: {}", self.run);
+      let longest = self.plan.scenario.duration + secs(4000);
+      assert!(due < longest, "the run does not end: {}", self.run);
       self.now = due;
       if next == Some(due) {
         let (_, what) = self.events.pop_first().unwrap();
@@ -609,7 +636,10 @@ impl World {
       Input::Udp { socket, .. } | Input::UdpError { socket, .. } => Some(*socket) == self.socket,
       _ => false,
     };
-    if tunnel && (!self.core.accepts_data() || !self.unread.is_empty()) {
+    let beside = |wire: &Wire| wire.beside && !wire.closed_by_core;
+    if tunnel && self.plan.sabotage == Sabotage::HoldTunnel && self.wires.values().any(beside) {
+      self.at(self.now + millis(10), What::ToCore(input));
+    } else if tunnel && (!self.core.accepts_data() || !self.unread.is_empty()) {
       self.run.left_in_the_socket += 1;
       self.unread.push_back(input);
     } else {
@@ -666,10 +696,16 @@ impl World {
         let after = self.under(millis(20));
         self.at(self.now + after, What::ToCore(input));
       }
-      Action::Connect { conn, addr, .. } => {
+      Action::Connect { conn, addr, verify, .. } => {
         self.run.connects.push((self.now, addr));
+        let beside = verify != VERIFY;
+        if beside {
+          assert_eq!(verify, VerifyPolicy::KnownKey(KEY));
+          self.run.beside.push(self.now);
+        }
         let wire = Wire {
           addr,
+          beside,
           gateway: None,
           open: false,
           closed_by_core: false,
@@ -719,7 +755,10 @@ impl World {
           .find(|(name, _)| name == "TUNDEV")
           .and_then(|(_, value)| value.as_deref());
         assert_eq!(device, self.tun_made.then_some("tun0"), "TUNDEV for {reason:?}");
-        let after = self.under(millis(150));
+        let mut after = self.under(millis(150));
+        if reason == ScriptReason::Connect {
+          after += self.plan.connect_script;
+        }
         self.run.scripts.push((self.now, self.now, reason));
         self.at(self.now + after, What::ScriptEnds(self.run.scripts.len() - 1, task));
       }
@@ -733,7 +772,13 @@ impl World {
       }
       // The result comes still, as one that was on its way would.
       Action::Abandon { .. } => {}
-      Action::Log(line) => self.run.lines.push((self.now, line)),
+      Action::Log(line) => {
+        if line.text == REKEY {
+          // It cuts off what is under way as any reconnect does.
+          self.tunnels_lost.push(self.now);
+        }
+        self.run.lines.push((self.now, line));
+      }
       Action::Event(event) => match event {
         Event::Transport(transport) => self.run.transports.push((self.now, transport)),
         Event::Reconnected => self.run.reconnects.push(self.now),
@@ -754,7 +799,9 @@ impl World {
   /// hears of it.
   fn datagram(&mut self, socket: UdpGen, data: &[u8]) {
     let opens = *self.udp_opens.get_or_insert(self.now + self.plan.udp_closed);
-    if !self.udp_open || self.now < opens {
+    let again = self.plan.udp_closed_again;
+    let closed = again.is_some_and(|(from, until)| (from..until).contains(&self.now));
+    if !self.udp_open || self.now < opens || closed {
       let trip = self.trip();
       let error = NetError("Connection refused".into());
       return self.at(self.now + trip, What::ToCore(Input::UdpError { socket, error }));
@@ -966,12 +1013,16 @@ impl World {
       conn,
       local: "127.0.0.1:50000".parse().unwrap(),
       peer: wire.addr,
-      spki: [7; 32],
+      spki: KEY,
       path: PathInfo {
         path_mtu: Some(1500),
         mss: Some(1460),
       },
-      accepted: Acceptance::ErrorsIgnored("signer not found".into()),
+      accepted: if wire.beside {
+        Acceptance::KnownKey("signer not found".into())
+      } else {
+        Acceptance::ErrorsIgnored("signer not found".into())
+      },
     };
     let at = wire.to_gateway;
     self.at(done, What::ToCore(connected));
