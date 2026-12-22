@@ -2,7 +2,10 @@
 //! from `fuzz/fuzz_targets/`, and fuzz-lite below runs them in every
 //! `cargo test` over the committed corpus and seeded inputs.
 
-use std::collections::BTreeSet;
+use std::{
+  collections::BTreeSet,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use tunnel_types::configuration::{self, IpInfo, MAX_ENTRIES, MAX_TEXT, MAX_TOTAL};
 
@@ -15,7 +18,11 @@ use crate::{
     xml::{self, Context},
   },
   cookie::filter_opts,
-  esp::{PathInfo, Suite, keys::DirectionKeys},
+  esp::{
+    Inbound, Outbound, PathInfo, Probe, ReplayWindow, Suite,
+    keys::DirectionKeys,
+    sa::{Dropped, InboundCounts, next_header_of},
+  },
   rng::{Rng, RngError},
   script_env,
   settings::{self, Attempt, Settings},
@@ -391,6 +398,66 @@ pub fn test_keys(suite: Suite) -> DirectionKeys {
   }
 }
 
+const FUZZ_SPI: u32 = 0x6400_0001;
+
+/// `esp_open`: the first byte chooses the suite. The rest, as a datagram,
+/// is dropped or opened without a panic; as a tunnel packet, it is sealed
+/// and opens to itself once, while a copy with one byte flipped fails and
+/// moves neither the window nor any count but `forged` or `unknown_spi`.
+pub fn esp_open(data: &[u8]) {
+  let Some((&choice, data)) = data.split_first() else {
+    return;
+  };
+  let suite = Suite::ALL[usize::from(choice) % Suite::ALL.len()];
+  let keys = test_keys(suite);
+  let mut inbound = Inbound::new(suite, FUZZ_SPI, &keys).unwrap();
+  if let Ok(opened) = inbound.open(Packet::new(data)) {
+    assert!(opened.packet.len() < data.len());
+  }
+
+  let mut rng = CountingRng(u64::from(choice));
+  let mut outbound = Outbound::new(suite, FUZZ_SPI, &keys, &mut rng).unwrap();
+  let mut inbound = Inbound::new(suite, FUZZ_SPI, &keys).unwrap();
+  let wire = outbound
+    .seal(Packet::new(data), None, &mut rng, &mut Vec::new())
+    .unwrap()
+    .to_vec();
+
+  let at = (usize::from(choice) * 31 + data.len()) % wire.len();
+  let mut flipped = wire.clone();
+  flipped[at] ^= 1 << (choice % 8);
+  let (counts, window) = (inbound.counts(), *inbound.window());
+  let mut expected = counts;
+  if at < 4 {
+    let spi = u32::from_be_bytes(flipped[..4].try_into().unwrap());
+    assert_eq!(
+      inbound.open(Packet::new(&flipped)).unwrap_err(),
+      Dropped::UnknownSpi(spi)
+    );
+    expected.unknown_spi += 1;
+    expected.last_unknown_spi = spi;
+  } else {
+    assert_eq!(
+      inbound.open(Packet::new(&flipped)).unwrap_err(),
+      Dropped::Forged,
+      "byte {at}"
+    );
+    expected.forged += 1;
+  }
+  assert_eq!((inbound.counts(), *inbound.window()), (expected, window));
+
+  match inbound.open(Packet::new(&wire)) {
+    Ok(opened) => {
+      assert_eq!(opened.packet.data(), data);
+      assert_eq!((opened.seq, opened.next_header), (1, next_header_of(data)));
+    }
+    Err(dropped) => assert!(data.is_empty(), "{dropped:?}"),
+  }
+  assert_eq!(inbound.open(Packet::new(&wire)).unwrap_err(), Dropped::Stale(1));
+  let InboundCounts { stale, .. } = inbound.counts();
+  assert_eq!(stale, 1);
+}
+
 /// The replay window's meaning without its bitmap: a set of the numbers
 /// seen, judged against the highest.
 #[derive(Debug, Default)]
@@ -411,6 +478,69 @@ impl ReplayReference {
     }
     fresh
   }
+}
+
+/// `replay_window`: five bytes per sequence number, a mode and a value:
+/// the value itself, or a step forward or back from the highest seen. The
+/// window agrees with its reference on each.
+pub fn replay_window(data: &[u8]) {
+  let mut window = ReplayWindow::new();
+  let mut reference = ReplayReference::default();
+  let mut highest = 0u32;
+  for [mode, value @ ..] in data.as_chunks::<5>().0 {
+    let value = u32::from_be_bytes(*value);
+    let seq = match mode % 3 {
+      0 => value,
+      1 => highest.wrapping_add(value % 130),
+      _ => highest.wrapping_sub(value % 80),
+    };
+    let accepted = window.accept(seq);
+    assert_eq!(accepted, reference.accept(seq), "{seq:#x}");
+    if accepted {
+      highest = highest.max(seq);
+    }
+  }
+}
+
+/// `probe_answer`: the first byte chooses the suite and the family, the
+/// rest is an inner packet. Testing it never panics, an answer carries the
+/// payload, and the gateway's reply to a probe is an answer while the probe
+/// itself is not.
+pub fn probe_answer(data: &[u8]) {
+  let Some((&choice, data)) = data.split_first() else {
+    return;
+  };
+  let suite = Suite::ALL[usize::from(choice) % Suite::ALL.len()];
+  let (source, target) = if choice & 0x80 == 0 {
+    (
+      IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+      IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)),
+    )
+  } else {
+    (
+      IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
+      IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+    )
+  };
+  let probe = Probe::new(suite, source, target).unwrap();
+  if probe.is_answer(data) {
+    let payload = probe.payload();
+    assert!(data.windows(payload.len()).any(|window| window == payload));
+  }
+
+  let seq = data.len() as u32;
+  let request = probe.packet(seq, &mut CountingRng(seq.into())).to_vec();
+  assert!(!probe.is_answer(&request));
+  let mut reply = request.clone();
+  let (addresses, icmp, kind) = match target {
+    IpAddr::V4(_) => (12..20, 20, 0),
+    IpAddr::V6(_) => (8..40, 40, 129),
+  };
+  let half = addresses.len() / 2;
+  reply[addresses.clone()].rotate_left(half);
+  reply[icmp] = kind;
+  reply.extend_from_slice(data);
+  assert!(probe.is_answer(&reply));
 }
 
 #[cfg(test)]
@@ -530,6 +660,21 @@ mod tests {
   #[test]
   fn configuration_lite() {
     fuzz_lite("configuration", 7, configuration);
+  }
+
+  #[test]
+  fn esp_open_lite() {
+    fuzz_lite("esp_open", 9, esp_open);
+  }
+
+  #[test]
+  fn replay_window_lite() {
+    fuzz_lite("replay_window", 10, replay_window);
+  }
+
+  #[test]
+  fn probe_answer_lite() {
+    fuzz_lite("probe_answer", 11, probe_answer);
   }
 
   /// Known getconfig elements, each with a value openconnect reads.

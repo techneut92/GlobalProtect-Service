@@ -64,3 +64,24 @@ path = "fuzz_targets/configuration.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "esp_open"
+path = "fuzz_targets/esp_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_window"
+path = "fuzz_targets/replay_window.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "probe_answer"
+path = "fuzz_targets/probe_answer.rs"
+test = false
+doc = false
+bench = false
