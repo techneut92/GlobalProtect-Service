@@ -1307,7 +1307,8 @@ The third step of `docs/native-tunnel.md`, for tests only:
   (`src/bin/tun-recorder.rs`) that writes its environment to a file and hands
   the tunnel's socket to the test. Each run writes a report; the matrix rows
   are `#[ignore]`, assert what openconnect does in each row of the design's
-  matrix, run one at a time, and record a baseline per row under
+  matrix, that the row's fault took effect and that no ping was lost outside
+  the fault window, run one at a time, and record a baseline per row under
   `baseline/openconnect/` once their assertions held. Every scenario that
   loses pings by design has a fault window. The build id of a baseline or a
   vector counts the tree as dirty only for changes outside the recorded
