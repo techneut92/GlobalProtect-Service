@@ -14,6 +14,7 @@
   clippy::arithmetic_side_effects
 )]
 
+mod background;
 mod conn;
 mod data;
 mod end;
@@ -35,6 +36,7 @@ pub use io::{Action, ConnError, End, Event, HipError, Input, NetError, ScriptRea
 use tunnel_types::Transport;
 
 use self::{
+  background::Beside,
   conn::{Cx, Gateway, Link, Outcome, Site},
   data::{Held, Plane},
   end::Quit,
@@ -67,8 +69,8 @@ enum Phase {
   Ended,
 }
 
-/// The configuration the device comes up with. It and its scripts keep that
-/// one: a later one may differ in routes and DNS, which nothing applies again.
+/// The last configuration. The device comes up with it, and keeps that one: a
+/// later one may differ in routes and DNS, which nothing applies again.
 struct TunConfiguration {
   settings: Settings,
   /// The gateway's address, for the script's `VPNGATEWAY`.
@@ -94,6 +96,7 @@ pub struct Core {
   main: Link,
   logout: Link,
   setup: Option<setup::Step>,
+  beside: Beside,
   attempt: Attempt,
   /// When the last configuration came.
   configured: Time,
@@ -136,6 +139,7 @@ impl Core {
       main: Link::default(),
       logout: Link::default(),
       setup: None,
+      beside: Beside::default(),
       attempt: Attempt::default(),
       configured: Time::ZERO,
       for_tun: None,
@@ -163,13 +167,17 @@ impl Core {
     // In every step, as openconnect's main loop does: the health judges by
     // the packets of this one.
     self.esp_on_time();
+    self.background_on_time();
     // Each round does what the earliest timer asked for, or moves it.
     while self.poll_deadline().is_some_and(|deadline| deadline <= self.now) {
       self.on_time();
       self.flush();
     }
     self.flush();
-    self.report_transport();
+    // openconnect tells nothing during its reconnect loop.
+    if matches!(self.phase, Phase::Running) {
+      self.report_transport();
+    }
     self.bring_up();
   }
 
@@ -185,7 +193,8 @@ impl Core {
     [
       self.main.deadline(),
       self.logout.deadline(),
-      self.hip_deadline(),
+      self.hip_wrapper().map(|(_, until)| until),
+      self.background_deadline(),
       self.try_deadline(),
       self.tunnel_deadline(),
       self.esp_deadline(),
@@ -234,8 +243,7 @@ impl Core {
       }),
       Input::Connected {
         conn,
-        // The key a background connection must show: the core has none yet.
-        spki: _,
+        spki,
         local,
         peer,
         path,
@@ -245,6 +253,7 @@ impl Core {
           addr: peer.ip(),
           local: local.ip(),
           path,
+          spki,
         };
         link.connected(cx, gateway, &accepted);
         None
@@ -298,6 +307,8 @@ impl Core {
     }
     if self.main.lookup() == Some(task) {
       self.on_main(|link, cx| link.resolved(cx, addrs));
+    } else if self.beside.lookup() == Some(task) {
+      self.on_background(|link, cx| link.resolved(cx, addrs));
     } else if self.logout.lookup() == Some(task) {
       self.on_logout(|link, cx| link.resolved(cx, addrs));
     }
@@ -306,6 +317,8 @@ impl Core {
   fn on_conn(&mut self, conn: ConnId, act: impl FnOnce(&mut Link, &mut Cx<'_>) -> Option<Outcome>) {
     if self.main.has(conn) {
       self.on_main(act);
+    } else if self.beside.conn() == Some(conn) {
+      self.on_background(act);
     } else if self.logout.has(conn) {
       self.on_logout(act);
     }
@@ -326,32 +339,37 @@ impl Core {
   }
 
   fn main(&mut self) -> (&mut Link, Cx<'_>) {
-    let cx = Cx {
-      now: self.now,
-      config: &self.config,
-      site: &mut self.site,
-      out: &mut self.out,
-    };
-    (&mut self.main, cx)
+    let (main, _, cx) = self.links();
+    (main, cx)
   }
 
   fn logout(&mut self) -> (&mut Link, Cx<'_>) {
+    let (_, logout, cx) = self.links();
+    (logout, cx)
+  }
+
+  /// The links of the session itself.
+  fn links(&mut self) -> (&mut Link, &mut Link, Cx<'_>) {
     let cx = Cx {
       now: self.now,
       config: &self.config,
+      csd_token: &self.csd_token,
+      verify: &self.config.verify,
       site: &mut self.site,
       out: &mut self.out,
     };
-    (&mut self.logout, cx)
+    (&mut self.main, &mut self.logout, cx)
   }
 
   fn on_time(&mut self) {
     self.on_main(|link, cx| link.on_time(cx));
     self.on_logout(|link, cx| link.on_time(cx));
+    self.on_background(|link, cx| link.on_time(cx));
     self.hip_on_time();
     self.try_on_time();
-    self.tunnel_on_time();
     self.esp_on_time();
+    self.background_on_time();
+    self.tunnel_on_time();
   }
 
   /// The rules of design §2.7 that a caller cannot see in the actions alone.
@@ -363,11 +381,15 @@ impl Core {
       self.poll_deadline().is_none_or(|deadline| deadline > self.now),
       "a deadline that is not later than now",
     )?;
-    let conns: Vec<ConnId> = [self.main.conn(), self.logout.conn()].into_iter().flatten().collect();
+    let conns: Vec<ConnId> = [self.main.conn(), self.beside.conn(), self.logout.conn()]
+      .into_iter()
+      .flatten()
+      .collect();
     let tasks: Vec<TaskId> = [
       self.main.lookup(),
+      self.beside.lookup(),
       self.logout.lookup(),
-      self.hip_task(),
+      self.hip_wrapper().map(|(task, _)| task),
       self.scripts.running(),
     ]
     .into_iter()
@@ -380,6 +402,7 @@ impl Core {
     self.out.check(&conns, &tasks, socket)?;
     self.check_setup()?;
     self.check_esp()?;
+    self.check_background()?;
     rule(
       !self.over_tls() || (self.main.is_open() && !self.main.exchanging()),
       "a tunnel without a connection of its own",
@@ -391,6 +414,10 @@ impl Core {
     rule(
       self.setup.is_none() || matches!(self.phase, Phase::FirstSetup | Phase::Reconnecting(_)),
       "a setup outside a connect",
+    )?;
+    rule(
+      self.setup.is_none() || !self.scripts.brought_up() || self.scripts.is_up(),
+      "a setup while the device comes up with the configuration before it",
     )?;
     rule(
       self.logout.exchanging() == matches!(&self.phase, Phase::Quitting(quit) if quit.logging_out()),

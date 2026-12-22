@@ -10,6 +10,7 @@
   clippy::arithmetic_side_effects
 )]
 
+mod background;
 mod conn;
 mod data;
 mod end;
@@ -22,13 +23,18 @@ mod tun;
 use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
 use super::*;
-use crate::{Bytes, Cookie, Failure, Line, codec::gpst, esp::PathInfo, line::Level, rng::RngError, verify::Acceptance};
+use crate::{
+  Bytes, Cookie, Failure, Line, VerifyPolicy, codec::gpst, esp::PathInfo, line::Level, rng::RngError,
+  verify::Acceptance,
+};
 
 const COOKIE: &str = "authcookie=0123456789abcdef&portal=GP-Portal&user=u1&domain=example&computer=host\
                       &preferred-ip=10.0.0.2";
 const FIRST: &str = "192.0.2.10:443";
 const SECOND: &str = "192.0.2.11:443";
 const DEVICE: &str = "tun7";
+/// The gateway's key.
+const KEY: [u8; 32] = [7; 32];
 
 const NO_HIP: &str = "<response><hip-report-needed>no</hip-report-needed></response>";
 const HIP_NEEDED: &str = "<response><hip-report-needed>yes</hip-report-needed></response>";
@@ -219,16 +225,22 @@ impl Rig {
   }
 
   fn connect(&mut self, to: &str) -> ConnId {
+    let verify = self.core.config.verify.clone();
+    self.connect_with(to, &verify)
+  }
+
+  fn connect_with(&mut self, to: &str, policy: &VerifyPolicy) -> ConnId {
     match self.next() {
       Action::Connect {
         conn,
         addr,
         server_name,
         port,
-        ..
+        verify,
       } => {
         assert_eq!(addr, to.parse().unwrap());
         assert_eq!((server_name.as_str(), port), ("gw.example.com", 443));
+        assert_eq!(verify, *policy);
         conn
       }
       other => panic!("{other:?}"),
@@ -236,12 +248,17 @@ impl Rig {
   }
 
   fn connected(&mut self, conn: ConnId, peer: &str) {
+    self.shows(conn, peer, KEY);
+  }
+
+  /// The handshake is done, with a certificate of this key.
+  fn shows(&mut self, conn: ConnId, peer: &str, spki: [u8; 32]) {
     self.input(Input::TcpConnected { conn });
     self.input(Input::Connected {
       conn,
       local: "192.0.2.77:50000".parse().unwrap(),
       peer: peer.parse().unwrap(),
-      spki: [7; 32],
+      spki,
       path: PathInfo::default(),
       accepted: Acceptance::WebPki,
     });

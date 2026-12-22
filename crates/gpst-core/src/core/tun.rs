@@ -201,6 +201,8 @@ impl Core {
       ScriptReason::AttemptReconnect => {
         if matches!(&self.phase, Phase::Reconnecting(reconnect) if reconnect.step == reconnect::Step::Script(task)) {
           self.next_try();
+        } else {
+          self.rekey_script_done(task);
         }
       }
       ScriptReason::Reconnect if quitting => {}

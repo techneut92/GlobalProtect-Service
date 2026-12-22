@@ -3,6 +3,7 @@
 
 use super::{
   Core, Phase,
+  conn::{Gateway, Link},
   io::{Action, Event, ScriptReason},
 };
 use crate::{Failure, Line, TaskId, Time, timers::Backoff};
@@ -11,6 +12,8 @@ pub(super) struct Reconnect {
   /// Read once, as the reconnect begins: only then do the script and the
   /// event tell of its success (`oc/ssl.c:1313`, `:1360-1366`).
   tun_up: bool,
+  /// A rekey began it, for every try until it succeeds.
+  rekeyed: bool,
   backoff: Backoff,
   pub step: Step,
 }
@@ -27,9 +30,29 @@ pub(super) enum Step {
 impl Core {
   /// The tunnel is gone. The tun stays, and its packets wait in the queue.
   pub(super) fn start_reconnect(&mut self) {
+    self.leave_tunnel("a reconnect", false);
+    self.begin_try();
+  }
+
+  /// The tunnel makes way for a rekey, on the connection that is prepared for
+  /// it. When `ready`, the script of the first try is done already.
+  pub(super) fn reconnect_for_a_rekey(&mut self, prepared: Option<(Link, Gateway)>, ready: bool) {
+    self.leave_tunnel("a rekey", true);
+    if let Some((link, gateway)) = prepared {
+      self.main = link;
+      self.site.gateway = Some(gateway);
+    }
+    if ready {
+      self.next_try();
+    } else {
+      self.begin_try();
+    }
+  }
+
+  fn leave_tunnel(&mut self, why: &'static str, rekeyed: bool) {
     self.stop_setup();
     self.main.abort(&mut self.out);
-    self.leave_plane("a reconnect");
+    self.leave_plane(why);
     if let Phase::Reconnecting(Reconnect {
       step: Step::Script(task),
       ..
@@ -39,10 +62,10 @@ impl Core {
     }
     self.phase = Phase::Reconnecting(Reconnect {
       tun_up: self.scripts.brought_up(),
+      rekeyed,
       backoff: Backoff::new(self.config.reconnect_timeout, &self.config.limits),
       step: Step::Setup,
     });
-    self.begin_try();
   }
 
   fn begin_try(&mut self) {
@@ -74,7 +97,7 @@ impl Core {
       if reconnect.tun_up {
         self.run_script(ScriptReason::Reconnect);
       }
-      self.health.new_keys(self.now, false);
+      self.health.new_keys(self.now, reconnect.rekeyed);
     }
   }
 
@@ -110,6 +133,7 @@ impl Core {
     match &self.phase {
       Phase::Reconnecting(Reconnect {
         tun_up: _,
+        rekeyed: _,
         backoff: _,
         step: Step::Wait(until),
       }) => Some(*until),

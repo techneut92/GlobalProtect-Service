@@ -202,6 +202,11 @@ impl Association {
     }
   }
 
+  /// Whether the sequence numbers are nearly used up.
+  pub fn wants_rekey(&self) -> bool {
+    self.outbound.wants_rekey()
+  }
+
   /// The SPI of what goes out.
   pub fn spi(&self) -> u32 {
     self.outbound.spi()
@@ -442,6 +447,7 @@ impl Core {
   /// ESP goes back to its probes, with the same keys and counter, and the
   /// next one opens a new socket.
   fn stop_esp(&mut self, why: &'static str) {
+    self.stop_background();
     self.close_udp();
     if let Plane::Esp(esp) = &mut self.plane {
       if esp.is_up() {
@@ -672,6 +678,7 @@ impl Core {
   /// Nothing carries the tunnel from here on. An association ends with a line
   /// that says why, and leaves its configuration.
   pub(super) fn leave_plane(&mut self, why: &'static str) -> Option<Applied> {
+    self.stop_background();
     self.close_udp();
     let Plane::Esp(esp) = std::mem::replace(&mut self.plane, Plane::Off) else {
       return None;

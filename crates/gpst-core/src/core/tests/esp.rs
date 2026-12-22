@@ -12,12 +12,12 @@ use crate::{
 };
 use tunnel_types::ConnectEnd;
 
-const TUNNEL: &str = "/ssl-tunnel-connect.sslvpn";
+pub(super) const TUNNEL: &str = "/ssl-tunnel-connect.sslvpn";
 const UP: &str = "ESP session established with server";
-const DEAD: &str = "ESP detected dead peer";
+pub(super) const DEAD: &str = "ESP detected dead peer";
 const LOSSY: &str = "ESP loses most packets";
-const FALLBACK: &str = "Failed to connect ESP tunnel; using HTTPS instead.";
-const CBC: Suite = Suite::Aes128CbcSha1;
+pub(super) const FALLBACK: &str = "Failed to connect ESP tunnel; using HTTPS instead.";
+pub(super) const CBC: Suite = Suite::Aes128CbcSha1;
 const GCM: Suite = Suite::Aes256Gcm16;
 
 /// The client's outbound and inbound SPI of configuration `n`.
@@ -63,12 +63,12 @@ pub(super) fn getconfig_with_keys(n: u32) -> String {
   with_ipsec(&getconfig("10.0.0.2"), CBC, n)
 }
 
-fn packet(n: u8) -> [u8; 4] {
+pub(super) fn packet(n: u8) -> [u8; 4] {
   [0x45, n, 0, 0]
 }
 
 /// An attempt with ESP, and the gateway's side of it.
-struct Esp {
+pub(super) struct Esp {
   rig: Rig,
   outbound: Outbound,
   inbound: Inbound,
@@ -104,7 +104,7 @@ fn gateway_side(suite: Suite, n: u32) -> (Outbound, Inbound) {
 }
 
 impl Esp {
-  fn new(rig: Rig, suite: Suite) -> Esp {
+  pub(super) fn new(rig: Rig, suite: Suite) -> Esp {
     let (outbound, inbound) = gateway_side(suite, 1);
     Esp {
       rig,
@@ -117,11 +117,15 @@ impl Esp {
 
   /// The first setup gave keys, so the first three probes are out; the main
   /// connection.
-  fn probing(config: CoreConfig) -> (Esp, ConnId) {
+  pub(super) fn probing(config: CoreConfig) -> (Esp, ConnId) {
+    Esp::probing_with(config, &getconfig_with_keys(1))
+  }
+
+  pub(super) fn probing_with(config: CoreConfig, configuration: &str) -> (Esp, ConnId) {
     let mut rig = Rig::with_rng(config, CountingRng(1));
     rig.start(&[FIRST]);
     let conn = rig.open(FIRST);
-    rig.configure(conn, &getconfig_with_keys(1));
+    rig.configure(conn, configuration);
     let mut esp = Esp::new(rig, CBC);
     esp.opens();
     assert_eq!(esp.probes(), [0, 1, 2]);
@@ -130,8 +134,13 @@ impl Esp {
   }
 
   /// ESP and the device are up.
-  fn up(config: CoreConfig) -> Esp {
-    let (mut esp, conn) = Esp::probing(config);
+  pub(super) fn up(config: CoreConfig) -> Esp {
+    Esp::up_with(config, &getconfig_with_keys(1))
+  }
+
+  /// The same with a configuration that has the keys of the first one.
+  pub(super) fn up_with(config: CoreConfig, configuration: &str) -> Esp {
+    let (mut esp, conn) = Esp::probing_with(config, configuration);
     esp.answer();
     esp.closes(conn);
     esp.bring_up_device();
@@ -139,7 +148,7 @@ impl Esp {
     esp
   }
 
-  fn opens(&mut self) {
+  pub(super) fn opens(&mut self) {
     match self.next() {
       Action::OpenUdp { socket, remote, .. } => {
         assert_eq!(remote, "192.0.2.10:4501".parse().unwrap());
@@ -150,13 +159,13 @@ impl Esp {
     }
   }
 
-  fn closes_udp(&mut self) {
+  pub(super) fn closes_udp(&mut self) {
     let socket = self.socket;
     assert_eq!(self.next(), Action::CloseUdp { socket });
   }
 
   /// What the next datagrams carry.
-  fn sent(&mut self) -> Vec<Vec<u8>> {
+  pub(super) fn sent(&mut self) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     while let Some(Action::SendUdp { .. }) = self.actions.front() {
       let Action::SendUdp { socket, datagram } = self.next() else {
@@ -169,7 +178,7 @@ impl Esp {
   }
 
   /// The sequence numbers of the next probes, with no other datagram.
-  fn probes(&mut self) -> Vec<u16> {
+  pub(super) fn probes(&mut self) -> Vec<u16> {
     let probes = self.sent().into_iter().map(|packet| {
       assert_eq!(packet[12..21], [10, 0, 0, 2, 192, 0, 2, 10, 8], "no probe");
       let seq = u16::from_be_bytes([packet[26], packet[27]]);
@@ -179,7 +188,7 @@ impl Esp {
     probes.collect()
   }
 
-  fn seal(&mut self, packet: &[u8], next_header: u8) -> Packet {
+  pub(super) fn seal(&mut self, packet: &[u8], next_header: u8) -> Packet {
     let packet = Packet::new(packet);
     let sealed = self
       .outbound
@@ -187,20 +196,20 @@ impl Esp {
     sealed.unwrap()
   }
 
-  fn datagram(&mut self, datagram: Packet) {
+  pub(super) fn datagram(&mut self, datagram: Packet) {
     let socket = self.socket;
     self.input(Input::Udp { socket, datagram });
   }
 
   /// A packet of `len` bytes comes from the gateway.
-  fn receives(&mut self, len: usize) {
+  pub(super) fn receives(&mut self, len: usize) {
     let mut packet = vec![0; len];
     packet[0] = 0x45;
     let datagram = self.seal(&packet, 4);
     self.datagram(datagram);
   }
 
-  fn answer_datagram(&mut self) -> Packet {
+  pub(super) fn answer_datagram(&mut self) -> Packet {
     let mut reply = self.probe.clone();
     reply[12..20].rotate_left(4);
     reply[20] = 0;
@@ -208,12 +217,12 @@ impl Esp {
   }
 
   /// The gateway answers the last probe.
-  fn answer(&mut self) {
+  pub(super) fn answer(&mut self) {
     let datagram = self.answer_datagram();
     self.datagram(datagram);
   }
 
-  fn error(&mut self) {
+  pub(super) fn error(&mut self) {
     let socket = self.socket;
     self.input(Input::UdpError {
       socket,
@@ -222,16 +231,21 @@ impl Esp {
   }
 
   /// The tunnel goes over TLS, on a new connection: ESP closed the last one.
-  fn falls_back(&mut self) -> ConnId {
+  pub(super) fn falls_back(&mut self) -> ConnId {
     assert!(self.logged(FALLBACK));
     let conn = self.open(FIRST);
     self.request(conn, TUNNEL);
     conn
   }
 
+  /// The gateway has the keys of configuration `n` from here on.
+  pub(super) fn takes_keys(&mut self, n: u32) {
+    (self.outbound, self.inbound) = gateway_side(CBC, n);
+  }
+
   /// The gateway answers each probe of dead peer detection, for `rounds` of
   /// 10 s.
-  fn stays_up(&mut self, rounds: u32) {
+  pub(super) fn stays_up(&mut self, rounds: u32) {
     for _ in 0..rounds {
       self.secs(10);
       assert_eq!(self.probes().len(), 1);
@@ -240,23 +254,23 @@ impl Esp {
     self.quiet();
   }
 
-  fn tun(&mut self, packet: [u8; 4]) {
+  pub(super) fn tun(&mut self, packet: [u8; 4]) {
     self.input(Input::Tun(Packet::new(&packet)));
   }
 
-  fn is_up(&self) -> bool {
+  pub(super) fn is_up(&self) -> bool {
     self.end.is_none() && self.core.transport() == Some(Transport::Esp)
   }
 
   /// The line of the keys that went last.
-  fn retired(&self) -> &str {
+  pub(super) fn retired(&self) -> &str {
     let texts = self.texts();
     let line = texts.iter().rfind(|text| text.starts_with("ESP keys "));
     line.expect("no keys were retired")
   }
 
   /// What was asked of the driver from the last `first` on.
-  fn since(&self, first: &str) -> Vec<&str> {
+  pub(super) fn since(&self, first: &str) -> Vec<&str> {
     let start = self.order.iter().rposition(|action| action == first).expect(first);
     self.order[start..].iter().map(String::as_str).collect()
   }
@@ -566,7 +580,7 @@ fn a_dead_peer_goes_back_to_the_probes_with_the_same_keys() {
 
 /// Six packets go out and few come back, while the gateway leaves its probes
 /// unanswered, which it answered before.
-fn loses_most_packets(esp: &mut Esp) {
+pub(super) fn loses_most_packets(esp: &mut Esp) {
   esp.secs(10);
   esp.probes();
   esp.answer();
@@ -621,7 +635,7 @@ fn a_loss_before_a_reconnect_leaves_the_new_keys_their_time() {
   let conn = esp.open(FIRST);
   esp.configure(conn, &getconfig_with_keys(2));
   esp.runs(ScriptReason::Reconnect);
-  (esp.outbound, esp.inbound) = gateway_side(CBC, 2);
+  esp.takes_keys(2);
   esp.opens();
   assert_eq!(esp.probes(), [0, 1, 2]);
   esp.quiet();
@@ -631,35 +645,6 @@ fn a_loss_before_a_reconnect_leaves_the_new_keys_their_time() {
   esp.closes(conn);
   assert!(esp.is_up());
   assert_eq!(esp.count(FALLBACK), 1);
-}
-
-#[test]
-fn a_loss_soon_after_a_rekey_keeps_esp_off_until_the_next_login() {
-  let mut esp = Esp::up(config());
-  // Until the rekey is part of the core, by hand.
-  let now = esp.now;
-  esp.core.health.new_keys(now, true);
-  esp.core.health.started(now);
-  loses_most_packets(&mut esp);
-  esp.closes_udp();
-  esp.actions.retain(|action| {
-    !matches!(
-      action,
-      Action::OpenUdp { .. } | Action::SendUdp { .. } | Action::CloseUdp { .. }
-    )
-  });
-  let conn = esp.falls_back();
-  esp.data(conn, "START_TUNNEL");
-  assert!(esp.logged("ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login"));
-
-  esp.closed_by_gateway(conn);
-  esp.closes(conn);
-  esp.runs(ScriptReason::AttemptReconnect);
-  let conn = esp.open(FIRST);
-  esp.configure(conn, &getconfig_with_keys(2));
-  esp.request(conn, TUNNEL);
-  esp.data(conn, "START_TUNNEL");
-  assert!(esp.is_running());
 }
 
 #[test]
@@ -1153,7 +1138,7 @@ fn new_keys_restart_the_bring_up_probe_count() {
   let conn = esp.open(FIRST);
   esp.configure(conn, &getconfig_with_keys(2));
   esp.runs(ScriptReason::Reconnect);
-  (esp.outbound, esp.inbound) = gateway_side(CBC, 2);
+  esp.takes_keys(2);
   esp.opens();
   assert_eq!(esp.probes(), [0, 1, 2]);
   esp.secs(4);
@@ -1339,36 +1324,6 @@ fn a_compressed_packet_is_unpacked() {
   assert!(esp.is_up());
 }
 
-#[test]
-fn the_last_sequence_number_leads_to_tls() {
-  let mut esp = Esp::up(config());
-  let Plane::Esp(association) = &mut esp.core.plane else {
-    panic!("no ESP");
-  };
-  association.outbound().set_next_seq(sa::SEQ_END - 2);
-  esp.tun(packet(1));
-  assert_eq!(esp.actions.len(), 1);
-  esp.actions.clear();
-  esp.tun(packet(2));
-  let Action::SendUdp { datagram, .. } = esp.next() else {
-    panic!("the packet is lost");
-  };
-  assert_eq!(datagram.data()[4..8], [0xff, 0xff, 0xff, 0xfe]);
-  esp.closes_udp();
-  let conn = esp.falls_back();
-  esp.tun(packet(3));
-  esp.quiet();
-  esp.data(conn, "START_TUNNEL");
-  assert!(matches!(esp.next(), Action::SendTls { .. }));
-  assert!(esp.is_running());
-  assert!(esp.logged("ESP sequence numbers used up"));
-  assert!(
-    esp.retired().contains("(sequence numbers used up)"),
-    "{}",
-    esp.retired()
-  );
-}
-
 /// Gives the bytes of `left` calls, then fails.
 struct Failing {
   left: u32,
@@ -1515,7 +1470,7 @@ fn a_cancel_or_a_pause_finds_esp_in_any_state() {
       let conn = esp.open(FIRST);
       esp.configure(conn, &getconfig_with_keys(2));
       esp.runs(ScriptReason::Reconnect);
-      (esp.outbound, esp.inbound) = gateway_side(CBC, 2);
+      esp.takes_keys(2);
       esp.opens();
       assert_eq!(esp.probes(), [0, 1, 2]);
       esp.answer();

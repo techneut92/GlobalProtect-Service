@@ -1,9 +1,12 @@
 //! openconnect's timers on the core's clock: dead peer detection with the
-//! keepalive, and the waits between reconnect tries.
+//! keepalive, the HIP check and the rekey, and the waits between reconnect
+//! tries.
 
 use std::time::Duration;
 
-use crate::{Limits, Time};
+use tunnel_types::RekeyPolicy;
+
+use crate::{Limits, Line, Time};
 
 /// What [`Keepalive::poll`] asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +111,92 @@ impl Keepalive {
       .into_iter()
       .flatten()
       .min()
+  }
+}
+
+/// Work that falls due each interval, as the HIP check
+/// (`trojan_check_deadline`) and the rekey (`keepalive_action`) do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Schedule {
+  every: Option<Duration>,
+  due: Option<Time>,
+}
+
+impl Schedule {
+  /// First due an interval after `now`, or never without one.
+  pub fn start(every: Option<Duration>, now: Time) -> Schedule {
+    Schedule {
+      every,
+      due: every.map(|every| now.after(every)),
+    }
+  }
+
+  pub fn due(&self) -> Option<Time> {
+    self.due
+  }
+
+  /// Whether the work is due at `now`, once: the next interval starts here.
+  pub fn poll(&mut self, now: Time) -> bool {
+    let due = self.due.is_some_and(|due| now >= due);
+    if due {
+      self.due = self.every.map(|every| now.after(every));
+    }
+    due
+  }
+
+  /// The work failed or was stopped, so it is due again after `wait`.
+  pub fn again(&mut self, now: Time, wait: Duration) {
+    self.due = Some(now.after(wait));
+  }
+}
+
+/// How long before the end that the gateway names a rekey is due
+/// (`oc/gpst.c:584-589`).
+const REKEY_AHEAD: u32 = 60;
+
+/// The time from a configuration to its rekey under `policy` (design §3.11),
+/// or None for no timed rekey. `timeout` and `lifetime` are what the gateway
+/// gave; no interval that the engine sets itself is shorter than `floor`.
+pub fn rekey_after(
+  policy: RekeyPolicy,
+  timeout: Option<i32>,
+  lifetime: Option<i32>,
+  floor: Duration,
+  lines: &mut Vec<Line>,
+) -> Option<Duration> {
+  let (name, given) = match policy {
+    RekeyPolicy::Openconnect => ("timeout", timeout?),
+    RekeyPolicy::Lifetime => ("lifetime", lifetime?),
+    RekeyPolicy::Interval(every) => {
+      if every < floor {
+        lines.push(Line::warning(format!(
+          "A rekey every {} s is too often; rekeying every {} s",
+          every.as_secs(),
+          floor.as_secs()
+        )));
+      }
+      return Some(every.max(floor));
+    }
+    RekeyPolicy::Off => return None,
+  };
+  let Some(seconds) = u32::try_from(given).ok().filter(|seconds| *seconds > 0) else {
+    lines.push(Line::warning(format!(
+      "The gateway's <{name}> of {given} s gives no time for a rekey"
+    )));
+    return None;
+  };
+  let every = secs(seconds.saturating_sub(REKEY_AHEAD));
+  match policy {
+    // The one interval of openconnect's own, however short.
+    RekeyPolicy::Openconnect if seconds > REKEY_AHEAD => Some(every),
+    RekeyPolicy::Openconnect => {
+      lines.push(Line::warning(format!(
+        "The gateway's <{name}> of {given} s leaves no time for a rekey; rekeying every {} s",
+        floor.as_secs()
+      )));
+      Some(floor)
+    }
+    _ => Some(every.max(floor)),
   }
 }
 
@@ -256,6 +345,108 @@ mod tests {
     let mut off = Keepalive::new(0, 0, START);
     assert_eq!(off.deadline(), None);
     assert_eq!(off.poll(at(1_000_000), false), Due::Nothing);
+  }
+
+  #[test]
+  fn work_falls_due_once_per_interval_from_the_time_it_was_done() {
+    let mut work = Schedule::start(Some(secs(15)), START);
+    assert_eq!(work.due(), Some(at(15_000)));
+    assert!(!work.poll(at(14_999)));
+    assert!(
+      work.poll(at(15_200)),
+      "at last + interval, or as soon as it is looked at"
+    );
+    assert!(!work.poll(at(15_200)), "once");
+    assert_eq!(work.due(), Some(at(30_200)));
+    work.again(at(20_000), Duration::ZERO);
+    assert_eq!(work.due(), Some(at(20_000)), "stopped");
+    assert!(work.poll(at(20_000)));
+    work.again(at(21_000), secs(60));
+    assert!(!work.poll(at(80_999)));
+    assert!(work.poll(at(81_000)));
+  }
+
+  #[test]
+  fn work_without_an_interval_is_never_due() {
+    let mut work = Schedule::start(None, START);
+    assert_eq!(work.due(), None);
+    assert!(!work.poll(Time(Duration::MAX)));
+  }
+
+  /// The rekey under `policy` for a `<timeout>` and a `<lifetime>`, in
+  /// seconds, and the number of warnings.
+  fn rekey(policy: RekeyPolicy, timeout: Option<i32>, lifetime: Option<i32>) -> (Option<u64>, usize) {
+    let mut lines = Vec::new();
+    let every = rekey_after(policy, timeout, lifetime, secs(60), &mut lines);
+    for line in &lines {
+      assert_eq!((line.level, line.cause), (crate::Level::Error, false), "a warning");
+    }
+    (every.map(|every| every.as_secs()), lines.len())
+  }
+
+  #[test]
+  fn openconnects_policy_rekeys_a_minute_before_the_timeout() {
+    // Text that is not a number reads as 0.
+    let cases = [
+      (Some(10_800), Some(10_740), 0),
+      (Some(120), Some(60), 0),
+      (Some(75), Some(15), 0),
+      (Some(61), Some(1), 0),
+      (Some(60), Some(60), 1),
+      (Some(30), Some(60), 1),
+      (Some(1), Some(60), 1),
+      (Some(0), None, 1),
+      (Some(-5), None, 1),
+      (Some(i32::MIN), None, 1),
+      (None, None, 0),
+    ];
+    for (timeout, every, warnings) in cases {
+      let (got, lines) = rekey(RekeyPolicy::Openconnect, timeout, Some(86_400));
+      assert_eq!((got, lines), (every, warnings), "<timeout> {timeout:?}");
+    }
+  }
+
+  #[test]
+  fn the_lifetime_policy_rekeys_a_minute_before_the_end_but_not_below_the_floor() {
+    let cases = [
+      (Some(86_400), Some(86_340), 0),
+      (Some(i32::MAX), Some(2_147_483_587), 0),
+      (Some(121), Some(61), 0),
+      (Some(120), Some(60), 0),
+      (Some(61), Some(60), 0),
+      (Some(60), Some(60), 0),
+      (Some(30), Some(60), 0),
+      (Some(1), Some(60), 0),
+      (Some(0), None, 1),
+      (Some(-5), None, 1),
+      (None, None, 0),
+    ];
+    for (lifetime, every, warnings) in cases {
+      let (got, lines) = rekey(RekeyPolicy::Lifetime, Some(75), lifetime);
+      assert_eq!((got, lines), (every, warnings), "<lifetime> {lifetime:?}");
+    }
+  }
+
+  #[test]
+  fn an_interval_holds_whatever_the_gateway_says_but_not_below_the_floor() {
+    for given in [Some(61), Some(0), Some(-5), None] {
+      for (interval, every, warnings) in [(7200, 7200, 0), (60, 60, 0), (59, 60, 1), (0, 60, 1)] {
+        let policy = RekeyPolicy::Interval(secs(interval));
+        assert_eq!(rekey(policy, given, given), (Some(every), warnings), "{interval} s");
+      }
+      assert_eq!(rekey(RekeyPolicy::Off, given, given), (None, 0));
+    }
+  }
+
+  #[test]
+  fn a_gateway_that_sends_the_time_left_gets_no_shrinking_series_of_rekeys() {
+    let mut left = 3600;
+    let mut rekeys = Vec::new();
+    while let (Some(every), 0) = rekey(RekeyPolicy::Lifetime, None, Some(left)) {
+      rekeys.push(every);
+      left -= i32::try_from(every).unwrap();
+    }
+    assert_eq!(rekeys, [3540, 60], "one a minute before the end, one at the end");
   }
 
   /// The waits until the budget is spent.

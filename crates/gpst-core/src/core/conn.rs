@@ -15,7 +15,7 @@ use super::{
   out::Out,
 };
 use crate::{
-  Bytes, ConnId, CoreConfig, Failure, IpFamily, Line, Packet, TaskId, Time,
+  Bytes, ConnId, CoreConfig, Failure, IpFamily, Line, Packet, TaskId, Time, VerifyPolicy,
   codec::{
     http::{self, CookieJar, HttpError, MAX_COOKIE_BYTES, MAX_COOKIES, Redirect, Response, ResponseParser},
     tunnel_get::{self, AnswerDecoder, Progress},
@@ -31,9 +31,13 @@ pub(super) struct Gateway {
   /// This machine's address on the connection.
   pub local: IpAddr,
   pub path: PathInfo,
+  /// The SHA-256 of its public key, which a connection beside the tunnel
+  /// must show if nothing else speaks for its certificate.
+  pub spki: [u8; 32],
 }
 
 /// Where the session is, and what it keeps from one connection to the next.
+#[derive(Clone)]
 pub(super) struct Site {
   pub host: String,
   pub port: u16,
@@ -94,6 +98,8 @@ impl Site {
 pub(super) struct Cx<'a> {
   pub now: Time,
   pub config: &'a CoreConfig,
+  pub csd_token: &'a str,
+  pub verify: &'a VerifyPolicy,
   pub site: &'a mut Site,
   pub out: &'a mut Out,
 }
@@ -339,7 +345,7 @@ impl Link {
       addr,
       server_name: cx.site.bare_host().to_owned(),
       port: cx.site.port,
-      verify: cx.config.verify.clone(),
+      verify: cx.verify.clone(),
     });
   }
 
@@ -439,11 +445,12 @@ impl Link {
 
   fn handshake_failed(&mut self, cx: &mut Cx<'_>, error: ConnError) -> Option<Outcome> {
     let mut failure = Failure::OutOfReach;
-    // The user is to see the pin and the reason of a refusal (design §6.6).
-    let cause = !matches!(error, ConnError::CertRejected(_));
+    // The user is to see the pin and the reason of a refusal (design §6.6),
+    // where there is a line with them.
+    let told = matches!(error, ConnError::CertRejected(_)) && matches!(cx.verify, VerifyPolicy::Main { .. });
     match error {
       ConnError::CertRejected(rejection) => {
-        cx.out.lines(verify::rejected_lines(&cx.config.verify, &rejection));
+        cx.out.lines(verify::rejected_lines(cx.verify, &rejection));
         cx.site.rejected = Some(rejection);
       }
       ConnError::Unsupported(reason) if !cx.site.served => {
@@ -458,7 +465,7 @@ impl Link {
         cx.out.line(Line::error(format!("SSL connection failure: {error}")));
       }
     }
-    self.not_opened(cx, failure, cause)
+    self.not_opened(cx, failure, !told)
   }
 
   /// The bytes of a read. Without an exchange nothing was asked for: the next

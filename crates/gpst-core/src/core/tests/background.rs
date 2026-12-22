@@ -1,0 +1,1167 @@
+use std::ops::{Deref, DerefMut};
+
+use super::{
+  esp::{self, CBC, DEAD, FALLBACK, TUNNEL, getconfig_with_keys, loses_most_packets, packet},
+  *,
+};
+use crate::{
+  HipConfig, Limits,
+  esp::sa::{SEQ_END, SEQ_REKEY},
+  fuzzing::CountingRng,
+  verify::Rejection,
+};
+use tunnel_types::{ConnectEnd, RekeyPolicy, Transport::*};
+
+const HIP_DUE: &str = "GlobalProtect HIP check due; doing it beside the tunnel";
+const HIP_DONE: &str = "GlobalProtect HIP check done";
+const HIP_AGAIN: &str = "GlobalProtect HIP check failed; trying again in 60 seconds";
+const HIP_FAILED: &str = "HIP check or report failed";
+const PREPARING: &str = "GlobalProtect rekey due; preparing it beside the tunnel";
+const REKEY: &str = "GlobalProtect rekey due";
+const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
+const HIP_CHECK: &str = "/ssl-vpn/hipreportcheck.esp";
+const HIP_REPORT: &str = "/ssl-vpn/hipreport.esp";
+const BOTH: [Transport; 2] = [Tls, Esp];
+
+/// A HIP check every 100 s, with a wrapper, and no dead peer detection.
+fn hip_every_100_s() -> CoreConfig {
+  CoreConfig {
+    dpd: Some(100_000),
+    hip: Some(HipConfig {
+      interval: Duration::from_secs(100),
+    }),
+    ..config()
+  }
+}
+
+/// No HIP check within the hour, and no dead peer detection.
+fn no_hip() -> CoreConfig {
+  CoreConfig {
+    dpd: Some(100_000),
+    ..config()
+  }
+}
+
+/// Configuration `n` of a gateway that has the tunnel go `over` this, with
+/// this `<timeout>`.
+fn configuration(over: Transport, n: u32, timeout: u32) -> String {
+  let configuration = match over {
+    Esp => getconfig_with_keys(n),
+    _ => getconfig("10.0.0.2"),
+  };
+  configuration.replace("<timeout>10800<", &format!("<timeout>{timeout}<"))
+}
+
+/// A tunnel that is up, and the gateway's side of it.
+struct Tunnel {
+  esp: esp::Esp,
+  over: Transport,
+  /// The connection of a tunnel over TLS.
+  main: Option<ConnId>,
+  /// The last configuration.
+  n: u32,
+  timeout: u32,
+}
+
+impl Deref for Tunnel {
+  type Target = esp::Esp;
+
+  fn deref(&self) -> &esp::Esp {
+    &self.esp
+  }
+}
+
+impl DerefMut for Tunnel {
+  fn deref_mut(&mut self) -> &mut esp::Esp {
+    &mut self.esp
+  }
+}
+
+impl Tunnel {
+  /// Up over ESP or TLS, with a rekey `rekey` seconds after each
+  /// configuration by openconnect's policy.
+  fn up(over: Transport, config: CoreConfig, rekey: u32) -> Tunnel {
+    let timeout = rekey + 60;
+    Tunnel::up_with(over, config, timeout, &configuration(over, 1, timeout))
+  }
+
+  fn up_with(over: Transport, config: CoreConfig, timeout: u32, first: &str) -> Tunnel {
+    let (esp, main) = if over == Esp {
+      (esp::Esp::up_with(config, first), None)
+    } else {
+      let mut rig = Rig::with_rng(config, CountingRng(1));
+      rig.start(&[FIRST]);
+      let conn = rig.open(FIRST);
+      rig.configure(conn, first);
+      rig.request(conn, TUNNEL);
+      rig.data(conn, "START_TUNNEL");
+      rig.bring_up_device();
+      (esp::Esp::new(rig, CBC), Some(conn))
+    };
+    esp.quiet();
+    Tunnel {
+      esp,
+      over,
+      main,
+      n: 1,
+      timeout,
+    }
+  }
+
+  fn answer(&mut self, conn: ConnId, body: &str) {
+    Rig::answer(&mut self.esp, conn, body);
+  }
+
+  fn answer_probe(&mut self) {
+    self.esp.answer();
+  }
+
+  /// A packet goes out and one comes in, at once and with nothing else.
+  #[track_caller]
+  fn carries(&mut self) {
+    self.quiet();
+    self.tun(packet(9));
+    match self.main {
+      Some(main) => {
+        assert!(matches!(self.next(), Action::SendTls { conn, .. } if conn == main));
+        self.data(main, frame(100));
+      }
+      None => {
+        assert_eq!(self.sent(), [packet(9)]);
+        self.receives(100);
+      }
+    }
+    assert_eq!(self.written(), [100]);
+  }
+
+  /// A connection beside the tunnel, which takes the gateway's key.
+  #[track_caller]
+  fn connect_beside(&mut self) -> ConnId {
+    self.connect_with(FIRST, &VerifyPolicy::KnownKey(KEY))
+  }
+
+  /// The same, open and with its HIP check.
+  #[track_caller]
+  fn checks_beside(&mut self) -> ConnId {
+    let conn = self.connect_beside();
+    self.carries();
+    self.connected(conn, FIRST);
+    self.request(conn, HIP_CHECK);
+    self.carries();
+    conn
+  }
+
+  /// The old transport closes.
+  fn leaves_the_tunnel(&mut self) {
+    match self.main.take() {
+      Some(main) => self.closes(main),
+      None => self.closes_udp(),
+    }
+  }
+
+  /// The gateway answers a setup on `conn`, after which the tunnel is up
+  /// again, over what `configuration` gives.
+  fn sets_up(&mut self, conn: ConnId) {
+    self.n += 1;
+    let configuration = configuration(self.over, self.n, self.timeout);
+    self.configure(conn, &configuration);
+    self.starts(conn);
+  }
+
+  /// The end of a setup, behind its HIP check.
+  fn starts(&mut self, conn: ConnId) {
+    if self.over == Esp {
+      let n = self.n;
+      self.takes_keys(n);
+      self.runs(ScriptReason::Reconnect);
+      self.opens();
+      assert_eq!(self.probes(), [0, 1, 2]);
+      self.answer_probe();
+      self.closes(conn);
+    } else {
+      self.request(conn, TUNNEL);
+      self.data(conn, "START_TUNNEL");
+      self.runs(ScriptReason::Reconnect);
+      self.main = Some(conn);
+    }
+    self.carries();
+  }
+
+  /// Until a rekey is prepared on this connection and its script runs.
+  fn prepares(&mut self) -> (ConnId, TaskId) {
+    let conn = self.checks_beside();
+    self.answer(conn, NO_HIP);
+    let script = self.script(ScriptReason::AttemptReconnect);
+    self.carries();
+    (conn, script)
+  }
+
+  fn is_up(&self) -> bool {
+    self.end.is_none() && self.core.transport() == Some(self.over)
+  }
+
+  /// The text of the last line that starts so.
+  fn last(&self, start: &str) -> &str {
+    let texts = self.texts();
+    texts.into_iter().rfind(|text| text.starts_with(start)).expect(start)
+  }
+}
+
+#[test]
+fn a_hip_check_runs_beside_the_tunnel() {
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
+    tunnel.pass(Duration::from_millis(99_999));
+    tunnel.quiet();
+    tunnel.pass(Duration::from_millis(1));
+    assert_eq!(tunnel.count(HIP_DUE), 1);
+    let conn = tunnel.checks_beside();
+    // The gateway takes 7 s over its first answer.
+    for _ in 0..7 {
+      tunnel.secs(1);
+      tunnel.carries();
+    }
+    tunnel.answer(conn, NO_HIP);
+    tunnel.closes(conn);
+    assert_eq!(tunnel.count(HIP_DONE), 1);
+    tunnel.carries();
+    assert!(tunnel.is_up());
+
+    // The next one 100 s after this one began.
+    tunnel.pass(Duration::from_millis(92_999));
+    tunnel.quiet();
+    tunnel.pass(Duration::from_millis(1));
+    tunnel.checks_beside();
+    assert_eq!(tunnel.reconnected(), 0);
+    assert_eq!(tunnel.count(HIP_DUE), 2);
+  }
+}
+
+#[test]
+fn a_report_beside_the_tunnel_holds_nothing_up() {
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
+    tunnel.secs(100);
+    let conn = tunnel.checks_beside();
+    tunnel.answer(conn, HIP_NEEDED);
+    let Action::RunHip { task, args, .. } = tunnel.next() else {
+      panic!("no wrapper");
+    };
+    assert!(args.windows(2).any(|pair| pair == ["--client-ip", "10.0.0.2"]));
+    tunnel.secs(59);
+    tunnel.carries();
+    tunnel.input(Input::HipDone {
+      task,
+      result: Ok(b"<hip-report/>".to_vec().into()),
+    });
+    assert!(tunnel.request(conn, HIP_REPORT).contains("report=%3chip-report"));
+    tunnel.carries();
+    tunnel.answer(conn, DONE);
+    tunnel.closes(conn);
+    tunnel.carries();
+    assert!(tunnel.logged("HIP report submitted successfully."));
+    assert!(tunnel.logged(HIP_DONE));
+  }
+}
+
+#[test]
+fn without_a_wrapper_the_check_goes_out_every_hour() {
+  for hip in [
+    None,
+    Some(HipConfig {
+      interval: Duration::ZERO,
+    }),
+  ] {
+    let mut tunnel = Tunnel::up(Tls, CoreConfig { hip, ..no_hip() }, 10_000);
+    tunnel.secs(3599);
+    tunnel.quiet();
+    tunnel.secs(1);
+    let conn = tunnel.checks_beside();
+    tunnel.answer(conn, if hip.is_none() { HIP_NEEDED } else { NO_HIP });
+    tunnel.closes(conn);
+    assert!(tunnel.logged(HIP_DONE));
+    assert!(!tunnel.texts().iter().any(|text| text.contains("not configured")));
+  }
+}
+
+#[test]
+fn a_rekey_is_prepared_beside_the_tunnel() {
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, no_hip(), 100);
+    let before = tunnel.transports();
+    tunnel.pass(Duration::from_millis(99_999));
+    tunnel.quiet();
+    tunnel.pass(Duration::from_millis(1));
+    assert_eq!(tunnel.count(PREPARING), 1);
+    let conn = tunnel.checks_beside();
+    for _ in 0..7 {
+      tunnel.secs(1);
+      tunnel.carries();
+    }
+    tunnel.answer(conn, NO_HIP);
+    // The tunnel goes on during the script too, and then moves.
+    let script = tunnel.script(ScriptReason::AttemptReconnect);
+    tunnel.secs(1);
+    tunnel.carries();
+    assert_eq!(tunnel.count(REKEY), 0);
+    tunnel.script_done(script);
+    assert_eq!(tunnel.count(REKEY), 1);
+    tunnel.leaves_the_tunnel();
+    // What the device sends meanwhile waits.
+    tunnel.tun(packet(1));
+    tunnel.request(conn, GETCONFIG);
+    tunnel.quiet();
+    tunnel.n = 2;
+    let (over, timeout) = (tunnel.over, tunnel.timeout);
+    tunnel.answer(conn, &configuration(over, 2, timeout));
+    tunnel.request(conn, HIP_CHECK);
+    tunnel.answer(conn, NO_HIP);
+    if over == Esp {
+      tunnel.takes_keys(2);
+      tunnel.runs(ScriptReason::Reconnect);
+      tunnel.opens();
+      assert_eq!(tunnel.probes(), [0, 1, 2]);
+      tunnel.answer_probe();
+      tunnel.closes(conn);
+      assert_eq!(tunnel.sent(), [packet(1)]);
+    } else {
+      tunnel.request(conn, TUNNEL);
+      tunnel.data(conn, "START_TUNNEL");
+      tunnel.runs(ScriptReason::Reconnect);
+      assert!(
+        matches!(tunnel.next(), Action::SendTls { .. }),
+        "the packet that waited"
+      );
+      tunnel.main = Some(conn);
+    }
+    tunnel.carries();
+    assert_eq!(tunnel.reconnected(), 1);
+    assert_eq!(tunnel.count("Tunnel re-established"), 1);
+    // ESP is set up again, and TLS is not told of.
+    let again: &[Transport] = if over == Esp { &[Negotiating, Esp] } else { &[] };
+    assert_eq!(tunnel.transports(), [&before[..], again].concat());
+
+    // The next one counts from the new configuration.
+    tunnel.secs(99);
+    tunnel.quiet();
+    tunnel.secs(1);
+    let (conn, script) = tunnel.prepares();
+    tunnel.script_done(script);
+    tunnel.leaves_the_tunnel();
+    tunnel.sets_up(conn);
+    assert!(tunnel.logged("Rekey 1 by policy openconnect (timer): 108 s after the start"));
+    assert!(tunnel.logged("Rekey 2 by policy openconnect (timer): 208 s after the start, 100 s after the one before"));
+  }
+}
+
+/// One that the gateway will not have, does not answer in time or breaks off.
+type Breaks = fn(&mut Tunnel, ConnId);
+
+fn refused(tunnel: &mut Tunnel, conn: ConnId) {
+  tunnel.data(conn, response("403 Forbidden", "", ""));
+}
+
+fn bad_credentials(tunnel: &mut Tunnel, conn: ConnId) {
+  tunnel.data(conn, response("512 Custom", "", ""));
+}
+
+fn silent(tunnel: &mut Tunnel, _: ConnId) {
+  tunnel.secs(30);
+}
+
+/// Any other failure: no answer to the request.
+fn dropped(tunnel: &mut Tunnel, conn: ConnId) {
+  tunnel.closed_by_gateway(conn);
+}
+
+fn redirected(tunnel: &mut Tunnel, conn: ConnId) {
+  let to = "Location: https://other.example.com/x\r\nSet-Cookie: moved=1\r\n";
+  tunnel.data(conn, response("302 Found", to, ""));
+}
+
+#[test]
+fn a_rekey_that_cannot_be_prepared_goes_on_on_a_new_connection() {
+  let breaks: [Breaks; 5] = [refused, bad_credentials, silent, dropped, redirected];
+  for over in BOTH {
+    for breaks in breaks {
+      let mut tunnel = Tunnel::up(over, no_hip(), 100);
+      tunnel.secs(100);
+      let conn = tunnel.checks_beside();
+      breaks(&mut tunnel, conn);
+      tunnel.closes(conn);
+      assert_eq!(tunnel.count(REKEY), 1);
+      tunnel.leaves_the_tunnel();
+      tunnel.runs(ScriptReason::AttemptReconnect);
+      // To the session's own gateway, whatever the other connection was told.
+      let conn = tunnel.open(FIRST);
+      tunnel.sets_up(conn);
+      assert!(tunnel.is_up());
+      assert_eq!(tunnel.reconnected(), 1);
+    }
+  }
+}
+
+#[test]
+fn a_prepared_connection_that_closes_meanwhile_is_replaced() {
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, no_hip(), 100);
+    tunnel.secs(100);
+    let (conn, script) = tunnel.prepares();
+    tunnel.closed_by_gateway(conn);
+    tunnel.closes(conn);
+    tunnel.carries();
+    tunnel.script_done(script);
+    tunnel.leaves_the_tunnel();
+    let conn = tunnel.open(FIRST);
+    tunnel.sets_up(conn);
+  }
+}
+
+/// Where a run beside the tunnel is stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+  Connecting,
+  Asking,
+  Reporting,
+  /// The script of a rekey that is prepared.
+  Moving,
+}
+
+/// A run beside the tunnel up to `stage`: its connection and its wrapper.
+fn beside_until(tunnel: &mut Tunnel, stage: Stage) -> (ConnId, Option<TaskId>) {
+  if stage == Stage::Connecting {
+    let conn = tunnel.connect_beside();
+    tunnel.carries();
+    return (conn, None);
+  }
+  let conn = tunnel.checks_beside();
+  match stage {
+    Stage::Connecting | Stage::Asking => (conn, None),
+    Stage::Reporting => {
+      tunnel.answer(conn, HIP_NEEDED);
+      let Action::RunHip { task, .. } = tunnel.next() else {
+        panic!("no wrapper");
+      };
+      (conn, Some(task))
+    }
+    Stage::Moving => {
+      tunnel.answer(conn, NO_HIP);
+      tunnel.script(ScriptReason::AttemptReconnect);
+      (conn, None)
+    }
+  }
+}
+
+/// The connection goes and nobody waits for the wrapper; a late word of
+/// either changes nothing.
+#[track_caller]
+fn stopped(tunnel: &mut Tunnel, (conn, wrapper): (ConnId, Option<TaskId>)) {
+  tunnel.closes(conn);
+  if let Some(task) = wrapper {
+    assert_eq!(tunnel.next(), Action::Abandon { task });
+  }
+}
+
+fn late(tunnel: &mut Tunnel, (conn, wrapper): (ConnId, Option<TaskId>)) {
+  let waiting = tunnel.actions.len();
+  tunnel.answer(conn, NO_HIP);
+  tunnel.closed_by_gateway(conn);
+  if let Some(task) = wrapper {
+    let result = Ok(b"<hip-report/>".to_vec().into());
+    tunnel.input(Input::HipDone { task, result });
+  }
+  assert_eq!(tunnel.actions.len(), waiting);
+}
+
+/// Each run beside a tunnel, with its stages.
+fn runs_to_stop() -> impl Iterator<Item = (CoreConfig, u32, &'static str, Stage)> {
+  use Stage::*;
+  let hip = [Connecting, Asking, Reporting].map(|stage| (hip_every_100_s(), 10_000, HIP_DUE, stage));
+  let wrapper = CoreConfig {
+    hip: Some(HipConfig::default()),
+    ..no_hip()
+  };
+  let rekey = [Connecting, Asking, Reporting, Moving].map(|stage| (wrapper.clone(), 100, PREPARING, stage));
+  hip.into_iter().chain(rekey)
+}
+
+#[test]
+fn a_pause_or_cancel_stops_the_background_work_and_makes_it_due_again() {
+  for (config, rekey, due, stage) in runs_to_stop() {
+    let mut tunnel = Tunnel::up(Esp, config.clone(), rekey);
+    tunnel.secs(100);
+    let run = beside_until(&mut tunnel, stage);
+    tunnel.input(Input::Pause);
+    stopped(&mut tunnel, run);
+    tunnel.closes_udp();
+    tunnel.opens();
+    tunnel.probes();
+    late(&mut tunnel, run);
+    // Nothing runs beside a tunnel that is not up.
+    assert_eq!(tunnel.count(due), 1, "{stage:?}");
+    tunnel.answer_probe();
+    assert_eq!(tunnel.count(due), 2, "{stage:?}");
+    tunnel.checks_beside();
+    assert_eq!(tunnel.count(REKEY), 0);
+
+    // Over TLS a pause fetches new keys, so nothing is due.
+    let mut tunnel = Tunnel::up(Tls, config.clone(), rekey);
+    tunnel.secs(100);
+    let run = beside_until(&mut tunnel, stage);
+    tunnel.input(Input::Pause);
+    tunnel.leaves_the_tunnel();
+    stopped(&mut tunnel, run);
+    if stage == Stage::Moving {
+      // The script of the rekey goes on, and the reconnect has its own.
+      tunnel.quiet();
+      let running = tunnel.core.scripts.running().unwrap();
+      tunnel.script_done(running);
+    }
+    tunnel.runs(ScriptReason::AttemptReconnect);
+    late(&mut tunnel, run);
+    let conn = tunnel.open(FIRST);
+    tunnel.sets_up(conn);
+    tunnel.secs(99);
+    assert_eq!(tunnel.count(due), 1, "{stage:?}");
+    tunnel.secs(1);
+    assert_eq!(tunnel.count(due), 2, "{stage:?}");
+
+    for over in BOTH {
+      let mut tunnel = Tunnel::up(over, config.clone(), rekey);
+      tunnel.secs(100);
+      let run = beside_until(&mut tunnel, stage);
+      let running = tunnel.core.scripts.running();
+      tunnel.input(Input::Cancel);
+      if over == Tls {
+        tunnel.leaves_the_tunnel();
+        stopped(&mut tunnel, run);
+      } else {
+        stopped(&mut tunnel, run);
+        tunnel.leaves_the_tunnel();
+      }
+      if let Some(script) = running {
+        tunnel.script_done(script);
+      }
+      late(&mut tunnel, run);
+      tunnel.serve_logout(true);
+      assert_eq!(tunnel.ended().connect_end(), ConnectEnd::Cancelled);
+    }
+  }
+}
+
+#[test]
+fn a_tunnel_that_fails_stops_the_background_work_and_makes_it_due_again() {
+  for (config, rekey, due, stage) in runs_to_stop() {
+    // ESP fails: the work waits until TLS carries the tunnel.
+    let mut tunnel = Tunnel::up(Esp, config.clone(), rekey);
+    tunnel.secs(100);
+    let run = beside_until(&mut tunnel, stage);
+    tunnel.error();
+    stopped(&mut tunnel, run);
+    tunnel.closes_udp();
+    late(&mut tunnel, run);
+    let conn = tunnel.falls_back();
+    tunnel.quiet();
+    assert_eq!(tunnel.count(due), 1, "{stage:?}");
+    tunnel.data(conn, "START_TUNNEL");
+    tunnel.main = Some(conn);
+    assert_eq!(tunnel.count(due), 2, "{stage:?}");
+    tunnel.checks_beside();
+
+    // The gateway closes the tunnel: the reconnect does the work.
+    let mut tunnel = Tunnel::up(Tls, config, rekey);
+    tunnel.secs(100);
+    let run = beside_until(&mut tunnel, stage);
+    let main = tunnel.main.unwrap();
+    let running = tunnel.core.scripts.running();
+    tunnel.closed_by_gateway(main);
+    tunnel.leaves_the_tunnel();
+    stopped(&mut tunnel, run);
+    if let Some(script) = running {
+      tunnel.quiet();
+      tunnel.script_done(script);
+    }
+    tunnel.runs(ScriptReason::AttemptReconnect);
+    let conn = tunnel.open(FIRST);
+    tunnel.sets_up(conn);
+    assert_eq!((tunnel.count(due), tunnel.count(REKEY)), (1, 0), "{stage:?}");
+  }
+}
+
+#[test]
+fn a_rekey_due_during_a_hip_only_run_joins_it() {
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, hip_every_100_s(), 103);
+    tunnel.secs(100);
+    let conn = tunnel.checks_beside();
+    tunnel.secs(3);
+    tunnel.quiet();
+    assert_eq!((tunnel.count(HIP_DUE), tunnel.count(PREPARING)), (1, 0));
+    tunnel.answer(conn, NO_HIP);
+    tunnel.runs(ScriptReason::AttemptReconnect);
+    assert_eq!((tunnel.count(HIP_DONE), tunnel.count(REKEY)), (0, 1));
+    tunnel.leaves_the_tunnel();
+    // The one connection does it all.
+    tunnel.sets_up(conn);
+
+    // Stopped after it joined, it is a rekey that is due.
+    let mut tunnel = Tunnel::up(Esp, hip_every_100_s(), 103);
+    tunnel.secs(100);
+    let conn = tunnel.checks_beside();
+    tunnel.secs(3);
+    tunnel.carries();
+    tunnel.input(Input::Pause);
+    tunnel.closes(conn);
+    tunnel.closes_udp();
+    tunnel.opens();
+    tunnel.probes();
+    tunnel.answer_probe();
+    assert_eq!((tunnel.count(HIP_DUE), tunnel.count(PREPARING)), (1, 1));
+  }
+}
+
+/// The HIP check that is due fails as `breaks` has it.
+fn fails(tunnel: &mut Tunnel, breaks: Breaks) {
+  let conn = tunnel.checks_beside();
+  breaks(tunnel, conn);
+  tunnel.closes(conn);
+}
+
+#[test]
+fn out_of_reach_between_two_other_failures_resets_the_count() {
+  for over in BOTH {
+    for other in [dropped as Breaks, redirected] {
+      let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
+      tunnel.secs(100);
+      for (count, breaks) in (1..).zip([other, silent, other, silent, silent, silent, other]) {
+        fails(&mut tunnel, breaks);
+        assert_eq!(tunnel.count(HIP_AGAIN), count);
+        tunnel.carries();
+        tunnel.pass(Duration::from_millis(59_999));
+        tunnel.quiet();
+        tunnel.pass(Duration::from_millis(1));
+      }
+      // Two in a row end the session, with a logout.
+      let conn = tunnel.checks_beside();
+      other(&mut tunnel, conn);
+      ends(&mut tunnel, conn, Failure::Invalid);
+      assert_eq!(tunnel.count(HIP_AGAIN), 7);
+    }
+  }
+}
+
+#[test]
+fn a_check_that_succeeds_or_a_setup_resets_the_count() {
+  let mut tunnel = Tunnel::up(Tls, hip_every_100_s(), 10_000);
+  tunnel.secs(100);
+  fails(&mut tunnel, dropped);
+  tunnel.secs(60);
+  let conn = tunnel.checks_beside();
+  tunnel.answer(conn, NO_HIP);
+  tunnel.closes(conn);
+  tunnel.secs(100);
+  fails(&mut tunnel, dropped);
+  assert_eq!(tunnel.count(HIP_AGAIN), 2);
+  tunnel.input(Input::Pause);
+  tunnel.leaves_the_tunnel();
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  let conn = tunnel.open(FIRST);
+  tunnel.sets_up(conn);
+  tunnel.secs(100);
+  fails(&mut tunnel, dropped);
+  assert_eq!(tunnel.count(HIP_AGAIN), 3);
+  tunnel.carries();
+}
+
+/// The session ends for the HIP check on `conn`, with a logout.
+#[track_caller]
+fn ends(tunnel: &mut Tunnel, conn: ConnId, failure: Failure) {
+  let old = match tunnel.main.take() {
+    Some(main) => Action::Close { conn: main },
+    None => {
+      let mut actions = tunnel.actions.iter();
+      let socket = actions.find(|action| matches!(action, Action::CloseUdp { .. }));
+      socket.unwrap().clone()
+    }
+  };
+  assert!(
+    tunnel.actions.len() >= 2,
+    "{:?} after {:?}",
+    tunnel.actions,
+    tunnel.texts()
+  );
+  let closed: Vec<Action> = tunnel.actions.drain(..2).collect();
+  assert!(
+    closed.contains(&old) && closed.contains(&Action::Close { conn }),
+    "{closed:?}"
+  );
+  tunnel.serve_logout(true);
+  let end = tunnel.ended();
+  assert_eq!(end.failure, Some(failure));
+  assert!(!end.never_up && !end.cancelled);
+  assert_eq!(tunnel.last_error(), Some(HIP_FAILED));
+}
+
+#[test]
+fn a_hip_check_that_the_gateway_refuses_ends_the_session() {
+  for over in BOTH {
+    let refusals: [(Breaks, Failure); 2] = [(refused, Failure::Refused), (bad_credentials, Failure::BadCredentials)];
+    for (breaks, failure) in refusals {
+      let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
+      tunnel.secs(100);
+      let conn = tunnel.checks_beside();
+      breaks(&mut tunnel, conn);
+      ends(&mut tunnel, conn, failure);
+      assert_eq!(tunnel.count(HIP_AGAIN), 0);
+    }
+  }
+}
+
+#[test]
+fn a_smart_card_that_is_out_counts_as_out_of_reach() {
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
+    tunnel.secs(100);
+    fails(&mut tunnel, dropped);
+    for count in 2..6 {
+      tunnel.secs(60);
+      let conn = tunnel.connect_beside();
+      tunnel.fail(conn, ConnError::TokenGone);
+      assert_eq!(tunnel.count(HIP_AGAIN), count);
+      tunnel.carries();
+    }
+    tunnel.secs(60);
+    fails(&mut tunnel, dropped);
+    assert!(tunnel.is_up());
+  }
+}
+
+/// The certificate of a gateway beside the tunnel says nothing of the
+/// session's own.
+#[test]
+fn another_key_beside_the_tunnel_is_out_of_reach() {
+  let mut tunnel = Tunnel::up(Tls, hip_every_100_s(), 10_000);
+  tunnel.secs(100);
+  for count in 1..4 {
+    let conn = tunnel.connect_beside();
+    let rejection = Rejection {
+      pin: "pin-sha256:other".into(),
+      reason: "unknown issuer".into(),
+    };
+    tunnel.fail(conn, ConnError::CertRejected(rejection));
+    assert_eq!(tunnel.count(HIP_AGAIN), count);
+    tunnel.carries();
+    tunnel.secs(60);
+  }
+  let conn = tunnel.connect_beside();
+  tunnel.input(Input::Cancel);
+  tunnel.leaves_the_tunnel();
+  tunnel.closes(conn);
+  tunnel.serve_logout(true);
+  assert_eq!(tunnel.ended().connect_end(), ConnectEnd::Cancelled);
+}
+
+/// The gateway that the session is on, and not the first of its name.
+#[test]
+fn the_check_goes_to_the_address_of_the_session() {
+  let mut rig = Rig::started(hip_every_100_s(), &[FIRST, SECOND]);
+  rig.refuse(FIRST);
+  let main = rig.open(SECOND);
+  rig.serve_setup(main);
+  rig.bring_up_device();
+  rig.secs(100);
+  let conn = rig.connect_with(SECOND, &VerifyPolicy::KnownKey(KEY));
+  // It holds the key of the connection that the tunnel is on.
+  rig.shows(conn, SECOND, KEY);
+  rig.request(conn, HIP_CHECK);
+}
+
+#[test]
+fn a_wrapper_that_fails_beside_the_tunnel_is_run_once_more() {
+  for over in BOTH {
+    // The last one hangs.
+    for result in [Some(Err(HipError::Exited(1))), Some(Ok(Vec::new().into())), None] {
+      let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
+      tunnel.secs(100);
+      for round in 0..2 {
+        let conn = tunnel.checks_beside();
+        tunnel.answer(conn, HIP_NEEDED);
+        let Action::RunHip { task, .. } = tunnel.next() else {
+          panic!("no wrapper");
+        };
+        tunnel.carries();
+        if let Some(result) = result.clone() {
+          tunnel.input(Input::HipDone { task, result });
+        } else {
+          tunnel.secs(60);
+          assert_eq!(tunnel.next(), Action::Abandon { task });
+        }
+        if round == 0 {
+          tunnel.closes(conn);
+          assert_eq!(tunnel.count(HIP_AGAIN), 1);
+          tunnel.carries();
+          tunnel.secs(60);
+        } else {
+          ends(&mut tunnel, conn, Failure::Invalid);
+        }
+      }
+    }
+  }
+}
+
+/// Over TLS a run that ended is looked at before the dead peer detection
+/// (`oc/gpst.c:2567`, `:2609-2650`), over ESP after it (`:2374-2402`).
+#[test]
+fn a_run_that_ended_comes_before_a_dead_peer_over_tls_and_after_it_over_esp() {
+  let config = CoreConfig {
+    dpd: Some(10),
+    hip: Some(HipConfig {
+      interval: Duration::from_secs(19),
+    }),
+    ..config()
+  };
+  for over in BOTH {
+    let mut tunnel = Tunnel::up(over, config.clone(), 10_000);
+    tunnel.secs(19);
+    tunnel.actions.retain(|action| matches!(action, Action::Connect { .. }));
+    let conn = tunnel.connect_beside();
+    tunnel.connected(conn, FIRST);
+    tunnel.request(conn, HIP_CHECK);
+    // Both at once: nothing woke the core in between.
+    tunnel.now = tunnel.now.after(Duration::from_millis(1_001));
+    tunnel.answer(conn, NO_HIP);
+    if over == Tls {
+      let done = tunnel.since(HIP_DONE);
+      assert!(
+        done.contains(&"GPST Dead Peer Detection detected dead peer!"),
+        "{done:?}"
+      );
+      tunnel.closes(conn);
+      tunnel.leaves_the_tunnel();
+      tunnel.runs(ScriptReason::AttemptReconnect);
+    } else {
+      assert_eq!((tunnel.count(DEAD), tunnel.count(HIP_DONE)), (1, 0));
+      tunnel.closes(conn);
+      tunnel.closes_udp();
+    }
+  }
+}
+
+/// Over TLS the HIP check that is due starts first and the rekey joins it,
+/// over ESP the rekey starts.
+#[test]
+fn a_check_and_a_rekey_that_are_due_together_run_once() {
+  for (over, counts) in [(Tls, (1, 0)), (Esp, (0, 1))] {
+    let mut tunnel = Tunnel::up(over, hip_every_100_s(), 100);
+    tunnel.secs(100);
+    assert_eq!((tunnel.count(HIP_DUE), tunnel.count(PREPARING)), counts);
+    let (conn, script) = tunnel.prepares();
+    tunnel.script_done(script);
+    tunnel.leaves_the_tunnel();
+    tunnel.sets_up(conn);
+    // The setup checked HIP.
+    tunnel.secs(99);
+    tunnel.quiet();
+    assert_eq!(tunnel.count(HIP_DUE) + tunnel.count(PREPARING), 1);
+  }
+}
+
+#[test]
+fn the_policies_give_the_time_of_the_rekey_and_say_so() {
+  let every = |secs| RekeyPolicy::Interval(Duration::from_secs(secs));
+  // `<timeout>` 160 and `<lifetime>` 86400, unless said otherwise.
+  let rows: [(RekeyPolicy, &str, Option<u64>, &str); 6] = [
+    (
+      RekeyPolicy::Openconnect,
+      "",
+      Some(100),
+      "openconnect: next rekey in 100 s",
+    ),
+    (
+      RekeyPolicy::Lifetime,
+      "",
+      Some(86_340),
+      "lifetime: next rekey in 86340 s",
+    ),
+    (every(120), "", Some(120), "120: next rekey in 120 s"),
+    (RekeyPolicy::Off, "", None, "off: no timed rekey"),
+    (
+      RekeyPolicy::Lifetime,
+      "<lifetime>86400</lifetime>",
+      None,
+      "lifetime: no timed rekey",
+    ),
+    (
+      RekeyPolicy::Openconnect,
+      "<timeout>160</timeout>",
+      None,
+      "openconnect: no timed rekey",
+    ),
+  ];
+  for over in BOTH {
+    for (policy, without, due, said) in rows {
+      let config = CoreConfig {
+        rekey: policy,
+        limits: Limits {
+          hip_interval: Duration::from_secs(1_000_000),
+          ..Limits::default()
+        },
+        ..no_hip()
+      };
+      let configuration = configuration(over, 1, 160).replace(without, "");
+      let mut tunnel = Tunnel::up_with(over, config, 160, &configuration);
+      let lifetime = if without.contains("lifetime") {
+        "not given"
+      } else {
+        "1440 minutes"
+      };
+      let line = format!("Session lifetime is {lifetime}; rekey policy {said}");
+      assert!(tunnel.logged(&line), "{line}: {:?}", tunnel.texts());
+      match due {
+        Some(due) => {
+          tunnel.secs(due - 1);
+          tunnel.quiet();
+          tunnel.secs(1);
+          tunnel.checks_beside();
+          assert_eq!(tunnel.count(PREPARING), 1);
+        }
+        None => {
+          tunnel.secs(90_000);
+          tunnel.quiet();
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn an_interval_below_the_floor_makes_no_storm_of_rekeys() {
+  for secs in [0, 1, 59] {
+    let config = CoreConfig {
+      rekey: RekeyPolicy::Interval(Duration::from_secs(secs)),
+      ..no_hip()
+    };
+    let mut tunnel = Tunnel::up(Tls, config, 10_000);
+    tunnel.secs(59);
+    tunnel.quiet();
+    tunnel.secs(1);
+    tunnel.checks_beside();
+    assert!(tunnel.last("Session lifetime is").ends_with("next rekey in 60 s"));
+  }
+}
+
+/// Moves the counter of what goes out over ESP.
+fn sequence_number(tunnel: &mut Tunnel, next: u64) {
+  let Plane::Esp(association) = &mut tunnel.core.plane else {
+    panic!("no ESP");
+  };
+  association.outbound().set_next_seq(next);
+}
+
+#[test]
+fn the_sequence_numbers_never_wrap() {
+  let policies = [
+    RekeyPolicy::Openconnect,
+    RekeyPolicy::Lifetime,
+    RekeyPolicy::Interval(Duration::from_secs(5000)),
+    RekeyPolicy::Off,
+  ];
+  for policy in policies {
+    let config = CoreConfig {
+      rekey: policy,
+      ..no_hip()
+    };
+    let mut tunnel = Tunnel::up(Esp, config.clone(), 10_000);
+    sequence_number(&mut tunnel, SEQ_REKEY - 2);
+    tunnel.tun(packet(1));
+    assert_eq!(tunnel.sent(), [packet(1)]);
+    tunnel.quiet();
+    tunnel.tun(packet(1));
+    assert_eq!(tunnel.sent(), [packet(1)]);
+    assert_eq!(tunnel.count(PREPARING), 1, "{policy}");
+    let (conn, script) = tunnel.prepares();
+    tunnel.script_done(script);
+    let line = format!("Rekey 1 by policy {policy} (ESP sequence numbers used up): 0 s after the start");
+    assert!(tunnel.logged(&line), "{:?}", tunnel.texts());
+    tunnel.leaves_the_tunnel();
+    // The new keys start over.
+    tunnel.sets_up(conn);
+    tunnel.secs(1);
+    tunnel.quiet();
+    assert_eq!(tunnel.count(PREPARING), 1);
+
+    // With no answer beside the tunnel, the packets go on up to the last
+    // number, and then over TLS, where the rekey goes on.
+    let mut tunnel = Tunnel::up(Esp, config, 10_000);
+    sequence_number(&mut tunnel, SEQ_REKEY);
+    tunnel.tun(packet(1));
+    assert_eq!(tunnel.sent(), [packet(1)]);
+    let beside = tunnel.checks_beside();
+    sequence_number(&mut tunnel, SEQ_END - 2);
+    tunnel.tun(packet(1));
+    assert_eq!(tunnel.actions.len(), 1);
+    tunnel.actions.clear();
+    tunnel.tun(packet(2));
+    let Action::SendUdp { datagram, .. } = tunnel.next() else {
+      panic!("the packet is lost");
+    };
+    assert_eq!(datagram.data()[4..8], [0xff, 0xff, 0xff, 0xfe]);
+    tunnel.closes(beside);
+    tunnel.closes_udp();
+    let conn = tunnel.falls_back();
+    tunnel.tun(packet(3));
+    tunnel.quiet();
+    tunnel.data(conn, "START_TUNNEL");
+    tunnel.main = Some(conn);
+    assert!(
+      matches!(tunnel.next(), Action::SendTls { .. }),
+      "the packet that waited"
+    );
+    assert!(tunnel.logged("ESP sequence numbers used up"));
+    assert!(
+      tunnel.retired().contains("(sequence numbers used up)"),
+      "{}",
+      tunnel.retired()
+    );
+    assert_eq!(tunnel.count(PREPARING), 2);
+    let (conn, script) = tunnel.prepares();
+    tunnel.script_done(script);
+    tunnel.leaves_the_tunnel();
+    tunnel.sets_up(conn);
+    assert!(tunnel.is_up(), "back on ESP");
+  }
+}
+
+#[test]
+fn a_loss_soon_after_a_rekey_keeps_esp_off_until_the_next_login() {
+  let mut tunnel = Tunnel::up(Esp, config(), 100);
+  tunnel.stays_up(9);
+  tunnel.secs(10);
+  tunnel.probes();
+  let conn = tunnel.connect_beside();
+  tunnel.connected(conn, FIRST);
+  tunnel.request(conn, HIP_CHECK);
+  tunnel.answer(conn, NO_HIP);
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  tunnel.leaves_the_tunnel();
+  tunnel.sets_up(conn);
+  loses_most_packets(&mut tunnel);
+  tunnel.closes_udp();
+  tunnel.actions.retain(|action| {
+    !matches!(
+      action,
+      Action::OpenUdp { .. } | Action::SendUdp { .. } | Action::CloseUdp { .. }
+    )
+  });
+  let conn = tunnel.falls_back();
+  tunnel.data(conn, "START_TUNNEL");
+  assert!(tunnel.logged("ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login"));
+
+  tunnel.closed_by_gateway(conn);
+  tunnel.closes(conn);
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  let conn = tunnel.open(FIRST);
+  tunnel.configure(conn, &getconfig_with_keys(3));
+  tunnel.request(conn, TUNNEL);
+  tunnel.data(conn, "START_TUNNEL");
+  assert!(tunnel.is_running());
+  assert_eq!(tunnel.count(FALLBACK), 1);
+}
+
+/// `rekeyed` holds for every try of a rekey, and a pause ends it.
+#[test]
+fn keys_of_a_later_try_of_a_rekey_are_on_trial_too() {
+  for pause in [false, true] {
+    let mut tunnel = Tunnel::up(Esp, no_hip(), 100);
+    tunnel.secs(100);
+    let conn = tunnel.checks_beside();
+    dropped(&mut tunnel, conn);
+    tunnel.closes(conn);
+    tunnel.leaves_the_tunnel();
+    tunnel.runs(ScriptReason::AttemptReconnect);
+    tunnel.refuse(FIRST);
+    if pause {
+      tunnel.input(Input::Pause);
+    } else {
+      tunnel.secs(10);
+    }
+    tunnel.runs(ScriptReason::AttemptReconnect);
+    let conn = tunnel.open(FIRST);
+    tunnel.sets_up(conn);
+    tunnel.secs(5);
+    let now = tunnel.now;
+    tunnel.core.health.failed(now, true, &mut Vec::new());
+    let on_trial = tunnel.core.health.replaced(now, &mut Vec::new());
+    assert_eq!(on_trial, !pause);
+  }
+}
+
+/// The device is brought up with the first configuration: the rekey that is
+/// prepared meanwhile fetches the next one once the device is up.
+#[test]
+fn no_configuration_comes_while_the_device_comes_up() {
+  for over in BOTH {
+    let mut rig = Rig::with_rng(no_hip(), CountingRng(1));
+    rig.start(&[FIRST]);
+    let main = rig.open(FIRST);
+    rig.configure(main, &configuration(over, 1, 160));
+    let mut esp = esp::Esp::new(rig, CBC);
+    if over == Esp {
+      esp.opens();
+      esp.probes();
+      esp::Esp::answer(&mut esp);
+      esp.closes(main);
+    } else {
+      esp.request(main, TUNNEL);
+      esp.data(main, "START_TUNNEL");
+    }
+    esp.runs(ScriptReason::PreInit);
+    assert_eq!(esp.next(), Action::CreateTun);
+    esp.input(Input::TunUp { name: DEVICE.into() });
+    let connect = esp.script(ScriptReason::Connect);
+    esp.secs(100);
+    let conn = esp.connect_with(FIRST, &VerifyPolicy::KnownKey(KEY));
+    esp.connected(conn, FIRST);
+    esp.request(conn, HIP_CHECK);
+    Rig::answer(&mut esp, conn, NO_HIP);
+    // The rekey waits for the connect script.
+    esp.secs(1);
+    esp.quiet();
+    assert!(!esp.events.iter().any(|event| matches!(event, Event::TunnelUp(_))));
+    esp.script_done(connect);
+    let up = esp.events.iter().find_map(|event| match event {
+      Event::TunnelUp(settings) => Some(settings.clone()),
+      _ => None,
+    });
+    assert!(format!("{:?}", up.unwrap()).contains("10.0.0.2"));
+    esp.runs(ScriptReason::AttemptReconnect);
+    match over {
+      Esp => esp.closes_udp(),
+      _ => esp.closes(main),
+    }
+    esp.request(conn, GETCONFIG);
+  }
+}
+
+/// The rule that says so is one that can fail.
+#[test]
+fn a_setup_while_the_device_comes_up_breaks_a_rule() {
+  let mut coming_up = Rig::new(config());
+  coming_up.start(&[FIRST]);
+  let conn = coming_up.open(FIRST);
+  coming_up.configure(conn, &getconfig("10.0.0.2"));
+  coming_up.request(conn, TUNNEL);
+  coming_up.data(conn, "START_TUNNEL");
+  coming_up.runs(ScriptReason::PreInit);
+  assert_eq!(coming_up.next(), Action::CreateTun);
+
+  let mut setup = Rig::new(config());
+  setup.start(&[FIRST]);
+  setup.open(FIRST);
+  setup.core.scripts = coming_up.core.scripts;
+  let broken = setup.core.check_invariants().unwrap_err();
+  assert_eq!(
+    broken.0,
+    "a setup while the device comes up with the configuration before it"
+  );
+}
