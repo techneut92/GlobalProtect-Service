@@ -1,4 +1,4 @@
-# GlobalProtect openconnect (dw)
+# GlobalProtect Service
 
 [![Release](https://img.shields.io/github/v/release/techneut92/GlobalProtect-Service?label=release&color=brightgreen)](https://github.com/techneut92/GlobalProtect-Service/releases/latest)
 [![Copr build status](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/)
