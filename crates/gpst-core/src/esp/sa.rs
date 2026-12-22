@@ -138,7 +138,7 @@ pub struct InboundCounts {
 }
 
 /// An authentic, new datagram's contents.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Opened {
   pub seq: u32,
   pub next_header: u8,
@@ -147,6 +147,17 @@ pub struct Opened {
   pub packet: Packet,
   /// What followed the inner packet: see [`lzo::decode`].
   after: [u8; lzo::AFTER],
+}
+
+/// Without what followed the packet: bytes that the gateway encrypted.
+impl fmt::Debug for Opened {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Opened")
+      .field("seq", &self.seq)
+      .field("next_header", &self.next_header)
+      .field("packet", &self.packet)
+      .finish_non_exhaustive()
+  }
 }
 
 enum Aes {
@@ -1268,6 +1279,20 @@ mod tests {
       };
       assert_eq!((sa.counts(), &lines[..]), (expected, &[][..]));
     }
+  }
+
+  #[test]
+  fn the_debug_form_of_an_opened_packet_shows_no_content() {
+    let opened = Opened {
+      seq: 7,
+      next_header: 4,
+      packet: Packet::new(b"secret"),
+      after: *b"abc",
+    };
+    assert_eq!(
+      format!("{opened:?}"),
+      "Opened { seq: 7, next_header: 4, packet: Packet(6 bytes), .. }"
+    );
   }
 
   #[test]
