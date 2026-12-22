@@ -1224,7 +1224,7 @@ mod tests {
     AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, SecretBytes,
     ServiceState, SessionWarning, TunnelOptions, VpnState,
   };
-  use gpapi::testing::TlsServer;
+  use gpapi::testing::{TlsServer, connections_to_a_proxy_of_the_machine};
   use tokio::sync::mpsc;
 
   use super::*;
@@ -1809,6 +1809,12 @@ mod tests {
       tokio::time::sleep(Duration::from_millis(200)).await;
       assert!(gateway.seen(LOGOUT).is_empty(), "openconnect owns the session");
     });
+  }
+
+  #[test]
+  fn no_test_uses_the_proxy_of_this_machine() {
+    let tests = ["auth_flow::tests::a_portal_sign_in_connects_issues_the_sign_in_and_extends_the_session"];
+    assert_eq!(connections_to_a_proxy_of_the_machine(&tests), 0);
   }
 
   /// A portal that signs alice in with her password and gives no cookie.

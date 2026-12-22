@@ -16,6 +16,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use gpapi::testing::is_proxy_variable;
 use openssl::{
   error::ErrorStack,
   ex_data::Index,
@@ -28,7 +29,6 @@ use crate::{
   certs::Certificates,
   esp::{EspCodec, OpensslEsp},
   model::{Addresses, GatewayModel, Input, ListenerState, Output},
-  proxy::is_proxy_variable,
   records::Records,
   scenario::{Fault, Setup},
 };

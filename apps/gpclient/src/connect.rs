@@ -1019,6 +1019,13 @@ mod tests {
     assert!(!is_network_error(&anyhow::Error::new(PortalError::TlsError)));
   }
 
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn no_test_uses_the_proxy_of_this_machine() {
+    let tests = ["connect::tests::only_a_request_without_an_answer_is_a_network_error"];
+    assert_eq!(gpapi::testing::connections_to_a_proxy_of_the_machine(&tests), 0);
+  }
+
   #[test]
   fn refused_tunnel_certificate_suggests_ignoring_tls_errors_without_another_login() {
     let err = tunnel_cert_refused("vpn.example.com");

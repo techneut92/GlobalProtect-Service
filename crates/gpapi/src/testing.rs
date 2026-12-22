@@ -1,7 +1,12 @@
 //! For the tests of this crate and of other crates.
 
 use std::{
-  net::TcpStream,
+  env,
+  ffi::OsStr,
+  net::{TcpListener, TcpStream},
+  process::Command,
+  sync::mpsc,
+  thread,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -20,6 +25,79 @@ use openssl::{
 };
 
 const DAY: i64 = 86_400;
+
+/// Every form in which programs and libraries look for a proxy.
+pub const PROXY_VARIABLES: [&str; 9] = [
+  "http_proxy",
+  "HTTP_PROXY",
+  "https_proxy",
+  "HTTPS_PROXY",
+  "all_proxy",
+  "ALL_PROXY",
+  "ftp_proxy",
+  "no_proxy",
+  "NO_PROXY",
+];
+
+/// Whether `name` is a variable by which programs and libraries find a proxy,
+/// or what goes past it: one of [`PROXY_VARIABLES`], or of that form.
+pub fn is_proxy_variable(name: &OsStr) -> bool {
+  name.to_string_lossy().to_ascii_lowercase().ends_with("_proxy")
+}
+
+/// No test may use the proxy of the machine it runs on. So every test process
+/// with this module in it drops the variables that name one before `main`,
+/// while it has no other thread: for the libraries in it and for its children.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static DROP_PROXY_VARIABLES: extern "C" fn() = drop_proxy_variables;
+
+#[cfg(target_os = "linux")]
+extern "C" fn drop_proxy_variables() {
+  let names: Vec<_> = env::vars_os()
+    .map(|(name, _)| name)
+    .filter(|name| is_proxy_variable(name))
+    .collect();
+  for name in names {
+    // SAFETY: called before main, when no other thread reads the environment.
+    unsafe { env::remove_var(name) };
+  }
+}
+
+/// Runs `tests` of this test program again, also those that are ignored, in a
+/// process that starts with every one of [`PROXY_VARIABLES`], and returns how
+/// many connections came to the proxy they name, which closes each at once.
+/// Panics unless all of them ran and passed.
+pub fn connections_to_a_proxy_of_the_machine(tests: &[&str]) -> usize {
+  let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+  let address = proxy.local_addr().unwrap();
+  let url = format!("http://{address}");
+  let (seen, clients) = mpsc::channel();
+  thread::spawn(move || {
+    while let Ok((_, client)) = proxy.accept() {
+      if seen.send(client).is_err() {
+        return;
+      }
+    }
+  });
+  let output = Command::new(env::current_exe().unwrap())
+    .args(["--include-ignored", "--exact"])
+    .args(tests)
+    .envs(PROXY_VARIABLES.map(|name| (name, url.as_str())))
+    .output()
+    .unwrap();
+  // Connections are taken in their order, so this one ends the count.
+  let last = TcpStream::connect(address).unwrap().local_addr().unwrap();
+  let count = clients.iter().take_while(|client| *client != last).count();
+  let text = String::from_utf8_lossy(&output.stdout);
+  let passed = format!("test result: ok. {} passed", tests.len());
+  assert!(
+    output.status.success() && text.contains(&passed),
+    "{count} connections to the proxy: {text}"
+  );
+  count
+}
 
 /// A certificate and its key.
 pub struct Issued {
@@ -106,5 +184,55 @@ impl TlsServer {
   /// `stream` once the handshake is done; `None` when it failed.
   pub fn accept(&self, stream: TcpStream) -> Option<SslStream<TcpStream>> {
     self.acceptor.accept(stream).ok()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn proxy_variables_are_known_in_any_case() {
+    for name in PROXY_VARIABLES.into_iter().chain(["No_Proxy", "FTP_PROXY"]) {
+      assert!(is_proxy_variable(OsStr::new(name)), "{name}");
+    }
+    for name in ["PATH", "PROXY_HOST", "GP_PROXY_X", "proxy"] {
+      assert!(!is_proxy_variable(OsStr::new(name)), "{name}");
+    }
+  }
+
+  /// Three tests whose client is the sign-in's, which looks for a proxy in the
+  /// environment.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn no_test_uses_the_proxy_of_this_machine() {
+    let tests = [
+      "gp_params::tests::a_preconfigured_rustls_client_reports_the_server_certificate",
+      "gp_params::tests::a_tls_handshake_that_gets_no_answer_times_out",
+      "gp_params::tests::a_request_that_gets_no_answer_times_out",
+    ];
+    assert_eq!(connections_to_a_proxy_of_the_machine(&tests), 0);
+    let control = ["testing::tests::a_client_uses_the_proxy_that_the_environment_names"];
+    assert_eq!(connections_to_a_proxy_of_the_machine(&control), 1);
+  }
+
+  /// The control: with the variable back in the environment, the same client
+  /// goes to the proxy.
+  #[cfg(target_os = "linux")]
+  #[test]
+  #[ignore = "started by no_test_uses_the_proxy_of_this_machine"]
+  fn a_client_uses_the_proxy_that_the_environment_names() {
+    let given = std::fs::read_to_string("/proc/self/environ").unwrap();
+    let mut variables = given.split('\0');
+    let Some(proxy) = variables.find_map(|variable| variable.strip_prefix("http_proxy=")) else {
+      return; // Started by hand, beside other tests.
+    };
+    assert_eq!(env::var_os("http_proxy"), None);
+    // SAFETY: that test starts a process for this one alone.
+    unsafe { env::set_var("http_proxy", proxy) };
+    let client = reqwest::Client::try_from(&crate::gp_params::GpParams::builder().build()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let answer = runtime.block_on(async { client.get("http://gateway.example.com/").send().await });
+    assert!(answer.is_err());
   }
 }

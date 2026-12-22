@@ -4,8 +4,6 @@
 //! resolver has, so a client that looks the name up itself gets nowhere.
 
 use std::{
-  env,
-  ffi::OsStr,
   fmt, io,
   io::{Read, Write},
   net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
@@ -18,6 +16,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+pub use gpapi::testing::{PROXY_VARIABLES, connections_to_a_proxy_of_the_machine, is_proxy_variable};
 use openssl::{base64, sha::sha256};
 
 use crate::{
@@ -40,31 +39,6 @@ const SOCKS_GRANTED: u8 = 0;
 const SOCKS_NOT_ALLOWED: u8 = 2;
 const SOCKS_HOST_UNREACHABLE: u8 = 4;
 const SOCKS_REFUSED: u8 = 5;
-
-/// Whether `name` is a variable by which programs and libraries find a proxy,
-/// or what goes past it: `http_proxy`, `HTTPS_PROXY`, `ALL_PROXY`, `no_proxy`
-/// and the others of that form.
-pub fn is_proxy_variable(name: &OsStr) -> bool {
-  name.to_string_lossy().to_ascii_lowercase().ends_with("_proxy")
-}
-
-/// No test may use the proxy of the machine it runs on. So every process with
-/// this crate in it drops the variables that name one before `main`, while it
-/// has no other thread: for the libraries in it and for its children.
-#[used]
-#[unsafe(link_section = ".init_array")]
-static DROP_PROXY_VARIABLES: extern "C" fn() = drop_proxy_variables;
-
-extern "C" fn drop_proxy_variables() {
-  let names: Vec<_> = env::vars_os()
-    .map(|(name, _)| name)
-    .filter(|name| is_proxy_variable(name))
-    .collect();
-  for name in names {
-    // SAFETY: called before main, when no other thread reads the environment.
-    unsafe { env::remove_var(name) };
-  }
-}
 
 /// A user name and password. `Debug` shows neither.
 #[derive(Clone, PartialEq, Eq)]
@@ -986,23 +960,6 @@ mod tests {
       "",
     ] {
       assert!(!is_gateway(target, 4433), "{target}");
-    }
-  }
-
-  #[test]
-  fn proxy_variables_are_known_in_any_case() {
-    for name in [
-      "http_proxy",
-      "HTTPS_PROXY",
-      "ALL_PROXY",
-      "no_proxy",
-      "No_Proxy",
-      "ftp_proxy",
-    ] {
-      assert!(is_proxy_variable(OsStr::new(name)), "{name}");
-    }
-    for name in ["PATH", "PROXY_HOST", "GP_PROXY_X", "proxy"] {
-      assert!(!is_proxy_variable(OsStr::new(name)), "{name}");
     }
   }
 }
