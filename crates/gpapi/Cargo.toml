@@ -36,6 +36,7 @@ serde_urlencoded.workspace = true
 md5.workspace = true
 sha256.workspace = true
 machine-uid.workspace = true
+secrecy = "0.10"
 uuid = { workspace = true, features = ["v5"] }
 jiff.workspace = true
 

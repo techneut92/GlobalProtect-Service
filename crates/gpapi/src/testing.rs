@@ -30,9 +30,15 @@ pub struct Issued {
 /// A certificate for `name` on a P-256 key, valid from `from` to `to` days
 /// from now, issued by `issuer`, or self-signed. A CA certificate when `ca`,
 /// else one with `name` as its DNS name.
-pub fn issue(name: &str, (from, to): (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
+pub fn issue(name: &str, validity: (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
   let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
   let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+  issue_for(key, name, validity, issuer, ca)
+}
+
+/// [`issue`] for a key of the caller's, which must not sign its own
+/// certificate when it is an Ed25519 key.
+pub fn issue_for(key: PKey<Private>, name: &str, (from, to): (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
   let mut subject = X509NameBuilder::new().unwrap();
   subject.append_entry_by_text("CN", name).unwrap();
   let subject = subject.build();
