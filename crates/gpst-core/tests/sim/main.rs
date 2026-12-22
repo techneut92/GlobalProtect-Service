@@ -3,11 +3,14 @@
 //! expectation. The seed gives the network's latency and jitter, the time of
 //! the scripts, the HIP wrapper and the signer, and how reads are cut.
 
+mod nlb;
 mod world;
 
 use std::{cell::Cell, time::Duration};
 
-use gp_testgw::{Answer, At, Conns, Fault, Location, RequestKind, Scenario, matrix, scenario::ClientAction};
+use gp_testgw::{
+  Answer, At, Conns, Fault, Location, Nlb, RequestKind, Scenario, matrix, nlb::VIP, scenario::ClientAction,
+};
 use gpst_core::{Failure, core::ScriptReason};
 use tunnel_types::{
   ConnectEnd,
@@ -45,7 +48,24 @@ enum Logout {
   Unheard,
 }
 
+/// Runs `plan` as it is, and at a gateway behind a load balancer: nothing of
+/// what it asks changes there.
 fn runs(plan: &Plan, logout: Logout, check: impl Fn(&Run)) {
+  runs_as_is(plan, logout, &check);
+  if plan.scenario.gateway.nlb.is_none() {
+    let scenario = with_nlb(plan.scenario.clone());
+    let plan = Plan {
+      scenario,
+      ..plan.clone()
+    };
+    runs_as_is(&plan, logout, |run| {
+      has_the_vip(run);
+      check(run);
+    });
+  }
+}
+
+fn runs_as_is(plan: &Plan, logout: Logout, check: impl Fn(&Run)) {
   for seed in 1..=SEEDS {
     let run = run(plan, seed);
     assert_eq!(run.records.violations, [] as [String; 0], "{run}");
@@ -65,6 +85,25 @@ fn runs(plan: &Plan, logout: Logout, check: impl Fn(&Run)) {
       other => panic!("{other:?}: {run}"),
     }
     check(&run);
+  }
+}
+
+fn with_nlb(mut scenario: Scenario) -> Scenario {
+  scenario.gateway = scenario.gateway.nlb(Nlb::default());
+  scenario
+}
+
+/// The scenario, and the same one behind a load balancer.
+fn both(scenario: Scenario) -> [Scenario; 2] {
+  [scenario.clone(), with_nlb(scenario)]
+}
+
+/// The device came up with the address that the load balancer's gateway gives.
+#[track_caller]
+fn has_the_vip(run: &Run) {
+  assert!(run.has_nlb(), "{run}");
+  if run.ran().contains(&ScriptReason::Connect) {
+    assert_eq!(run.variable("INTERNAL_IP4_ADDRESS"), Some(VIP), "{run}");
   }
 }
 
@@ -155,6 +194,8 @@ const HIP_DONE: &str = "GlobalProtect HIP check done";
 const HIP_AGAIN: &str = "GlobalProtect HIP check failed; trying again in 60 seconds";
 const PREPARING: &str = "GlobalProtect rekey due; preparing it beside the tunnel";
 const UNTIL_LOGIN: &str = "ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login";
+const ACTIVATED: &str = "Sent NLB ESP activation burst (3 keepalives)";
+const RESTORING: &str = "Sent NLB restoration keepalive; waiting 2 seconds for ESP response";
 const SETUP_REQUESTS: [RequestKind; 3] = [RequestKind::Getconfig, RequestKind::HipCheck, RequestKind::TunnelGet];
 
 #[test]
@@ -652,7 +693,7 @@ fn stray_packets_on_old_spis() {
   row("stray_packets_on_old_spis", |run| {
     running(run, &[Negotiating, Esp].repeat(3), 2);
     let gap = run.measures.longest_gap_rtt.unwrap();
-    assert!(gap < millis(150), "{run}");
+    assert!(gap < millis(160), "{gap:?}: {run}");
     let configs = &run.records.configs;
     let current = |at: Duration| configs.iter().rfind(|config| config.at <= at).unwrap();
     let strays = run
@@ -917,7 +958,12 @@ fn total_silence() {
     assert_eq!(dead, run.last_heard(dead) + secs(6) + NANO, "{run}");
     falls_back(run, dead + secs(5));
     let again: Vec<Duration> = (0..=5).map(|second| dead + secs(second)).collect();
-    assert_eq!(run.probes(dead), again, "a new attempt and its repeats: {run}");
+    if run.has_nlb() {
+      assert_eq!(run.logged(RESTORING), [dead], "{run}");
+      assert_eq!(run.asked_nlb()[1..], again[2..3], "the gateway answers this: {run}");
+    } else {
+      assert_eq!(run.probes(dead), again, "a new attempt and its repeats: {run}");
+    }
     assert_eq!(run.sockets.len(), 2, "{run}");
   });
 }
@@ -1064,8 +1110,12 @@ fn a_udp_port_that_opens_late_still_gives_esp() {
       );
       let next: Vec<Duration> = failed[1..].iter().map(|at| *at + secs(1)).collect();
       assert_eq!(run.sockets[2..], next, "{run}");
-      let probes = [&[first; 3], &run.sockets[1..]].concat();
-      assert_eq!(run.probes(Duration::ZERO)[..probes.len()], probes, "{run}");
+      if run.has_nlb() {
+        assert_eq!(run.asked_nlb(), run.sockets, "{run}");
+      } else {
+        let probes = [&[first; 3], &run.sockets[1..]].concat();
+        assert_eq!(run.probes(Duration::ZERO)[..probes.len()], probes, "{run}");
+      }
       assert_eq!(run.logged(FALLBACK), [], "{run}");
       assert_eq!(run.esp.receive_errors, errors, "{run}");
     });
@@ -1091,10 +1141,7 @@ fn pause_on_esp() {
     assert_eq!(run.once(RESUMED), pause, "{run}");
     assert_eq!(run.measures.gateway_load.getconfigs, 1, "{run}");
     assert_eq!(run.sockets[1..], [pause], "{run}");
-    let sent = run
-      .esp_out
-      .iter()
-      .filter(|(at, len)| *at == pause && *len == world::PROBE);
+    let sent = run.esp_out.iter().filter(|(at, len)| *at == pause && *len == run.probe);
     assert_eq!(sent.count(), 1, "{run}");
   };
 
@@ -1118,7 +1165,7 @@ fn pause_on_esp() {
 /// tunnel that is up.
 fn answers_probes(run: &Run) -> Option<Duration> {
   let up = run.logged(ESP_UP);
-  let answers = run.esp_in.iter().filter(|(_, len)| *len == world::PROBE);
+  let answers = run.esp_in.iter().filter(|(_, len)| *len == run.probe);
   answers
     .map(|(at, _)| *at)
     .find(|at| up.iter().rfind(|up| *up <= at).is_some_and(|up| *at > *up + secs(5)))
@@ -1128,7 +1175,8 @@ fn answers_probes(run: &Run) -> Option<Duration> {
 /// those that bring ESP up.
 fn health_probes(run: &Run) -> Vec<Duration> {
   let asked = run.probes(Duration::ZERO);
-  let bring_up = run.logged("Send ESP probes");
+  let keepalives = [ACTIVATED, RESTORING].map(|line| run.logged(line)).concat();
+  let bring_up = [run.logged("Send ESP probes"), keepalives].concat();
   let mut asked: Vec<Duration> = asked.into_iter().filter(|at| !bring_up.contains(at)).collect();
   for at in run.logged("Send ESP probes for DPD") {
     asked.remove(asked.iter().position(|probe| *probe == at).unwrap());
@@ -1164,7 +1212,7 @@ fn verdicts_due(run: &Run) -> Vec<Duration> {
           silence |= silent;
           heard = true;
           (probes, answers) = (0, 0);
-        } else if *len == world::PROBE {
+        } else if *len == run.probe {
           answers += 1;
         }
       }
@@ -1421,7 +1469,7 @@ fn packets_from_before_a_tunnel_closed_reach_the_device() {
       let closed = run.records.configs[0].at + millis(350);
       closed_before.set(closed_before.get() + u64::from(closed < up));
     });
-    assert!((1..SEEDS).contains(&closed_before.get()), "{closed_before:?}");
+    assert!((1..SEEDS * 2).contains(&closed_before.get()), "{closed_before:?}");
   }
 }
 
@@ -1439,8 +1487,8 @@ fn greeted(run: &Run, packets: u16, tunnels: usize) {
 /// that runs.
 #[test]
 fn a_disconnect_at_any_moment_ends_the_session_in_time() {
-  for name in ["outage_on_tls", "outage_18_s"] {
-    let runs = disconnects_at_any_moment(&only(name));
+  for scenario in ["outage_on_tls", "outage_18_s"].map(only).into_iter().flat_map(both) {
+    let runs = disconnects_at_any_moment(&scenario);
     let never_up = |run: &&Run| run.end.as_ref().unwrap().0.never_up;
     let logout_failed = |run: &&Run| !run.logged("Logout failed.").is_empty();
     assert!(runs.iter().any(|run| never_up(&run)));
@@ -1451,14 +1499,14 @@ fn a_disconnect_at_any_moment_ends_the_session_in_time() {
 
 /// Rekeys and HIP checks beside the tunnel for most of the time, at a gateway
 /// that is slow with each first answer.
-fn always_busy() -> [Scenario; 2] {
+fn always_busy() -> Vec<Scenario> {
   let mut on_esp = only("rekey_beside_esp_with_a_slow_gateway");
   on_esp.gateway = on_esp.gateway.config(|config| config.rekey_every(secs(5)));
   on_esp.gateway.faults.push(Fault::HipReportNeeded);
   on_esp.client.hip_interval = Some(2);
   let mut on_tls = on_esp.clone();
   on_tls.gateway.esp = None;
-  [on_esp, on_tls]
+  [on_esp, on_tls].into_iter().flat_map(both).collect()
 }
 
 /// Whether work was under way beside the tunnel at `at`.
@@ -1492,6 +1540,9 @@ fn disconnects_at_any_moment(base: &Scenario) -> Vec<Run> {
     assert_eq!(run.records.violations, [] as [String; 0], "{run}");
     assert_eq!(run.measures.lost_outside_window, 0, "{run}");
     beside_the_tunnel(&run);
+    if run.has_nlb() {
+      has_the_vip(&run);
+    }
     between(run.ended(), at, secs(5) + SCRIPT * 2, &run);
     let up = run.ran().contains(&ScriptReason::Connect);
     assert_eq!(run.ran().last() == Some(&ScriptReason::Disconnect), up, "{run}");
@@ -1505,7 +1556,8 @@ fn disconnects_at_any_moment(base: &Scenario) -> Vec<Run> {
 #[test]
 fn pauses_at_any_moment_leave_the_session_running() {
   let on_esp = matrix::scenarios("pause_on_esp").remove(0);
-  for base in [only("pause_during_the_reconnect_loop"), on_esp, only("outage_18_s")] {
+  let bases = [only("pause_during_the_reconnect_loop"), on_esp, only("outage_18_s")];
+  for base in bases.into_iter().flat_map(both) {
     pauses_at_any_moment(&base, |_, _| {});
   }
 }

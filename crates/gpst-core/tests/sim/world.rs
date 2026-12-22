@@ -39,8 +39,12 @@ const UDP_PORT: u16 = 4501;
 /// The client's UDP port is this and the number of the socket.
 const CLIENT_UDP: u16 = 50_000;
 /// The length of a datagram with a probe or its answer, with AES-CBC and
-/// HMAC-SHA-1: no other packet here has it.
-pub const PROBE: usize = 84;
+/// HMAC-SHA-1, and that of a client with NLB: no other packet of such a run
+/// has it.
+const PROBE: usize = 84;
+const NLB_PROBE: usize = 132;
+/// The payload of a ping, which is thus longer than any probe.
+const PING: usize = 72;
 /// The line with which the tunnel makes way for a rekey.
 pub const REKEY: &str = "GlobalProtect rekey due";
 const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&\
@@ -157,10 +161,53 @@ pub struct Run {
   /// gateway's: when and how long.
   pub esp_out: Vec<(Duration, usize)>,
   pub esp_in: Vec<(Duration, usize)>,
+  /// The length of a probe.
+  pub probe: usize,
   pub esp: EspCounts,
+  /// What the connect script got.
+  pub environment: Vec<(String, Option<String>)>,
 }
 
 impl Run {
+  pub fn has_nlb(&self) -> bool {
+    self.probe == NLB_PROBE
+  }
+
+  /// When the core sent the control requests.
+  pub fn asked_nlb(&self) -> Vec<Duration> {
+    let sent = |(_, line): &&(Duration, Line)| line.text.starts_with("Sent NLB tunnel-control request ");
+    self.lines.iter().filter(sent).map(|(at, _)| *at).collect()
+  }
+
+  pub fn variable(&self, name: &str) -> Option<&str> {
+    let variable = self.environment.iter().find(|(known, _)| known == name)?;
+    variable.1.as_deref()
+  }
+
+  /// The access routes of both families, sorted.
+  pub fn access_routes(&self) -> Vec<String> {
+    let mut routes = Vec::new();
+    for family in ["CISCO_SPLIT_INC", "CISCO_IPV6_SPLIT_INC"] {
+      let count = self.variable(family).map_or(0, |count| count.parse::<usize>().unwrap());
+      for index in 0..count {
+        let part = |name| self.variable(&format!("{family}_{index}_{name}")).unwrap();
+        routes.push(format!("{}/{}", part("ADDR"), part("MASKLEN")));
+      }
+    }
+    routes.sort();
+    routes
+  }
+
+  /// When the control requests of the `config`-th configuration reached the
+  /// gateway, after that configuration, and whether it answered each.
+  pub fn control_requests(&self, config: u32) -> Vec<(Duration, bool)> {
+    let start = self.records.configs[usize::try_from(config).unwrap() - 1].at;
+    let requests = self.records.control_requests.iter();
+    requests
+      .filter(|request| request.config == config)
+      .map(|request| (request.at - start, request.answered))
+      .collect()
+  }
   /// When `text` was logged, each time.
   pub fn logged(&self, text: &str) -> Vec<Duration> {
     let lines = self.lines.iter().filter(|(_, line)| line.text == text);
@@ -201,7 +248,10 @@ impl Run {
 
   /// When the core sent the probes from `from` on.
   pub fn probes(&self, from: Duration) -> Vec<Duration> {
-    let probes = self.esp_out.iter().filter(|(at, len)| *at >= from && *len == PROBE);
+    let probes = self
+      .esp_out
+      .iter()
+      .filter(|(at, len)| *at >= from && *len == self.probe);
     probes.map(|(at, _)| *at).collect()
   }
 
@@ -416,7 +466,13 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
       sockets: Vec::new(),
       esp_out: Vec::new(),
       esp_in: Vec::new(),
+      probe: if scenario.gateway.nlb.is_some() {
+        NLB_PROBE
+      } else {
+        PROBE
+      },
       esp: EspCounts::default(),
+      environment: Vec::new(),
     },
   };
   world.go();
@@ -758,6 +814,7 @@ impl World {
         let mut after = self.under(millis(150));
         if reason == ScriptReason::Connect {
           after += self.plan.connect_script;
+          self.run.environment.clone_from(&env);
         }
         self.run.scripts.push((self.now, self.now, reason));
         self.at(self.now + after, What::ScriptEnds(self.run.scripts.len() - 1, task));
@@ -812,15 +869,16 @@ impl World {
     self.gateway_outputs();
   }
 
-  /// To the client's socket behind `to`; the first one with the greeting right
-  /// behind it.
+  /// To the client's socket behind `to`; the first one over ESP with the
+  /// greeting right behind it.
   fn answer(&mut self, to: SocketAddr, data: Vec<u8>) {
     let socket = UdpGen((to.port() - CLIENT_UDP).into());
+    let over_esp = data[..4] != [0; 4];
     let seq = u32::from_be_bytes(data[4..8].try_into().unwrap());
     let datagram = Packet::new(&data);
     self.fly(TO_CORE, What::ToCore(Input::Udp { socket, datagram }));
     let Greeting { packets, over } = self.plan.greeting;
-    if packets == 0 || self.greeting.load(Ordering::Relaxed) > 0 {
+    if packets == 0 || !over_esp || self.greeting.load(Ordering::Relaxed) > 0 {
       return;
     }
     self.greeting.store(packets.into(), Ordering::Relaxed);
@@ -951,12 +1009,13 @@ impl World {
     }
   }
 
-  /// The plan's packets, a record each, behind the `START_TUNNEL` in `data`:
+  /// The plan's packets, a record each, behind the answer to a tunnel GET:
   /// at once, the first one now and then in the same read, or spread over
   /// the plan's time.
   fn greet(&mut self, conn: ConnId, mut data: Vec<u8>) -> Vec<Vec<u8>> {
     let Greeting { packets, over } = self.plan.greeting;
-    if data != b"START_TUNNEL" || packets == 0 {
+    let starts_a_tunnel = data == b"START_TUNNEL" || data.starts_with(b"110 ");
+    if !starts_a_tunnel || packets == 0 {
       return vec![data];
     }
     let records = (0..packets).map(|number| frame::data(&greeting(number).packet()));
@@ -1046,7 +1105,9 @@ impl World {
     }
     let number = u64::try_from(self.device.sent.len()).unwrap();
     self.device.sent.push(self.now);
-    self.tun.push_back(Packet::new(&ping(number).packet()));
+    let mut ping = ping(number);
+    ping.payload.resize(PING, 0);
+    self.tun.push_back(Packet::new(&ping.packet()));
     self.tell(Input::Tick);
   }
 
