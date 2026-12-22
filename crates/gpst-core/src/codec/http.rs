@@ -152,16 +152,20 @@ pub enum HttpError {
   /// The answer broke the protocol; the line says how, as openconnect says
   /// it where it has a line for it, but never with bytes of the body.
   Malformed(String),
-  /// The connection closed before the whole answer arrived.
+  /// The gateway closed the connection before the head of an answer was
+  /// whole.
   Closed,
+  /// The connection failed, or closed within the body.
+  Lost,
 }
 
 impl HttpError {
-  /// The failure of the request: a closed connection did not answer.
+  /// The failure of the request. A gateway that closes the connection instead
+  /// of answering is there (`oc/http.c:198-202`).
   pub fn failure(&self) -> Failure {
     match self {
-      HttpError::Malformed(_) => Failure::Invalid,
-      HttpError::Closed => Failure::OutOfReach,
+      HttpError::Malformed(_) | HttpError::Closed => Failure::Invalid,
+      HttpError::Lost => Failure::OutOfReach,
     }
   }
 }
@@ -329,7 +333,8 @@ impl ResponseParser {
           self.state = State::Done;
           Ok(self.response.clone())
         }
-        _ => Err(HttpError::Closed),
+        State::Head => Err(HttpError::Closed),
+        _ => Err(HttpError::Lost),
       },
     }
   }
@@ -1142,11 +1147,17 @@ Content-Length: 1\r\n 2\r\n\r\nx";
   fn an_answer_cut_short_is_a_closed_connection() {
     assert_eq!(
       parse(&[b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"]),
-      Err(HttpError::Closed)
+      Err(HttpError::Lost)
     );
-    assert_eq!(parse(&[b"HTTP/1.1 200"]), Err(HttpError::Closed));
-    assert_eq!(parse(&[]), Err(HttpError::Closed));
-    assert_eq!(HttpError::Closed.failure(), Failure::OutOfReach);
+    assert_eq!(
+      parse(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"]),
+      Err(HttpError::Lost)
+    );
+    for head in [&b""[..], b"HTTP/1.1 200", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"] {
+      assert_eq!(parse(&[head]), Err(HttpError::Closed));
+    }
+    assert_eq!(HttpError::Closed.failure(), Failure::Invalid);
+    assert_eq!(HttpError::Lost.failure(), Failure::OutOfReach);
   }
 
   #[test]

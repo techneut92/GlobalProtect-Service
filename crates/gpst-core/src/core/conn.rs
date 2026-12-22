@@ -527,7 +527,7 @@ impl Link {
     match &mut exchange.reader {
       Reader::Http(parser) => {
         let result = match error {
-          Some(_) => Err(HttpError::Closed),
+          Some(_) => Err(HttpError::Lost),
           None => parser.eof(&mut lines),
         };
         cx.out.lines(lines);
@@ -557,6 +557,7 @@ impl Link {
     let line = match error {
       HttpError::Malformed(line) => line.clone(),
       HttpError::Closed => "Error reading HTTP response: the connection closed".to_owned(),
+      HttpError::Lost => "Error reading HTTP response: the connection broke off".to_owned(),
     };
     cx.out.line(Line::error(line));
     let exchange = self.exchange.as_mut()?;

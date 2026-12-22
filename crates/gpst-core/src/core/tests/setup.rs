@@ -119,6 +119,32 @@ fn a_cancel_or_a_pause_at_any_stage_ends_the_first_setup_at_once() {
   }
 }
 
+/// A gateway that closes the connection before a whole head answered nothing
+/// valid; one that is lost, or closes within the body, is out of reach.
+#[test]
+fn an_answer_that_breaks_off_has_openconnects_code() {
+  let head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n";
+  for (answer, error, failure, code) in [
+    ("", None, Failure::Invalid, -22),
+    (head, None, Failure::Invalid, -22),
+    (&format!("{head}\r\nabc"), None, Failure::OutOfReach, -5),
+    (
+      "",
+      Some(NetError("Connection reset by peer".into())),
+      Failure::OutOfReach,
+      -5,
+    ),
+  ] {
+    let [(_, mut rig, conn), ..] = stages();
+    rig.data(conn, answer);
+    rig.input(Input::TlsClosed { conn, error });
+    rig.closes(conn);
+    rig.quiet();
+    assert_eq!(rig.ended().failure, Some(failure), "{answer:?}");
+    assert_eq!(rig.ended().connect_end(), tunnel_types::ConnectEnd::Exited(code));
+  }
+}
+
 #[test]
 fn an_end_of_the_tunnel_request_has_openconnects_code() {
   let tunnel = |fault: fn(&mut Rig, ConnId)| {
