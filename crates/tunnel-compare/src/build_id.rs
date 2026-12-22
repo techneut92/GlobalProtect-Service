@@ -23,23 +23,33 @@ const OUTPUTS: [&str; 5] = [
 ];
 
 /// The repository's commit, with `-dirty` for changes on top of it but in
-/// the recorded output, the openconnect submodule's commit, a digest of the
-/// patches the build applies to it, and the GnuTLS it runs on.
+/// the recorded output, [`openconnect_id`], and the GnuTLS it runs on.
 pub fn build_id() -> String {
   let root = root();
   let mut tree = git(&root, &["describe", "--always", "--abbrev=12"]);
   if changed(&root) {
     tree.push_str("-dirty");
   }
-  let openconnect = git(
-    &root.join("crates/openconnect/deps/openconnect"),
-    &["rev-parse", "--short=12", "HEAD"],
-  );
-  let patches = patch_digest(&root.join("crates/openconnect/deps/patches"));
-  format!(
-    "tree {tree}, openconnect {openconnect} with patches {patches:016x}, GnuTLS {}",
-    gnutls_version()
-  )
+  format!("tree {tree}, {}, GnuTLS {}", openconnect_id(), gnutls_version())
+}
+
+/// The openconnect of this tree: the submodule's commit and a digest of the
+/// patches the build applies to it.
+pub fn openconnect_id() -> String {
+  let deps = root().join("crates/openconnect/deps");
+  let commit = git(&deps.join("openconnect"), &["rev-parse", "--short=12", "HEAD"]);
+  let patches = patch_digest(&deps.join("patches"));
+  format!("openconnect {commit} with patches {patches:016x}")
+}
+
+/// Whether the build id in `recording`, a baseline or a vector, names the
+/// openconnect of this tree. Without git only the patches are compared.
+pub fn is_from_this_openconnect(recording: &str) -> bool {
+  let current = openconnect_id();
+  let current = current.strip_prefix("openconnect unknown ").unwrap_or(&current);
+  recording
+    .lines()
+    .any(|line| line.starts_with("# build: ") && line.contains(current))
 }
 
 /// The repository's root.

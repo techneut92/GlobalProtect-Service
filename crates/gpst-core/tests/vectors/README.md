@@ -1,6 +1,6 @@
 # Golden vectors
 
-Captured from openconnect by `crates/tunnel-compare/tests/capture.rs` (design §8.7), with test keys and a test cookie only. Each file names the build it was captured with.
+Captured from openconnect by `crates/tunnel-compare/tests/capture.rs` (design §8.7), with test keys and a test cookie only. Each file names the build it was captured with, and a default test in tunnel-compare fails when that openconnect is no longer the one of the tree; `CAPTURE_VECTORS=1` captures the files again.
 
 - `esp/<suite>.txt`: the SA, then the first packets openconnect sealed under it, from sequence number 1: the inner packet and the datagram on the wire.
 - `frames.txt`: the GPST frames openconnect sent over TLS, header and packet, in order.

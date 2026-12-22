@@ -2,16 +2,62 @@
 //! vectors of `crates/gpst-core/tests/vectors/`, which `tests/capture.rs`
 //! captured from openconnect.
 
-use std::fs;
+use std::{
+  fs,
+  path::{Path, PathBuf},
+};
 
 use gp_testgw::{
   RequestKind, Suite,
   esp::{EspCodec, OpensslEsp, Sa},
   frame,
 };
-use tunnel_compare::vectors::{
-  self, ESP_PACKETS, USER_MTU, blocks, corpus, frame_packets, stem, suite_name, unescape, unhex, value,
+use tunnel_compare::{
+  build_id::{self, is_from_this_openconnect, openconnect_id},
+  matrix,
+  vectors::{self, ESP_PACKETS, USER_MTU, blocks, corpus, frame_packets, stem, suite_name, unescape, unhex, value},
 };
+
+/// Those of `recordings` that openconnect gave before its commit or patches
+/// changed.
+fn stale(recordings: Vec<PathBuf>) -> Vec<PathBuf> {
+  let current = |path: &Path| is_from_this_openconnect(&fs::read_to_string(path).unwrap());
+  recordings.into_iter().filter(|path| !current(path)).collect()
+}
+
+/// The engine is held to the vectors, so they have to come from the
+/// openconnect that ships.
+#[test]
+fn every_vector_is_from_the_openconnect_of_this_tree() {
+  let mut recordings = vec![vectors::dir().join("frames.txt")];
+  for kind in ["esp", "requests", "env"] {
+    recordings.extend(vectors::files(&vectors::dir().join(kind), "txt"));
+  }
+  let stale = stale(recordings);
+  assert!(
+    stale.is_empty(),
+    "not from {}: {stale:#?}\ncapture them again: CAPTURE_VECTORS=1 cargo test -p tunnel-compare --test capture -- \
+     --ignored --exact capture_vectors",
+    openconnect_id()
+  );
+}
+
+/// The same for the baselines, which take the whole matrix to record.
+#[test]
+#[ignore = "fails after a change to openconnect, until the matrix is recorded again"]
+fn every_baseline_is_from_the_openconnect_of_this_tree() {
+  let recordings = vectors::files(
+    &build_id::root().join("crates/tunnel-compare/baseline/openconnect"),
+    "txt",
+  );
+  assert_eq!(recordings.len(), matrix::ROWS.len());
+  let stale = stale(recordings);
+  assert!(
+    stale.is_empty(),
+    "not from {}: {stale:#?}\nrecord them again: RECORD_BASELINE=1 cargo test -p tunnel-compare --test matrix -- --ignored",
+    openconnect_id()
+  );
+}
 
 /// Every committed ESP vector opens, with gp-testgw's independent ESP, to
 /// the packet it records, under the sequence numbers 1, 2 and so on.

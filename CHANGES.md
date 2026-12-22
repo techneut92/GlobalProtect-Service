@@ -1322,7 +1322,9 @@ The third step of `docs/native-tunnel.md`, for tests only:
   `clientgpversion` and `host-id`), and the `Configuration` and tun
   environment for each document of a fixed getconfig corpus to
   `crates/gpst-core/tests/vectors/`, which the workspace excludes until
-  gpst-core is a crate.
+  gpst-core is a crate. A default test fails when a vector names another
+  openconnect commit or other patches than the tree has, and an `#[ignore]`
+  test checks the baselines for it.
 - **openconnect crate:** its build script also emits `cargo:src` and
   `cargo:build`, the patched sources and the build directory with
   `config.h`, which dependents read as `DEP_OPENCONNECT_SRC` and
