@@ -1,0 +1,30 @@
+# Design §8.5, row proxy_asks_for_a_login: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-126-g2f5b00ee13be, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+proxy_http_asks_for_a_password seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 0.01 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_socks5_asks_for_a_password seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 0.01 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0]: 255, no login, no CONNECT: no answer
+  error: SOCKS server requires authentication
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_http_asks_for_ntlm_or_digest seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 0.01 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_socks5_takes_no_method seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 0.01 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0, 2]: 255, no login, no CONNECT: no answer
+  error: SOCKS server requires authentication
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_http_asks_for_basic_among_others seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 58, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200
+  3.01 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  3.01 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200

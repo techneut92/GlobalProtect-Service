@@ -1,13 +1,18 @@
 //! What the runs through a proxy rest on: the proxy of this machine has no
 //! part in any test, and a password is found wherever a run could leave it.
 
-use std::{env, fs, io::ErrorKind, net::TcpListener, path::Path, process::Command, time::Duration};
+use std::{env, ffi::OsStr, fs, io::ErrorKind, net::TcpListener, path::Path, process::Command, time::Duration};
 
 use gp_testgw::{
   Fault, Gateway, Scenario, Setup,
+  matrix::{PROXY_ROWS, proxies},
   proxy::{Credentials, ProxyKind, ProxySetup, is_proxy_variable},
 };
-use tunnel_compare::run::{self, Openconnect, Run, Tools};
+use tunnel_compare::{
+  build_id,
+  run::{self, Openconnect, Run, Tools},
+  vectors,
+};
 
 /// Every form in which programs look for a proxy.
 const VARIABLES: [&str; 9] = [
@@ -134,4 +139,25 @@ fn a_password_is_found_wherever_a_run_leaves_it() {
   contains("tun-recorder", &["a command line, as it is"]);
   contains("--client-ip", &["the HIP wrapper's"]);
   assert_eq!(places("nowhere at all"), "");
+}
+
+#[test]
+fn no_baseline_holds_a_password() {
+  let files = vectors::files(
+    &build_id::root().join("crates/tunnel-compare/baseline/openconnect"),
+    "txt",
+  );
+  let of_proxies = files.iter().filter(|path| {
+    path
+      .file_stem()
+      .and_then(OsStr::to_str)
+      .is_some_and(|row| row.starts_with("proxy_"))
+  });
+  assert_eq!(of_proxies.count(), PROXY_ROWS.len());
+  for path in files {
+    let text = fs::read_to_string(&path).unwrap();
+    for login in [proxies::login(), proxies::wrong_login()] {
+      assert_eq!(login.found_in(&text), None, "{}", path.display());
+    }
+  }
 }

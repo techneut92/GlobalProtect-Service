@@ -1,0 +1,34 @@
+# Design §8.5, row proxy_answer_forms: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-126-g2f5b00ee13be, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+proxy_http_byte_by_byte seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 58, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200
+  3.00 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  3.00 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200
+proxy_socks5_byte_by_byte seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 59, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0, 2]: 2, the login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  3.01 s on 1: methods [0, 2]: 2, the login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+proxy_socks5_bound_to_ipv6 seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.11 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 58, rtt_p50 0.00 s, rtt_p99 0.01 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  3.01 s on 1: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+proxy_socks5_bound_to_a_name_of_127 seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 59, rtt_p50 0.00 s, rtt_p99 0.01 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  3.01 s on 1: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+proxy_socks5_bound_to_a_name_of_128 seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Cancelled at 2.00 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 1 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  error: Error reading connect response from SOCKS proxy: Interrupted system call
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_http_answers_in_http_1_0 seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 59, rtt_p50 0.00 s, rtt_p99 0.01 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  3.01 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+proxy_http_answers_with_a_cookie seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 58, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+  proxy: 2 connections, 2 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  3.01 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200

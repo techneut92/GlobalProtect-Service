@@ -1,0 +1,18 @@
+# Design §8.5, row proxy_http: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-126-g2f5b00ee13be, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+proxy_http seed 7: gap_rtt 2.06 s, gap_up 2.06 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 298, rtt_p50 0.00 s, rtt_p99 1.96 s, switches 0, end running, load 4 connections 2 getconfig 3 hip checks 3 hip reports 1 logouts
+  proxy: 4 connections, 4 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  7.60 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  11.60 s on 2: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  15.01 s on 3: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+proxy_http_with_a_password seed 7: gap_rtt 2.07 s, gap_up 2.07 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 298, rtt_p50 0.00 s, rtt_p99 1.97 s, switches 0, end running, load 4 connections 2 getconfig 3 hip checks 3 hip reports 1 logouts
+  proxy: 4 connections, 4 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200
+  7.61 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  7.61 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200
+  11.61 s on 2: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  11.61 s on 2: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200
+  15.00 s on 3: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 407
+  15.00 s on 3: CONNECT gateway.gp-testgw.test:<gateway port>, the login: 200

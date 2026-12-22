@@ -1,0 +1,14 @@
+# Design §8.5, row proxy_socks5: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-126-g2f5b00ee13be, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+proxy_socks5 seed 7: gap_rtt 2.17 s, gap_up 2.17 s, first_answer 0.20 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 296, rtt_p50 0.00 s, rtt_p99 2.02 s, switches 0, end running, load 4 connections 2 getconfig 3 hip checks 3 hip reports 1 logouts
+  proxy: 4 connections, 4 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  8.15 s on 1: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  11.15 s on 2: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  15.01 s on 3: methods [0]: 0, no login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+proxy_socks5_with_a_password seed 7: gap_rtt 2.07 s, gap_up 2.07 s, first_answer 0.20 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 297, rtt_p50 0.00 s, rtt_p99 1.97 s, switches 0, end running, load 4 connections 2 getconfig 3 hip checks 3 hip reports 1 logouts
+  proxy: 4 connections, 4 to the gateway, 0 datagrams
+  0.01 s on 0: methods [0, 2]: 2, the login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  8.14 s on 1: methods [0, 2]: 2, the login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  11.15 s on 2: methods [0, 2]: 2, the login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0
+  15.01 s on 3: methods [0, 2]: 2, the login, CONNECT gateway.gp-testgw.test:<gateway port> by address type 3: 0

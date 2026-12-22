@@ -1,0 +1,28 @@
+# Design §8.5, row proxy_silent: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-126-g2f5b00ee13be, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+proxy_http_silent seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 30.03 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: no answer
+  error: Failed select() for socket recv: Connection timed out
+  error: Error reading HTTP response: Input/output error
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_socks5_silent seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 30.02 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  30.02 s on 0: methods [0]: no answer, no login, no CONNECT: no answer
+  error: Failed select() for socket recv: Connection timed out
+  error: Error reading auth response from SOCKS proxy: Input/output error
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_http_silent_and_a_disconnect seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Cancelled at 2.00 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: no answer
+  error: Error reading HTTP response: Interrupted system call
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
+proxy_socks5_silent_and_a_disconnect seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Cancelled at 2.00 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+  proxy: 1 connections, 0 to the gateway, 0 datagrams
+  2.00 s on 0: methods [0]: no answer, no login, no CONNECT: no answer
+  error: Error reading auth response from SOCKS proxy: Interrupted system call
+  error: Failed to open HTTPS connection to gateway.gp-testgw.test
+  error: openconnect_make_cstp_connection failed: -5
