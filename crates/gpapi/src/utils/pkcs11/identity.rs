@@ -252,7 +252,7 @@ fn kind(key_type: KeyType, certificate: Option<&X509Ref>) -> Result<KeyKind, Str
 }
 
 /// Whether `authority` issued `certificate`, by their names and extensions.
-fn issued(authority: &X509Ref, certificate: &X509Ref) -> bool {
+pub(crate) fn issued(authority: &X509Ref, certificate: &X509Ref) -> bool {
   authority.issued(certificate) == X509VerifyResult::OK
 }
 

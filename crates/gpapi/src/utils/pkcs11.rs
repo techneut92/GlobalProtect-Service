@@ -39,6 +39,7 @@ mod signer;
 mod token;
 
 use identity::Wanted;
+pub(crate) use identity::issued;
 use token::{Login, Reader, Which};
 
 #[cfg(test)]
