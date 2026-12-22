@@ -20,10 +20,13 @@ use std::{
     mpsc,
   },
   thread,
-  time::{Duration, Instant},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use gp_testgw::{ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario, scenario::ClientAction};
+use gp_testgw::{
+  ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario, records::ControlRequest,
+  scenario::ClientAction,
+};
 use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, Transport, Vpn, VpnBuilder};
 use tunnel_types::{Configuration, RekeyPolicy};
 
@@ -120,6 +123,8 @@ pub struct Run {
   pub scenario: String,
   pub seed: u64,
   pub client: Openconnect,
+  /// The gateway's start on the wall clock.
+  pub started: SystemTime,
   pub measures: Measures,
   pub records: Records,
   pub device: DeviceLog,
@@ -162,6 +167,7 @@ pub fn run_on(
   logs::install();
   assert_loopback(&gateway);
   let start = gateway.started();
+  let started = SystemTime::now() - start.elapsed();
   let recorder = Arc::new(TunRecorder::new().unwrap());
   let script = match client {
     Openconnect::Mainloop => "true".to_owned(),
@@ -290,6 +296,7 @@ pub fn run_on(
     scenario: scenario.name.clone(),
     seed,
     client,
+    started,
     measures,
     records,
     device: device_log,
@@ -334,6 +341,13 @@ fn switches(transports: &[(Duration, Transport)], until: Duration) -> Vec<Durati
     carrier = Some(*transport);
   }
   switches
+}
+
+/// Whether `request`, to a gateway that started at `started`, has the
+/// wall-clock time at which it left, in whole seconds.
+pub fn has_its_time(request: &ControlRequest, started: SystemTime) -> bool {
+  let came = (started + request.at).duration_since(UNIX_EPOCH).unwrap();
+  (-0.1..1.5).contains(&(came.as_secs_f64() - f64::from(request.time)))
 }
 
 fn secs(duration: Option<Duration>) -> String {
@@ -509,6 +523,25 @@ mod tests {
       ]
     );
     assert!(!COOKIE.contains(' '));
+  }
+
+  #[test]
+  fn the_time_of_a_control_request_is_the_wall_clocks() {
+    let started = UNIX_EPOCH + Duration::from_millis(1_700_000_000_250);
+    let has_its_time = |time| {
+      let request = ControlRequest {
+        at: Duration::from_millis(2_500),
+        config: 1,
+        time,
+        answered: true,
+      };
+      has_its_time(&request, started)
+    };
+    assert!(has_its_time(1_700_000_002));
+    // Late, early, and what a monotonic clock could give.
+    for time in [1_700_000_001, 1_700_000_003, 0, 2, 86_400] {
+      assert!(!has_its_time(time), "{time}");
+    }
   }
 
   #[test]

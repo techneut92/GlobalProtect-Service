@@ -882,12 +882,19 @@ fn assert_set_up_with(run: &Run, ip: &str, ipv6: Option<&str>, dns: Option<&str>
 }
 
 /// The control requests of configuration `config` came `expected` seconds
-/// after it, and only the last was answered, or none.
+/// after it, each with its time, and only the last was answered, or none.
 fn assert_control_requests(run: &Run, config: u32, expected: &[f64], last_answered: bool) {
   let start = run.configs()[config as usize - 1];
   let requests = run.records.control_requests.iter();
+  let requests = requests.filter(|request| request.config == config);
+  for request in requests.clone() {
+    assert!(
+      run::has_its_time(request, run.started),
+      "{request:?}: {}",
+      run.summary()
+    );
+  }
   let (times, answered): (Vec<f64>, Vec<bool>) = requests
-    .filter(|request| request.config == config)
     .map(|request| ((request.at - start).as_secs_f64(), request.answered))
     .unzip();
   assert_times(run, &times, expected, 0.5);
@@ -902,6 +909,13 @@ fn assert_control_requests(run: &Run, config: u32, expected: &[f64], last_answer
     "{}",
     run.summary()
   );
+}
+
+/// Over TLS from the start, openconnect asks for its configuration twice
+/// (design §3.17), and never for its addresses.
+fn assert_no_control_request_but_two_getconfigs(run: &Run) {
+  assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+  assert_eq!(run.measures.gateway_load.getconfigs, 2, "{}", run.summary());
 }
 
 /// When the gateway handed out each configuration from `from` on, in
@@ -996,7 +1010,7 @@ fn nlb_on_tls() {
   assert_no_gap(&runs);
   assert_running(&runs);
   for run in runs.iter() {
-    assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+    assert_no_control_request_but_two_getconfigs(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
     assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
   }
@@ -1010,6 +1024,7 @@ fn nlb_on_tls_ipv6() {
   assert_no_gap(&runs);
   assert_running(&runs);
   for run in runs.iter() {
+    assert_no_control_request_but_two_getconfigs(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
     assert_set_up_with(run, VIP, Some(VIP6), None, &[PRIVATE_ROUTE, PRIVATE_ROUTE6]);
   }
@@ -1082,6 +1097,8 @@ fn nlb_110_line_without_elements() {
     let tries = [10.0, 20.0, 40.0];
     assert_times(run, &configs_from(run, 9.5), &tries, 0.5);
     assert_times(run, &logged_at(run, HS_KEY_NEEDED), &tries, 0.5);
+    assert_times(run, &logged_at(run, "Reconnect failed"), &[40.0], 0.5);
+    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert_end(run, &exited(libc::EINVAL), 39.5, 42.0);
   }
   runs.passed();
@@ -1110,8 +1127,15 @@ fn nlb_incomplete() {
   let runs = row("nlb_incomplete");
   for run in runs.iter() {
     assert!(logged(run, HS_KEY_NEEDED), "{}", run.summary());
-    assert_eq!(requests(run, 0), [GETCONFIG], "{}", run.summary());
-    assert_eq!(run.measures.gateway_load.getconfigs, 1, "{}", run.summary());
+    let all_requests = run.records.requests_per_connection();
+    assert_eq!(
+      all_requests,
+      [[GETCONFIG]],
+      "no HIP check, no logout: {}",
+      run.summary()
+    );
+    assert!(run.environment.is_none(), "a tun: {}", run.summary());
+    assert_eq!(run.measures.first_answer, None, "{}", run.summary());
     assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
   }
   runs.passed();
@@ -1132,6 +1156,7 @@ fn nlb_first_address_repeated() {
     let different = "Reconnect gave different Legacy IP address (10.0.0.2 != 10.107.0.108)";
     assert!(logged(run, different), "{}", run.summary());
     assert_eq!(configs_from(run, from).len(), 1, "one try: {}", run.summary());
+    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert_end(run, &exited(libc::EPERM), from, from + 1.5);
   }
   runs.passed();

@@ -124,7 +124,6 @@ pub struct ControlRequest {
   pub at: Duration,
   /// The configuration whose elements it carries, counted from 1.
   pub config: u32,
-  pub len: usize,
   /// Its time, in seconds of the client's wall clock.
   pub time: u32,
   pub answered: bool,

@@ -1159,7 +1159,6 @@ impl GatewayModel {
     self.records.control_requests.push(ControlRequest {
       at: self.now,
       config: self.records.configs.len() as u32,
-      len: data.len(),
       time,
       answered,
     });
