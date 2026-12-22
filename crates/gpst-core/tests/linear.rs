@@ -1,6 +1,6 @@
-//! A gateway's document, the HTTP answer it comes in and an LZO stream are
-//! read in time linear in their size, whatever shape a body's 1 MiB takes
-//! (design §7.1).
+//! A gateway's document, the HTTP answer it comes in, an LZO stream and the
+//! tunnel's frames are read in time linear in their size, whatever shape a
+//! body's 1 MiB takes and however the reads cut it (design §7.1).
 //!
 //! The clock only compares: one body against eight runs of a body an eighth
 //! as long. A linear reader takes as long for both, a quadratic one eight
@@ -10,13 +10,16 @@
 use std::{hint::black_box, iter::once, time::Duration};
 
 use gpst_core::{
+  Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Packet, Rng, RngError, Time,
   codec::{
+    gpst,
     http::{MAX_BODY, MAX_HEAD, ResponseParser},
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
   esp::{PathInfo, lzo},
   script_env,
   settings::{self, Attempt, Inputs},
+  verify::Acceptance,
 };
 
 const STEP: usize = 8;
@@ -378,4 +381,134 @@ applied_in_linear_time! {
   addresses: "", "<ip-address>10.0.0.2</ip-address>", "";
   keys: "", "<ipsec><ekey-c2s><bits>8</bits><val>00</val></ekey-c2s></ipsec>", "";
   unknown_elements: "", "<a>b</a>", "";
+}
+
+struct NoRng;
+
+impl Rng for NoRng {
+  fn fill(&mut self, _: &mut [u8]) -> Result<(), RngError> {
+    unreachable!("the TLS mode needs no random numbers")
+  }
+}
+
+/// A core that waits for the answer to its first request, on the connection.
+fn asking() -> (Core, ConnId) {
+  let config = CoreConfig::new("192.0.2.10", Cookie::new("authcookie=x"));
+  let mut core = Core::new(config, Box::new(NoRng));
+  core.handle(Time::ZERO, Input::Start { unix: 0 });
+  loop {
+    match core.poll_action().unwrap() {
+      Action::Resolve { task, .. } => {
+        let addrs = vec!["192.0.2.10:443".parse().unwrap()];
+        core.handle(Time::ZERO, Input::Resolved { task, addrs });
+      }
+      Action::Connect { conn, addr, .. } => core.handle(
+        Time::ZERO,
+        Input::Connected {
+          conn,
+          local: "192.0.2.7:50000".parse().unwrap(),
+          peer: addr,
+          spki: [0; 32],
+          path: PathInfo::default(),
+          accepted: Acceptance::WebPki,
+        },
+      ),
+      Action::SendTls { conn, .. } => return (core, conn),
+      _ => {}
+    }
+  }
+}
+
+fn feed(core: &mut Core, conn: ConnId, data: &[u8]) {
+  let data = Bytes(data.to_vec());
+  core.handle(Time::ZERO, Input::TlsData { conn, data });
+}
+
+/// A core whose tunnel is up over TLS, with its device.
+fn tunnelling() -> (Core, ConnId) {
+  let (mut core, conn) = asking();
+  let answer = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+  feed(
+    &mut core,
+    conn,
+    answer("<response><ip-address>10.0.0.2</ip-address></response>").as_bytes(),
+  );
+  feed(
+    &mut core,
+    conn,
+    answer("<response><hip-report-needed>no</hip-report-needed></response>").as_bytes(),
+  );
+  feed(&mut core, conn, b"START_TUNNEL");
+  loop {
+    match core.poll_action().unwrap() {
+      Action::RunScript { task, .. } => {
+        let status = gpst_core::core::ScriptStatus::Exited(0);
+        core.handle(Time::ZERO, Input::ScriptDone { task, status });
+      }
+      Action::CreateTun => core.handle(Time::ZERO, Input::TunUp { name: "tun0".into() }),
+      Action::Event(Event::TunnelUp(_)) => return (core, conn),
+      _ => {}
+    }
+  }
+}
+
+/// Feeds `stream` in reads of `cut` bytes; the packets for the device.
+fn through_the_tunnel(stream: &[u8], cut: usize) -> usize {
+  let (mut core, conn) = tunnelling();
+  let mut packets = 0;
+  for read in stream.chunks(cut) {
+    feed(&mut core, conn, read);
+    while let Some(action) = core.poll_action() {
+      packets += usize::from(matches!(action, Action::WriteTun(_)));
+    }
+  }
+  packets
+}
+
+/// Frames with packets of `len` bytes, `total` bytes in all.
+fn frames(len: usize, total: usize) -> Vec<u8> {
+  let mut packet = vec![0; len];
+  packet[0] = 0x45;
+  let frame = gpst::encode(Packet::new(&packet)).to_vec();
+  frame.repeat(total / frame.len())
+}
+
+#[test]
+fn many_small_frames_in_one_read_of_the_tunnel() {
+  assert_eq!(through_the_tunnel(&frames(1, 1700), usize::MAX), 100);
+  assert_linear(
+    |len| frames(1, len),
+    |stream| {
+      black_box(through_the_tunnel(stream, usize::MAX));
+    },
+  );
+}
+
+#[test]
+fn a_long_frame_in_reads_of_a_few_bytes() {
+  let whole = frames(60_000, 60_016);
+  assert_eq!(through_the_tunnel(&whole, 3), 1);
+  assert_linear_over(
+    &[1_000, 8_000, 64_000],
+    |len| frames(len - 16, len),
+    |stream| {
+      black_box(through_the_tunnel(stream, 3));
+    },
+  );
+}
+
+#[test]
+fn an_answer_in_reads_of_a_few_bytes() {
+  let make = |len: usize| {
+    let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
+    answer.resize(answer.len() + len - 1, b'x');
+    answer
+  };
+  assert_linear(make, |answer| {
+    let (mut core, conn) = asking();
+    for read in answer.chunks(5) {
+      feed(&mut core, conn, read);
+    }
+    assert!(core.poll_deadline().is_some(), "it waits for the last byte");
+  });
 }

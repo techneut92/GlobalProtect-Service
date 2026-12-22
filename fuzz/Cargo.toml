@@ -92,3 +92,10 @@ path = "fuzz_targets/lzo.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "core_inputs"
+path = "fuzz_targets/core_inputs.rs"
+test = false
+doc = false
+bench = false

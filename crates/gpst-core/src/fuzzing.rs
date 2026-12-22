@@ -29,6 +29,10 @@ use crate::{
   settings::{self, Attempt, Settings},
 };
 
+mod core_inputs;
+
+pub use core_inputs::core_inputs;
+
 /// The read sizes that split `len` bytes, from a small generator seeded by
 /// `seed`: arbitrary, but the same for the same input.
 fn splits(seed: u8, len: usize) -> Vec<usize> {
@@ -773,6 +777,32 @@ mod tests {
   #[test]
   fn lzo_lite() {
     fuzz_lite("lzo", 12, lzo);
+  }
+
+  #[test]
+  fn core_inputs_lite() {
+    fuzz_lite("core_inputs", 13, core_inputs);
+  }
+
+  /// The corpus gets the core to each end and through what lies between.
+  #[test]
+  fn the_core_corpus_reaches_every_phase() {
+    let mut reached = [0; 6];
+    for input in corpus("core_inputs") {
+      let run = core_inputs::run(&input);
+      let flags = [
+        run.tunnel_up,
+        run.reconnected,
+        run.hip_report,
+        run.cancelled,
+        run.refused,
+        run.failed_first,
+      ];
+      for (count, flag) in reached.iter_mut().zip(flags) {
+        *count += usize::from(flag);
+      }
+    }
+    assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
   }
 
   /// Known getconfig elements, each with a value openconnect reads.
