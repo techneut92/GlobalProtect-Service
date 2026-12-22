@@ -1626,6 +1626,30 @@ Pull request 11b of `docs/native-tunnel.md`. gpservice sets no proxy yet:
   every run through a proxy, the log at every level, the requests, the command
   lines and the environments are searched for the password.
 
+## 2026-12-23 - gpst, the driver of the native tunnel (#86)
+
+Pull request 8 of `docs/native-tunnel.md`. gpservice and gpclient do not use it
+yet:
+
+- **`crates/gpst`** (new): the public `Tunnel` with the surface of
+  `openconnect::Vpn`, and around the core of `crates/gpst-core` a loop on the
+  caller's thread, one task per TLS connection with its handshake on a thread
+  for blocking work, TLS through OpenSSL or, for a smart card, rustls, the
+  check of the gateway's certificate, the UDP socket of ESP, the tun device or
+  a program in its place, the vpnc-script and the HIP wrapper. A PIN that the
+  card refuses is never given to it again by the same `Tunnel`. The feature
+  `testing`, for tests only, has `TestHooks` and a socketpair for the device.
+- **`crates/gpst/tests`:** the driver against `gp-testgw` on loopback, and in a
+  process of its own that attempts leave no descriptor, thread or child.
+- **`crates/gpst-core`:** an attempt ends at once when the token refuses the
+  PIN (`Failure::PinRefused`) and when the program in the place of the device
+  ends (`Input::TunProgramExited`). After either failure of the token, the
+  line that says so stays the last error line.
+- **`crates/gp-testgw`:** `Gateway::with_parts`, a gateway on another loopback
+  address and with a TLS acceptor per connection.
+- **`apps/gpservice/tests/shipped_features.rs`:** no shipped crate has
+  gpst's `testing`, and gpst-core has no tokio, rustls or openssl.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

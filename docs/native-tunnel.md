@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 7 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, and gpapi's client identities, and a proxy in front of the test gateway with openconnect's baseline through it) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 8 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, and a proxy in front of the test gateway with openconnect's baseline through it) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -79,7 +79,7 @@ It exists for two reasons. The tunnel's behaviour then lives in Rust that the pr
 |---|---|---|---|
 | `crates/tunnel-types` | library | std, libc, zeroize | The neutral types both engines produce and gpservice and gpclient consume (§2.9), and the reader of `tunnel.conf` (§4.5) |
 | `crates/gpst-core` | library, `#![forbid(unsafe_code)]` | tunnel-types, RustCrypto, `xml` (xml-rs), httparse, zeroize, log | The sans-IO core: codecs, ESP and the session state machine. It has no tokio, no sockets, no clock and no random source of its own |
-| `crates/gpst` | library; feature `testing` for tests only (§2.8) | gpst-core, tunnel-types, gpapi, tokio, openssl, rustls, rustls-native-certs, socket2, getrandom, libc, uzers, log | The driver, and the public `Tunnel`, whose surface mirrors `openconnect::Vpn` |
+| `crates/gpst` | library; feature `testing` for tests only (§2.8) | gpst-core, tunnel-types, gpapi, tokio, openssl, rustls, rustls-native-certs, socket2, getrandom, libc, uzers, zeroize, anyhow, log | The driver, and the public `Tunnel`, whose surface mirrors `openconnect::Vpn` |
 | `crates/gp-testgw` | dev only, `publish = false` | openssl, gpapi (feature `test-support`), std threads | The test gateway that both engines run against (§8.3) |
 | `crates/tunnel-compare` | dev only, `publish = false` | gp-testgw, gpst (feature `testing`), gpst-core, tunnel-types, openconnect (feature `testing`); cc as a build dependency | One scenario set run against openconnect and the engine; byte-compatibility tests; the differential route test; the C oracles (§8.7) |
 | `fuzz/` | outside the workspace | gpst-core | cargo-fuzz targets, run by hand on nightly |
@@ -159,7 +159,8 @@ gpservice process
         driver task: owns the Core, the UDP socket, the tun fd and the single timer
         one task per TLS connection: owns a TcpStream and a TlsSession (rustls or OpenSSL)
         child processes: vpnc-script, HIP wrapper (tokio::process)
-      blocking pool of that runtime: TLS handshake steps (PKCS#11 signatures), DNS lookups
+      blocking pool of that runtime: TLS handshake steps (PKCS#11 signatures), DNS lookups,
+        opening the client certificate before the first connection
   other threads (D-Bus statistics, stop, resume) touch only gpst::Shared and the command channel
 ```
 
@@ -316,6 +317,7 @@ pub enum Input {
     Tun(Packet),
     TunUp { name: String },
     TunFailed { error: String },
+    TunProgramExited,                                      // the program in the place of the device ended (§5.1)
     ScriptDone { task: TaskId, status: ScriptStatus },     // Exited(i32), Killed(i32), NotStarted(String)
     HipDone { task: TaskId, result: Result<Bytes, HipError> },   // TooBig, Exited, Killed or NotStarted
 }
@@ -325,8 +327,9 @@ pub enum ConnError {
     Tls(String),                                           // any other handshake failure
     CertRejected(Rejection),                               // the pin and the reason
     Unsupported(String),                                   // only as §4.7 classifies a first-setup handshake
-    Proxy(String),                                         // the proxy refused, and why (§3.19)
+    Proxy(String),                                         // the proxy refused, and why (§3.19); from PR 11c on
     TokenGone,                                             // the signer failed and the token is absent
+    PinRefused(String),                                    // the token refused the PIN (§3.12)
 }
 
 pub enum Acceptance { WebPki, ErrorsIgnored(String), Pinned(String), KnownKey }   // why the certificate passed (§3.16)
@@ -386,7 +389,7 @@ pub struct End {
    The core therefore knows at once whether a probe left the machine. A probe that did not leave never counts (`oc/gpst.c:2279-2281`, P0020). A socket that did not open gets no further action, `CloseUdp` included: the core takes back the datagrams it had queued for it.
 4. **Per-connection order.** The inputs of one connection arrive in the order that connection produced them, over one channel.
 5. **Ticks.** A `Tick` comes at or after `poll_deadline()`. An extra tick does no harm.
-6. **Reading the tun.** The driver reads the tun only while `accepts_tun()` holds and the tunnel connection has less than 64 KiB unwritten.
+6. **Reading the tun.** The driver reads the tun only while `accepts_tun()` holds, the tunnel connection has less than 64 KiB unwritten and the UDP socket holds no datagram back (§5.2).
 7. **Reading the tunnel.** The driver reads the connection of `tunnel_conn()` and the UDP socket only while `accepts_data()` holds (§3.6), so what the gateway sends meanwhile waits in the socket. Every other connection is always read.
 8. **The end.** Nothing comes after `End`.
 
@@ -439,6 +442,7 @@ gpst/src/
   tun.rs       /dev/net/tun or an injected fd, behind AsyncFd
   script.rs    the vpnc-script runner
   hip.rs       the HIP wrapper runner
+  hooks.rs     TestHooks
   shared.rs    Shared: what the getters read
 ```
 
@@ -463,8 +467,12 @@ pub struct Spec {
     pub dpd: u32,
     pub ip_family: IpFamily,
     pub rekey: RekeyPolicy,
-    pub proxy: Option<Proxy>,                    // §3.19; its password in a zeroizing type
+    pub proxy: Option<Proxy>,                    // §3.19; its password in a zeroizing type; from PR 11c on
     pub network: Network,
+}
+
+impl Spec {
+    pub fn new(server: impl Into<String>, cookie: impl Into<String>, network: Network) -> Spec;  // openconnect's defaults for the rest
 }
 
 pub enum ClientCert {
@@ -505,6 +513,7 @@ pub struct TestHooks {
     pub client_cert: Option<Arc<dyn ResolvesClientCert>>,           // a test signer, slow or failing, instead of spec.client_cert
     pub token_present: Option<Arc<dyn Fn() -> bool + Send + Sync>>,  // instead of gpapi's token_present (§3.12)
     pub resolve: Option<Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>>, // instead of the system resolver
+    pub slow_script: Option<Duration>,                               // when a script that still runs gets its line, instead of 10 s (§5.3)
 }
 
 #[cfg(feature = "testing")]
@@ -513,7 +522,7 @@ impl Tunnel {
 }
 ```
 
-`Limits` is gpst-core's, re-exported under the feature. gpst wraps a test signer as it wraps gpapi's, so the signer rules of §3.12 and §4.7 apply to it. A run with `client_cert` uses rustls, as a PKCS#11 identity does (§3.16). Three crates enable the feature, each for its tests only: gpst (L3, through a dev-dependency on itself), tunnel-compare (L4) and gpservice (L5, through a dev-dependency). Resolver 2 keeps a dev-dependency's features out of every normal build, and a gpservice test checks that the shipped crates never have the feature (§8.10).
+`Limits` is gpst-core's, re-exported under the feature. gpst wraps a test signer as it wraps gpapi's, so the signer rules of §3.12 and §4.7 apply to it. `with_test_hooks` also marks the tunnel as a test's, which then never opens `/dev/net/tun`. A run with `client_cert` uses rustls, as a PKCS#11 identity does (§3.16). Three crates enable the feature, each for its tests only: gpst (L3, through a dev-dependency on itself), tunnel-compare (L4) and gpservice (L5, through a dev-dependency). Resolver 2 keeps a dev-dependency's features out of every normal build, and a gpservice test checks that the shipped crates never have the feature (§8.10).
 
 **gpapi additions** (PR 7). Two public functions give the client identity without a verifier, one per TLS library (§3.16). The line numbers of `pkcs11.rs` in this section are those before PR 7:
 
@@ -1125,6 +1134,14 @@ This ports `ssl_reconnect` (`oc/ssl.c:1308-1369`) and `do_reconnect` (`oc/gpst.c
 
 **A removed smart card.** When a handshake fails in the signer and gpapi's `token_present(uri)` (`crates/gpapi/src/utils/pkcs11.rs:297`) says the token is gone, the attempt ends at once with `TokenGone` (-ENODEV). openconnect retries for its whole `reconnect_timeout` first. gpservice's own check (`vpn_task.rs:925-938`) then turns the end into `SmartCardRemoved`. A background HIP check that fails this way counts as out of reach.
 
+**A refused PIN is never tried again,** since a card locks after a few wrong ones. gpapi holds that rule for one identity (§2.8), and the engine for a whole `Tunnel`:
+
+- The identity is opened once per attempt, before the first connection, and serves every handshake of it, the reconnects included.
+- When the token answers with `TokenErrorKind::PinIncorrect`, `PinLocked` or `PinRejected`, while the identity opens or during a signature, the `Tunnel` keeps the token's words. From then on nothing of it asks the token again: neither a later `connect()`, nor the background check, nor the logout. Signatures take turns under the same lock, so two handshakes at once give a wrong PIN once.
+- The attempt ends with `PinRefused` (-EKEYREJECTED), at the first setup and at a reconnect, without another try. The line with the token's words stays the last error line (§6.6).
+- A background HIP check that meets it counts as out of reach, and the tunnel goes on until the next connection it needs.
+- **gpservice** builds a new link for each rebuild (`vpn_task.rs:946-1004`), and with it a new `Tunnel`. PR 10 therefore has to treat this end as final, as `TokenGone`, or the rebuild would give the wrong PIN again.
+
 ### 3.13 Pause
 
 gpservice calls `Link::pause` after a resume from sleep (`vpn_task.rs:708-750`).
@@ -1172,7 +1189,7 @@ A second `Cancel` during the logout does nothing. Within gpservice's stop limit 
 1. aborts the connection tasks;
 2. kills and reaps the HIP wrapper;
 3. drops the UDP socket and the tun fd;
-4. shuts the runtime down with a 1 s limit;
+4. shuts the runtime down with a limit of 500 ms, so that a cancel ends within 1 s also while a signature or a lookup blocks its thread, which then ends by itself;
 5. maps `End` to `ConnectEnd` (§3.15);
 6. clears `Shared.running`.
 
@@ -1190,6 +1207,8 @@ A second `Cancel` during the logout does nothing. Within gpservice's stop limit 
 | `Interrupted` | -EINTR | a pause before the tunnel was first up |
 | `HipTooBig` | -E2BIG | the HIP wrapper wrote over 1 MiB |
 | `TokenGone` | -ENODEV | the signer failed and the token is absent (§3.12) |
+| `PinRefused` | -EKEYREJECTED | the token refused the PIN (§3.12) |
+| `TunProgramExited` | -EPIPE | the program in the place of the tun ended (§5.1) |
 | `Local` | 1 | tun, random number generator, a script that cannot start |
 
 **`End` to `ConnectEnd`:**
@@ -1303,6 +1322,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 42 | the certificate and its key can be on two tokens (`oc/gnutls.c:1247-1342`) | "no PKCS#11 token matching ..." before any login, when their URIs name two | the signer has one session and one login, and a card holds a certificate with its key |
 | 43 | one trial signature decides whether an RSA key can do PSS (`oc/gnutls.c:1899-1922`) | the word of the token decides, and a trial only when it gives none. If the token says it has PSS and refuses it, the handshake fails with a gateway that takes PSS | each trial can ask for a touch on the card, and the sign-in opens the card again for each of its requests |
 | 44 | through a proxy: a password that is never sent again once an HTTP proxy refused it, a cookie of the proxy that goes to the gateway, a host that the proxy names in place of the gateway, and more | the points X1 to X6 of §3.19 | faults of its proxy code; each has a run in the `proxy_*` rows (§8.5) |
+| 45 | a PIN that the token refuses fails the handshake like any other error, and the reconnects go on with it (GnuTLS, not checked) | `PinRefused` ends the attempt at once, and nothing of the same `Tunnel` gives the token a PIN again (§3.12) | a card locks after a few wrong PINs |
 
 ---
 
@@ -1763,7 +1783,7 @@ There is no fallback to openconnect. The engine serves what openconnect serves h
    - rustls: `Error::PeerIncompatible(_)`, with the variant as the reason: no common version, cipher suite or key-exchange group. rustls returns these only for the gateway's offer, before any key is used;
    - OpenSSL: "unsupported protocol" and "no protocols available", the same case;
    - both: the alerts `protocol_version`, `handshake_failure` and `insufficient_security` before a ServerHello, when the gateway refused the ClientHello itself and no certificate was sent yet;
-   - **no scheme that the gateway accepts for the client key:** gpst wraps the PKCS#11 identity's `SigningKey` and records when `choose_scheme` returns `None`. rustls then sends an empty Certificate message (`rustls` `client/common.rs:93-119`). If that handshake fails, whatever the error, the end is `Unsupported("client key: no signature scheme the gateway accepts")`;
+   - **no scheme that the gateway accepts for the client key:** gpst wraps the PKCS#11 identity's `SigningKey` and records when `choose_scheme` returns `None`. rustls then sends an empty Certificate message (`rustls` `client/common.rs:93-119`). If that handshake fails, whatever the error, the end is `Unsupported("client key: no signature scheme the gateway accepts")`. Under TLS 1.3 the client's side of the handshake is done before the gateway can refuse, so there the refusal is a closed connection, `OutOfReach`;
    - everything else is `Tls`: an alert after the ServerHello (`handshake_failure` for an unknown client certificate included), a certificate refusal (`CertRejected`), a vanished token (`TokenGone`), a reset or EOF.
 3. **No next address.** An `Unsupported` handshake ends the attempt; it does not try the gateway's other addresses (§3.4). openconnect's handshake does not try them either.
 
@@ -1877,13 +1897,13 @@ There is no release with the engine before stage 1 has passed, and none with the
 ### 5.1 Tun
 
 - **The device.** `open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC)`, then `TUNSETIFF` with `IFF_TUN | IFF_NO_PI` and no name, as gpservice asks today, or the name of gpclient's `--interface`. The kernel's name is read back (`oc/tun.c:220-271`). The device is not persistent, so it goes away when the fd closes. It is about 60 lines over libc, wrapped in `AsyncFd<OwnedFd>`.
-- **An injected fd,** one end of a `SOCK_DGRAM` socketpair in tests, takes the same code path after `O_NONBLOCK`. In debug builds, `tun.rs` asserts that a test configuration never opens `/dev/net/tun`.
-- **A program instead of a device** (`Network::Script`, gpclient's `--script-tun`), as `oc/tun.c:477-520` does it: a `SOCK_DGRAM` socketpair, one end in `VPNFD` of `/bin/sh -c <program>`, which runs in its own process group with the environment of §5.3 plus `VPNFD`, but without `TUNDEV` and `reason`, which openconnect sets only for a device and for a script (`oc/library.c:1849`, `:1868`, `oc/script.c:709`). No script runs for any reason, `attempt-reconnect` and `reconnect` included (`oc/script.c:693-694`): the driver answers each `RunScript` with `ScriptDone` at once. The program therefore starts exactly once per tunnel. The interface name is "(script)". The program's exit ends the tunnel with "Tunnel script exited" (`oc/mainloop.c:208-213`). At the end its group gets SIGTERM, and SIGKILL after 2 s (`oc/tun.c:635-650`).
+- **An injected fd,** one end of a `SOCK_DGRAM` socketpair in tests, takes the same code path after `O_NONBLOCK`. A `Tunnel` with test hooks panics before it would open `/dev/net/tun`.
+- **A program instead of a device** (`Network::Script`, gpclient's `--script-tun`), as `oc/tun.c:477-520` does it: a `SOCK_DGRAM` socketpair, one end in `VPNFD` of `/bin/sh -c <program>`, which runs in its own process group with the environment of §5.3 plus `VPNFD`, but without `TUNDEV` and `reason`, which openconnect sets only for a device and for a script (`oc/library.c:1849`, `:1868`, `oc/script.c:709`). No script runs for any reason, `attempt-reconnect` and `reconnect` included (`oc/script.c:693-694`): the driver answers each `RunScript` with `ScriptDone` at once. The program therefore starts exactly once per tunnel. The interface name is "(script)". The program's exit ends the tunnel with "Tunnel script exited" and -EPIPE (`oc/mainloop.c:208-213`). At the end its group gets SIGTERM, and SIGKILL after 2 s (`oc/tun.c:635-650`).
 - **Reads** take at most MTU bytes per packet, as openconnect reads them. The script sets the device's MTU to the same value (§5.4), so the kernel never hands over a longer packet.
 - **Writes:**
   - WouldBlock or ENOBUFS: wait for writability, with at most 32 packets queued, and drop beyond that;
-  - ENOTCONN (the peer of a socketpair is gone): `TunFailed`;
-  - any other error: drop the packet and log. A device that is not up yet refuses every packet with EIO, so the core sends none before the connect script is done (§3.6).
+  - ENOTCONN, ECONNREFUSED or EPIPE (the peer of a socketpair is gone) and EBADFD (the device was deleted): `TunFailed`, at a read as well;
+  - any other error: drop the packet, and log the first of each run of them. A device that is not up yet refuses every packet with EIO, so the core sends none before the connect script is done (§3.6).
 - **When.** The first time the data plane reaches `Esp` or `Tls` without a tun (`oc/mainloop.c:107-140`):
   1. `RunScript(pre-init)`, with `TUNDEV` unset;
   2. `CreateTun`;
@@ -1906,9 +1926,9 @@ There is no release with the engine before stage 1 has passed, and none with the
 
 **NLB** needs nothing of its own here: the control exchange uses this socket to the load balancer's address, which is the gateway's one address, and the core tells the datagrams apart (§3.18).
 
-**Send:** `try_send`.
+**Send** at once. The driver asks the kernel itself, here and for the tun, because tokio refuses a `try_send` until its reactor has polled the socket once. It waits for errors as well as for data, since an ICMP message alone does not make a socket readable for tokio.
 
-- WouldBlock or ENOBUFS: keep that one datagram and wait for writability. Meanwhile no tun reads happen, which is openconnect's requeue.
+- WouldBlock or ENOBUFS: keep that one datagram, which counts as sent, and wait for writability, or for 2 ms after ENOBUFS, since the kernel tells no one when it has buffers again. Meanwhile no tun reads happen, which is openconnect's requeue. A second datagram meanwhile, such as a probe, is `UdpSendFailed`.
 - Any other error becomes `UdpSendFailed`, and the datagram is dropped.
 
 ### 5.3 vpnc-script
@@ -1975,7 +1995,7 @@ ESP coming up, the fallback to TLS and a pause run no script.
 
 At each `connect`, the driver logs the settings under the keys of `start_attempt` (`crates/openconnect/src/ffi/vpn.c:340-365`): `USER_AGENT`, `OS`, `CLIENT_VERSION`, `HOST_ID`, `VPNC_SCRIPT`, `SCRIPT_TUN`, `CSD_USER`, `CSD_GROUP`, `CSD_WRAPPER`, `RECONNECT_TIMEOUT`, `MTU`, `DISABLE_IPV6`, `GATEWAY_IP_FAMILY`, `NO_DTLS`, `DPD_INTERVAL`, `NO_XMLPOST`, `IGNORE_TLS_ERRORS`, `SERVER_CERT_PIN`, `LOCAL_HOSTNAME`, `DNS_DOMAINS`.
 
-Two keys are new: `ENGINE: native` and `REKEY: <policy>`. Both engines gain `PROXY: <scheme>://<host>:<port>, with|without a password`, when one is set. A PKCS#11 URI is logged through gpapi's `redact_pkcs11_pin`.
+Two of them mean nothing here and are left out: `NO_XMLPOST` and `LOCAL_HOSTNAME`. Three keys are new: `ENGINE: native`, `REKEY: <policy>` and, with a client certificate, `CLIENT_CERT`, which is the URI or "from a file". Both engines gain `PROXY: <scheme>://<host>:<port>, with|without a password`, when one is set. A PKCS#11 URI is logged through gpapi's `redact_pkcs11_pin`.
 
 ### 6.3 Lines kept word for word
 
@@ -2041,6 +2061,7 @@ An error-level line with `cause: true` becomes the attempt's last error line, un
 - `cause: true` is the default for every error-level line openconnect logs through `vpn_progress`, which reaches `attempt_log`: the lines of §6.3, "Rejecting the server certificate %s: %s" and "The gateway did not answer {what} within {n} s" included.
 - `cause: false` marks the error lines the C glue writes with `ERROR()` or `WARN()`, and so outside `attempt_log`, and the engine's own warnings (§6.1). Of the glue's lines that is "Connecting the tunnel failed: {reason}" (§6.3) and the certificate line for ignored errors (§3.16). Without the flag, "Connecting the tunnel failed" would replace the cause, such as the certificate refusal, at the end of every failed first setup.
 - **One line of openconnect changes its flag.** After a refused certificate, openconnect also logs "Failed to open HTTPS connection to %s" (`oc/http.c:915-918`), and that line would hide the pin and the reason. The engine logs it there with `cause: false` (§3.17, row 33). After any other failure to connect it keeps `cause: true`.
+- **After a failure of the token** (`TokenGone`, `PinRefused`), "SSL connection failure: %s", with "the smart card is gone" or the token's words about the PIN, stays the last error line: "Failed to open HTTPS connection to %s" and "Reconnect failed" have `cause: false` then.
 - The driver keeps the last error line; `Tunnel::last_error_line()` returns it, as `Vpn::last_error_line()` does today.
 - Lines below error level never become the last error line.
 
@@ -2207,7 +2228,7 @@ The harness, `crates/gpst-core/tests/sim`, runs a `Core` against the sans-IO `Ga
   - It records every request in full, and every arrival as `(time, transport, spi, seq, inner id and seq)`.
 - **Faults** on the scenario's timeline: first-answer delay, outage (which also freezes open connections), ESP loss keyed on the packet's content, bad SPI instead of loss, probes unanswered after a time, data answered one in k, data unanswered after a time, strays on the old SPI, ESP ignored after a time, HIP check dropped, redirected or refused on later connections, getconfig or tunnel GET refused on later connections (403, an error text in either form, 502) or answered 401 or 512, HIP report needed, listener gone after the first connection, the listener refusing connections from one time to another, silence at the handshake, getconfig or HIP check, no listener, full backlog, unanswered logout, redirect to a second listener with its own certificate, NLB (below), LZO-compressed data packets, the UDP socket closed after a time (an ICMP port unreachable at the client), the tunnel connection no longer read from a time on, and `RefuseRenegotiation`.
 - **`RefuseRenegotiation`** replaces `renegotiation_refusing_gateway` (`crates/openconnect/src/test_gateway.rs:281-314`), which serves only the openconnect crate's `a_refused_renegotiation_keeps_the_socket_until_the_connection_closes` (`crates/openconnect/src/vpn.rs:1472-1503`). The listener is TLS 1.2 only, allows client renegotiation (`SslOptions::ALLOW_CLIENT_RENEGOTIATION`), and has a client-hello callback that lets the first ClientHello of a connection through and answers a second one with a fatal `handshake_failure` alert, as the GnuTLS gateway did. It then reports whether the client closed the connection within 1 s. The test moves onto it unchanged in its assertions. The engine's counterparts are L3 rows (§8.4): OpenSSL answers a renegotiation, and rustls refuses it.
-- **The real shell.** std threads, OpenSSL's `SslAcceptor`, one thread per connection, one for UDP and one for time, with the model behind a mutex.
+- **The real shell** listens on 127.0.0.1, or on an address and with an `SslAcceptor` per connection that the test gives (`Gateway::with_parts`). std threads, OpenSSL's `SslAcceptor`, one thread per connection, one for UDP and one for time, with the model behind a mutex.
 - **Certificates.** gpapi's certificate issuance, today `pub(crate) fn issue` in the `cfg(test)` module `crates/gpapi/src/test_support.rs:34`, moves in PR 2 into the `testing` module that the `test-support` feature exposes (`crates/gpapi/src/lib.rs:15-16`), which gpapi's own tests then use too. The module becomes `cfg(any(test, feature = "test-support"))`. gp-testgw issues with it a test CA and, under that CA, a valid, an expired, a not-yet-valid and a wrong-host certificate, plus a self-signed one for an unknown issuer. The engine trusts the test CA through `TestHooks::roots` (§3.16). openconnect takes no CA file (`crates/openconnect/src/vpn.rs:1370-1378`), so its runs accept the shell's certificate with `ignore_tls_errors`, as its tests do today; in L4 both engines run that way, and the certificate rules are tested in L3.
 - **Independent crypto.** Its ESP and framing are its own, on OpenSSL. That makes three implementations that must agree: the engine on RustCrypto, openconnect on GnuTLS, and gp-testgw on OpenSSL.
 - **Shared loss.** Loss is keyed on content (`hash(seed, direction, inner id, seq)`), so two clients that send the same pings lose the same pings, whatever their probe counts and timing.
@@ -2224,19 +2245,22 @@ The harness, `crates/gpst-core/tests/sim`, runs a `Core` against the sans-IO `Ga
 | Test | Asserts |
 |---|---|
 | `link_contract` | against `gpst::Tunnel` directly: `on_connected` once with the session info; the first transport event as the loop starts; `on_reconnected` per pause, before the gateway answers; `configuration()` keeps the setup's settings after a reconnect; `statistics()` is `None` outside an attempt and never waits; `disconnect()` before `connect()` gives `Cancelled` without contacting the gateway; the end codes |
-| certificates | each row of §3.16 against the shell's certificates, with its log line, on OpenSSL and on rustls; `a_pin_never_overrides_a_bad_handshake_signature`; `the_background_connection_needs_the_sessions_key` (another self-signed key on the second connection is refused, then retried); `a_redirected_session_verifies_the_new_host`; `the_tunnel_trusts_the_system_store_alone` (a source check, as openconnect's counterpart is, `crates/openconnect/src/vpn.rs:1370-1378`: `Tunnel::new` takes its roots from `rustls-native-certs` alone; the only other root source is `TestHooks::roots`, which exists only under the `testing` feature; no CA file and no check turned off, so the distrust records of the system store apply; the test of §8.10 keeps the feature out of gpservice's normal build) |
+| certificates | each row of §3.16 against the shell's certificates, with its log line, on OpenSSL and on rustls; `the_background_connection_needs_the_sessions_key` (another self-signed key on the second connection is refused, then retried); `a_redirected_session_verifies_the_new_host`; `the_tunnel_trusts_the_system_store_alone` (a source check, as openconnect's counterpart is, `crates/openconnect/src/vpn.rs:1370-1378`: `Tunnel::new` takes its roots from `rustls-native-certs` alone; the only other root source is `TestHooks::roots`, which exists only under the `testing` feature; no CA file and no check turned off, so the distrust records of the system store apply; the test of §8.10 keeps the feature out of gpservice's normal build) |
 | TLS classification | `tls_failures_are_classified_as_section_4_7_says`, against the shell: a listener that refuses the ClientHello with `handshake_failure` gives `Unsupported` on both libraries, and so does a TLS 1.2 listener with CBC suites only on rustls; at the first setup only, and `OutOfReach` when the shell switches to them after a handshake of the attempt succeeded; a listener that demands a client certificate and refuses the one sent gives `OutOfReach`; an `Unsupported` handshake tries no second address. A test signer without a scheme gives the client-key reason of §4.7 before any connection |
 | statistics | `statistics_count_tun_packets_and_bytes`: over ESP and over TLS, a packet read from the tun counts as sent, also when it is dropped later, and a packet written to the tun counts as received; probes, keepalives, DPD frames and HTTP exchanges do not count (`oc/mainloop.c:72-73`, `:98-99`) |
-| `a_handshake_that_blocks_in_the_signer_does_not_stop_esp` | a test signer (`TestHooks::client_cert`) that sleeps 3 s while ESP pings flow: the longest gap stays under 100 ms |
+| `a_handshake_that_blocks_in_the_signer_does_not_stop_the_tunnel`, `a_slow_wrapper_does_not_stop_the_tunnel` | over ESP and over TLS, a HIP check beside the tunnel whose signature (`TestHooks::client_cert`) or wrapper waits until the test has counted its answers: every ping is answered meanwhile. `a_slow_signer_and_a_slow_wrapper_leave_no_gap` does the same in real time, `#[ignore]`: with 3 s for the signature and 3 s for the wrapper the longest gap stays under 100 ms |
+| `a_flood_waits_in_the_socket_until_the_device_is_up` | a gateway that sends as fast as it can while the connect script runs comes to a stop, since the driver reads no further (§2.7, rule 7); afterwards every packet arrives, in order |
+| `an_attempt_leaves_nothing_behind` | a process of its own: attempts that end by a stop, a pause and the owner's end, during a handshake, a getconfig, a wrapper and with the tunnel up, leave no file descriptor, thread or child |
+| `a_refused_pin_is_never_tried_again` | a signer that refuses the PIN and counts its calls: one call at the first setup, a second `connect()` of the same `Tunnel` included; one after the tunnel is up, at a background check or the reconnect after it, whichever comes first, and none at the logout (§3.12) |
 | `a_cancel_during_a_blocking_signature_ends_within_1_s` | |
-| `a_slow_signer_during_a_dead_peer_delays_only_the_reconnect` | TLS dead peer while the test signer takes 3 s: recovery is later by the signing time only |
+| `a_slow_signer_delays_only_the_reconnect` | the tunnel's connection closes while the test signer waits: the first try succeeds as soon as it signs. `a_slow_signer_during_a_dead_peer_delays_only_the_reconnect` is the same with a dead peer, `#[ignore]`, as that takes real seconds |
 | `a_vanished_token_ends_the_attempt_at_once` | a test signer that fails and a `token_present` hook that says false (§2.8): `Exited(-ENODEV)` at the first setup and at a reconnect, without a second try; with the hook saying true, the same failure is `OutOfReach` and retried (§3.12) |
 | `a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel` | TLS only; gp-testgw sets a small `SO_RCVBUF` on the tunnel connection and stops reading it 1 s before the rekey falls due, while the device sends bulk traffic until the driver holds unwritten bytes for that connection, which the test asserts at the moment the rekey falls due: the rekey still opens the background connection, runs [hipreportcheck, getconfig, hipreportcheck] there and reconnects on it (§3.17, row 18) |
 | HIP wrapper, as the test user | arguments; no secret cookie field; `APP_VERSION`; an empty signal mask, read by a test script from `/proc/self/status`; only stdout open; its own process group; killed with its group at the limit, shrunk through `TestHooks::limits`; the 1 MiB limit; a wrapper that cannot be spawned gives `Invalid` (§3.17, row 8); no hang while another thread holds the log lock. The uid and gid change runs only as root, `#[ignore]` |
 | vpnc-script | the recorder's environment equals openconnect's for each document of the corpus (§8.7); scripts run in order and never overlap; a cancel during `connect` runs `disconnect` after it; the tun comes up only once a transport carries |
-| UDP | `udp_binds_to_the_tls_connections_local_address` (P0009, on 127.0.0.2); `an_icmp_port_unreachable_moves_the_tunnel_to_tls` (the gateway's UDP socket closes after ESP carried for 10 s: "ESP receive error", the socket closed, the fallback in the same step, no "ESP carried the tunnel" line, ESP back only after the next rekey); `the_first_address_that_connects_is_kept` (`TestHooks::resolve` gives gp-testgw on 127.0.0.2 first and, second, a listener on 127.0.0.1 that records any contact: every connection and the UDP socket go to 127.0.0.2, and the second listener sees nothing; with nothing on the first, every connection goes to the second) |
+| UDP | `it_is_bound_to_the_address_of_the_connection` (P0009, on 127.0.0.2), a unit test, as on loopback the gateway sees 127.0.0.1 either way; `an_icmp_port_unreachable_moves_the_tunnel_to_tls` (the gateway's UDP socket closes while ESP carries: "ESP receive error", the socket closed, the fallback in the same step, no "ESP carried the tunnel" line, ESP back only after the next rekey); `the_first_address_that_connects_is_kept` (`TestHooks::resolve` gives gp-testgw on 127.0.0.2 first and, second, a listener on 127.0.0.1 that records any contact: every connection and the UDP socket go to 127.0.0.2, and the second listener sees nothing; with nothing on the first, every connection goes to the second) |
 | NLB | `the_client_gets_its_address_from_the_load_balancer`: the exchange over the real socket, the script environment and `Configuration` with the VIP, the replaced DNS servers and the private gateway's route |
-| TLS library | `every_file_identity_signs_in_both_versions` (RSA 2048, RSA 8192, P-256, P-384, P-521 and Ed25519 from PEM and PKCS#12, with an issuing CA in the file, under TLS 1.2 and 1.3); `a_gateway_with_cbc_suites_or_rsa_key_exchange_only_works_without_a_token`; `a_renegotiation_is_answered_on_openssl`, and refused without harm to the process on rustls; no session is resumed |
+| TLS library, as unit tests of `TlsSession` in memory | `every_file_identity_signs_in_both_versions` (RSA 2048, one of over 8192 bits, P-256, P-384, P-521 and Ed25519 from PEM and PKCS#12, with an issuing CA in the file, under TLS 1.2 and 1.3); `a_gateway_with_cbc_suites_or_rsa_key_exchange_only_works_without_a_token`; `a_renegotiation_is_answered_on_openssl_and_refused_on_rustls`, without harm to the process; `a_session_is_not_resumed`; `a_pin_never_overrides_a_bad_handshake_signature`, on both libraries |
 | a program as the tun | `a_script_tun_gets_the_packets_and_the_environment`: packets both ways over `VPNFD`; the environment of §5.1, without `TUNDEV` and `reason`; a reconnect in the middle, after which the program has been started exactly once and still carries packets, and no script has run; "Tunnel script exited" when it ends, its group killed at the end |
 | proxies (PR 11c) | per kind and mode of `gp_testgw::proxy`: the tunnel, HIP check, rekey and logout each arrive through the proxy; the gateway sees no other connection and no datagram; each refusal's line; the password in no log line and in no process's arguments; a pause and an outage of the proxy recover |
 | tun | a socketpair tun whose peer closed ends the attempt; `the_tunnel_never_opens_dev_net_tun_in_tests` |
@@ -2429,7 +2453,7 @@ The existing `FakeLink` tests stay as they are. New tests:
 CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `packaging/tests` (`build.yaml:91-105`). The checks on the build are part of those, so they also run on a workstation and need no change to the workflow:
 
 - In `apps/gpservice/tests/shipped_features.rs`: `cargo tree -e normal,build,features` without `-p`, so over the default members gpclient, gpservice and gpauth together, as a package build takes them (§2.1), must show none of `openconnect/testing`, `gpst/testing` and `gpapi/test-support`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
-- In the same file, from PR 8 on: `cargo tree -e normal -p gpst-core` must show none of `tokio`, `rustls` and `openssl`. `-e normal` leaves out dev-dependencies: gpst-core's tests use gp-testgw, which pulls in gpapi and with it tokio and rustls, and a plain `cargo tree` would show them.
+- In the same file: `cargo tree -e normal -p gpst-core` must show none of `tokio`, `rustls` and `openssl`, which the same command shows for gpst. `-e normal` leaves out dev-dependencies: gpst-core's tests use gp-testgw, which pulls in gpapi and with it tokio and rustls, and a plain `cargo tree` would show them.
 - In `packaging/tests/gpservice.sh`: `readelf -d` on the gpservice and gpclient binaries must list the `NEEDED` libraries of a committed list each.
 - The existing Alpine, arm64 and Nix builds and `packaging/tests/gpservice.sh` must pass.
 
@@ -2463,6 +2487,19 @@ Throughput, 1400-byte IPv4 packets, `cargo test -p gpst-core --release --test th
 | aes-256-gcm-16 | 28.06 Gbit/s | 24.27 Gbit/s |
 
 AES-128-CBC with HMAC-SHA1 seals at 5.3 Gbit/s, well above 1 Gbit/s, so the CBC suites need no `openssl` backend. Sealing CBC is serial, while opening decrypts eight blocks at a time.
+
+**Recorded in PR 8** on 2026-12-23, on the same workstation, from a socketpair in the place of the tun to a gateway on 127.0.0.1 and back, 1400-byte IPv4 packets, `cargo test -p gpst --release --test l3 throughput -- --ignored --nocapture`:
+
+| Tunnel | To the client | From the client |
+|---|---|---|
+| TLS, OpenSSL | 8.07 Gbit/s | 8.88 Gbit/s |
+| TLS, rustls | 8.54 Gbit/s | 8.86 Gbit/s |
+| ESP, aes-128-cbc-sha1 | 5.08 Gbit/s | 2.59 Gbit/s |
+| ESP, aes-256-cbc-sha256 | 4.73 Gbit/s | 2.42 Gbit/s |
+| ESP, aes-128-gcm-16 | 5.59 Gbit/s | 3.76 Gbit/s |
+| ESP, aes-256-gcm-16 | 5.51 Gbit/s | 3.67 Gbit/s |
+
+The driver runs on one thread. From the client over ESP it was busy for 75 to 82% of the time, so there the test's own sender was a part of the limit. A real tun device costs more per packet than a socketpair.
 
 ### 8.11 What needs a real gateway, and #85
 
