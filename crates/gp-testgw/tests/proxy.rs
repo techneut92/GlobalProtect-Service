@@ -2,13 +2,13 @@
 
 use std::{
   io::{ErrorKind, Read, Write},
-  net::{IpAddr, Ipv6Addr, TcpStream, UdpSocket},
+  net::{IpAddr, Ipv6Addr, Shutdown, TcpStream, UdpSocket},
   time::Duration,
 };
 
 use gp_testgw::{
   Gateway, RequestKind, Setup,
-  certs::HOST,
+  certs::{HOST, OTHER_HOST},
   proxy::{Access, After407, Credentials, Exchange, Proxy, ProxyFault, ProxyKind, ProxySetup},
 };
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
@@ -176,6 +176,84 @@ fn no_proxy_connects_to_another_host() {
   assert!(gateway.records().connections.is_empty());
 }
 
+/// A real proxy serves no client that gets a byte of the protocol wrong.
+#[test]
+fn a_socks5_client_that_gets_the_protocol_wrong_is_refused() {
+  let gateway = Gateway::start(Setup::tls_only());
+  let right = [
+    vec![5, 1, 2],
+    [&[1, 4][..], b"jdoe", &[15], b"granite:otter/7"].concat(),
+    socks_connect(HOST, gateway.port()),
+  ];
+  for (message, byte, value, violation) in [
+    (0, 0, 4, "SOCKS version 4 in place of 5"),
+    (1, 0, 5, "login version 5 in place of 1"),
+    (2, 0, 4, "SOCKS version of the request 4 in place of 5"),
+    (2, 1, 2, "SOCKS command 2 for "),
+    (2, 2, 1, "reserved byte 1 in place of 0"),
+    (2, 3, 2, "address type 2"),
+  ] {
+    let proxy = Proxy::start(socks5().access(Access::Password(login())), &gateway);
+    let mut stream = connect(&proxy);
+    for message in &right[..message] {
+      stream.write_all(message).unwrap();
+      read_exact(&mut stream, 2);
+    }
+    let mut wrong = right[message].clone();
+    wrong[byte] = value;
+    stream.write_all(&wrong).unwrap();
+    assert!(is_closed(&mut stream), "{violation}");
+    let records = proxy.stop();
+    let [seen] = &records.violations[..] else {
+      panic!("{violation}: {:?}", records.violations);
+    };
+    assert!(seen.starts_with(&format!("connection 0: {violation}")), "{seen}");
+    assert_eq!(records.opened, [], "{violation}");
+  }
+
+  // The control: the same messages as they should be.
+  let proxy = Proxy::start(socks5().access(Access::Password(login())), &gateway);
+  let mut stream = connect(&proxy);
+  for (message, answer) in right.iter().zip([&[5, 2][..], &[1, 0], &[5, 0, 0, 1]]) {
+    stream.write_all(message).unwrap();
+    assert_eq!(read_exact(&mut stream, answer.len()), answer);
+  }
+  let records = proxy.stop();
+  assert_eq!(records.violations, [""; 0]);
+  assert_eq!(records.opened.len(), 1);
+}
+
+/// The one host beside the gateway that a client may ask for, and only where
+/// the proxy named it. The proxy does not connect to it either.
+#[test]
+fn a_proxy_that_names_another_host_refuses_it() {
+  let (gateway, proxy) = start(http().fault(ProxyFault::NamesAnotherHost));
+  let port = gateway.port();
+  let mut stream = connect(&proxy);
+  stream
+    .write_all(&connect_request(&format!("{HOST}:{port}"), None))
+    .unwrap();
+  let expected = format!("HTTP/1.1 200 Connection established\r\nLocation: https://{OTHER_HOST}:{port}/\r\n\r\n");
+  let answer = read_exact(&mut stream, expected.len());
+  assert_eq!(String::from_utf8(answer).unwrap(), expected);
+
+  let refused = |proxy: &Proxy, target: &str| {
+    let answer = status(&mut connect(proxy), &connect_request(target, None));
+    assert_eq!(answer, "HTTP/1.1 403 Forbidden", "{target}");
+  };
+  let named = format!("{OTHER_HOST}:{port}");
+  refused(&proxy, &named);
+  assert_eq!(proxy.records().violations, [""; 0]);
+  refused(&proxy, &format!("{OTHER_HOST}:{}", port ^ 1));
+  let records = proxy.stop();
+  assert_eq!(records.violations.len(), 1, "{:?}", records.violations);
+  assert_eq!(records.opened.len(), 1, "the gateway's");
+
+  let proxy = Proxy::start(http(), &gateway);
+  refused(&proxy, &named);
+  assert_eq!(proxy.stop().violations.len(), 1, "a host that no proxy named");
+}
+
 #[test]
 fn a_password_is_asked_for_compared_and_recorded_by_its_hash() {
   let wrong = Credentials::new("jdoe", "copper lantern");
@@ -316,24 +394,28 @@ fn a_proxy_refuses_closes_or_stays_silent_as_it_is_told() {
   let (_gateway, proxy) = start(http().fault(ProxyFault::ClosedAtAccept));
   assert!(is_closed(&mut connect(&proxy)));
 
+  // A silent proxy reads on, and closes only when the client does.
   let (gateway, proxy) = start(http().fault(ProxyFault::Silent));
   let mut stream = connect(&proxy);
-  stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
   stream.write_all(&request(&gateway)).unwrap();
-  let error = stream.read(&mut [0]).unwrap_err();
-  assert!(
-    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
-    "{error}"
-  );
-  let seen = proxy.wait(TIMEOUT, |records| records.requests.first().cloned());
-  let seen = seen.expect("the request of a client that got no answer");
-  assert!(
-    matches!(seen.exchange, Exchange::Connect { answer: None, .. }),
-    "{seen:?}"
-  );
+  stream.shutdown(Shutdown::Write).unwrap();
+  let mut answer = Vec::new();
+  stream.read_to_end(&mut answer).unwrap();
+  assert_eq!(answer, b"");
+  let mut open = connect(&proxy);
+  open.write_all(&request(&gateway)).unwrap();
+  let seen = proxy.wait(TIMEOUT, |records| {
+    (records.requests.len() == 2).then(|| records.requests.clone())
+  });
+  for request in seen.expect("the requests of the clients that got no answer") {
+    assert!(
+      matches!(request.exchange, Exchange::Connect { answer: None, .. }),
+      "{request:?}"
+    );
+  }
   // Stopping does not wait for the client.
   proxy.stop();
-  assert!(is_closed(&mut stream));
+  assert!(is_closed(&mut open));
 }
 
 /// The forms of the answer that opens the tunnel, byte for byte.
@@ -368,19 +450,15 @@ fn the_answer_that_opens_the_tunnel_has_the_form_it_is_told() {
 
 #[test]
 fn a_proxy_that_is_gone_refuses_connections_and_drops_the_open_ones() {
-  let (from, until) = (Duration::from_millis(300), Duration::from_millis(500));
-  let (gateway, proxy) = start(http().fault(ProxyFault::Gone { from, until }));
+  let (gateway, proxy) = start(http());
   let request = connect_request(&format!("{HOST}:{}", gateway.port()), None);
   let mut open = connect(&proxy);
   assert_eq!(status(&mut open, &request), "HTTP/1.1 200 Connection established");
-  assert!(gateway.elapsed() < from, "the machine is too slow for this test");
+  proxy.take_away();
   assert!(is_closed(&mut open));
-  assert!(gateway.elapsed() >= from);
   let refused = TcpStream::connect(proxy.address()).unwrap_err();
   assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
-  while gateway.elapsed() < until + Duration::from_millis(50) {
-    std::thread::sleep(Duration::from_millis(5));
-  }
+  proxy.bring_back();
   assert_eq!(
     status(&mut connect(&proxy), &request),
     "HTTP/1.1 200 Connection established"
@@ -401,11 +479,19 @@ fn a_datagram_to_the_proxy_does_not_reach_the_gateway() {
   };
   send(proxy.address().ip());
   let seen = proxy.wait(TIMEOUT, |records| {
-    Some(records.datagrams.len()).filter(|count| *count == 1)
+    records.datagrams.as_ref().filter(|seen| seen.len() == 1).map(Vec::len)
   });
   assert_eq!(seen, Some(1));
   assert_eq!(gateway.records().esp, Default::default());
   send("127.0.0.1".parse().unwrap());
   let at_the_gateway = gateway.wait(TIMEOUT, |records| (records.esp != Default::default()).then_some(()));
   assert_eq!(at_the_gateway, Some(()), "the control: a datagram to the gateway");
+  drop(proxy);
+
+  // Nobody counts what comes to a closed port.
+  let mut setup = http();
+  setup.swallows_datagrams = false;
+  let proxy = Proxy::start(setup, &gateway);
+  send(proxy.address().ip());
+  assert_eq!(proxy.stop().datagrams, None);
 }

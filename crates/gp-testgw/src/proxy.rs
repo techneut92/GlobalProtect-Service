@@ -20,7 +20,7 @@ pub use gpapi::testing::{PROXY_VARIABLES, connections_to_a_proxy_of_the_machine,
 use openssl::{base64, sha::sha256};
 
 use crate::{
-  certs::HOST,
+  certs::{HOST, OTHER_HOST},
   http::{self, HttpRequest},
   shell::{Gateway, listening_socket, reuseport_socket},
 };
@@ -175,6 +175,10 @@ pub enum ProxyFault {
   OpensInHttp10,
   /// It carries these header lines.
   Headers(Vec<String>),
+  /// It carries a `Location` with [`OTHER_HOST`] at the gateway's port. A
+  /// request for that host gets a 403, as any other but the gateway's, but is
+  /// no violation.
+  NamesAnotherHost,
   /// Each byte of its answers is a write of its own.
   ByteByByte,
   /// The SOCKS5 answer that opens the tunnel gives a name of this many
@@ -284,14 +288,18 @@ pub struct ProxyRecords {
   pub requests: Vec<ProxyRequest>,
   /// When each connection to the gateway was opened.
   pub opened: Vec<Duration>,
-  /// When each datagram came to the ESP port at the proxy's address.
-  pub datagrams: Vec<Duration>,
-  /// Requests that were none, or asked for another host than the gateway.
+  /// When each datagram came to the ESP port at the proxy's address; `None`
+  /// when that port is closed, as nobody counts them then.
+  pub datagrams: Option<Vec<Duration>>,
+  /// Requests that were none, broke the protocol, or asked for another host
+  /// than the gateway.
   pub violations: Vec<String>,
 }
 
 struct State {
   records: ProxyRecords,
+  /// Whether the proxy takes connections; not while it is gone.
+  listens: bool,
   /// A handle on every open connection, to cut it.
   streams: Vec<TcpStream>,
   threads: Vec<JoinHandle<()>>,
@@ -303,6 +311,8 @@ struct Shared {
   start: Instant,
   state: Mutex<State>,
   changed: Condvar,
+  /// Whether [`Proxy::take_away`] took the proxy away.
+  taken_away: AtomicBool,
   stop: AtomicBool,
 }
 
@@ -326,10 +336,23 @@ impl Shared {
   }
 
   fn gone(&self) -> bool {
-    self.active(|fault| match fault {
-      ProxyFault::Gone { from, until } => Some((*from, *until)),
-      _ => None,
-    })
+    self.taken_away.load(Ordering::Relaxed)
+      || self.active(|fault| match fault {
+        ProxyFault::Gone { from, until } => Some((*from, *until)),
+        _ => None,
+      })
+  }
+
+  fn set_listens(&self, listens: bool) {
+    self.lock().listens = listens;
+    self.changed.notify_all();
+  }
+
+  /// Whether a request for another host than the gateway is a violation.
+  fn is_violation(&self, request: &HttpRequest) -> bool {
+    let named = self.has(&ProxyFault::NamesAnotherHost);
+    let target = format!("{OTHER_HOST}:{}", self.gateway.port());
+    !(named && request.method == "CONNECT" && request.target == target)
   }
 
   fn takes(&self, login: &[u8]) -> Login {
@@ -407,11 +430,16 @@ impl Proxy {
       gateway: SocketAddr::from((Ipv4Addr::LOCALHOST, gateway.port())),
       start: gateway.started(),
       state: Mutex::new(State {
-        records: ProxyRecords::default(),
+        records: ProxyRecords {
+          datagrams: datagrams.is_some().then(Vec::new),
+          ..ProxyRecords::default()
+        },
+        listens: true,
         streams: Vec::new(),
         threads: Vec::new(),
       }),
       changed: Condvar::new(),
+      taken_away: AtomicBool::new(false),
       stop: AtomicBool::new(false),
     });
     let accept = {
@@ -443,6 +471,30 @@ impl Proxy {
 
   pub fn records(&self) -> ProxyRecords {
     self.shared.lock().records.clone()
+  }
+
+  /// Refuses connections and has dropped the open ones when it returns, as
+  /// with [`ProxyFault::Gone`], until [`bring_back`](Self::bring_back).
+  pub fn take_away(&self) {
+    self.set_taken_away(true);
+  }
+
+  /// Takes connections again when it returns.
+  pub fn bring_back(&self) {
+    self.set_taken_away(false);
+  }
+
+  fn set_taken_away(&self, away: bool) {
+    self.shared.taken_away.store(away, Ordering::Relaxed);
+    let state = self.shared.lock();
+    let waiting = |state: &mut State| state.listens == away;
+    let (state, waited) = self
+      .shared
+      .changed
+      .wait_timeout_while(state, CONNECT_TIMEOUT, waiting)
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    drop(state);
+    assert!(!waited.timed_out(), "the proxy did not do as it was told");
   }
 
   /// What `found` gives once it gives something, or `None` after `timeout`.
@@ -513,18 +565,20 @@ fn accept(shared: &Arc<Shared>, listener: TcpListener, address: SocketAddr, data
         let holder = reuseport_socket(address, None);
         drop(listener);
         cut(&mut shared.lock().streams);
+        shared.set_listens(false);
         Port::Held(holder)
       }
       (Port::Held(holder), false) => {
         let listener = listening_socket(address, None);
         drop(holder);
+        shared.set_listens(true);
         Port::Listens(listener)
       }
       (port, _) => port,
     };
     if let Some(socket) = datagrams {
       while socket.recv_from(&mut [0; 2048]).is_ok() {
-        shared.record(|records, now| records.datagrams.push(now));
+        shared.record(|records, now| records.datagrams.iter_mut().for_each(|seen| seen.push(now)));
       }
     }
     let accepted = match &port {
@@ -653,7 +707,7 @@ fn http_proxy(shared: &Shared, conn: usize, mut client: &TcpStream) -> io::Resul
       Some(if gateway.is_some() { 200 } else { 502 })
     };
     shared.record(|records, at| {
-      if answer == Some(403) && shared.refusal().is_none() {
+      if answer == Some(403) && shared.refusal().is_none() && shared.is_violation(&request) {
         let violation = format!("connection {conn}: {} for {:?}", request.method, request.target);
         records.violations.push(violation);
       }
@@ -684,8 +738,13 @@ fn http_proxy(shared: &Shared, conn: usize, mut client: &TcpStream) -> io::Resul
         };
         let mut head = format!("HTTP/{version} 200 Connection established\r\n");
         for fault in &shared.setup.faults {
-          if let ProxyFault::Headers(lines) = fault {
-            head.extend(lines.iter().map(|line| format!("{line}\r\n")));
+          match fault {
+            ProxyFault::Headers(lines) => head.extend(lines.iter().map(|line| format!("{line}\r\n"))),
+            ProxyFault::NamesAnotherHost => {
+              let port = shared.gateway.port();
+              head.push_str(&format!("Location: https://{OTHER_HOST}:{port}/\r\n"));
+            }
+            _ => {}
           }
         }
         let answer = shared.opening(format!("{head}\r\n").into_bytes());
@@ -796,13 +855,21 @@ struct Socks {
 }
 
 impl Socks {
+  /// Whether `byte` is as the protocol has it. If not, that is a violation,
+  /// and the connection ends without an answer, as `what` was read wrong.
+  fn is(&mut self, byte: u8, expected: u8, what: &str) -> bool {
+    if byte != expected {
+      self.violation = Some(format!("{what} {byte} in place of {expected}"));
+    }
+    byte == expected
+  }
+
   fn serve(&mut self, shared: &Shared, client: &TcpStream) -> io::Result<Option<TcpStream>> {
     let [version, count] = read(client)?;
-    self.methods = read_some(client, count)?;
-    if version != 5 {
-      self.violation = Some(format!("SOCKS version {version}"));
+    if !self.is(version, 5, "SOCKS version") {
       return Ok(None);
     }
+    self.methods = read_some(client, count)?;
     if shared.has(&ProxyFault::Silent) {
       ignore(client);
       return Ok(None);
@@ -823,7 +890,10 @@ impl Socks {
       return Ok(None);
     }
     if method == PASSWORD {
-      let [_, len] = read(client)?;
+      let [version, len] = read(client)?;
+      if !self.is(version, 1, "login version") {
+        return Ok(None);
+      }
       let mut login = read_some(client, len)?;
       let [len] = read(client)?;
       login.push(b':');
@@ -835,14 +905,21 @@ impl Socks {
         return Ok(None);
       }
     }
-    let [_, command, _, kind] = read(client)?;
+    let [version, command, reserved, kind] = read(client)?;
+    if !self.is(version, 5, "SOCKS version of the request") || !self.is(reserved, 0, "reserved byte") {
+      return Ok(None);
+    }
     // A name in brackets is none, so a proxy that looks it up finds nothing.
     let host = match kind {
       1 => Ipv4Addr::from(read(client)?).to_string(),
-      4 => format!("[{}]", Ipv6Addr::from(read::<16>(client)?)),
-      _ => {
+      3 => {
         let [len] = read(client)?;
         String::from_utf8_lossy(&read_some(client, len)?).into_owned()
+      }
+      4 => format!("[{}]", Ipv6Addr::from(read::<16>(client)?)),
+      _ => {
+        self.violation = Some(format!("address type {kind}"));
+        return Ok(None);
       }
     };
     let target = format!("{host}:{}", u16::from_be_bytes(read(client)?));

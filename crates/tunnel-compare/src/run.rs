@@ -187,6 +187,8 @@ pub struct ProxyRun {
   pub records: ProxyRecords,
   /// The one it takes.
   pub credentials: Option<Credentials>,
+  /// Where it listens.
+  pub ip: IpAddr,
   /// The gateway's port and its own, which differ from run to run.
   ports: [u16; 2],
 }
@@ -216,14 +218,17 @@ impl ProxyRun {
     }
   }
 
-  /// What the proxy saw, line by line, as the baseline keeps it.
-  pub fn summary(&self) -> Vec<String> {
+  /// What the proxy saw, line by line.
+  fn summary(&self) -> Vec<String> {
     let records = &self.records;
+    let datagrams = match &records.datagrams {
+      Some(datagrams) => format!("{} datagrams", datagrams.len()),
+      None => "datagrams not counted, the port is closed".to_owned(),
+    };
     let mut lines = vec![format!(
-      "proxy: {} connections, {} to the gateway, {} datagrams",
+      "proxy: {} connections, {} to the gateway, {datagrams}",
       records.connections.len(),
       records.opened.len(),
-      records.datagrams.len()
     )];
     for request in &records.requests {
       let answer = |answer: Option<String>| answer.unwrap_or_else(|| "no answer".to_owned());
@@ -269,6 +274,19 @@ pub fn run(scenario: &Scenario, seed: u64, client: Openconnect, tools: &Tools) -
   run_on(gateway, scenario, seed, client, tools, |builder| builder)
 }
 
+/// [`run_on`] up to the first answer at the device, through [`Vpn::connect`]
+/// with seed 7. The scenario's duration only ends a run without one, so a slow
+/// machine takes longer and fails nothing.
+pub fn run_to_the_first_answer(
+  scenario: &Scenario,
+  tools: &Tools,
+  prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
+) -> Run {
+  let gateway = Gateway::start(scenario.gateway_for(7).strict());
+  let answered = |device: &Device| !device.log().answers.is_empty();
+  run_until(gateway, scenario, 7, Openconnect::Connect, tools, prepare, answered)
+}
+
 /// Runs `scenario` against `gateway`, which the caller started with the
 /// scenario's setup for `seed`; `prepare` changes the client before it is
 /// built, after the scenario's knobs.
@@ -279,6 +297,19 @@ pub fn run_on(
   client: Openconnect,
   tools: &Tools,
   prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
+) -> Run {
+  run_until(gateway, scenario, seed, client, tools, prepare, |_| false)
+}
+
+/// [`run_on`] until `is_over`, at the latest until the scenario's end.
+fn run_until(
+  gateway: Gateway,
+  scenario: &Scenario,
+  seed: u64,
+  client: Openconnect,
+  tools: &Tools,
+  prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
+  is_over: impl Fn(&Device) -> bool,
 ) -> Run {
   logs::install();
   assert_loopback(&gateway, scenario);
@@ -363,7 +394,7 @@ pub fn run_on(
       }
     }
     let now = Instant::now();
-    if now >= deadline {
+    if now >= deadline || device.as_ref().is_some_and(&is_over) {
       break;
     }
     match ended.recv_timeout((deadline - now).min(Duration::from_millis(10))) {
@@ -398,6 +429,7 @@ pub fn run_on(
     .then(|| recorder.environment().ok())
     .flatten();
   let proxy = proxy.map(|proxy| ProxyRun {
+    ip: proxy.address().ip(),
     ports: [gateway.port(), proxy.address().port()],
     records: proxy.stop(),
     credentials: match &scenario.proxy.as_ref().unwrap().access {
@@ -640,6 +672,18 @@ impl Run {
     )
   }
 
+  /// What the proxy saw, and the gateway's address that the client reported,
+  /// line by line, as the baseline keeps them; nothing without a proxy.
+  pub fn proxy_summary(&self) -> Vec<String> {
+    let Some(proxy) = &self.proxy else {
+      return Vec::new();
+    };
+    let address = self.variable("VPNGATEWAY").unwrap_or("-");
+    let mut lines = proxy.summary();
+    lines.insert(1, format!("VPNGATEWAY {address}"));
+    lines
+  }
+
   /// Where the password of `credentials`, or a part of it, stands in what the
   /// run left behind, and in which form.
   pub fn places_of(&self, credentials: &Credentials) -> Vec<String> {
@@ -667,7 +711,7 @@ impl Run {
     if self.nlb {
       let _ = writeln!(text, "NLB: {}", self.nlb_summary());
     }
-    for line in self.proxy.iter().flat_map(ProxyRun::summary) {
+    for line in self.proxy_summary() {
       let _ = writeln!(text, "{line}");
     }
     let _ = writeln!(text, "requests per connection:");

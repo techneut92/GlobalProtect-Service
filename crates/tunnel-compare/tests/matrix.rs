@@ -77,10 +77,10 @@ impl Row {
       if run.nlb {
         text.push_str(&format!("  {}\n", run.nlb_summary()));
       }
+      for line in run.proxy_summary() {
+        text.push_str(&format!("  {line}\n"));
+      }
       if let Some(proxy) = &run.proxy {
-        for line in proxy.summary() {
-          text.push_str(&format!("  {line}\n"));
-        }
         for error in &run.errors {
           text.push_str(&format!("  error: {}\n", proxy.without_ports(error)));
         }
@@ -1224,6 +1224,16 @@ fn socks(run: &Run) -> Vec<Socks> {
   exchanges.collect()
 }
 
+/// The host and port of each request to connect.
+fn targets(run: &Run) -> Vec<String> {
+  let seen = proxy(run);
+  let targets = seen.records.requests.iter().map(|request| match &request.exchange {
+    Exchange::Connect { target, .. } => target.clone(),
+    Exchange::Socks5 { target, .. } => target.as_ref().expect("no CONNECT").1.clone(),
+  });
+  targets.map(|target| seen.without_ports(&target)).collect()
+}
+
 fn logins(run: &Run) -> Vec<Login> {
   let requests = proxy(run).records.requests.iter();
   let logins = requests.filter_map(|request| match &request.exchange {
@@ -1232,12 +1242,22 @@ fn logins(run: &Run) -> Vec<Login> {
   logins.collect()
 }
 
+/// The gateway's address in the settings and in the environment of the script
+/// is the proxy's, which has to stay outside the tunnel (design §3.19).
+fn assert_reports_the_proxys_address(run: &Run) {
+  let address = proxy(run).ip.to_string();
+  let configuration = run.configuration.as_ref().expect("no settings");
+  assert_eq!(configuration.gateway_ip.as_ref(), Some(&address), "{}", run.summary());
+  assert_eq!(run.variable("VPNGATEWAY"), Some(&*address), "{}", run.summary());
+}
+
 /// The tunnel came up through the proxy, every connection of the gateway
 /// came from there, and the client ran to the end and logged out.
 fn assert_works(run: &Run) {
   assert_running(slice::from_ref(run));
   assert!(run.measures.answers > 20, "{}", run.summary());
   assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
+  assert_reports_the_proxys_address(run);
   assert_eq!(
     proxy(run).records.opened.len(),
     run.records.connections.len(),
@@ -1290,7 +1310,7 @@ fn assert_works_inline(run: &Run) {
     "{}",
     run.summary()
   );
-  assert_eq!(proxy(run).records.datagrams.len(), 0, "{}", run.summary());
+  assert_eq!(proxy(run).records.datagrams, Some(Vec::new()), "{}", run.summary());
 }
 
 /// What an HTTP proxy that asks for the login sees on `connections`
@@ -1351,14 +1371,6 @@ fn proxy_socks5() {
 #[ignore = "L4, 20 s"]
 fn proxy_addresses() {
   let runs = row("proxy_addresses");
-  let targets = |run: &Run| -> Vec<String> {
-    let seen = proxy(run);
-    let targets = seen.records.requests.iter().map(|request| match &request.exchange {
-      Exchange::Connect { target, .. } => target.clone(),
-      Exchange::Socks5 { target, .. } => target.as_ref().expect("no CONNECT").1.clone(),
-    });
-    targets.map(|target| seen.without_ports(&target)).collect()
-  };
   for (name, host) in [
     ("proxy_http_for_an_ipv4_address", "127.0.0.1"),
     ("proxy_http_for_an_ipv6_address", "[::1]"),
@@ -1466,6 +1478,35 @@ fn proxy_answer_forms() {
       (LOGOUT, visited)
     ]
   );
+  runs.passed();
+}
+
+/// openconnect keeps the `Location` of the proxy until the gateway answers
+/// something other than 200, here the first getconfig of the reconnect, and
+/// takes it for the gateway's: the later tries and the logout ask for the host
+/// that the proxy named, and would give it the cookie. The proxy refuses it.
+#[test]
+#[ignore = "L4, 35 s"]
+fn proxy_names_another_host() {
+  let runs = row("proxy_names_another_host");
+  let run = &runs[0];
+  assert_reports_the_proxys_address(run);
+  let gateway = "gateway.gp-testgw.test:<gateway port>";
+  let other = "other.gp-testgw.test:<gateway port>";
+  assert_eq!(targets(run), [gateway, gateway, other, other, other]);
+  let open = |conn| (conn, None, Some(200));
+  let refused = |conn| (conn, None, Some(403));
+  assert_eq!(connects(run), [open(0), open(1), refused(2), refused(3), refused(4)]);
+  assert_eq!(
+    run.records.requests_per_connection(),
+    [vec![GETCONFIG, HIP_CHECK, TUNNEL_GET], vec![GETCONFIG]],
+    "{}",
+    run.summary()
+  );
+  let tries = logged_at(run, "Failed to open HTTPS connection to other.gp-testgw.test");
+  assert_times(run, &tries[..2], &[13.0, 33.0], 0.5);
+  assert!(run.errors.iter().any(|error| error == "Reconnect failed"));
+  assert_end(run, &exited(libc::EIO), 32.5, 34.5);
   runs.passed();
 }
 
@@ -1650,6 +1691,7 @@ fn proxy_password_refused_once() {
   assert!(run.errors.iter().any(|error| error == "Reconnect failed"));
   assert_end(run, &exited(libc::EIO), 32.5, 34.5);
   assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
+  assert_reports_the_proxys_address(run);
 
   let run = named(&runs, "proxy_socks5_password_refused_once");
   assert_works(run);
@@ -1686,7 +1728,9 @@ fn proxy_esp() {
     let given_up = logged_at(run, "Failed to connect ESP tunnel; using HTTPS instead.");
     assert_eq!(given_up.len(), 1, "{}", run.summary());
   }
-  assert!(proxy(&runs[0]).records.datagrams.len() >= 5, "{}", runs[0].summary());
+  let datagrams = proxy(&runs[0]).records.datagrams.as_ref();
+  assert!(datagrams.is_some_and(|seen| seen.len() >= 5), "{}", runs[0].summary());
+  assert_eq!(proxy(&runs[1]).records.datagrams, None);
   assert!(
     logged(&runs[1], "ESP receive error: Connection refused"),
     "{}",

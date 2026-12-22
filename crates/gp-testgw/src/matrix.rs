@@ -81,6 +81,7 @@ pub const PROXY_ROWS: &[&str] = &[
   "proxy_addresses",
   "proxy_407_forms",
   "proxy_answer_forms",
+  "proxy_names_another_host",
   "proxy_bytes_behind_the_answer",
   "proxy_wrong_password",
   "proxy_asks_for_a_login",

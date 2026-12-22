@@ -1,31 +1,20 @@
 //! What the runs through a proxy rest on: the proxy of this machine has no
 //! part in any test, and a password is found wherever a run could leave it.
 
-use std::{env, ffi::OsStr, fs, io::ErrorKind, net::TcpListener, path::Path, process::Command, time::Duration};
+use std::{env, ffi::OsStr, fs, path::Path, process::Command, time::Duration};
 
 use gp_testgw::{
-  Fault, Gateway, Scenario, Setup,
+  Fault, Scenario, Setup,
   matrix::{PROXY_ROWS, proxies},
-  proxy::{Credentials, ProxyKind, ProxySetup, is_proxy_variable},
+  proxy::{
+    Credentials, PROXY_VARIABLES, ProxyKind, ProxySetup, connections_to_a_proxy_of_the_machine, is_proxy_variable,
+  },
 };
 use tunnel_compare::{
   build_id,
-  run::{self, Openconnect, Run, Tools},
+  run::{self, Run, Tools},
   vectors,
 };
-
-/// Every form in which programs look for a proxy.
-const VARIABLES: [&str; 9] = [
-  "http_proxy",
-  "HTTP_PROXY",
-  "https_proxy",
-  "HTTPS_PROXY",
-  "all_proxy",
-  "ALL_PROXY",
-  "ftp_proxy",
-  "no_proxy",
-  "NO_PROXY",
-];
 
 fn tools() -> Tools {
   Tools::new(
@@ -34,27 +23,26 @@ fn tools() -> Tools {
   )
 }
 
-/// Half a second of a tunnel through a proxy, with a HIP report.
+/// A tunnel through a proxy up to its first answer, with a HIP report.
 fn short_run(tools: &Tools, prepare: impl FnOnce(openconnect::VpnBuilder) -> openconnect::VpnBuilder) -> Run {
   let setup = Setup::tls_only().fault(Fault::HipReportNeeded);
-  let mut scenario = Scenario::new("short", Duration::from_millis(500), setup);
+  let mut scenario = Scenario::new("short", Duration::from_secs(60), setup);
   scenario.client.no_esp = true;
   scenario.proxy = Some(ProxySetup::new(ProxyKind::Http));
-  let gateway = Gateway::start(scenario.gateway_for(7).strict());
-  let run = run::run_on(gateway, &scenario, 7, Openconnect::Connect, tools, prepare);
+  let run = run::run_to_the_first_answer(&scenario, tools, prepare);
   assert!(run.measures.answers > 0, "{}", run.summary());
   run
 }
 
-/// Runs in a process of its own, which was started with every variable of
-/// [`VARIABLES`]: neither it nor the programs it starts have one, and its
-/// tunnel comes up.
+/// Runs in a process of its own, which was started with every one of
+/// [`PROXY_VARIABLES`]: neither it nor the programs it starts have one, and
+/// its tunnel comes up.
 #[test]
 #[ignore = "started by no_test_uses_the_proxy_of_this_machine"]
 fn in_a_process_with_proxy_variables() {
   let given = fs::read("/proc/self/environ").unwrap();
   let given = String::from_utf8_lossy(&given);
-  for name in VARIABLES {
+  for name in PROXY_VARIABLES {
     assert!(
       given
         .split('\0')
@@ -74,32 +62,18 @@ fn in_a_process_with_proxy_variables() {
   );
 }
 
-/// The variables lead to a listener of this test, which nobody may reach.
 #[test]
 fn no_test_uses_the_proxy_of_this_machine() {
-  let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
-  decoy.set_nonblocking(true).unwrap();
-  let url = format!("http://{}", decoy.local_addr().unwrap());
-  let mut child = Command::new(env::current_exe().unwrap());
-  child.args(["--ignored", "--exact", "in_a_process_with_proxy_variables"]);
-  child.envs(VARIABLES.map(|name| (name, url.as_str())));
-  let output = child.output().unwrap();
-  let text = String::from_utf8_lossy(&output.stdout);
-  assert!(output.status.success(), "{text}");
-  assert!(text.contains("test result: ok. 1 passed"), "{text}");
-  let reached = decoy.accept().map(|(_, from)| from);
-  assert_eq!(reached.unwrap_err().kind(), ErrorKind::WouldBlock);
+  let tests = ["in_a_process_with_proxy_variables"];
+  assert_eq!(connections_to_a_proxy_of_the_machine(&tests), 0);
 
-  // The controls: the listener sees who comes, and a program without this
-  // crate gets the variables.
-  std::net::TcpStream::connect(decoy.local_addr().unwrap()).unwrap();
-  assert!(decoy.accept().is_ok());
+  // The control: a program without the guard gets the variables.
   let mut shell = Command::new("/bin/sh");
   shell
     .args(["-c", "export -p"])
-    .envs(VARIABLES.map(|name| (name, url.as_str())));
+    .envs(PROXY_VARIABLES.map(|name| (name, "http://127.0.0.1:9")));
   let shell = String::from_utf8(shell.output().unwrap().stdout).unwrap();
-  for name in VARIABLES {
+  for name in PROXY_VARIABLES {
     assert!(shell.contains(&format!("{name}=")), "{name}: {shell}");
   }
 }

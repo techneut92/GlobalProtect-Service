@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use super::{disconnect_at, rekey, scenario, secs, with_hip, with_window};
 use crate::{
-  At, Fault, Scenario, Setup,
+  Answer, At, Fault, RequestKind, Scenario, Setup,
   certs::HOST,
   proxy::{Access, After407, Credentials, ProxyFault, ProxyKind, ProxySetup},
 };
@@ -80,10 +80,14 @@ fn with_esp(mut scenario: Scenario) -> Scenario {
   scenario
 }
 
+fn tunnel_closed_at_3_s() -> Fault {
+  Fault::CloseTunnel { at: At::secs(3) }
+}
+
 /// The gateway closes the tunnel at 3 s, and the proxy takes no password
 /// until 8 s.
 fn password_refused_once(name: &str, seconds: u64, proxy: ProxySetup) -> Scenario {
-  let setup = Setup::tls_only().fault(Fault::CloseTunnel { at: At::secs(3) });
+  let setup = Setup::tls_only().fault(tunnel_closed_at_3_s());
   let refusal = ProxyFault::PasswordRefused {
     from: secs(2),
     until: secs(8),
@@ -140,8 +144,7 @@ pub(super) fn scenarios(row: &str) -> Option<Vec<Scenario>> {
     "proxy_answer_forms" => {
       let bytewise = |proxy: ProxySetup| proxy.access(password()).fault(ProxyFault::ByteByByte);
       let bound = |bound| socks5().fault(bound);
-      let headers = ["Set-Cookie: proxy=visited; path=/", "Location: /elsewhere"];
-      let headers = ProxyFault::Headers(headers.map(str::to_owned).to_vec());
+      let cookie = ProxyFault::Headers(vec!["Set-Cookie: proxy=visited; path=/".to_owned()]);
       vec![
         brief("proxy_http_byte_by_byte", bytewise(http())),
         brief("proxy_socks5_byte_by_byte", bytewise(socks5())),
@@ -161,8 +164,16 @@ pub(super) fn scenarios(row: &str) -> Option<Vec<Scenario>> {
           "proxy_http_answers_in_http_1_0",
           http().fault(ProxyFault::OpensInHttp10),
         ),
-        brief("proxy_http_answers_with_a_cookie", http().fault(headers)),
+        brief("proxy_http_answers_with_a_cookie", http().fault(cookie)),
       ]
+    }
+    "proxy_names_another_host" => {
+      let refusal = Fault::on_later_connections(RequestKind::Getconfig, Answer::Status(512), Some(1));
+      let setup = Setup::tls_only().fault(tunnel_closed_at_3_s()).fault(refusal);
+      let proxy = http().fault(ProxyFault::NamesAnotherHost);
+      let mut scenario = through(scenario(row, 45, setup), proxy);
+      scenario.client.reconnect_timeout = 20;
+      vec![with_window(scenario, At::secs(3), None)]
     }
     "proxy_bytes_behind_the_answer" => {
       let bytes = |bytes: &[u8]| ProxyFault::BytesBehindTheAnswer(bytes.to_vec());
