@@ -1535,6 +1535,25 @@ Pull request 6c of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
 - **`fuzz/`:** `core_inputs` has rekeys and HIP checks beside the tunnel, and
   more of a corpus.
 
+## 2026-12-22 - openconnect's NLB baseline (#86)
+
+Pull request 6d of `docs/native-tunnel.md`. Nothing in gpservice uses it, and
+the engine itself does not know NLB yet:
+
+- **`crates/gp-testgw`:** a gateway behind GlobalProtect's network load
+  balancing. Its configurations carry `hs-key`, `enc-hs-key` and
+  `tunnel-opaque`; the control side on its UDP socket checks each request byte
+  for byte and answers it at once, late, with one of 14 faults or not at all;
+  and the tunnel GET gets `START_TUNNEL` or one of the `110 ` lines. The query
+  of every tunnel GET is now compared as a whole, also without NLB. The
+  scenario matrix has twelve `nlb_*` rows.
+- **`crates/tunnel-compare`:** openconnect's `gpst_nlb.c` as an oracle, with
+  the clock and the random bytes from the caller; openconnect's baseline of the
+  `nlb_*` rows; and the capture of the NLB vectors.
+- **`crates/gpst-core/tests/vectors/nlb`:** control requests, responses and
+  answers to the tunnel GET with what openconnect makes of each, and the
+  requests of a client of such a gateway.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
