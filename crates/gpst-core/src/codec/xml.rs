@@ -1696,6 +1696,7 @@ mod tests {
       (b"at <https://help.example.com/>", "at <https://help.example.com/>"),
       (b"a <b c", "a <b c"),
       (b"a <!b> c", "a <!b> c"),
+      (b"a <:b>c</:b> <d e/>", "a <:b>c</:b> <d e/>"),
       (b"a ]]> b", "a ]]> b"),
       (b"a<!-- x -- <y> & -->b", "ab"),
       (b"a<?x < & ?>b", "ab"),
@@ -1747,11 +1748,12 @@ mod tests {
     );
   }
 
-  /// openconnect connects with the first seven. In the others libxml2 finds
-  /// no address, or not where openconnect looks for it.
+  /// openconnect connects with all but the last four, in which libxml2 2.15
+  /// finds no address, or not where openconnect looks for it.
   #[test]
   fn what_the_recovery_pass_leaves_is_refused() {
     let whole = String::from_utf8(with_text(b"x")).unwrap();
+    let with = |element: &str| whole.replace("<m>x</m>", element);
     let nested = "<a>".repeat(256) + &"</a>".repeat(256);
     for (name, body) in [
       ("cut short", whole.replace("</response>", "")),
@@ -1759,9 +1761,27 @@ mod tests {
         "cut short in a comment",
         whole.replace("</response>", "<!-- </response>"),
       ),
-      ("a wrong end tag", whole.replace("</m>", "</n>")),
-      ("an attribute twice", whole.replace("<m>", "<m a='1' a='2'>")),
-      ("an undeclared prefix", whole.replace("<m>", "<m p:a='1'>")),
+      ("a wrong end tag", with("<m>x</n>")),
+      ("an end tag without a name", with("<m>x</>")),
+      ("an end tag with more than a name", with("<m>x</m a>")),
+      ("an attribute twice", with("<m a='1' a='2'>x</m>")),
+      (
+        "an attribute twice by its namespace",
+        with("<m xmlns:p='u' xmlns:q='u' p:a='1' q:a='2'>x</m>"),
+      ),
+      ("an attribute without a value", with("<m a>x</m>")),
+      ("a < in an attribute", with("<m a='1 < 2'>x</m>")),
+      ("a tag in an attribute", with("<m a='<b>'>x</m>")),
+      ("an attribute's name with a colon first", with("<m :a='1'>x</m>")),
+      ("a name that ends with a colon", with("<m:>x</m:>")),
+      ("a name with two colons", with("<p:q:m>x</p:q:m>")),
+      ("an attribute's name with two colons", with("<m p:q:a='1'>x</m>")),
+      ("an undeclared prefix", with("<p:m>x</p:m>")),
+      ("an attribute's undeclared prefix", with("<m p:a='1'>x</m>")),
+      ("an emptied prefix", with("<m xmlns:p=''>x</m>")),
+      ("a reserved prefix", with("<xml:m>x</xml:m>")),
+      ("a reserved prefix declared as another", with("<m xmlns:xml='u'>x</m>")),
+      ("a reserved default namespace", with("<m xmlns='xml'>x</m>")),
       ("257 levels", whole.replace("</response>", &(nested + "</response>"))),
       (
         "a multibyte encoding",
@@ -1774,10 +1794,6 @@ mod tests {
       ("a missing end tag", whole.replace("</m>", "")),
       ("a tag in a text", whole.replace("x", "a <b> c")),
       ("an unquoted attribute", whole.replace("<response>", "<response a=b>")),
-      (
-        "a tag in an attribute",
-        whole.replace("<response>", "<response a='<b>'>"),
-      ),
       ("a text before the root", format!("x{whole}")),
     ] {
       let mut lines = Vec::new();
