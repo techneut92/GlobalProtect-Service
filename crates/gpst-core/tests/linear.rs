@@ -1,5 +1,5 @@
-//! A gateway's document is read in time linear in its size, whatever shape
-//! the body's 1 MiB takes (design §7.1).
+//! A gateway's document, and the HTTP answer it comes in, is read in time
+//! linear in its size, whatever shape the body's 1 MiB takes (design §7.1).
 //!
 //! The clock only compares: one body against eight runs of a body an eighth
 //! as long. A linear reader takes as long for both, a quadratic one eight
@@ -10,7 +10,7 @@ use std::{hint::black_box, time::Duration};
 
 use gpst_core::{
   codec::{
-    http::MAX_BODY,
+    http::{MAX_BODY, ResponseParser},
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
   esp::PathInfo,
@@ -154,6 +154,37 @@ refused_in_linear_time! {
   end_tags: "<r>", "</a>", "</r>";
   nothing_but_less_than_signs: "", "<", "";
   javascript: "var respStatus = \"Error\";\nvar respMsg = \"", "\\\"<b>&", "\";\nthisForm.inputStr.value = \"\";\n";
+}
+
+/// The parser after `answer`, which must complete in reads of `size` bytes.
+fn receive(answer: &[u8], size: usize) -> ResponseParser {
+  let mut parser = ResponseParser::new();
+  let lines = &mut Vec::new();
+  let reads = answer.chunks(size);
+  let whole = reads.fold(None, |_, read| parser.feed(read, lines).unwrap());
+  assert!(whole.is_some(), "the answer is not whole");
+  parser
+}
+
+/// Answers in one read, and in reads of a byte.
+macro_rules! received_in_linear_time {
+  ($($name:ident: $open:expr, $unit:expr, $close:expr;)*) => {$(
+    #[test]
+    fn $name() {
+      let make = |len| filled($open.as_ref(), $unit.as_ref(), $close.as_ref(), len);
+      assert_linear(make, |answer| drop(black_box(receive(answer, answer.len()))));
+      assert_linear(make, |answer| drop(black_box(receive(answer, 1))));
+    }
+  )*};
+}
+
+const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+received_in_linear_time! {
+  chunks_of_a_byte: CHUNKED, "1\r\nx\r\n", "0\r\n\r\n";
+  chunks_with_short_line_ends: CHUNKED, "1\nx\n", "0\n\n";
+  chunks_with_extensions: CHUNKED, format!("1;{}\r\nx\r\n", "e".repeat(1000)), "0\r\n\r\n";
+  continues: "", "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
 }
 
 /// Half of the body declares namespaces, the other half has elements in

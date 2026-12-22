@@ -1597,6 +1597,7 @@ An error-level line with `cause: true` becomes the attempt's last error line, un
 | bytes after an HTTP answer | those of the read that completed it; a later read is refused |
 | gateway XML | no DTD; 256 levels; 256 attributes per element and 4 KiB per value, namespace URIs included and what is written as references not; 8 MiB of namespaces copied per document, counted for every declaration of every open element, those of the same prefix included, since xml-rs copies them all for each element; text within the body's 1 MiB; the recovery pass linear in the body |
 | time for a gateway document | linear in the body for every shape of it, from the XML to the script environment (`crates/gpst-core/tests/linear.rs`) |
+| time for an HTTP answer | linear in its bytes, however small the chunks in a read or the reads are; the parser moves the rest of its buffer up once per read (`crates/gpst-core/tests/linear.rs`) |
 
 ### 7.2 Constant-time checks
 

@@ -178,6 +178,9 @@ enum State {
 /// arrive in.
 pub struct ResponseParser {
   buf: Vec<u8>,
+  /// What of `buf` is read. It goes once per [`ResponseParser::feed`], as
+  /// moving the rest up for each of many small chunks takes quadratic time.
+  start: usize,
   state: State,
   response: Response,
 }
@@ -185,7 +188,7 @@ pub struct ResponseParser {
 impl std::fmt::Debug for ResponseParser {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("ResponseParser")
-      .field("buf", &self.buf.len())
+      .field("buf", &self.unread().len())
       .field("state", &self.state)
       .field("response", &self.response)
       .finish()
@@ -202,6 +205,7 @@ impl ResponseParser {
   pub fn new() -> ResponseParser {
     ResponseParser {
       buf: Vec::new(),
+      start: 0,
       state: State::Head,
       response: Response {
         status: 0,
@@ -215,7 +219,11 @@ impl ResponseParser {
 
   /// The bytes after the whole answer in the read that completed it.
   pub fn surplus(&self) -> &[u8] {
-    if self.state == State::Done { &self.buf } else { &[] }
+    if self.state == State::Done { self.unread() } else { &[] }
+  }
+
+  fn unread(&self) -> &[u8] {
+    self.buf.get(self.start..).unwrap_or_default()
   }
 
   /// Adds bytes of the connection; the answer once it is whole. The parser
@@ -225,6 +233,8 @@ impl ResponseParser {
     if self.state == State::Done {
       return Err(HttpError::Malformed("Data after the HTTP response".into()));
     }
+    self.buf.drain(..self.start);
+    self.start = 0;
     self.buf.extend_from_slice(data);
     self.advance(lines)
   }
@@ -253,18 +263,17 @@ impl ResponseParser {
         }
         State::Body(BodyKind::Length(len), _) => {
           let missing = len.saturating_sub(self.response.body.len());
-          let take = missing.min(self.buf.len());
-          self.response.body.extend(self.buf.drain(..take));
-          if self.response.body.len() < len {
+          if self.take_body(missing) < missing {
             return Ok(None);
           }
           return Ok(Some(self.finish()));
         }
         State::Body(BodyKind::ToClose, _) => {
-          if self.response.body.len().saturating_add(self.buf.len()) > MAX_BODY {
+          let unread = self.unread().len();
+          if self.response.body.len().saturating_add(unread) > MAX_BODY {
             return Err(too_large());
           }
-          self.response.body.append(&mut self.buf);
+          self.take_body(unread);
           return Ok(None);
         }
         State::Body(BodyKind::Chunked, chunk) => match self.chunk(chunk)? {
@@ -285,6 +294,15 @@ impl ResponseParser {
     self.response.clone()
   }
 
+  /// Moves the unread bytes to the body, up to `most` of them; how many.
+  fn take_body(&mut self, most: usize) -> usize {
+    let unread = self.buf.get(self.start..).unwrap_or_default();
+    let taken = unread.get(..most).unwrap_or(unread);
+    self.response.body.extend_from_slice(taken);
+    self.start = self.start.saturating_add(taken.len());
+    taken.len()
+  }
+
   /// Reads the status line and headers; false while they are incomplete.
   fn head(&mut self, lines: &mut Vec<Line>) -> Result<bool, HttpError> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -292,10 +310,11 @@ impl ResponseParser {
     let mut config = httparse::ParserConfig::default();
     config.allow_obsolete_multiline_headers_in_responses(true);
     config.ignore_invalid_headers_in_responses(true);
-    let len = match config.parse_response(&mut parsed, &self.buf) {
+    let unread = self.buf.get(self.start..).unwrap_or_default();
+    let len = match config.parse_response(&mut parsed, unread) {
       Ok(httparse::Status::Complete(len)) => len,
       Ok(httparse::Status::Partial) => {
-        if self.buf.len() > MAX_HEAD {
+        if unread.len() > MAX_HEAD {
           return Err(HttpError::Malformed("HTTP response headers too large".into()));
         }
         return Ok(false);
@@ -305,7 +324,7 @@ impl ResponseParser {
     if len > MAX_HEAD {
       return Err(HttpError::Malformed("HTTP response headers too large".into()));
     }
-    if self.buf.get(..len).is_some_and(skips_a_read_header) {
+    if unread.get(..len).is_some_and(skips_a_read_header) {
       return Err(HttpError::Malformed(format!(
         "Failed to parse HTTP response: {}",
         httparse::Error::HeaderValue
@@ -353,7 +372,7 @@ impl ResponseParser {
         _ => {}
       }
     }
-    self.buf.drain(..len);
+    self.start = self.start.saturating_add(len);
     if status == 100 {
       return Ok(true);
     }
@@ -372,16 +391,17 @@ impl ResponseParser {
 
   /// One line of the chunked body, without its CRLF.
   fn line(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
-    let end = self.buf.iter().position(|byte| *byte == b'\n');
+    let unread = self.unread();
+    let end = unread.iter().position(|byte| *byte == b'\n');
     // Measured on the line, not on the buffer, so that no read size matters.
-    if end.unwrap_or(self.buf.len()) > MAX_CHUNK_LINE {
+    if end.unwrap_or(unread.len()) > MAX_CHUNK_LINE {
       return Err(HttpError::Malformed("Error in chunked decoding: line too long".into()));
     }
     let Some(end) = end else {
       return Ok(None);
     };
-    let mut line: Vec<u8> = self.buf.drain(..=end).collect();
-    line.pop();
+    let mut line = unread.get(..end).unwrap_or_default().to_vec();
+    self.start = self.start.saturating_add(end).saturating_add(1);
     if line.last() == Some(&b'\r') {
       line.pop();
     }
@@ -422,9 +442,7 @@ impl ResponseParser {
         Ok(Some(false))
       }
       Chunk::Data(left) => {
-        let take = left.min(self.buf.len());
-        self.response.body.extend(self.buf.drain(..take));
-        let left = left.saturating_sub(take);
+        let left = left.saturating_sub(self.take_body(left));
         if left > 0 {
           self.state = State::Body(BodyKind::Chunked, Chunk::Data(left));
           return Ok(None);
@@ -884,6 +902,13 @@ Content-Length: 1\r\n 2\r\n\r\nx";
     assert_eq!(parser.surplus(), b"");
     assert!(matches!(parser.feed(b"x", &mut lines), Err(HttpError::Malformed(_))));
     assert_eq!(parser.surplus(), b"");
+
+    let mut parser = ResponseParser::new();
+    let chunked = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+1\r\no\r\n1\r\nk\r\n0\r\n\r\nSTART";
+    let response = parser.feed(chunked, &mut lines).unwrap().unwrap();
+    assert_eq!(response.body, b"ok");
+    assert_eq!(parser.surplus(), b"START");
   }
 
   fn response(status: u16, location: Option<&str>, body: &[u8]) -> Response {
