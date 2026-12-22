@@ -29,6 +29,12 @@ pub enum Failure {
 }
 
 impl Failure {
+  /// Whether the client's own token failed, so the user is to read what it
+  /// said, and no other try helps.
+  pub fn blames_token(&self) -> bool {
+    matches!(self, Failure::TokenGone | Failure::PinRefused)
+  }
+
   /// The code openconnect gives for the same failure.
   pub fn errno(&self) -> i32 {
     match self {

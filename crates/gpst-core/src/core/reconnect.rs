@@ -110,7 +110,7 @@ impl Core {
     };
     // openconnect goes on without the token; the engine cannot sign again,
     // and must not after a refused PIN (design §3.17, rows 13 and 45).
-    if matches!(failure, Failure::TokenGone | Failure::PinRefused) || reconnect.backoff.spent() {
+    if failure.blames_token() || reconnect.backoff.spent() {
       return self.give_up(failure);
     }
     if failure == Failure::Refused {
@@ -127,7 +127,11 @@ impl Core {
   }
 
   fn give_up(&mut self, failure: Failure) {
-    self.out.line(Line::error("Reconnect failed"));
+    let cause = !failure.blames_token();
+    self.out.line(Line {
+      cause,
+      ..Line::error("Reconnect failed")
+    });
     self.quit("GPST connect failed", Some(failure));
   }
 

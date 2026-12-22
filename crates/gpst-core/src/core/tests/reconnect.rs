@@ -384,6 +384,8 @@ fn a_refused_pin_ends_the_reconnects_at_once() {
   let conn = rig.connect(FIRST);
   rig.input(Input::TcpConnected { conn });
   rig.fail(conn, refused());
+  assert!(rig.logged("Reconnect failed"));
+  assert_eq!(rig.last_error(), Some("SSL connection failure: Incorrect PIN"));
   let logout = rig.connect(FIRST);
   rig.fail(logout, refused());
   rig.runs(ScriptReason::Disconnect);

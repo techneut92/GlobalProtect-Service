@@ -452,9 +452,9 @@ impl Link {
 
   fn handshake_failed(&mut self, cx: &mut Cx<'_>, error: ConnError) -> Option<Outcome> {
     let mut failure = Failure::OutOfReach;
-    // The user is to see the pin and the reason of a refusal (design §6.6),
-    // where there is a line with them.
-    let told = matches!(error, ConnError::CertRejected(_)) && matches!(cx.verify, VerifyPolicy::Main { .. });
+    // The user is to see the pin and the reason of a refusal, where there is
+    // a line with them, and what became of the token (design §6.6).
+    let mut told = matches!(error, ConnError::CertRejected(_)) && matches!(cx.verify, VerifyPolicy::Main { .. });
     match error {
       ConnError::CertRejected(rejection) => {
         cx.out.lines(verify::rejected_lines(cx.verify, &rejection));
@@ -471,6 +471,7 @@ impl Link {
           ConnError::PinRefused(_) => Failure::PinRefused,
           _ => failure,
         };
+        told = failure.blames_token();
         cx.out.line(Line::error(format!("SSL connection failure: {error}")));
       }
     }

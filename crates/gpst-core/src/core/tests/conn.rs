@@ -550,6 +550,7 @@ fn a_refused_pin_ends_the_first_setup() {
     conn,
     ConnError::PinRefused("Incorrect PIN: C_Login returned PinIncorrect".into()),
   );
-  assert!(rig.logged("SSL connection failure: Incorrect PIN: C_Login returned PinIncorrect"));
+  let line = "SSL connection failure: Incorrect PIN: C_Login returned PinIncorrect";
+  assert_eq!(rig.last_error(), Some(line));
   rig.failed_first(Failure::PinRefused);
 }
