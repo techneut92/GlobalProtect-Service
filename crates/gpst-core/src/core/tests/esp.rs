@@ -10,10 +10,12 @@ use crate::{
   },
   fuzzing::{CountingRng, test_keys},
 };
+use gp_testgw::nlb;
+use std::net::Ipv4Addr;
 use tunnel_types::ConnectEnd;
 
 pub(super) const TUNNEL: &str = "/ssl-tunnel-connect.sslvpn";
-const UP: &str = "ESP session established with server";
+pub(super) const UP: &str = "ESP session established with server";
 pub(super) const DEAD: &str = "ESP detected dead peer";
 const LOSSY: &str = "ESP loses most packets";
 pub(super) const FALLBACK: &str = "Failed to connect ESP tunnel; using HTTPS instead.";
@@ -21,11 +23,11 @@ pub(super) const CBC: Suite = Suite::Aes128CbcSha1;
 const GCM: Suite = Suite::Aes256Gcm16;
 
 /// The client's outbound and inbound SPI of configuration `n`.
-fn spis(n: u32) -> (u32, u32) {
+pub(super) fn spis(n: u32) -> (u32, u32) {
   (0x1000 + n, 0x2000 + n)
 }
 
-fn with_ipsec(configuration: &str, suite: Suite, n: u32) -> String {
+pub(super) fn with_ipsec(configuration: &str, suite: Suite, n: u32) -> String {
   let DirectionKeys { enc, salt, mac } = &test_keys(suite);
   let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
   let key = |name: &str, bytes: &[u8]| {
@@ -63,6 +65,29 @@ pub(super) fn getconfig_with_keys(n: u32) -> String {
   with_ipsec(&getconfig("10.0.0.2"), CBC, n)
 }
 
+/// The `hs-key` of configuration `n` of an NLB gateway.
+pub(super) fn hs_key(n: u32) -> [u8; 32] {
+  [n as u8; 32]
+}
+
+/// The two texts of it that go back to the gateway.
+pub(super) fn blobs(n: u32) -> [String; 2] {
+  [format!("ZW5jLWhzLWtleQ{n}"), format!("dHVubmVsLW9wYXF1ZQ{n}")]
+}
+
+/// `configuration` as number `n` of an NLB gateway.
+pub(super) fn with_nlb(configuration: &str, n: u32) -> String {
+  let hs_key: String = hs_key(n).iter().map(|byte| format!("{byte:02x}")).collect();
+  let [enc_hs_key, tunnel_opaque] = blobs(n);
+  configuration.replace(
+    "</response>",
+    &format!(
+      "<hs-key><bits>256</bits><val>{hs_key}</val></hs-key><enc-hs-key>{enc_hs_key}</enc-hs-key>\
+       <tunnel-opaque><val>{tunnel_opaque}</val></tunnel-opaque></response>"
+    ),
+  )
+}
+
 pub(super) fn packet(n: u8) -> [u8; 4] {
   [0x45, n, 0, 0]
 }
@@ -71,10 +96,16 @@ pub(super) fn packet(n: u8) -> [u8; 4] {
 pub(super) struct Esp {
   rig: Rig,
   outbound: Outbound,
-  inbound: Inbound,
-  socket: UdpGen,
+  pub(super) inbound: Inbound,
+  pub(super) socket: UdpGen,
   /// The last probe that came.
   probe: Vec<u8>,
+  /// The number of the gateway's configuration.
+  n: u32,
+  /// The addresses that probes come from and go to.
+  pub(super) ends: [Ipv4Addr; 2],
+  /// The gateway is NLB.
+  pub(super) nlb: bool,
 }
 
 impl Deref for Esp {
@@ -112,6 +143,9 @@ impl Esp {
       inbound,
       socket: UdpGen(0),
       probe: Vec::new(),
+      n: 1,
+      ends: ["10.0.0.2", "192.0.2.10"].map(|addr| addr.parse().unwrap()),
+      nlb: false,
     }
   }
 
@@ -127,10 +161,56 @@ impl Esp {
     let conn = rig.open(FIRST);
     rig.configure(conn, configuration);
     let mut esp = Esp::new(rig, CBC);
-    esp.opens();
-    assert_eq!(esp.probes(), [0, 1, 2]);
+    esp.nlb = configuration.contains("<hs-key>");
+    esp.begins();
     esp.quiet();
     (esp, conn)
+  }
+
+  /// The first three probes on a new socket, with NLB behind the control
+  /// exchange.
+  pub(super) fn begins(&mut self) {
+    self.opens();
+    if self.nlb {
+      self.takes_request();
+      self.responds();
+    }
+    assert_eq!(self.probes(), [0, 1, 2]);
+  }
+
+  /// The next datagram is the control request of this client.
+  pub(super) fn takes_request(&mut self) {
+    let Action::SendUdp { socket, datagram } = self.next() else {
+      panic!("no control request");
+    };
+    assert_eq!(socket, self.socket);
+    let [enc_hs_key, tunnel_opaque] = &blobs(self.n);
+    let settings = self.core.attempt.previous.clone().unwrap();
+    let expected = nlb::Expected {
+      enc_hs_key,
+      tunnel_opaque,
+      ip: settings.addr.as_deref(),
+      ipv6: settings.addr6.as_deref(),
+    };
+    let time = nlb::check_request(datagram.data(), &expected).unwrap();
+    let elapsed = self.now.since(Time::from_secs(1000)).as_secs();
+    assert_eq!(u64::from(time), 1_800_000_000 + elapsed);
+  }
+
+  /// The response that the gateway has for a client with IPv4.
+  pub(super) fn response(&self) -> Packet {
+    let ipv4 = nlb::Families {
+      ipv4: true,
+      ipv6: false,
+    };
+    let response = nlb::response(nlb::Framing::ZeroPrefix, None, &hs_key(self.n), &[9; 12], ipv4);
+    Packet::new(&response)
+  }
+
+  pub(super) fn responds(&mut self) {
+    self.ends = [nlb::VIP, nlb::PRIVATE_GATEWAY].map(|addr| addr.parse().unwrap());
+    let response = self.response();
+    self.datagram(response);
   }
 
   /// ESP and the device are up.
@@ -179,8 +259,10 @@ impl Esp {
 
   /// The sequence numbers of the next probes, with no other datagram.
   pub(super) fn probes(&mut self) -> Vec<u16> {
+    let ends = self.ends.map(|end| end.octets()).concat();
     let probes = self.sent().into_iter().map(|packet| {
-      assert_eq!(packet[12..21], [10, 0, 0, 2, 192, 0, 2, 10, 8], "no probe");
+      assert_eq!((&packet[12..20], packet[20]), (&ends[..], 8), "no probe");
+      assert!(!self.nlb || packet.ends_with(&nlb::PROBE_PAYLOAD));
       let seq = u16::from_be_bytes([packet[26], packet[27]]);
       self.probe = packet;
       seq
@@ -241,6 +323,7 @@ impl Esp {
   /// The gateway has the keys of configuration `n` from here on.
   pub(super) fn takes_keys(&mut self, n: u32) {
     (self.outbound, self.inbound) = gateway_side(CBC, n);
+    self.n = n;
   }
 
   /// The gateway answers each probe of dead peer detection, for `rounds` of

@@ -16,6 +16,7 @@ mod data;
 mod end;
 mod esp;
 mod hip;
+mod nlb;
 mod reconnect;
 mod setup;
 mod tun;
@@ -102,6 +103,8 @@ struct Rig {
   /// leave.
   no_socket: Option<NetError>,
   no_sending: Option<NetError>,
+  /// How many datagrams still leave before that.
+  leaving: usize,
 }
 
 impl Rig {
@@ -120,6 +123,7 @@ impl Rig {
       order: Vec::new(),
       no_socket: None,
       no_sending: None,
+      leaving: 0,
     }
   }
 
@@ -160,7 +164,9 @@ impl Rig {
           None => self.handle(Input::UdpOpened { socket: *socket }),
         },
         Action::SendUdp { socket, .. } => {
-          if let Some(error) = self.no_sending.clone() {
+          if self.leaving > 0 {
+            self.leaving -= 1;
+          } else if let Some(error) = self.no_sending.clone() {
             self.handle(Input::UdpSendFailed { socket: *socket, error });
           }
         }

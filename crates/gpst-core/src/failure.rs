@@ -9,7 +9,7 @@ pub enum Failure {
   /// HTTP 512.
   BadCredentials,
   NoSuchGateway,
-  /// Something the engine does not serve, such as an NLB gateway.
+  /// Something the engine does not serve, such as an old TLS version.
   NotSupported(String),
   /// A malformed or unexpected answer.
   Invalid,
@@ -86,7 +86,7 @@ mod tests {
     assert_eq!(Failure::Refused.errno(), -1);
     assert_eq!(Failure::BadCredentials.errno(), -13);
     assert_eq!(Failure::NoSuchGateway.errno(), -17);
-    assert_eq!(Failure::NotSupported("NLB gateway".into()).errno(), -95);
+    assert_eq!(Failure::NotSupported("TLS 1.0".into()).errno(), -95);
     assert_eq!(Failure::Invalid.errno(), -22);
     assert_eq!(Failure::OutOfReach.errno(), -5);
     assert_eq!(Failure::GatewayClosed.errno(), -32);
@@ -98,8 +98,8 @@ mod tests {
 
   #[test]
   fn a_failure_says_what_is_not_supported() {
-    let failure = Failure::NotSupported("NLB gateway".into());
-    assert_eq!(failure.to_string(), "not supported: NLB gateway");
+    let failure = Failure::NotSupported("TLS 1.0".into());
+    assert_eq!(failure.to_string(), "not supported: TLS 1.0");
     assert_eq!(Failure::OutOfReach.to_string(), "the gateway is out of reach");
   }
 }

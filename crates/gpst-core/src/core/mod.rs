@@ -21,6 +21,7 @@ mod end;
 mod esp;
 mod hip;
 mod io;
+mod nlb;
 mod out;
 mod reconnect;
 mod setup;
@@ -69,8 +70,9 @@ enum Phase {
   Ended,
 }
 
-/// The last configuration. The device comes up with it, and keeps that one: a
-/// later one may differ in routes and DNS, which nothing applies again.
+/// The last configuration, with what an NLB gateway gave since. The device
+/// comes up with it, and keeps that one: a later one may differ in routes and
+/// DNS, which nothing applies again.
 struct TunConfiguration {
   settings: Settings,
   /// The gateway's address, for the script's `VPNGATEWAY`.

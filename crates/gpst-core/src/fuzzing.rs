@@ -7,14 +7,18 @@ use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use tunnel_types::configuration::{self, IpInfo, MAX_ENTRIES, MAX_TEXT, MAX_TOTAL};
+use tunnel_types::{
+  configuration::{self, IpInfo, MAX_ENTRIES, MAX_TEXT, MAX_TOTAL},
+  cparse,
+};
 
 use crate::{
   Cookie, Packet,
   codec::{
     gpst::{self, Frame, FrameDecoder},
     http::{HttpError, MAX_BODY, Response, ResponseParser},
-    tunnel_get::{AnswerDecoder, Progress},
+    nlb::Assigned,
+    tunnel_get::{AnswerDecoder, MAX_ANSWER, Progress, START_TUNNEL, Started},
     xml::{self, Context},
   },
   cookie::filter_opts,
@@ -154,7 +158,8 @@ pub fn gpst_stream(data: &[u8]) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
-  Started(Vec<u8>),
+  /// The bytes of the tunnel, and what a `110 ` line gave the client.
+  Started(Vec<u8>, Option<Assigned>),
   Failed(crate::Failure),
   Closed(crate::Failure),
 }
@@ -162,23 +167,54 @@ enum Answer {
 fn answer(data: &[u8], sizes: &[usize]) -> Answer {
   let mut decoder = AnswerDecoder::new();
   let mut lines = Vec::new();
-  let mut fed = 0usize;
-  for chunk in chunks(data, sizes) {
-    fed += chunk.len();
-    match decoder.feed(chunk, &mut lines) {
-      Progress::Pending => {}
-      Progress::Started(mut first) => {
-        first.0.extend_from_slice(&data[fed..]);
-        return Answer::Started(first.0);
-      }
+  let mut reads = chunks(data, sizes).into_iter();
+  while let Some(chunk) = reads.next() {
+    let Started { first, assigned, text } = match decoder.feed(chunk, &mut lines) {
+      Progress::Pending => continue,
+      Progress::Started(started) => started,
       Progress::Failed(failure) => return Answer::Failed(failure),
+    };
+    let mut tunnel = first.0;
+    if let Some(mut text) = text {
+      tunnel = reads
+        .find_map(|chunk| text.skip(chunk))
+        .map_or(Vec::new(), |first| first.0);
     }
+    tunnel.extend(reads.flatten());
+    return Answer::Started(tunnel, assigned);
   }
   Answer::Closed(decoder.eof(&mut lines))
 }
 
+/// Whether each address is one, of its family and not all zeros, and each
+/// server is an address.
+fn are_addresses(assigned: &Assigned) -> bool {
+  let Assigned {
+    vip,
+    gateway,
+    vip6,
+    gateway6,
+    dns,
+    wins,
+  } = assigned;
+  let usable = |addr: &IpAddr| !addr.is_unspecified();
+  let of4 = |addr: &String| cparse::inet_pton4(addr.as_bytes()).map(IpAddr::V4);
+  let of6 = |addr: &String| cparse::inet_pton6(addr.as_bytes()).map(IpAddr::V6);
+  let mut servers = [dns, wins].into_iter().flatten().flatten();
+  [vip, gateway]
+    .into_iter()
+    .flatten()
+    .all(|addr| of4(addr).as_ref().is_some_and(usable))
+    && [vip6, gateway6]
+      .into_iter()
+      .flatten()
+      .all(|addr| of6(addr).as_ref().is_some_and(usable))
+    && servers.all(|server| of4(server).or(of6(server)).is_some())
+}
+
 /// `tunnel_get_answer`: only `START_TUNNEL` starts the tunnel, with every
-/// byte after it kept, whatever the reads.
+/// byte after it kept, or a `110 ` line with that word in it, up to whose end
+/// text is skipped, whatever the reads.
 pub fn tunnel_get_answer(data: &[u8]) {
   let Some((seed, data)) = data.split_first() else {
     return;
@@ -186,11 +222,21 @@ pub fn tunnel_get_answer(data: &[u8]) {
   let whole = answer(data, &[data.len()]);
   assert_eq!(whole, answer(data, &splits(*seed, data.len())));
   match &whole {
-    Answer::Started(rest) => {
-      assert!(data.starts_with(b"START_TUNNEL"));
-      assert_eq!(rest.as_slice(), &data[12..]);
+    Answer::Started(rest, None) => {
+      assert!(data.starts_with(START_TUNNEL));
+      assert_eq!(rest.as_slice(), &data[START_TUNNEL.len()..]);
     }
-    _ => assert!(!data.starts_with(b"START_TUNNEL")),
+    Answer::Started(rest, Some(assigned)) => {
+      assert!(data.starts_with(b"110 ") && data.ends_with(rest));
+      let line = &data[..data.len().min(MAX_ANSWER)];
+      let start = line.windows(START_TUNNEL.len()).position(|word| word == START_TUNNEL);
+      let behind = start.expect("the word in the line") + START_TUNNEL.len();
+      assert!(!line[..behind].contains(&b'\n'));
+      let skipped = data.len() - rest.len();
+      assert!((behind..=MAX_ANSWER).contains(&skipped), "{skipped} bytes skipped");
+      assert!(are_addresses(assigned), "{assigned:?}");
+    }
+    _ => assert!(!data.starts_with(START_TUNNEL)),
   }
 }
 

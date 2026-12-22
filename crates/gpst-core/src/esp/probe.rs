@@ -19,9 +19,13 @@ pub const PAYLOAD: &[u8; 16] = b"monitor\x00\x00pan ha ";
 /// The payload with GCM suites.
 pub const PAYLOAD_GCM: &[u8; 48] = b"monitor\x00\x00pan ha 0123456789:;<=>? !\"#$%&'()*+,-./";
 
+/// The payload with NLB, whatever the suite.
+pub const PAYLOAD_NLB: &[u8; 56] =
+  b"monitor\x00\x00pan ha 0123456789:;<=>? !\"#$%&'()*+,-./\x10\x11\x12\x13\x14\x15\x16\x17";
+
 /// The probes of one configuration: echo requests from the client's tunnel
 /// address to the gateway's probe address, `<gw-address>` or
-/// `<gw-address-v6>`.
+/// `<gw-address-v6>`, or with NLB the private gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
   source: IpAddr,
@@ -32,11 +36,16 @@ pub struct Probe {
 impl Probe {
   /// None when the addresses are of different families.
   pub fn new(suite: Suite, source: IpAddr, target: IpAddr) -> Option<Probe> {
-    if source.is_ipv4() != target.is_ipv4() {
-      return None;
-    }
-    let payload: &'static [u8] = if suite.is_gcm() { PAYLOAD_GCM } else { PAYLOAD };
-    Some(Probe {
+    Probe::with(if suite.is_gcm() { PAYLOAD_GCM } else { PAYLOAD }, source, target)
+  }
+
+  /// The same with NLB.
+  pub fn nlb(source: IpAddr, target: IpAddr) -> Option<Probe> {
+    Probe::with(PAYLOAD_NLB, source, target)
+  }
+
+  fn with(payload: &'static [u8], source: IpAddr, target: IpAddr) -> Option<Probe> {
+    (source.is_ipv4() == target.is_ipv4()).then_some(Probe {
       source,
       target,
       payload,

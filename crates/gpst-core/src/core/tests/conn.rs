@@ -1,5 +1,5 @@
 use super::*;
-use crate::{IpFamily, verify::Rejection};
+use crate::{IpFamily, codec::tunnel_get::Started, verify::Rejection};
 
 #[test]
 fn each_address_gets_10_s_to_connect() {
@@ -380,7 +380,11 @@ fn a_clock_that_goes_back_stands_still() {
 #[test]
 fn no_outcome_shows_its_bytes() {
   let secret = || Bytes(b"<ekey-c2s>secret".to_vec());
-  for outcome in [Outcome::Body(Some(secret())), Outcome::Tunnel(secret())] {
+  let started = Started {
+    first: secret(),
+    ..Started::default()
+  };
+  for outcome in [Outcome::Body(Some(secret())), Outcome::Tunnel(started)] {
     let text = format!("{outcome:?}");
     assert!(text.contains("Bytes(16)"), "{text}");
     assert!(!text.contains("secret") && !text.contains("115, 101"), "{text}");

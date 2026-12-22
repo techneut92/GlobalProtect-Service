@@ -11,6 +11,7 @@ license.workspace = true
 tunnel-types = { path = "../tunnel-types" }
 aes = { version = "0.9.4", features = ["zeroize"] }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "hazmat", "zeroize"] }
+base64.workspace = true
 hmac = { version = "0.13", features = ["zeroize"] }
 httparse = "1"
 md-5 = { version = "0.11", features = ["zeroize"] }

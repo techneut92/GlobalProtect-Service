@@ -18,9 +18,10 @@ use crate::{
   Bytes, ConnId, CoreConfig, Failure, IpFamily, Line, Packet, TaskId, Time, VerifyPolicy,
   codec::{
     http::{self, CookieJar, HttpError, MAX_COOKIE_BYTES, MAX_COOKIES, Redirect, Response, ResponseParser},
-    tunnel_get::{self, AnswerDecoder, Progress},
+    tunnel_get::{self, AnswerDecoder, Progress, Started},
   },
   esp::PathInfo,
+  settings::Applied,
   verify::{self, Acceptance, Rejection},
 };
 
@@ -144,16 +145,16 @@ pub(super) enum Outcome {
   /// The body of a 200 answer; None for a redirect, which reads as an empty
   /// answer.
   Body(Option<Bytes>),
-  /// The connection is the tunnel now; the bytes after `START_TUNNEL`.
-  Tunnel(Bytes),
+  /// The connection is the tunnel now.
+  Tunnel(Started),
   Failed(Failure),
 }
 
 enum Payload {
   /// A form to post, which holds the cookie.
   Form(Zeroizing<Vec<u8>>),
-  /// The path of the tunnel GET.
-  Tunnel(String),
+  /// The tunnel GET, which holds it too.
+  Tunnel(Zeroizing<Vec<u8>>),
 }
 
 enum Reader {
@@ -242,10 +243,13 @@ impl Link {
     self.start(cx, request, Payload::Form(Zeroizing::new(form)), limit);
   }
 
-  /// Asks for the tunnel, on the open connection if there is one.
-  pub fn tunnel(&mut self, cx: &mut Cx<'_>, path: String, limit: Duration) {
+  /// Asks for the tunnel of this configuration, on the open connection if
+  /// there is one.
+  pub fn tunnel(&mut self, cx: &mut Cx<'_>, applied: &Applied, limit: Duration) {
     cx.out.line(Line::debug("Connecting to HTTPS tunnel endpoint ..."));
-    self.start(cx, Request::TunnelGet, Payload::Tunnel(path), limit);
+    let addresses = applied.nlb.then(|| applied.settings.addresses());
+    let request = tunnel_get::request(&applied.tunnel_path, &cx.config.cookie, addresses);
+    self.start(cx, Request::TunnelGet, Payload::Tunnel(request), limit);
   }
 
   fn start(&mut self, cx: &mut Cx<'_>, request: Request, payload: Payload, limit: Duration) {
@@ -300,21 +304,24 @@ impl Link {
     let (Some(conn), Some(exchange)) = (&self.conn, &self.exchange) else {
       return;
     };
+    let post;
     let data = match &exchange.payload {
-      Payload::Form(form) => http::post(
-        &cx.site.host,
-        cx.site.port,
-        &cx.config.user_agent,
-        &cx.site.jar,
-        exchange.request.path(),
-        form,
-      ),
-      Payload::Tunnel(path) => tunnel_get::request(path, &cx.config.cookie),
+      Payload::Form(form) => {
+        post = Zeroizing::new(http::post(
+          &cx.site.host,
+          cx.site.port,
+          &cx.config.user_agent,
+          &cx.site.jar,
+          exchange.request.path(),
+          form,
+        ));
+        &post
+      }
+      Payload::Tunnel(request) => request,
     };
-    let data = Zeroizing::new(data);
     cx.out.push(Action::SendTls {
       conn: conn.id,
-      data: Packet::new(&data),
+      data: Packet::new(data),
     });
   }
 
@@ -500,9 +507,9 @@ impl Link {
         cx.out.lines(lines);
         match progress {
           Progress::Pending => None,
-          Progress::Started(first) => {
+          Progress::Started(started) => {
             self.exchange = None;
-            Some(Outcome::Tunnel(first))
+            Some(Outcome::Tunnel(started))
           }
           Progress::Failed(failure) => self.fail(cx, failure),
         }

@@ -1,6 +1,6 @@
 //! The core's random source, which the driver provides: the first CBC IV of
-//! each security association, the GCM IV of each packet and the id of IPv6
-//! probes.
+//! each security association, the GCM IV of each packet, the id of IPv6 probes
+//! and the IV of an NLB control request.
 
 use std::fmt;
 

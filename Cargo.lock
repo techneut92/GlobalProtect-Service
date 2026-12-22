@@ -1114,6 +1114,7 @@ version = "1.7.1"
 dependencies = [
  "aes",
  "aes-gcm",
+ "base64",
  "gp-testgw",
  "hmac",
  "httparse",

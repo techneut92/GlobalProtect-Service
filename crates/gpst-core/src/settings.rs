@@ -1,7 +1,8 @@
 //! A getconfig document applied to the attempt: the address-change rule and
 //! the MTU of `install_vpn_opts` (`oc/library.c:655-745`), the MTU fallback of
 //! `gpst_get_config` (`oc/gpst.c:988-1006`), DPD (`:788-792`) and the ESP
-//! security association with its UDP target (design §3.5).
+//! security association with its UDP target (design §3.5); and what an NLB
+//! gateway gives later (`oc/gpst_nlb.c:612-682`, `:944-1009`, §3.18).
 
 #![deny(
   clippy::unwrap_used,
@@ -20,7 +21,10 @@ use tunnel_types::{
 
 use crate::{
   Failure, Line,
-  codec::xml::{GatewayConfig, STANDARD_TUNNEL_PATH},
+  codec::{
+    nlb::{Assigned, Exchange},
+    xml::{GatewayConfig, STANDARD_TUNNEL_PATH},
+  },
   esp::{EspKeys, PathInfo, mtu},
 };
 
@@ -59,6 +63,69 @@ pub struct Settings {
 }
 
 impl Settings {
+  /// The client's IPv4 and IPv6 address in the tunnel.
+  pub fn addresses(&self) -> (Option<&str>, Option<&str>) {
+    (self.addr.as_deref(), self.addr6.as_deref())
+  }
+
+  /// Takes over what an NLB gateway gave: an address where the client has one
+  /// of that family, the lists of servers, and access routes to the private
+  /// gateways.
+  pub fn assign(&mut self, assigned: &Assigned, lines: &mut Vec<Line>) {
+    let Assigned {
+      vip,
+      gateway,
+      vip6,
+      gateway6,
+      dns,
+      wins,
+    } = assigned;
+    if let Some(dns) = dns {
+      self.replace_all("DNS", dns);
+      self.dns.clone_from(dns);
+    }
+    if let Some(wins) = wins {
+      self.replace_all("WINS", wins);
+      let mut servers = wins.iter().cloned();
+      self.nbns = std::array::from_fn(|_| servers.next());
+    }
+    for (name, addr, vip) in [("ipaddr", &mut self.addr, vip), ("ipaddr6", &mut self.addr6, vip6)] {
+      let (Some(addr), Some(vip)) = (addr, vip) else {
+        continue;
+      };
+      addr.clone_from(vip);
+      match self.options.iter_mut().find(|(option, _)| option == name) {
+        Some((_, value)) => value.clone_from(vip),
+        None => self.options.insert(0, (name.to_owned(), vip.clone())),
+      }
+    }
+    for (gateway, prefix, v6) in [(gateway, 32, false), (gateway6, 128, true)] {
+      let Some(gateway) = gateway else {
+        continue;
+      };
+      let route = format!("{gateway}/{prefix}");
+      // Where the family has no access routes its default route goes through
+      // the tunnel, which an access route would take away.
+      let routed = self.split_includes.iter().any(|route| route.contains(':') == v6);
+      if routed && !self.split_includes.contains(&route) {
+        self.options.insert(0, ("split-include".to_owned(), route.clone()));
+        self.split_includes.insert(0, route);
+        lines.push(Line::info(format!(
+          "NLB: add an access route for NLB private ip: {gateway}."
+        )));
+      }
+    }
+  }
+
+  /// `values` take the place of every option `name`, at the head of the list
+  /// with the last one first.
+  fn replace_all(&mut self, name: &str, values: &[String]) {
+    self.options.retain(|(option, _)| option != name);
+    for value in values {
+      self.options.insert(0, (name.to_owned(), value.clone()));
+    }
+  }
+
   /// The [`Configuration`] the driver reports for these settings.
   pub fn configuration(&self, interface: &str, gateway_addr: Option<&str>) -> Configuration {
     let dns: [Option<&str>; 3] = [0, 1, 2].map(|index| self.dns.get(index).map(String::as_str));
@@ -87,15 +154,23 @@ pub struct Esp {
   pub keys: EspKeys,
   /// The gateway's address with the `<udp-port>`.
   pub target: SocketAddr,
-  /// `<gw-address-v6>` or `<gw-address>`, the address the probes ping.
+  /// `<gw-address-v6>` or `<gw-address>`, the address the probes ping. With
+  /// NLB it is the VIP candidate, up to the control exchange.
   pub probe_target: IpAddr,
+  /// The control exchange that comes before the probes with NLB.
+  pub exchange: Option<Exchange>,
 }
 
 /// What the attempt's earlier configurations leave for the next one.
 #[derive(Debug, Clone, Default)]
 pub struct Attempt {
-  /// The settings of the last configuration applied; None before the first.
+  /// The settings of the last configuration applied, with what an NLB gateway
+  /// gave since; None before the first.
   pub previous: Option<Settings>,
+  /// The IPv4 and IPv6 address that configuration named, and those that an NLB
+  /// gateway gave last.
+  named: [Option<String>; 2],
+  assigned: [Option<String>; 2],
   /// ESP is off for the rest of the attempt.
   pub esp_off: bool,
   /// The UDP target of the last configuration that had one.
@@ -111,6 +186,46 @@ impl Attempt {
   /// [`Context::esp`]: crate::codec::xml::Context::esp
   pub fn esp(&self, inputs: &Inputs) -> bool {
     inputs.esp && !self.esp_off
+  }
+
+  /// An NLB gateway gave the client of `settings`, the last ones applied,
+  /// what `assigned` holds.
+  pub fn assign(&mut self, settings: &mut Settings, assigned: &Assigned, lines: &mut Vec<Line>) {
+    settings.assign(assigned, lines);
+    let Assigned { vip, vip6, .. } = assigned;
+    for (last, vip) in self.assigned.iter_mut().zip([vip, vip6]) {
+      if vip.is_some() {
+        last.clone_from(vip);
+      }
+    }
+    self.previous = Some(settings.clone());
+  }
+
+  /// The reconnect rule of `install_vpn_opts`: each value the attempt had must
+  /// come again, unchanged. An NLB gateway may name either of the addresses it
+  /// gave: the last getconfig's own, or the one that came after it.
+  fn same_addresses(&self, previous: &Settings, next: &Settings, lines: &mut Vec<Line>) -> Result<(), Failure> {
+    let [named, named6] = &self.named;
+    let [assigned, assigned6] = &self.assigned;
+    let checks = [
+      ("Legacy IP address", &previous.addr, &next.addr, [named, assigned]),
+      ("Legacy IP netmask", &previous.netmask, &next.netmask, [&None; 2]),
+      ("IPv6 address", &previous.addr6, &next.addr6, [named6, assigned6]),
+      ("IPv6 netmask", &previous.netmask6, &next.netmask6, [&None; 2]),
+    ];
+    for (what, had, got, others) in checks {
+      if let Some(had) = had
+        && got.as_ref() != Some(had)
+        && (got.is_none() || !others.contains(&got))
+      {
+        lines.push(Line::error(format!(
+          "Reconnect gave different {what} ({} != {had})",
+          shown(got.as_deref())
+        )));
+        return Err(Failure::Refused);
+      }
+    }
+    Ok(())
   }
 }
 
@@ -135,33 +250,14 @@ pub struct Applied {
   pub esp: Option<Esp>,
   /// The path of the tunnel GET.
   pub tunnel_path: String,
+  /// The gateway is NLB, going by this configuration.
+  pub nlb: bool,
+  /// It came with the checksum of the private gateway's certificate.
+  pub cert_checksum: bool,
 }
 
 fn shown(value: Option<&str>) -> &str {
   value.unwrap_or("(null)")
-}
-
-/// The reconnect rule of `install_vpn_opts`: each value the attempt had must
-/// come again, unchanged.
-fn same_addresses(previous: &Settings, next: &Settings, lines: &mut Vec<Line>) -> Result<(), Failure> {
-  let checks = [
-    ("Legacy IP address", &previous.addr, &next.addr),
-    ("Legacy IP netmask", &previous.netmask, &next.netmask),
-    ("IPv6 address", &previous.addr6, &next.addr6),
-    ("IPv6 netmask", &previous.netmask6, &next.netmask6),
-  ];
-  for (what, had, got) in checks {
-    if let Some(had) = had
-      && got.as_ref() != Some(had)
-    {
-      lines.push(Line::error(format!(
-        "Reconnect gave different {what} ({} != {had})",
-        shown(got.as_deref())
-      )));
-      return Err(Failure::Refused);
-    }
-  }
-  Ok(())
 }
 
 /// Applies `config` to `attempt`, as openconnect installs a configuration.
@@ -192,6 +288,8 @@ pub fn apply(
     keys,
     udp_port,
     probe_target,
+    nlb: elements,
+    cert_checksum,
   } = config;
   if addr.is_none() && addr6.is_none() {
     lines.push(Line::error("No IP address received. Aborting"));
@@ -233,7 +331,7 @@ pub fn apply(
 
   let first = attempt.previous.is_none();
   if let Some(previous) = &attempt.previous {
-    same_addresses(previous, &settings, lines)?;
+    attempt.same_addresses(previous, &settings, lines)?;
     if settings.mtu == 0 {
       settings.mtu = previous.mtu;
     }
@@ -250,12 +348,21 @@ pub fn apply(
       .map(|port| SocketAddr::new(inputs.peer, port))
       .or(if first { None } else { attempt.udp_target });
   let enabled = attempt.esp(inputs);
+  let nlb = elements.is_some();
+  // Without its exchange an NLB gateway takes no ESP.
+  let (vip, exchange) = match elements {
+    Some(elements) => (elements.vip, elements.exchange(lines)),
+    None => (None, None),
+  };
+  let keys = keys.filter(|_| exchange.is_some() || !nlb);
+  let probe_target = probe_target.map(|target| vip.map_or(target, IpAddr::V4));
   let esp = if enabled {
     match (keys, target, probe_target) {
       (Some(keys), Some(target), Some(probe_target)) => Some(Esp {
         keys,
         target,
         probe_target,
+        exchange,
       }),
       (Some(_), None, _) => {
         lines.push(Line::debug("No ESP UDP port received; the tunnel will be TLS only."));
@@ -301,6 +408,7 @@ pub fn apply(
   if target.is_some() {
     attempt.udp_target = target;
   }
+  attempt.named = [settings.addr.clone(), settings.addr6.clone()];
   attempt.previous = Some(settings.clone());
   Ok(Applied {
     settings,
@@ -309,6 +417,8 @@ pub fn apply(
       .tunnel_path
       .clone()
       .unwrap_or_else(|| STANDARD_TUNNEL_PATH.to_owned()),
+    nlb,
+    cert_checksum,
   })
 }
 

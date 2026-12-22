@@ -83,6 +83,18 @@ pub struct HealthLimits {
   pub healthy_log: Duration,
 }
 
+/// The numbers of the control exchange with an NLB gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NlbLimits {
+  pub requests: u32,
+  /// The least time from one request to the next.
+  pub request_every: Duration,
+  /// The most bytes of a request.
+  pub request: usize,
+  /// How long a restoration keepalive waits for its answer.
+  pub restore: Duration,
+}
+
 /// Every number openconnect uses, and the engine's own rekey floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -101,6 +113,7 @@ pub struct Limits {
   pub dpd: Duration,
   pub queue: usize,
   pub health: HealthLimits,
+  pub nlb: NlbLimits,
   pub rekey_floor: Duration,
 }
 
@@ -132,6 +145,12 @@ impl Limits {
       rekey_trial: Duration::from_secs(600),
       starting: Duration::from_secs(5),
       healthy_log: Duration::from_secs(600),
+    },
+    nlb: NlbLimits {
+      requests: 3,
+      request_every: Duration::from_secs(1),
+      request: 2048,
+      restore: Duration::from_secs(2),
     },
     rekey_floor: Duration::from_secs(60),
   };
@@ -215,6 +234,9 @@ mod tests {
     assert_eq!(limits.hip_output, 1 << 20);
     assert_eq!(limits.queue, 32);
     assert_eq!(limits.reconnect_max, Duration::from_secs(100));
+    assert_eq!((limits.nlb.requests, limits.nlb.request), (3, 2048));
+    assert_eq!(limits.nlb.request_every, Duration::from_secs(1));
+    assert_eq!(limits.nlb.restore, Duration::from_secs(2));
     assert_eq!(limits.rekey_floor, Duration::from_secs(60));
   }
 

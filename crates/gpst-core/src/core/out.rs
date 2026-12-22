@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{Violation, esp::Retired, io::Action};
-use crate::{ConnId, Line, Packet, TaskId, UdpGen};
+use crate::{ConnId, Line, Packet, TaskId, UdpGen, codec::nlb};
 
 /// What a task does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,19 @@ pub(super) enum Cargo {
   Probe,
   /// A probe that the health asked for.
   HealthProbe,
+  /// An NLB control request of this many bytes, the only datagram that is not
+  /// ESP.
+  Request(usize),
+  Keepalive(Keepalive),
+}
+
+/// What an NLB keepalive is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keepalive {
+  /// It is this one of the burst after a control exchange.
+  Activation(u32),
+  /// It asks whether the gateway still knows the client.
+  Restoration,
 }
 
 enum Queued {
@@ -50,6 +63,8 @@ pub(super) struct Out {
   socket: Option<UdpGen>,
   /// The SPI of the outbound association: no other datagram goes out.
   pub spi: Option<u32>,
+  /// But for the control requests of an association with an NLB gateway.
+  pub nlb: bool,
   ended: bool,
   violation: Option<Violation>,
 }
@@ -90,7 +105,7 @@ impl Out {
   }
 
   fn push_with(&mut self, action: Action, cargo: Option<Cargo>) {
-    self.account(&action);
+    self.account(&action, cargo);
     self.queue.push_back(Queued::Action(action, cargo));
   }
 
@@ -150,7 +165,7 @@ impl Out {
     runs
   }
 
-  fn account(&mut self, action: &Action) {
+  fn account(&mut self, action: &Action, cargo: Option<Cargo>) {
     let sound = !self.ended
       && match action {
         Action::Connect { conn, .. } => self.conns.insert(*conn),
@@ -163,7 +178,11 @@ impl Out {
         Action::OpenUdp { socket, .. } => self.spi.is_some() && self.socket.replace(*socket).is_none(),
         Action::SendUdp { socket, datagram } => {
           let spi = datagram.data().first_chunk().copied().map(u32::from_be_bytes);
-          self.socket == Some(*socket) && spi.is_some() && spi == self.spi
+          let sound = match cargo {
+            Some(Cargo::Request(_)) => self.nlb && datagram.data().starts_with(nlb::REQUEST),
+            _ => spi.is_some() && spi == self.spi,
+          };
+          self.socket == Some(*socket) && sound
         }
         Action::CloseUdp { socket } => self.socket.take() == Some(*socket),
         Action::End(_) => {
@@ -338,6 +357,27 @@ mod tests {
     out.spi = None;
     out.push(datagram(UdpGen(1), SPI));
     assert!(out.violation.is_some());
+  }
+
+  #[test]
+  fn only_a_control_request_goes_out_beside_esp_and_only_with_nlb() {
+    let request = [&nlb::REQUEST[..], b"\x01\x01"].concat();
+    let sent = |nlb, datagram: &[u8], cargo| {
+      let mut out = Out {
+        spi: Some(SPI),
+        nlb,
+        ..Out::default()
+      };
+      out.push(open(UdpGen(1)));
+      out.send(UdpGen(1), Packet::new(datagram), cargo);
+      out.violation.is_none()
+    };
+    let cargo = Cargo::Request(request.len());
+    assert!(sent(true, &request, cargo));
+    assert!(sent(true, &SPI.to_be_bytes(), Cargo::Probe));
+    assert!(!sent(false, &request, cargo), "without NLB");
+    assert!(!sent(true, &request, Cargo::Probe), "as a probe");
+    assert!(!sent(true, &SPI.to_be_bytes(), cargo), "a probe as a request");
   }
 
   #[test]

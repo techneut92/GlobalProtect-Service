@@ -50,8 +50,8 @@ impl Core {
       (_, Outcome::Failed(failure)) => Err(failure),
       (Step::Getconfig, Outcome::Body(body)) => self.configured(body.as_deref()),
       (Step::Hip(applied, step), Outcome::Body(body)) => self.hip_answered(applied, step, body.as_deref()),
-      (Step::Tunnel(applied), Outcome::Tunnel(first)) => {
-        self.start_tls(&applied.settings);
+      (Step::Tunnel(mut applied), Outcome::Tunnel(started)) => {
+        let first = self.tunnel_started(&mut applied, started);
         self.setup_succeeded();
         self.tunnel_data(&first);
         Ok(())
@@ -95,13 +95,14 @@ impl Core {
     self.out.lines(lines);
     let applied = applied?;
     self.configured = self.now;
-    // For the device, if this setup brings it up: once that began, no setup
-    // starts before it is up.
-    self.for_tun = Some(TunConfiguration {
-      settings: applied.settings.clone(),
-      gateway: peer,
-      at: self.now,
-    });
+    // For the device, if this setup brings it up.
+    if !self.scripts.brought_up() {
+      self.for_tun = Some(TunConfiguration {
+        settings: applied.settings.clone(),
+        gateway: peer,
+        at: self.now,
+      });
+    }
     self.schedule_rekey(&applied.settings);
     let (main, mut cx) = self.main();
     let step = hip::start(main, &mut cx, &applied.settings);
@@ -147,11 +148,10 @@ impl Core {
         }
       }
     }
-    let path = applied.tunnel_path.clone();
     let limit = self.config.limits.exchange;
-    self.setup = Some(Step::Tunnel(applied));
     let (main, mut cx) = self.main();
-    main.tunnel(&mut cx, path, limit);
+    main.tunnel(&mut cx, &applied, limit);
+    self.setup = Some(Step::Tunnel(applied));
   }
 
   /// Gives up the setup that runs, its HIP wrapper included. Its exchange

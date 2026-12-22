@@ -11,8 +11,11 @@ use super::{
 };
 use crate::{
   Failure, Line, Packet, Time,
-  codec::gpst::{self, Frame, FrameDecoder},
-  settings::Settings,
+  codec::{
+    gpst::{self, Frame, FrameDecoder},
+    tunnel_get::Text,
+  },
+  settings::{Applied, Settings},
   timers::{Due, Keepalive},
 };
 use tunnel_types::Transport;
@@ -24,12 +27,14 @@ pub(super) enum Plane {
   /// ESP, once a probe is answered.
   Esp(Box<Association>),
   /// Nothing: ESP makes way for TLS, whose tunnel GET is under way.
-  Fallback(Box<Settings>),
+  Fallback(Box<Applied>),
   /// The main connection, after its `START_TUNNEL`.
   Tls(Tunnel),
 }
 
 pub(super) struct Tunnel {
+  /// The rest of the line that started the tunnel, ahead of its frames.
+  text: Option<Text>,
   decoder: FrameDecoder,
   pub(super) timers: Keepalive,
 }
@@ -78,9 +83,10 @@ fn count(packets: &mut u64, bytes: &mut u64, packet: &Packet) {
 }
 
 impl Core {
-  /// `START_TUNNEL` came: the main connection is the tunnel.
-  pub(super) fn start_tls(&mut self, settings: &Settings) {
+  /// `START_TUNNEL` came: the main connection is the tunnel, once `text` ends.
+  pub(super) fn start_tls(&mut self, settings: &Settings, text: Option<Text>) {
     self.plane = Plane::Tls(Tunnel {
+      text,
       decoder: FrameDecoder::new(),
       timers: Keepalive::new(settings.dpd, settings.keepalive, self.now),
     });
@@ -105,7 +111,16 @@ impl Core {
 
   pub(super) fn tunnel_data(&mut self, data: &[u8]) {
     if let Plane::Tls(tunnel) = &mut self.plane {
-      tunnel.decoder.feed(data);
+      match &mut tunnel.text {
+        None => tunnel.decoder.feed(data),
+        Some(text) => {
+          let Some(first) = text.skip(data) else {
+            return;
+          };
+          tunnel.text = None;
+          tunnel.decoder.feed(&first);
+        }
+      }
     }
     let mut lines = Vec::new();
     while let Plane::Tls(tunnel) = &mut self.plane {

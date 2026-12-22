@@ -454,7 +454,7 @@ mod tests {
       let mut core = Core::new(config, Box::new(CountingRng(1)));
       if carries {
         core.phase = Phase::Running;
-        core.start_tls(&Settings::default());
+        core.start_tls(&Settings::default(), None);
       }
       assert!(core.check_background().is_ok());
       core.beside.run = Some(Background {

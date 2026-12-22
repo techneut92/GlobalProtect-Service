@@ -18,7 +18,7 @@ use xml::{
 
 use crate::{
   Failure, Line,
-  codec::http::MAX_BODY,
+  codec::{http::MAX_BODY, nlb::Elements},
   esp::keys::{EspKeys, Ipsec, Key, MAX_KEY},
   esp::suite::{Cipher, Mac},
 };
@@ -689,8 +689,13 @@ pub struct GatewayConfig {
   /// The last usable keys of an `<ipsec>`, and its UDP port.
   pub keys: Option<EspKeys>,
   pub udp_port: Option<u16>,
-  /// Where ESP probes go: `<gw-address-v6>` or `<gw-address>`.
+  /// Where ESP probes go: `<gw-address-v6>` or `<gw-address>`, or else the
+  /// VIP candidate of NLB.
   pub probe_target: Option<IpAddr>,
+  /// What makes the gateway NLB, if it is.
+  pub nlb: Option<Elements>,
+  /// Whether there is an `in-tunnel-gw-cert-chksum`, which nothing reads.
+  pub cert_checksum: bool,
 }
 
 impl GatewayConfig {
@@ -700,13 +705,16 @@ impl GatewayConfig {
   }
 }
 
-/// openconnect's `xml_to_key`: `<bits>` and the hex pairs of each `<val>`.
-/// None unless the bits are a multiple of 8, the pairs number bits / 8, and
-/// they fit openconnect's 64-byte buffer.
+/// A key of an `<ipsec>`, which must fit openconnect's 64-byte buffer.
 fn key(element: &Element) -> Option<Key> {
+  any_key(element).filter(|key| key.0.len() <= MAX_KEY)
+}
+
+/// openconnect's `xml_to_key`: `<bits>` and the hex pairs of each `<val>`.
+/// None unless the bits are a multiple of 8 and the pairs number bits / 8.
+fn any_key(element: &Element) -> Option<Key> {
   let mut expected: Option<i32> = None;
-  let mut bytes = Vec::new();
-  let mut pairs = 0usize;
+  let mut key = Key::default();
   for child in element.elements() {
     if child.name == "bits" {
       let bits = atoi(child.content().as_bytes());
@@ -716,16 +724,15 @@ fn key(element: &Element) -> Option<Key> {
       expected = Some(bits >> 3);
     } else if child.name == "val" {
       let text = child.content();
-      for [high, low] in c_text(text.as_bytes()).as_chunks::<2>().0 {
-        pairs = pairs.saturating_add(1);
-        if bytes.len() < MAX_KEY {
-          bytes.push(nybble(*high) << 4 | nybble(*low));
-        }
-      }
+      let pairs = c_text(text.as_bytes()).as_chunks::<2>().0;
+      key.0.reserve(pairs.len());
+      key
+        .0
+        .extend(pairs.iter().map(|[high, low]| nybble(*high) << 4 | nybble(*low)));
     }
   }
   let expected = usize::try_from(expected?).ok()?;
-  (pairs == expected && pairs <= MAX_KEY).then_some(Key(bytes))
+  (key.0.len() == expected).then_some(key)
 }
 
 /// openconnect's `nybble`: 0 for a byte that is not hex.
@@ -791,8 +798,7 @@ fn ipsec(element: &Element, lines: &mut Vec<Line>) -> Ipsec {
   ipsec
 }
 
-/// The elements openconnect ignores without a line (`oc/gpst.c:739-749`),
-/// and those that serve only NLB.
+/// The elements openconnect ignores without a line (`oc/gpst.c:739-749`).
 const IGNORED: &[&str] = &[
   "need-tunnel",
   "bw-c2s",
@@ -805,13 +811,7 @@ const IGNORED: &[&str] = &[
   "portal",
   "user",
   "use-ssl-tunnel",
-  "valid-period",
-  "default-gateway",
-  "in-tunnel-gw-cert-chksum",
 ];
-
-/// The elements that make a gateway NLB, which the engine does not serve.
-const NLB: &[&str] = &["hs-key", "enc-hs-key", "tunnel-opaque"];
 
 /// A getconfig document, from its root (`gpst_parse_config_xml`).
 pub fn getconfig(root: &Element, context: Context<'_>, lines: &mut Vec<Line>) -> Result<GatewayConfig, Failure> {
@@ -819,15 +819,20 @@ pub fn getconfig(root: &Element, context: Context<'_>, lines: &mut Vec<Line>) ->
     return Err(Failure::Invalid);
   }
   let mut config = GatewayConfig::default();
-  let mut nlb = false;
+  let mut nlb = Elements::default();
   let mut gw4: Option<Ipv4Addr> = None;
   let mut gw6: Option<Ipv6Addr> = None;
+  // The VIP candidate is the first of these that has a usable address: the
+  // last such `gw-address`, `default-gateway` or `ip-address`.
+  let mut vips: [Option<Ipv4Addr>; 3] = [None; 3];
+  let vip = |text: &str| inet_pton4(text.as_bytes()).filter(|addr| !addr.is_unspecified());
   for element in root.elements() {
     let name = element.name.as_str();
     let text = || element.content();
     match name {
       "ip-address" => {
         let addr = text();
+        vips[2] = vip(&addr).or(vips[2]);
         config.option("ipaddr", &addr);
         config.addr = Some(addr);
       }
@@ -884,9 +889,9 @@ VPN connectivity may be disabled or limited."
         config.timeout = Some(seconds);
       }
       "gw-address" => {
-        if let Some(addr) = inet_pton4(text().as_bytes()) {
-          gw4 = Some(addr);
-        }
+        let addr = text();
+        gw4 = inet_pton4(addr.as_bytes()).or(gw4);
+        vips[0] = vip(&addr).or(vips[0]);
       }
       "gw-address-v6" => {
         if let Some(addr) = inet_pton6(text().as_bytes()) {
@@ -904,6 +909,7 @@ Please report this to <openconnect-devel@lists.infradead.org>, including any pro
 apparent loss of connectivity or performance."
           )));
         }
+        nlb.connected_gw = Some(connected);
       }
       "dns" | "dns-v6" => {
         for member in element.elements() {
@@ -974,7 +980,22 @@ apparent loss of connectivity or performance."
           }
         }
       }
-      _ if NLB.contains(&name) => nlb = true,
+      "hs-key" => {
+        nlb.hs_key = any_key(element).filter(|key| !key.0.is_empty()).or(nlb.hs_key.take());
+      }
+      "enc-hs-key" => nlb.enc_hs_key = Some(Key(text().into_bytes())),
+      "tunnel-opaque" => {
+        for member in element.elements() {
+          match member.name.as_str() {
+            "val" => nlb.tunnel_opaque = Some(Key(member.content().into_bytes())),
+            "valid-period" => nlb.valid_period = Some(atol(member.content().as_bytes())),
+            _ => {}
+          }
+        }
+      }
+      "valid-period" => nlb.valid_period = Some(atol(text().as_bytes())),
+      "default-gateway" => vips[1] = vip(&text()).or(vips[1]),
+      "in-tunnel-gw-cert-chksum" => config.cert_checksum = true,
       _ if IGNORED.contains(&name) => {}
       _ => {
         let content = text();
@@ -990,8 +1011,10 @@ apparent loss of connectivity or performance."
       }
     }
   }
-  if nlb {
-    return Err(Failure::NotSupported("NLB gateway".into()));
+  if nlb.enable() {
+    nlb.vip = vips.into_iter().flatten().next();
+    lines.push(nlb.line());
+    config.nlb = Some(nlb);
   }
   // openconnect prepends to these lists; a Vec would move them each time.
   config.options.reverse();
@@ -1004,6 +1027,11 @@ apparent loss of connectivity or performance."
     } else if let (Some(gw4), Some(_)) = (gw4, &config.addr) {
       config.probe_target = Some(IpAddr::V4(gw4));
       lines.push(Line::info("ESP magic selected from gw-address"));
+    } else if let (Some(vip), Some(_)) = (config.nlb.as_ref().and_then(|nlb| nlb.vip), &config.addr) {
+      config.probe_target = Some(IpAddr::V4(vip));
+      lines.push(Line::info(
+        "ESP magic initialized from NLB virtual IP pending tunnel control",
+      ));
     } else {
       config.keys = None;
     }
@@ -1398,17 +1426,140 @@ mod tests {
     assert_eq!(ok(&format!("{ADDRESS}{esp}")).0.udp_port, Some(4465));
   }
 
+  fn hs_key(bytes: usize) -> String {
+    format!(
+      "<hs-key><bits>{}</bits><val>{}</val></hs-key>",
+      bytes * 8,
+      "0a".repeat(bytes)
+    )
+  }
+
   #[test]
-  fn each_nlb_element_is_not_supported() {
-    for element in [
-      "<hs-key><bits>8</bits><val>00</val></hs-key>",
-      "<hs-key/>",
-      "<enc-hs-key>abc</enc-hs-key>",
-      "<tunnel-opaque><valid-period>1</valid-period></tunnel-opaque>",
-    ] {
-      let (result, _) = parse(&format!("{ADDRESS}{element}"));
-      assert_eq!(result, Err(Failure::NotSupported("NLB gateway".into())), "{element}");
+  fn each_of_three_elements_turns_nlb_on() {
+    let on = [
+      hs_key(1),
+      hs_key(32),
+      // Too long for a key of ESP, and still a key.
+      hs_key(100),
+      "<enc-hs-key>abc</enc-hs-key>".into(),
+      "<enc-hs-key/>".into(),
+      "<tunnel-opaque><val>x</val></tunnel-opaque>".into(),
+      "<tunnel-opaque><val/></tunnel-opaque>".into(),
+    ];
+    for element in on {
+      assert!(ok(&format!("{ADDRESS}{element}")).0.nlb.is_some(), "{element}");
     }
+    let off = [
+      "<hs-key/>",
+      "<hs-key><bits>0</bits><val></val></hs-key>",
+      "<hs-key><bits>16</bits><val>0a</val></hs-key>",
+      "<tunnel-opaque><valid-period>1</valid-period></tunnel-opaque>",
+      "<tunnel-opaque>text</tunnel-opaque>",
+      "<valid-period>60</valid-period>",
+      "<default-gateway>10.0.0.1</default-gateway>",
+    ];
+    for element in off {
+      let (config, lines) = ok(&format!("{ADDRESS}{element}"));
+      assert_eq!(config.nlb, None, "{element}");
+      assert_eq!(lines.len(), 1, "{element}: {lines:?}");
+    }
+  }
+
+  #[test]
+  fn the_nlb_line_tells_lengths_and_never_a_secret() {
+    let elements = format!(
+      "{}<enc-hs-key> enc &amp; secret\n</enc-hs-key><tunnel-opaque><val>opaque-secret</val>\
+<valid-period>3600</valid-period></tunnel-opaque><connected-gw-ip>192.0.2.10</connected-gw-ip>\
+<in-tunnel-gw-cert-chksum>x</in-tunnel-gw-cert-chksum>",
+      hs_key(32)
+    );
+    let (config, lines) = ok(&format!("{ADDRESS}{elements}"));
+    assert!(config.cert_checksum);
+    let nlb = config.nlb.unwrap();
+    assert_eq!(
+      nlb.enc_hs_key,
+      Some(Key(b" enc & secret\n".to_vec())),
+      "as it stands there"
+    );
+    assert_eq!(
+      texts(&lines)[0],
+      "NLB enabled: hs_key=32 bytes enc_hs_key=present(14 bytes b64) tunnel_opaque=present(13 bytes b64) vip=10.0.0.2 \
+       connected_gw=192.0.2.10 opaque_valid_for=3600s"
+    );
+    let shown = format!("{nlb:?}{lines:?}");
+    assert!(
+      !shown.contains("secret") && !shown.contains("0a0a") && !shown.contains("10, 10"),
+      "{shown}"
+    );
+
+    let (_, lines) = ok(&format!("{ADDRESS}{}", hs_key(1)));
+    assert_eq!(
+      texts(&lines)[0],
+      "NLB enabled: hs_key=1 bytes enc_hs_key=missing(0 bytes b64) tunnel_opaque=missing(0 bytes b64) vip=10.0.0.2 \
+       connected_gw=unknown opaque_valid_for=0s"
+    );
+  }
+
+  #[test]
+  fn a_later_nlb_element_takes_the_place_of_the_one_before() {
+    let elements = "<enc-hs-key>one</enc-hs-key><enc-hs-key>two</enc-hs-key><tunnel-opaque><val>a</val><val>b</val>\
+</tunnel-opaque><tunnel-opaque><valid-period>5</valid-period></tunnel-opaque><valid-period>7</valid-period>";
+    let nlb = ok(&format!("{ADDRESS}{}{}<hs-key/>{elements}", hs_key(1), hs_key(2)))
+      .0
+      .nlb
+      .unwrap();
+    assert_eq!(nlb.hs_key, Some(Key(vec![10; 2])), "one that does not parse is none");
+    assert_eq!(nlb.enc_hs_key, Some(Key(b"two".to_vec())));
+    assert_eq!(nlb.tunnel_opaque, Some(Key(b"b".to_vec())));
+    assert_eq!(nlb.valid_period, Some(7));
+  }
+
+  #[test]
+  fn the_vip_candidate_is_the_first_usable_address_of_three() {
+    let vip = |elements: &str| {
+      let (config, _) = ok(&format!("{elements}<enc-hs-key/>"));
+      config.nlb.unwrap().vip.map(|vip| vip.to_string())
+    };
+    let gateways = "<gw-address>10.9.0.1</gw-address><gw-address>10.9.0.2</gw-address><gw-address>name</gw-address>";
+    let default = "<default-gateway>10.8.0.1</default-gateway>";
+    let none = "<gw-address>0.0.0.0</gw-address><default-gateway>fd00::1</default-gateway>";
+    let cases = [
+      (format!("{ADDRESS}{default}{gateways}"), Some("10.9.0.2")),
+      (
+        format!("{ADDRESS}{default}<gw-address>0.0.0.0</gw-address>"),
+        Some("10.8.0.1"),
+      ),
+      (format!("{ADDRESS}{none}"), Some("10.0.0.2")),
+      (format!("<ip-address-v6>fd00::2/64</ip-address-v6>{none}"), None),
+      (
+        format!("<ip-address-v6>fd00::2/64</ip-address-v6>{gateways}"),
+        Some("10.9.0.2"),
+      ),
+    ];
+    for (elements, expected) in cases {
+      assert_eq!(vip(&elements).as_deref(), expected, "{elements}");
+    }
+  }
+
+  #[test]
+  fn with_nlb_the_probes_need_no_gateway_address() {
+    let esp = ESP.replace("<gw-address>10.99.0.1</gw-address>", "");
+    assert_ne!(esp, ESP);
+    let (config, _) = ok(&format!("{ADDRESS}{esp}"));
+    assert_eq!(config.probe_target, None);
+    let (config, lines) = ok(&format!("{ADDRESS}{esp}<enc-hs-key/>"));
+    assert_eq!(config.probe_target, Some("10.0.0.2".parse().unwrap()));
+    let line = lines.last().unwrap();
+    assert_eq!(
+      (line.level, line.text.as_str()),
+      (
+        Level::Info,
+        "ESP magic initialized from NLB virtual IP pending tunnel control"
+      )
+    );
+    // A client with IPv6 alone has no IPv4 address to send probes from.
+    let esp = format!("<ip-address-v6>fd00::2/64</ip-address-v6>{ESP}<enc-hs-key/>");
+    assert_eq!(ok(&esp).0.probe_target, None);
   }
 
   #[test]

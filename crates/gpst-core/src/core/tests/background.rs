@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 
 use super::{
-  esp::{self, CBC, DEAD, FALLBACK, TUNNEL, getconfig_with_keys, loses_most_packets, packet},
+  esp::{self, CBC, DEAD, FALLBACK, TUNNEL, getconfig_with_keys, loses_most_packets, packet, with_nlb},
   *,
 };
 use crate::{
@@ -10,7 +10,9 @@ use crate::{
   fuzzing::CountingRng,
   verify::Rejection,
 };
-use tunnel_types::{ConnectEnd, RekeyPolicy, Transport::*};
+use tunnel_types::{ConnectEnd, RekeyPolicy};
+
+use Over::*;
 
 const HIP_DUE: &str = "GlobalProtect HIP check due; doing it beside the tunnel";
 const HIP_DONE: &str = "GlobalProtect HIP check done";
@@ -22,7 +24,34 @@ const TLS_DEAD: &str = "GPST Dead Peer Detection detected dead peer!";
 const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
 const HIP_CHECK: &str = "/ssl-vpn/hipreportcheck.esp";
 const HIP_REPORT: &str = "/ssl-vpn/hipreport.esp";
-const BOTH: [Transport; 2] = [Tls, Esp];
+
+/// What carries the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+  Tls,
+  Esp,
+  /// ESP with an NLB gateway.
+  Nlb,
+}
+
+const ALL: [Over; 3] = [Tls, Esp, Nlb];
+
+impl Over {
+  fn transport(self) -> Transport {
+    match self {
+      Tls => Transport::Tls,
+      Esp | Nlb => Transport::Esp,
+    }
+  }
+
+  /// The client's address in the tunnel.
+  fn address(self) -> &'static str {
+    match self {
+      Tls | Esp => "10.0.0.2",
+      Nlb => gp_testgw::nlb::VIP,
+    }
+  }
+}
 
 /// A HIP check every 100 s, with a wrapper, and no dead peer detection.
 fn hip_every_100_s() -> CoreConfig {
@@ -45,10 +74,11 @@ fn no_hip() -> CoreConfig {
 
 /// Configuration `n` of a gateway that has the tunnel go `over` this, with
 /// this `<timeout>`.
-fn configuration(over: Transport, n: u32, timeout: u32) -> String {
+fn configuration(over: Over, n: u32, timeout: u32) -> String {
   let configuration = match over {
+    Tls => getconfig("10.0.0.2"),
     Esp => getconfig_with_keys(n),
-    _ => getconfig("10.0.0.2"),
+    Nlb => with_nlb(&getconfig_with_keys(n), n),
   };
   configuration.replace("<timeout>10800<", &format!("<timeout>{timeout}<"))
 }
@@ -56,7 +86,7 @@ fn configuration(over: Transport, n: u32, timeout: u32) -> String {
 /// A tunnel that is up, and the gateway's side of it.
 struct Tunnel {
   esp: esp::Esp,
-  over: Transport,
+  over: Over,
   /// The connection of a tunnel over TLS.
   main: Option<ConnId>,
   /// The last configuration.
@@ -83,13 +113,13 @@ impl DerefMut for Tunnel {
 impl Tunnel {
   /// Up over ESP or TLS, with a rekey `rekey` seconds after each
   /// configuration by openconnect's policy.
-  fn up(over: Transport, config: CoreConfig, rekey: u32) -> Tunnel {
+  fn up(over: Over, config: CoreConfig, rekey: u32) -> Tunnel {
     let timeout = rekey + 60;
     Tunnel::up_with(over, config, timeout, &configuration(over, 1, timeout))
   }
 
-  fn up_with(over: Transport, config: CoreConfig, timeout: u32, first: &str) -> Tunnel {
-    let (esp, main) = if over == Esp {
+  fn up_with(over: Over, config: CoreConfig, timeout: u32, first: &str) -> Tunnel {
+    let (esp, main) = if over != Tls {
       (esp::Esp::up_with(config, first), None)
     } else {
       let mut rig = Rig::with_rng(config, CountingRng(1));
@@ -105,7 +135,7 @@ impl Tunnel {
     Tunnel::new(esp, over, main, timeout)
   }
 
-  fn new(esp: esp::Esp, over: Transport, main: Option<ConnId>, timeout: u32) -> Tunnel {
+  fn new(esp: esp::Esp, over: Over, main: Option<ConnId>, timeout: u32) -> Tunnel {
     Tunnel {
       esp,
       over,
@@ -203,12 +233,11 @@ impl Tunnel {
 
   /// The end of a setup, behind its HIP check.
   fn starts(&mut self, conn: ConnId) {
-    if self.over == Esp {
+    if self.over != Tls {
       let n = self.n;
       self.takes_keys(n);
       self.runs(ScriptReason::Reconnect);
-      self.opens();
-      assert_eq!(self.probes(), [0, 1, 2]);
+      self.begins();
       self.answer_probe();
       self.closes(conn);
     } else {
@@ -231,7 +260,7 @@ impl Tunnel {
   }
 
   fn is_up(&self) -> bool {
-    self.end.is_none() && self.core.transport() == Some(self.over)
+    self.end.is_none() && self.core.transport() == Some(self.over.transport())
   }
 
   /// The text of the last line that starts so.
@@ -243,7 +272,7 @@ impl Tunnel {
 
 #[test]
 fn a_hip_check_runs_beside_the_tunnel() {
-  for over in BOTH {
+  for over in ALL {
     let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
     tunnel.pass(Duration::from_millis(99_999));
     tunnel.quiet();
@@ -273,7 +302,7 @@ fn a_hip_check_runs_beside_the_tunnel() {
 
 #[test]
 fn a_report_beside_the_tunnel_holds_nothing_up() {
-  for over in BOTH {
+  for over in ALL {
     let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
     tunnel.secs(100);
     let conn = tunnel.checks_beside();
@@ -281,7 +310,7 @@ fn a_report_beside_the_tunnel_holds_nothing_up() {
     let Action::RunHip { task, args, .. } = tunnel.next() else {
       panic!("no wrapper");
     };
-    assert!(args.windows(2).any(|pair| pair == ["--client-ip", "10.0.0.2"]));
+    assert!(args.windows(2).any(|pair| pair == ["--client-ip", over.address()]));
     tunnel.secs(59);
     tunnel.carries();
     tunnel.input(Input::HipDone {
@@ -320,7 +349,7 @@ fn without_a_wrapper_the_check_goes_out_every_hour() {
 
 #[test]
 fn a_rekey_is_prepared_beside_the_tunnel() {
-  for over in BOTH {
+  for over in ALL {
     let mut tunnel = Tunnel::up(over, no_hip(), 100);
     let before = tunnel.transports();
     tunnel.pass(Duration::from_millis(99_999));
@@ -350,11 +379,10 @@ fn a_rekey_is_prepared_beside_the_tunnel() {
     tunnel.answer(conn, &configuration(over, 2, timeout));
     tunnel.request(conn, HIP_CHECK);
     tunnel.answer(conn, NO_HIP);
-    if over == Esp {
+    if over != Tls {
       tunnel.takes_keys(2);
       tunnel.runs(ScriptReason::Reconnect);
-      tunnel.opens();
-      assert_eq!(tunnel.probes(), [0, 1, 2]);
+      tunnel.begins();
       tunnel.answer_probe();
       tunnel.closes(conn);
       assert_eq!(tunnel.sent(), [packet(1)]);
@@ -372,7 +400,11 @@ fn a_rekey_is_prepared_beside_the_tunnel() {
     assert_eq!(tunnel.reconnected(), 1);
     assert_eq!(tunnel.count("Tunnel re-established"), 1);
     // ESP is set up again, and TLS is not told of.
-    let again: &[Transport] = if over == Esp { &[Negotiating, Esp] } else { &[] };
+    let again: &[Transport] = if over != Tls {
+      &[Transport::Negotiating, Transport::Esp]
+    } else {
+      &[]
+    };
     assert_eq!(tunnel.transports(), [&before[..], again].concat());
 
     // The next one counts from the new configuration.
@@ -416,7 +448,7 @@ fn redirected(tunnel: &mut Tunnel, conn: ConnId) {
 #[test]
 fn a_rekey_that_cannot_be_prepared_goes_on_on_a_new_connection() {
   let breaks: [Breaks; 5] = [refused, bad_credentials, silent, dropped, redirected];
-  for over in BOTH {
+  for over in ALL {
     for breaks in breaks {
       let mut tunnel = Tunnel::up(over, no_hip(), 100);
       tunnel.secs(100);
@@ -437,7 +469,7 @@ fn a_rekey_that_cannot_be_prepared_goes_on_on_a_new_connection() {
 
 #[test]
 fn a_prepared_connection_that_closes_meanwhile_is_replaced() {
-  for over in BOTH {
+  for over in ALL {
     let mut tunnel = Tunnel::up(over, no_hip(), 100);
     tunnel.secs(100);
     let (conn, script) = tunnel.prepares();
@@ -560,7 +592,7 @@ fn a_pause_or_cancel_stops_the_background_work_and_makes_it_due_again() {
     tunnel.secs(1);
     assert_eq!(tunnel.count(due), 2, "{stage:?}");
 
-    for over in BOTH {
+    for over in ALL {
       let mut tunnel = Tunnel::up(over, config.clone(), rekey);
       tunnel.secs(100);
       let run = beside_until(&mut tunnel, stage);
@@ -673,7 +705,7 @@ fn on_trial(tunnel: &mut Tunnel) -> bool {
 
 /// A rekey that is prepared, on this connection and with its script, and a
 /// dead peer detection of 10 s.
-fn moving(over: Transport) -> (Tunnel, ConnId, TaskId) {
+fn moving(over: Over) -> (Tunnel, ConnId, TaskId) {
   let config = CoreConfig {
     dpd: Some(10),
     ..config()
@@ -688,7 +720,7 @@ fn moving(over: Transport) -> (Tunnel, ConnId, TaskId) {
 /// its failures undoes a preparation that succeeded.
 #[test]
 fn a_prepared_rekey_goes_on_when_the_tunnel_fails_during_its_script() {
-  let faults: [(Transport, Fault, &str, &str); 8] = [
+  let faults: [(Over, Fault, &str, &str); 12] = [
     (
       Tls,
       closed,
@@ -707,6 +739,20 @@ fn a_prepared_rekey_goes_on_when_the_tunnel_fails_during_its_script() {
     (Esp, dead_peer, DEAD, "(dead peer)"),
     (Esp, most_packets_lost, "ESP loses most packets", "(most packets lost)"),
     (
+      Nlb,
+      receive_error,
+      "ESP receive error: Connection refused",
+      "(receive error)",
+    ),
+    (Nlb, dead_peer, DEAD, "(dead peer)"),
+    (Nlb, most_packets_lost, "ESP loses most packets", "(most packets lost)"),
+    (
+      Nlb,
+      numbers_used_up,
+      "ESP sequence numbers used up",
+      "(sequence numbers used up)",
+    ),
+    (
       Esp,
       numbers_used_up,
       "ESP sequence numbers used up",
@@ -718,7 +764,7 @@ fn a_prepared_rekey_goes_on_when_the_tunnel_fails_during_its_script() {
     fault(&mut tunnel);
     assert_eq!((tunnel.count(line), tunnel.count(REKEY)), (1, 1), "{line}");
     tunnel.leaves_the_tunnel();
-    if over == Esp {
+    if over != Tls {
       assert!(tunnel.retired().contains(why), "{}", tunnel.retired());
     }
     // Nothing goes out before the script is done, and there is no other one.
@@ -736,7 +782,7 @@ fn a_prepared_rekey_goes_on_when_the_tunnel_fails_during_its_script() {
 
 #[test]
 fn a_rekey_whose_tunnel_failed_can_still_lose_its_connection_or_end() {
-  let faults: [(Transport, Fault); 2] = [(Tls, closed), (Esp, receive_error)];
+  let faults: [(Over, Fault); 3] = [(Tls, closed), (Esp, receive_error), (Nlb, receive_error)];
   for (over, fault) in faults {
     // Another connection does it, if the prepared one closes before the
     // tunnel fails or after it.
@@ -785,7 +831,7 @@ fn a_rekey_whose_tunnel_failed_can_still_lose_its_connection_or_end() {
 
 #[test]
 fn a_rekey_due_during_a_hip_only_run_joins_it() {
-  for over in BOTH {
+  for over in ALL {
     let mut tunnel = Tunnel::up(over, hip_every_100_s(), 103);
     tunnel.secs(100);
     let conn = tunnel.checks_beside();
@@ -824,7 +870,7 @@ fn fails(tunnel: &mut Tunnel, breaks: Breaks) {
 
 #[test]
 fn out_of_reach_between_two_other_failures_resets_the_count() {
-  for over in BOTH {
+  for over in ALL {
     for other in [dropped as Breaks, redirected] {
       let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
       tunnel.secs(100);
@@ -899,7 +945,7 @@ fn ends(tunnel: &mut Tunnel, conn: ConnId, failure: Failure) {
 
 #[test]
 fn a_hip_check_that_the_gateway_refuses_ends_the_session() {
-  for over in BOTH {
+  for over in ALL {
     let refusals: [(Breaks, Failure); 2] = [(refused, Failure::Refused), (bad_credentials, Failure::BadCredentials)];
     for (breaks, failure) in refusals {
       let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
@@ -914,7 +960,7 @@ fn a_hip_check_that_the_gateway_refuses_ends_the_session() {
 
 #[test]
 fn a_smart_card_that_is_out_counts_as_out_of_reach() {
-  for over in BOTH {
+  for over in ALL {
     let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
     tunnel.secs(100);
     fails(&mut tunnel, dropped);
@@ -973,7 +1019,7 @@ fn the_check_goes_to_the_address_of_the_session() {
 
 #[test]
 fn a_wrapper_that_fails_beside_the_tunnel_is_run_once_more() {
-  for over in BOTH {
+  for over in ALL {
     // The last one hangs.
     for result in [Some(Err(HipError::Exited(1))), Some(Ok(Vec::new().into())), None] {
       let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
@@ -1005,7 +1051,7 @@ fn a_wrapper_that_fails_beside_the_tunnel_is_run_once_more() {
 }
 
 /// A run that is due after 19 s and ends in the step of a dead peer.
-fn ends_with_a_dead_peer(over: Transport, hip: u64, rekey: u32) -> (Tunnel, ConnId) {
+fn ends_with_a_dead_peer(over: Over, hip: u64, rekey: u32) -> (Tunnel, ConnId) {
   let config = CoreConfig {
     dpd: Some(10),
     hip: Some(HipConfig {
@@ -1029,7 +1075,7 @@ fn ends_with_a_dead_peer(over: Transport, hip: u64, rekey: u32) -> (Tunnel, Conn
 /// (`oc/gpst.c:2567`, `:2609-2650`), over ESP after it (`:2374-2402`).
 #[test]
 fn a_run_that_ended_comes_before_a_dead_peer_over_tls_and_after_it_over_esp() {
-  for over in BOTH {
+  for over in ALL {
     let (mut tunnel, conn) = ends_with_a_dead_peer(over, 19, 10_000);
     if over == Tls {
       let done = tunnel.since(HIP_DONE);
@@ -1124,7 +1170,7 @@ fn the_policies_give_the_time_of_the_rekey_and_say_so() {
       "openconnect: no timed rekey",
     ),
   ];
-  for over in BOTH {
+  for over in ALL {
     for (policy, without, due, said) in rows {
       let config = CoreConfig {
         rekey: policy,
@@ -1321,15 +1367,15 @@ fn keys_of_a_later_try_of_a_rekey_are_on_trial_too() {
 
 /// A rekey that is prepared on this connection while the connect script runs,
 /// so that its own script waits.
-fn prepared_as_the_device_comes_up(over: Transport) -> (Tunnel, ConnId, TaskId) {
+fn prepared_as_the_device_comes_up(over: Over) -> (Tunnel, ConnId, TaskId) {
   let mut rig = Rig::with_rng(no_hip(), CountingRng(1));
   rig.start(&[FIRST]);
   let main = rig.open(FIRST);
   rig.configure(main, &configuration(over, 1, 160));
   let mut esp = esp::Esp::new(rig, CBC);
-  if over == Esp {
-    esp.opens();
-    esp.probes();
+  esp.nlb = over == Nlb;
+  if over != Tls {
+    esp.begins();
     esp::Esp::answer(&mut esp);
     esp.closes(main);
   } else {
@@ -1354,7 +1400,7 @@ fn prepared_as_the_device_comes_up(over: Transport) -> (Tunnel, ConnId, TaskId) 
 /// prepared meanwhile fetches the next one once the device is up.
 #[test]
 fn no_configuration_comes_while_the_device_comes_up() {
-  for over in BOTH {
+  for over in ALL {
     let (mut tunnel, conn, connect) = prepared_as_the_device_comes_up(over);
     // The rekey waits for the connect script.
     tunnel.secs(1);
@@ -1365,7 +1411,7 @@ fn no_configuration_comes_while_the_device_comes_up() {
       Event::TunnelUp(settings) => Some(settings.clone()),
       _ => None,
     });
-    assert!(format!("{:?}", up.unwrap()).contains("10.0.0.2"));
+    assert!(format!("{:?}", up.unwrap()).contains(over.address()));
     tunnel.runs(ScriptReason::AttemptReconnect);
     tunnel.leaves_the_tunnel();
     tunnel.request(conn, GETCONFIG);
@@ -1413,7 +1459,7 @@ fn a_rekey_that_is_stopped_never_runs_the_script_that_waited() {
 /// The script that waits serves the rekey that goes on without the tunnel.
 #[test]
 fn a_tunnel_that_fails_as_the_device_comes_up_leaves_the_rekey_its_script() {
-  let faults: [(Transport, Fault); 2] = [(Tls, closed), (Esp, receive_error)];
+  let faults: [(Over, Fault); 3] = [(Tls, closed), (Esp, receive_error), (Nlb, receive_error)];
   for (over, fault) in faults {
     let (mut tunnel, conn, connect) = prepared_as_the_device_comes_up(over);
     fault(&mut tunnel);

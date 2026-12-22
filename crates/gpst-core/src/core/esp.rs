@@ -15,6 +15,7 @@ use super::{
   conn::Outcome,
   data::Plane,
   io::{Action, NetError},
+  nlb::{self, NlbControl},
   out::Cargo,
 };
 use crate::{
@@ -93,21 +94,23 @@ enum State {
 /// The security associations of one configuration, and how far ESP is.
 pub(super) struct Association {
   /// Without the keys, which are in the associations.
-  applied: Applied,
+  pub(super) applied: Applied,
   outbound: Outbound,
   inbound: Inbound,
-  probe: Probe,
+  pub(super) probe: Probe,
+  /// The control exchange that comes before the probes with NLB.
+  pub(super) nlb: Option<NlbControl>,
   remote: SocketAddr,
   /// When the configuration came.
   configured: Time,
   /// The configuration's time, or that of the last new attempt; None after a
   /// pause, for a time long ago.
   attempt: Option<Time>,
-  socket: Option<UdpGen>,
+  pub(super) socket: Option<UdpGen>,
   /// openconnect's `udp_probes_sent`, the next probe's sequence number.
   counter: u32,
   /// The last burst or bring-up probe, or the last data packet that left.
-  last_tx: Time,
+  pub(super) last_tx: Time,
   state: State,
   /// When reading the socket failed, until the next step: this one sends no
   /// probe.
@@ -156,7 +159,7 @@ impl Retired {
 
 /// The address the probes for `target` come from, read as openconnect's
 /// `inet_addr` and `inet_pton` read it.
-fn source(target: IpAddr, settings: &Settings) -> IpAddr {
+pub(super) fn source(target: IpAddr, settings: &Settings) -> IpAddr {
   let addr = settings.addr.as_deref().unwrap_or_default().as_bytes();
   let addr6 = settings.addr6.as_deref().unwrap_or_default().as_bytes();
   match target {
@@ -169,6 +172,10 @@ impl Association {
   pub fn new(applied: &Applied, esp: &Esp, configured: Time, rng: &mut dyn Rng) -> Result<Association, SaError> {
     let (outbound, inbound) = sa::install(&esp.keys, rng)?;
     let source = source(esp.probe_target, &applied.settings);
+    let probe = match esp.exchange {
+      Some(_) => Probe::nlb(source, esp.probe_target),
+      None => Probe::new(esp.keys.suite, source, esp.probe_target),
+    };
     Ok(Association {
       applied: Applied {
         esp: None,
@@ -177,7 +184,8 @@ impl Association {
       outbound,
       inbound,
       // The source is of the target's family.
-      probe: Probe::new(esp.keys.suite, source, esp.probe_target).ok_or(SaError::Key)?,
+      probe: probe.ok_or(SaError::Key)?,
+      nlb: esp.exchange.clone().map(NlbControl::new),
       remote: esp.target,
       configured,
       attempt: Some(configured),
@@ -281,6 +289,7 @@ impl Core {
   /// `oc/esp.c:124-151`).
   pub(super) fn start_esp(&mut self, association: Association) {
     self.out.spi = Some(association.spi());
+    self.out.nlb = association.nlb.is_some();
     self.plane = Plane::Esp(Box::new(association));
     self.setup_succeeded();
     self.out.line(Line::debug("Send ESP probes"));
@@ -292,8 +301,9 @@ impl Core {
     }
   }
 
-  /// Sends the probe `seq`, on a new socket if there is none.
-  fn probe(&mut self, seq: u32, cargo: Cargo) {
+  /// Sends the probe `seq`, on a new socket if there is none. With NLB
+  /// something else may come first.
+  pub(super) fn probe(&mut self, seq: u32, cargo: Cargo) {
     let Plane::Esp(esp) = &mut self.plane else {
       return;
     };
@@ -309,6 +319,12 @@ impl Core {
         send_buffer: esp.send_buffer(self.config.limits.queue),
       });
     }
+    if !self.nlb_lets_probe() {
+      return;
+    }
+    let Plane::Esp(esp) = &mut self.plane else {
+      return;
+    };
     let packet = esp.probe.packet(seq, &mut *self.rng);
     let next_header = esp.probe.next_header();
     if !self.seal(packet, Some(next_header), cargo) {
@@ -324,7 +340,7 @@ impl Core {
   }
 
   /// Seals `packet` for the driver; whether that worked.
-  fn seal(&mut self, packet: Packet, next_header: Option<u8>, cargo: Cargo) -> bool {
+  pub(super) fn seal(&mut self, packet: Packet, next_header: Option<u8>, cargo: Cargo) -> bool {
     let Plane::Esp(esp) = &mut self.plane else {
       return false;
     };
@@ -340,6 +356,12 @@ impl Core {
         match cargo {
           Cargo::Data => self.health.sent(self.now),
           Cargo::Probe | Cargo::HealthProbe => count(&mut esp.counts.probes),
+          Cargo::Keepalive(_) => {
+            count(&mut esp.counts.probes);
+            self.out.line(nlb::keepalive_line(esp.probe.target(), datagram.len()));
+          }
+          // It goes out as it is.
+          Cargo::Request(_) => {}
         }
         self.out.send(socket, datagram, cargo);
         return true;
@@ -375,6 +397,7 @@ impl Core {
     match (self.out.taken(), &mut self.plane) {
       (Some((_, Cargo::Data)), Plane::Esp(esp)) => esp.last_tx = self.now,
       (Some((_, Cargo::HealthProbe)), _) => self.health.probe_left(),
+      (Some((socket, cargo @ (Cargo::Request(_) | Cargo::Keepalive(_)))), _) => self.nlb_left(socket, cargo),
       _ => {}
     }
   }
@@ -385,16 +408,23 @@ impl Core {
       return;
     };
     self.not_sent(cargo);
-    self.out.line(match cargo {
-      Cargo::Data => Line::error(format!("Failed to send ESP packet: {error}")),
-      Cargo::Probe | Cargo::HealthProbe => Line::debug("Failed to send ESP probe"),
-    });
+    match cargo {
+      Cargo::Data => self
+        .out
+        .line(Line::error(format!("Failed to send ESP packet: {error}"))),
+      Cargo::Probe | Cargo::HealthProbe => self.out.line(Line::debug("Failed to send ESP probe")),
+      Cargo::Request(_) | Cargo::Keepalive(_) => self.nlb_not_left(socket, cargo, error),
+    }
   }
 
   /// Takes back what [`Core::seal`] counted. If the association ended in the
   /// step that sent the datagram, its line waits behind that, and the totals
   /// have its counts already.
   fn not_sent(&mut self, cargo: Cargo) {
+    // Nothing counted it.
+    if matches!(cargo, Cargo::Request(_)) {
+      return;
+    }
     let correct = |counts: &mut EspCounts| {
       uncount(&mut counts.sent);
       if cargo != Cargo::Data {
@@ -428,6 +458,9 @@ impl Core {
     {
       esp.socket = None;
       esp.state = State::Probing;
+      if let Some(nlb) = &mut esp.nlb {
+        nlb.not_opened();
+      }
     }
   }
 
@@ -467,19 +500,25 @@ impl Core {
   /// next one opens a new socket.
   fn stop_esp(&mut self, why: &'static str) {
     self.stop_background();
-    self.close_udp();
+    if self.close_udp() {
+      self.nlb_udp_closed();
+    }
     if let Plane::Esp(esp) = &mut self.plane {
       esp.note_stop(why);
       esp.state = State::Probing;
     }
   }
 
-  fn close_udp(&mut self) {
-    if let Plane::Esp(esp) = &mut self.plane
-      && let Some(socket) = esp.socket.take()
-    {
+  /// Whether there was a socket to close.
+  fn close_udp(&mut self) -> bool {
+    let Plane::Esp(esp) = &mut self.plane else {
+      return false;
+    };
+    let socket = esp.socket.take();
+    if let Some(socket) = socket {
       self.out.push(Action::CloseUdp { socket });
     }
+    socket.is_some()
   }
 
   /// A pause leaves the keys, and the time of the attempt lies long ago
@@ -498,18 +537,33 @@ impl Core {
       return;
     };
     // One of a socket that is closed.
-    if esp.socket != Some(socket) {
+    if esp.socket != Some(socket) || self.nlb_response(datagram.data()) {
       return;
     }
+    let Plane::Esp(esp) = &mut self.plane else {
+      return;
+    };
+    let stray = esp.nlb.as_ref().and_then(|nlb| nlb.stray(datagram.data()));
     let opened = match esp.inbound.open(datagram) {
       Ok(opened) => opened,
-      Err(dropped) => return self.dropped(&dropped),
+      Err(dropped) => {
+        if let (Some(nlb), Some(line), Dropped::Short | Dropped::UnknownSpi(_)) = (&mut esp.nlb, stray, &dropped) {
+          nlb.told_of_stray();
+          self.out.line(line);
+        }
+        return self.dropped(&dropped);
+      }
     };
-    let answer = esp.probe.is_answer(opened.packet.data());
+    // Before its control exchange an NLB gateway has nothing to answer.
+    let asked = esp.nlb.as_ref().is_none_or(NlbControl::answered);
+    let answer = asked && esp.probe.is_answer(opened.packet.data());
     self.health.received(self.now, answer, esp.is_up());
     esp.heard(self.now);
     if answer {
       count(&mut esp.counts.answers);
+      if let Some(line) = esp.nlb.as_mut().and_then(NlbControl::restored) {
+        self.out.line(line);
+      }
       if !esp.is_up() {
         self.esp_up();
       }
@@ -634,7 +688,8 @@ impl Core {
     } else {
       None
     };
-    let fallback = self.health.lossy() || esp.attempt_lasted(limits.esp_wait, self.now);
+    let lossy = self.health.lossy();
+    let fallback = lossy || esp.attempt_lasted(limits.esp_wait, self.now);
     if let Some(seq) = probe {
       // Whether or not it leaves.
       esp.last_tx = self.now;
@@ -642,6 +697,13 @@ impl Core {
       self.probe(seq, Cargo::Probe);
     }
     if fallback {
+      // After a lossy verdict the exchange has not begun again, so it is not
+      // why.
+      if let Plane::Esp(esp) = &self.plane
+        && let Some(nlb) = esp.nlb.as_ref().filter(|_| !lossy)
+      {
+        self.out.line(nlb.timeout());
+      }
       self.fall_back();
     }
   }
@@ -655,27 +717,22 @@ impl Core {
     let Some(applied) = self.leave_plane("no probe answered") else {
       return;
     };
-    let Applied {
-      settings,
-      tunnel_path,
-      esp: _,
-    } = applied;
-    self.plane = Plane::Fallback(Box::new(settings));
     let limit = self.config.limits.exchange;
     let (main, mut cx) = self.main();
-    main.tunnel(&mut cx, tunnel_path, limit);
+    main.tunnel(&mut cx, &applied, limit);
+    self.plane = Plane::Fallback(Box::new(applied));
   }
 
   /// The gateway answered the tunnel GET of a fallback, or did not
   /// (`oc/gpst.c:2598-2606`).
   pub(super) fn fallback_answered(&mut self, outcome: Outcome) {
-    let Plane::Fallback(settings) = &self.plane else {
+    let Plane::Fallback(applied) = &self.plane else {
       return;
     };
     let failure = match outcome {
-      Outcome::Tunnel(first) => {
-        let settings = settings.clone();
-        self.start_tls(&settings);
+      Outcome::Tunnel(started) => {
+        let mut applied = applied.clone();
+        let first = self.tunnel_started(&mut applied, started);
         let mut lines = Vec::new();
         self.attempt.esp_off |= self.health.replaced(self.now, &mut lines);
         self.out.lines(lines);
@@ -701,6 +758,7 @@ impl Core {
       return None;
     };
     self.out.spi = None;
+    self.out.nlb = false;
     self.out.retire(esp.retired(self.now, why));
     self.counters.esp = self.counters.esp.plus(esp.counts());
     Some(esp.applied)
@@ -724,6 +782,12 @@ impl Core {
     };
     if self.out.spi != Some(esp.spi()) {
       return broken("datagrams go out under other keys");
+    }
+    if let Some(nlb) = &esp.nlb
+      && esp.is_up()
+      && !nlb.answered()
+    {
+      return broken("ESP that is up before the exchange with the NLB gateway");
     }
     if self.main.exchanging() {
       return broken("a request while ESP has keys");
