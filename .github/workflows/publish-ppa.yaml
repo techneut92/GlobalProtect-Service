@@ -115,7 +115,7 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GH_PAT }}
       run: |
-        gh -R techneut92/GlobalProtect-openconnect-dw \
+        gh -R techneut92/GlobalProtect-Service \
           release download ${{ inputs.tag }} \
           --pattern '*.offline.tar.gz' \
           --dir publish-ppa
