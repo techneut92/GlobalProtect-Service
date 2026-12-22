@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::suite::{Cipher, Mac, Suite};
 use crate::Line;
@@ -13,14 +13,8 @@ pub const MAX_KEY: usize = 64;
 
 /// A key as the configuration gave it. Its `Debug` hides it, and its memory
 /// is cleared on drop.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct Key(pub Vec<u8>);
-
-impl Drop for Key {
-  fn drop(&mut self) {
-    self.0.zeroize();
-  }
-}
 
 impl fmt::Debug for Key {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

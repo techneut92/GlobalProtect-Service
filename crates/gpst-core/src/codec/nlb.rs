@@ -579,6 +579,7 @@ pub fn line(text: &[u8]) -> Option<Assigned> {
 )]
 mod tests {
   use gp_testgw::nlb::{Framing, datagram, seal};
+  use zeroize::ZeroizeOnDrop;
 
   use super::*;
   use crate::{RngError, fuzzing::CountingRng, line::Level};
@@ -632,6 +633,37 @@ mod tests {
     let (assigned, errors) = read(&success(elements), IV4);
     assert_eq!(errors, [""; 0], "{elements}");
     assigned.unwrap()
+  }
+
+  /// Compiles only while every secret is of a type that clears itself on
+  /// drop, and each new field has to be named here.
+  #[test]
+  fn the_secrets_are_cleared_on_drop() {
+    fn cleared<T: ZeroizeOnDrop>(_: &T) {}
+    let Elements {
+      hs_key: Some(hs_key),
+      enc_hs_key: Some(enc_hs_key),
+      tunnel_opaque: Some(tunnel_opaque),
+      valid_period: _,
+      vip: _,
+      connected_gw: _,
+    } = &elements()
+    else {
+      panic!("no elements");
+    };
+    for secret in [hs_key, enc_hs_key, tunnel_opaque] {
+      cleared(secret);
+    }
+    let Exchange {
+      hs_key,
+      enc_hs_key,
+      tunnel_opaque,
+    } = &exchange();
+    for secret in [hs_key, enc_hs_key, tunnel_opaque] {
+      cleared(secret);
+    }
+    let request = exchange().request((None, None), 0, &mut CountingRng(1), 2048);
+    cleared(&request.unwrap());
   }
 
   #[test]

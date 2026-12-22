@@ -1624,6 +1624,7 @@ mod tests {
     cleared::<AesGcm<Aes128, U12, U16>>();
     cleared::<AesGcm<Aes256, U12, U16>>();
     cleared::<Zeroizing<[u8; 4]>>();
+    cleared::<Key>();
   }
 
   // Known answers.
