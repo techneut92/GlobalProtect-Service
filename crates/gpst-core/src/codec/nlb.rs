@@ -921,6 +921,19 @@ mod tests {
     );
   }
 
+  /// N15 of design §3.18: openconnect crashes at such a section, wherever it
+  /// stands.
+  #[test]
+  fn a_cdata_section_is_text_as_any_other() {
+    let assigned = accepted(
+      "<![CDATA[ & ]]><ip-address><![CDATA[10.1.0.1]]></ip-address>\
+       <in-tunnel-gw-ip>10.<![CDATA[0.0]]>.1</in-tunnel-gw-ip>\
+       <dns><![CDATA[10.0.0.52]]><member><![CDATA[10.0.0.53]]></member></dns>",
+    );
+    assert_eq!(assigned.shown(), "vip=10.1.0.1 inner_gw=10.0.0.1");
+    assert_eq!(assigned.dns, Some(vec!["10.0.0.53".to_owned()]));
+  }
+
   #[test]
   fn an_address_of_the_other_family_or_of_zeros_is_none() {
     let info = |elements: &str| {

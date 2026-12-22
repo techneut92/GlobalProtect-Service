@@ -1,7 +1,9 @@
 //! The engine's ports against openconnect's own code, in default
 //! `cargo test`: the MTU, the replay window and the LZO decoder against the
 //! C oracles, and the route normalisation of tunnel-types against the
-//! openconnect crate's C.
+//! openconnect crate's C. [`nlb`] has the messages of design §3.18.
+
+mod nlb;
 
 use gp_testgw::{Suite as TestSuite, device};
 use gpst_core::esp::{PathInfo, ReplayWindow, Suite, lzo, mtu};
