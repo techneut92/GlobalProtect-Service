@@ -25,5 +25,5 @@ pub use cookie::Cookie;
 pub use failure::Failure;
 pub use ids::{ConnId, TaskId, UdpGen};
 pub use line::{Level, Line};
-pub use packet::Packet;
+pub use packet::{Bytes, Packet};
 pub use time::Time;

@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, ops::Deref};
 
 /// A packet with room before it for the GPST or ESP header and after it for
 /// the ESP trailer, so that neither costs a copy.
@@ -93,6 +93,31 @@ impl fmt::Debug for Packet {
   }
 }
 
+/// Bytes from a connection or a program. Their `Debug` shows only how many
+/// there are: they may hold keys or a report.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+impl From<Vec<u8>> for Bytes {
+  fn from(bytes: Vec<u8>) -> Bytes {
+    Bytes(bytes)
+  }
+}
+
+impl Deref for Bytes {
+  type Target = [u8];
+
+  fn deref(&self) -> &[u8] {
+    &self.0
+  }
+}
+
+impl fmt::Debug for Bytes {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "Bytes({})", self.0.len())
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -124,5 +149,6 @@ mod tests {
   #[test]
   fn the_debug_form_shows_no_content() {
     assert_eq!(format!("{:?}", Packet::new(b"secret")), "Packet(6 bytes)");
+    assert_eq!(format!("{:?}", Bytes(b"secret".to_vec())), "Bytes(6)");
   }
 }

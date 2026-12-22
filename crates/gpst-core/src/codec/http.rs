@@ -651,12 +651,22 @@ pub fn redirect(location: &str, host: &str, port: u16, lines: &mut Vec<Line>) ->
 }
 
 /// The result of an answer's status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Answer<'a> {
   /// The body of a 200 answer; None after a redirect openconnect handled,
   /// which then reads as an empty response.
   pub body: Result<Option<&'a [u8]>, Failure>,
   pub redirect: Option<Redirect>,
+}
+
+impl std::fmt::Debug for Answer<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let len = self.body.as_ref().map(|body| body.map(<[u8]>::len));
+    f.debug_struct("Answer")
+      .field("body", &len)
+      .field("redirect", &self.redirect)
+      .finish()
+  }
 }
 
 /// openconnect's rules for the status of an answer to a GlobalProtect
@@ -1148,6 +1158,15 @@ Content-Length: 1\r\n 2\r\n\r\nx";
 
   fn answer_of<'a>(response: &'a Response, lines: &mut Vec<Line>) -> Result<Option<&'a [u8]>, Failure> {
     answer(response, "gw.example.com", 443, lines).body
+  }
+
+  #[test]
+  fn the_debug_form_of_an_answer_shows_no_body() {
+    let ok = response(200, None, b"secret");
+    assert_eq!(
+      format!("{:?}", answer(&ok, "gw", 443, &mut Vec::new())),
+      "Answer { body: Ok(Some(6)), redirect: None }"
+    );
   }
 
   #[test]

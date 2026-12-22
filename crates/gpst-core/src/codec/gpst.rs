@@ -1,7 +1,9 @@
 //! GPST frames: the 16-byte header openconnect puts before every packet on
 //! the TLS tunnel (`oc/gpst.c:2455-2526`, `:2653-2665`).
 
-use crate::{Line, Packet};
+use std::fmt;
+
+use crate::{Bytes, Line, Packet};
 
 pub const MAGIC: [u8; 4] = [0x1a, 0x2b, 0x3c, 0x4d];
 pub const HEADER_LEN: usize = 16;
@@ -49,9 +51,15 @@ pub enum Frame {
 }
 
 /// A frame openconnect does not know, which ends the session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnknownPacket {
   pub header: [u8; HEADER_LEN],
+}
+
+impl fmt::Debug for UnknownPacket {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UnknownPacket").finish_non_exhaustive()
+  }
 }
 
 impl UnknownPacket {
@@ -97,7 +105,7 @@ pub fn hex_dump(prefix: char, bytes: &[u8]) -> Vec<String> {
 /// it arrives in.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
-  buf: Vec<u8>,
+  buf: Bytes,
   start: usize,
 }
 
@@ -109,10 +117,10 @@ impl FrameDecoder {
   /// Adds bytes the gateway sent.
   pub fn feed(&mut self, data: &[u8]) {
     if self.start > 0 && self.start >= self.buf.len() / 2 {
-      self.buf.drain(..self.start);
+      self.buf.0.drain(..self.start);
       self.start = 0;
     }
-    self.buf.extend_from_slice(data);
+    self.buf.0.extend_from_slice(data);
   }
 
   /// The bytes fed but not yet decoded.
@@ -269,6 +277,16 @@ mod tests {
     assert!(texts.contains(&"Expected 0000000000000000 as last 8 bytes of DPD/keepalive packet header, but got:"));
     assert!(texts.contains(&"Expected 0100000000000000 as last 8 bytes of data packet header, but got:"));
     assert!(lines.iter().all(|line| line.level == crate::Level::Debug));
+  }
+
+  #[test]
+  fn the_debug_forms_show_no_content() {
+    let mut decoder = FrameDecoder::new();
+    decoder.feed(b"secret");
+    assert_eq!(format!("{decoder:?}"), "FrameDecoder { buf: Bytes(6), start: 0 }");
+    decoder.feed(b", and no header");
+    let unknown = decoder.next_frame(&mut Vec::new());
+    assert_eq!(format!("{unknown:?}"), "Err(UnknownPacket { .. })");
   }
 
   #[test]

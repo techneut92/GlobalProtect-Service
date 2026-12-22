@@ -3,7 +3,10 @@
 //! (`:1133-1155`) and the getconfig document (`gpst_parse_config_xml`,
 //! `:518-868`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+  fmt,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use xml::{
   Encoding,
@@ -38,18 +41,37 @@ const NAMESPACE_ENTRY: usize = 64;
 /// The path of the tunnel GET that needs no line.
 pub const STANDARD_TUNNEL_PATH: &str = "/ssl-tunnel-connect.sslvpn";
 
-/// An element of a gateway document.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// An element of a gateway document. The `Debug` of an element and of a text
+/// shows only their size: a document holds the keys.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Element {
   pub name: String,
   pub attributes: Vec<(String, String)>,
   pub children: Vec<Node>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for Element {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Element")
+      .field("attributes", &self.attributes.len())
+      .field("children", &self.children.len())
+      .finish_non_exhaustive()
+  }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum Node {
   Element(Element),
   Text(String),
+}
+
+impl fmt::Debug for Node {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Node::Element(element) => element.fmt(f),
+      Node::Text(text) => write!(f, "Text({})", text.len()),
+    }
+  }
 }
 
 impl Element {
@@ -422,12 +444,22 @@ pub fn xml_or_error<T>(
 }
 
 /// What `parse_javascript` found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Javascript {
   /// `Error` rather than `Challenge`.
   pub error: bool,
   pub message: Vec<u8>,
   pub input: Vec<u8>,
+}
+
+impl fmt::Debug for Javascript {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Javascript")
+      .field("error", &self.error)
+      .field("message", &self.message.len())
+      .field("input", &self.input.len())
+      .finish()
+  }
 }
 
 /// The JavaScript answer as openconnect's `parse_javascript` reads it
@@ -1018,6 +1050,21 @@ mod tests {
 
   fn texts(lines: &[Line]) -> Vec<String> {
     lines.iter().map(|line| line.text.clone()).collect()
+  }
+
+  #[test]
+  fn the_debug_forms_show_no_content() {
+    let root = document(b"<secret secret=\"secret\"><secret/>secret</secret>").unwrap();
+    assert_eq!(format!("{root:?}"), "Element { attributes: 1, children: 2, .. }");
+    assert_eq!(
+      format!("{:?}", root.children),
+      "[Element { attributes: 0, children: 0, .. }, Text(6)]"
+    );
+    let script = b"var respStatus = \"Challenge\";\nvar respMsg = \"secret\";\nthisForm.inputStr.value = \"secret\";\n";
+    assert_eq!(
+      format!("{:?}", parse_javascript(script).unwrap()),
+      "Javascript { error: false, message: 6, input: 6 }"
+    );
   }
 
   fn parse(inner: &str) -> (Result<GatewayConfig, Failure>, Vec<Line>) {

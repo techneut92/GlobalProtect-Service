@@ -155,8 +155,8 @@ fn answer(data: &[u8], sizes: &[usize]) -> Answer {
     match decoder.feed(chunk, &mut lines) {
       Progress::Pending => {}
       Progress::Started(mut first) => {
-        first.extend_from_slice(&data[fed..]);
-        return Answer::Started(first);
+        first.0.extend_from_slice(&data[fed..]);
+        return Answer::Started(first.0);
       }
       Progress::Failed(failure) => return Answer::Failed(failure),
     }

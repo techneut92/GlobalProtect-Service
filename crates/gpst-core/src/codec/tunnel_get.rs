@@ -1,7 +1,7 @@
 //! The GET that turns a connection into the TLS tunnel, and its answer
 //! (`oc/gpst.c:1024-1130`).
 
-use crate::{Failure, Line, cookie::Cookie};
+use crate::{Bytes, Failure, Line, cookie::Cookie};
 use tunnel_types::cparse::atoi;
 
 const START_TUNNEL: &[u8; 12] = b"START_TUNNEL";
@@ -23,14 +23,14 @@ pub enum Progress {
   /// More bytes are needed for a decision.
   Pending,
   /// The tunnel runs; the bytes after `START_TUNNEL` are its first.
-  Started(Vec<u8>),
+  Started(Bytes),
   Failed(Failure),
 }
 
 /// Reads the answer to the tunnel GET, whatever reads it arrives in.
 #[derive(Debug, Default)]
 pub struct AnswerDecoder {
-  buf: Vec<u8>,
+  buf: Bytes,
 }
 
 impl AnswerDecoder {
@@ -39,10 +39,11 @@ impl AnswerDecoder {
   }
 
   pub fn feed(&mut self, data: &[u8], lines: &mut Vec<Line>) -> Progress {
-    self.buf.extend_from_slice(data);
-    let buf = &self.buf;
+    self.buf.0.extend_from_slice(data);
+    let buf = &self.buf[..];
     if buf.len() >= START_TUNNEL.len() && buf.starts_with(START_TUNNEL) {
-      return Progress::Started(buf.get(START_TUNNEL.len()..).unwrap_or_default().to_vec());
+      let first = buf.get(START_TUNNEL.len()..).unwrap_or_default();
+      return Progress::Started(Bytes(first.to_vec()));
     }
     let prefix_of = |whole: &[u8]| buf.len() < whole.len() && whole.starts_with(buf);
     if prefix_of(START_TUNNEL) || prefix_of(NLB) || prefix_of(b"HTTP") || buf.is_empty() {
@@ -140,13 +141,22 @@ mod tests {
 
   #[test]
   fn start_tunnel_is_exactly_12_bytes_and_what_follows_is_kept() {
-    assert_eq!(decode(&[b"START_TUNNEL"]).0, Progress::Started(Vec::new()));
+    assert_eq!(decode(&[b"START_TUNNEL"]).0, Progress::Started(Bytes::default()));
     assert_eq!(
       decode(&[b"START", b"_TUN", b"NEL\x1a\x2b"]).0,
-      Progress::Started(vec![0x1a, 0x2b])
+      Progress::Started(Bytes(vec![0x1a, 0x2b]))
     );
     assert_eq!(decode(&[b"START_TUNNEX"]).0, Progress::Failed(Failure::Invalid));
     assert_eq!(decode(&[b"start_tunnel"]).0, Progress::Failed(Failure::Invalid));
+  }
+
+  #[test]
+  fn the_debug_forms_show_no_content() {
+    let mut decoder = AnswerDecoder::new();
+    assert_eq!(decoder.feed(b"START", &mut Vec::new()), Progress::Pending);
+    assert_eq!(format!("{decoder:?}"), "AnswerDecoder { buf: Bytes(5) }");
+    let started = decoder.feed(b"_TUNNELsecret", &mut Vec::new());
+    assert_eq!(format!("{started:?}"), "Started(Bytes(6))");
   }
 
   #[test]
