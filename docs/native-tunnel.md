@@ -685,7 +685,7 @@ A body that still fails counts as not XML: unless it is the JavaScript form, it 
 **Addresses and lifetime:**
 
 - `ip-address`; `ip-address-v6` unless IPv6 is off; `netmask`; `mtu`.
-- `lifetime`, `user-expires` or `user_expires`, the two `lifetime-notify-*` elements, and `disconnect-on-idle` (`oc/gpst.c:552-578`).
+- `lifetime`, `user-expires` or `user_expires`, the two `lifetime-notify-*` elements, and `disconnect-on-idle` (`oc/gpst.c:552-578`). `Settings` carries all of them, for the session's end and its warning in the `SessionReport`.
 
 **Tunnel:**
 

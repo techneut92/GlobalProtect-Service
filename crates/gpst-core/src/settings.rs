@@ -46,6 +46,11 @@ pub struct Settings {
   pub options: Vec<(String, String)>,
   pub idle_timeout: Option<i32>,
   pub lifetime: Option<i32>,
+  /// When the login ends, in seconds since the epoch.
+  pub user_expires: Option<i64>,
+  /// The administrator's warning before that end: seconds ahead, and text.
+  pub lifetime_notify_prior: Option<i32>,
+  pub lifetime_notify_message: Option<String>,
   /// `<timeout>`, the rekey interval in seconds.
   pub timeout: Option<i32>,
   /// Seconds.
@@ -172,6 +177,9 @@ pub fn apply(
     addr6,
     mtu,
     lifetime,
+    user_expires,
+    lifetime_notify_prior,
+    lifetime_notify_message,
     idle_timeout,
     tunnel_path,
     timeout,
@@ -184,7 +192,6 @@ pub fn apply(
     keys,
     udp_port,
     probe_target,
-    ..
   } = config;
   if addr.is_none() && addr6.is_none() {
     lines.push(Line::error("No IP address received. Aborting"));
@@ -209,6 +216,9 @@ pub fn apply(
     options: Vec::new(),
     idle_timeout,
     lifetime,
+    user_expires,
+    lifetime_notify_prior,
+    lifetime_notify_message,
     timeout,
     dpd,
     keepalive: dpd,
@@ -350,6 +360,19 @@ mod tests {
     let mut lines = Vec::new();
     let result = apply(attempt, document(inner, inputs), inputs, &mut lines);
     (result, lines)
+  }
+
+  #[test]
+  fn the_sessions_end_and_its_warning_are_kept() {
+    let inner = format!(
+      "{ADDRESS}<lifetime>86400</lifetime><user-expires>1767225600</user-expires>\
+<lifetime-notify-prior>3600</lifetime-notify-prior><lifetime-notify-message>soon</lifetime-notify-message>"
+    );
+    let settings = apply_to(&mut Attempt::default(), &inner, &inputs()).0.unwrap().settings;
+    assert_eq!(settings.lifetime, Some(86400));
+    assert_eq!(settings.user_expires, Some(1_767_225_600));
+    assert_eq!(settings.lifetime_notify_prior, Some(3600));
+    assert_eq!(settings.lifetime_notify_message.as_deref(), Some("soon"));
   }
 
   #[test]
