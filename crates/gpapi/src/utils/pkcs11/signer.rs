@@ -3,7 +3,7 @@
 use std::{
   borrow::Cow,
   fmt,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, PoisonError},
 };
 
 use cryptoki::{
@@ -302,9 +302,20 @@ impl Plan {
   }
 }
 
+const PSS_MECHANISMS: [MechanismType; 4] = [
+  MechanismType::RSA_PKCS_PSS,
+  MechanismType::SHA256_RSA_PKCS_PSS,
+  MechanismType::SHA384_RSA_PKCS_PSS,
+  MechanismType::SHA512_RSA_PKCS_PSS,
+];
+
 /// The mechanisms a token signs with.
 #[derive(Debug, Clone)]
-pub(super) struct Mechanisms(Vec<MechanismType>);
+pub(super) struct Mechanisms {
+  usable: Vec<MechanismType>,
+  /// The token says that it signs with these.
+  sure: bool,
+}
 
 impl Mechanisms {
   /// What this signer took for granted before it asked the token.
@@ -315,34 +326,45 @@ impl Mechanisms {
     MechanismType::EDDSA,
   ];
 
-  /// From the token's `list`, less those that `signs` says no signature can
-  /// be made with. A token that lists nothing, or says that of every one, is
-  /// not taken at its word.
-  pub(super) fn new(list: &[MechanismType], signs: impl Fn(MechanismType) -> bool) -> Self {
-    if list.is_empty() {
-      info!("The PKCS#11 token does not say which mechanisms it has; assuming the usual ones");
-      return Self(Self::ASSUMED.to_vec());
-    }
-    let mut listed = Vec::new();
+  /// By what `signs` says of each mechanism this signer can use: whether the
+  /// token signs with it, or nothing when the token does not have it. A token
+  /// that has none, or signs with none, is not taken at its word.
+  pub(super) fn ask(signs: impl Fn(MechanismType) -> Option<bool>) -> Self {
+    let mut asked = Vec::new();
+    let (mut usable, mut others) = (Vec::new(), Vec::new());
     let schemes = RSA_SCHEMES
       .into_iter()
       .chain(ECDSA_SCHEMES)
       .chain([SignatureScheme::ED25519]);
     for mechanism in schemes.flat_map(Plan::all).filter_map(Plan::mechanism) {
       let mechanism = mechanism.mechanism_type();
-      if list.contains(&mechanism) && !listed.contains(&mechanism) {
-        listed.push(mechanism);
+      if asked.contains(&mechanism) {
+        continue;
+      }
+      asked.push(mechanism);
+      match signs(mechanism) {
+        Some(true) => usable.push(mechanism),
+        Some(false) => others.push(mechanism),
+        None => {}
       }
     }
-    let signing: Vec<_> = listed.iter().copied().filter(|mechanism| signs(*mechanism)).collect();
-    Self(if signing.is_empty() { listed } else { signing })
+    let sure = !usable.is_empty();
+    if !sure {
+      info!("The PKCS#11 token does not say which mechanisms it signs with; assuming the usual ones");
+      usable = if others.is_empty() {
+        Self::ASSUMED.to_vec()
+      } else {
+        others
+      };
+    }
+    Self { usable, sure }
   }
 
   fn plan(&self, scheme: SignatureScheme) -> Option<Plan> {
     Plan::all(scheme).find(|plan| {
       plan
         .mechanism()
-        .is_some_and(|mechanism| self.0.contains(&mechanism.mechanism_type()))
+        .is_some_and(|mechanism| self.usable.contains(&mechanism.mechanism_type()))
     })
   }
 
@@ -441,6 +463,39 @@ impl<R: Reader> TokenKey<R> {
     }
   }
 
+  /// Leave PSS, which TLS 1.3 needs, out for an RSA key that does not sign
+  /// with it. openconnect tries that with every RSA key; here it is only done
+  /// when the token does not say, as each try can take a touch on it.
+  pub(super) fn try_pss(&mut self) -> Result<(), TokenError> {
+    if self.mechanisms.sure {
+      return Ok(());
+    }
+    let pss: Vec<_> = RSA_SCHEMES
+      .into_iter()
+      .filter(|scheme| !only_in_tls12(*scheme))
+      .collect();
+    let Some(plan) = self.choose(&pss) else {
+      return Ok(());
+    };
+    let tried = {
+      let mut state = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+      self.sign_in(&mut state, plan, b"trial")
+    };
+    let Err(error) = tried else {
+      return Ok(());
+    };
+    if error.kind != TokenErrorKind::TokenError || error.session_ended {
+      return Err(error);
+    }
+    debug!("The token does not sign with RSA-PSS: {error}");
+    let usable = &mut self.mechanisms.usable;
+    usable.retain(|mechanism| !PSS_MECHANISMS.contains(mechanism));
+    if self.mechanisms.schemes(self.kind).is_empty() {
+      return Err(TokenError::unsupported_key(self.kind.to_string()));
+    }
+    Ok(())
+  }
+
   fn choose(&self, offered: &[SignatureScheme]) -> Option<Plan> {
     self
       .kind
@@ -451,7 +506,7 @@ impl<R: Reader> TokenKey<R> {
   }
 
   fn open(&self) -> Result<OpenKey<R::Session>, TokenError> {
-    let token = self.reader.open(Which::Again(&self.token))?;
+    let token = Which::Again(&self.token).open(&self.reader)?;
     self.login.log_in(&token)?;
     OpenKey::find(token.session, &self.search)
   }
@@ -577,15 +632,16 @@ mod tests {
   }
 
   #[test]
-  fn only_mechanisms_that_sign_count_and_no_list_means_the_usual_ones() {
+  fn only_mechanisms_that_sign_count_and_a_token_without_any_is_assumed_to_have_the_usual_ones() {
     use SignatureScheme as S;
-    let list = [
+    let has = [
       MechanismType::SHA256_RSA_PKCS_PSS,
       MechanismType::RSA_PKCS,
       MechanismType::ECDSA,
-      MechanismType::AES_CBC,
     ];
-    let mechanisms = Mechanisms::new(&list, |mechanism| mechanism != MechanismType::ECDSA);
+    let asked = |signs: fn(MechanismType) -> bool| Mechanisms::ask(|own| has.contains(&own).then(|| signs(own)));
+    let mechanisms = asked(|mechanism| mechanism != MechanismType::ECDSA);
+    assert!(mechanisms.sure);
     assert_eq!(
       mechanisms.schemes(KeyKind::Rsa(Some(256))),
       [
@@ -596,10 +652,11 @@ mod tests {
       ]
     );
     assert!(mechanisms.schemes(KeyKind::Ecdsa(Curve::P256)).is_empty());
-    let none_signs = Mechanisms::new(&list, |_| false);
-    assert_eq!(none_signs.0, list[..3]);
+    let none_signs = asked(|_| false);
+    assert_eq!((&none_signs.usable[..], none_signs.sure), (&has[..], false));
 
-    let assumed = Mechanisms::new(&[], |_| false);
+    let assumed = Mechanisms::ask(|_| None);
+    assert!(!assumed.sure);
     assert_eq!(
       assumed.schemes(KeyKind::Rsa(None)),
       [S::RSA_PSS_SHA256, S::RSA_PKCS1_SHA256]
@@ -608,9 +665,20 @@ mod tests {
   }
 
   #[test]
+  fn a_token_is_asked_once_for_each_mechanism() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let mechanisms = Mechanisms::ask(|mechanism| {
+      asked.borrow_mut().push(mechanism);
+      Some(true)
+    });
+    assert_eq!(*asked.borrow(), mechanisms.usable);
+    assert_eq!(asked.borrow().len(), 13);
+  }
+
+  #[test]
   fn the_token_hashes_where_it_can() {
     let both = [MechanismType::RSA_PKCS, MechanismType::SHA384_RSA_PKCS];
-    let mechanisms = Mechanisms::new(&both, |_| true);
+    let mechanisms = Mechanisms::ask(|mechanism| both.contains(&mechanism).then_some(true));
     let hashes_here = |scheme| mechanisms.plan(scheme).unwrap().hash_here;
     assert_eq!(hashes_here(SignatureScheme::RSA_PKCS1_SHA384), None);
     assert_eq!(hashes_here(SignatureScheme::RSA_PKCS1_SHA256), Some(Hash::Sha256));

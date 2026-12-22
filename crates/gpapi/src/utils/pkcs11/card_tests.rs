@@ -18,8 +18,8 @@ use openssl::{
 use rustls::{ClientConfig, sign::SigningKey};
 
 use super::{
-  fake::{DIGESTS, FakeReader, HASHING, Object, PIN, ec, rsa},
-  token::TokenSession,
+  fake::{DIGESTS, FakeReader, FakeSession, HASHING, Object, PIN, ec, rsa},
+  token::{OpenToken, Reader, TokenSession},
   *,
 };
 use crate::{
@@ -73,6 +73,12 @@ impl Client {
 
   fn config(&self) -> ClientConfig {
     build_client_config(self.open(URI).unwrap(), true).unwrap()
+  }
+
+  /// A session on its card, without a login.
+  fn session(&self) -> FakeSession {
+    let (slot, _) = self.reader.tokens().unwrap()[0];
+    self.reader.open(slot).unwrap().session
   }
 
   fn der(&self) -> Vec<u8> {
@@ -219,6 +225,72 @@ fn an_rsa_key_on_a_token_without_pss_signs_in_with_tls_1_2_alone() {
   let versions = protocol_versions(&resolver);
   assert!(matches!(versions, [version] if version.version == rustls::ProtocolVersion::TLSv1_2));
   sign_in_with(client.config(), &client.ca, only(SslVersion::TLS1_3)).unwrap_err();
+}
+
+#[test]
+fn a_token_that_does_not_say_what_it_signs_with_is_tried_for_pss() {
+  use MechanismType as M;
+  let (client, ecdsa) = (client(rsa()), client(p256()));
+  client.reader.card().says = Some(Vec::new());
+  let sign_in = |version| {
+    let (config, lines) = logged(|| client.config());
+    let tried = std::mem::take(&mut client.reader.card().signed_with);
+    let seen = sign_in_with(config, &client.ca, |_| ()).unwrap();
+    assert_eq!(seen.version, version);
+    let disabled = lines.iter().any(|line| line == DISABLING);
+    assert_eq!(disabled, version == SslVersion::TLS1_2, "{lines:?}");
+    client.reader.card().signed_with.clear();
+    tried
+  };
+  assert_eq!(sign_in(SslVersion::TLS1_3), [M::SHA256_RSA_PKCS_PSS]);
+  client.reader.card().mechanisms = vec![M::RSA_PKCS, M::SHA256_RSA_PKCS];
+  assert_eq!(sign_in(SslVersion::TLS1_2), []);
+
+  // A token that says it signs, and a key that needs no PSS, are not tried.
+  client.reader.card().says = None;
+  client.reader.card().mechanisms = HASHING.to_vec();
+  assert_eq!(sign_in(SslVersion::TLS1_3), []);
+  ecdsa.reader.card().says = Some(Vec::new());
+  ecdsa.config();
+  assert_eq!(ecdsa.reader.card().signed_with, []);
+}
+
+#[test]
+fn a_try_for_pss_that_fails_on_the_card_or_the_pin_ends_the_sign_in() {
+  let client = client(rsa());
+  client.reader.card().says = Some(Vec::new());
+  client.reader.card().sign_gives = Some(RvError::DeviceRemoved);
+  let pulled = client.open(URI).unwrap_err();
+  assert_eq!(token_error(&pulled).kind, TokenErrorKind::TokenRemoved);
+  // Another failure says no more than that PSS does not work.
+  client.reader.card().sign_gives = Some(RvError::FunctionFailed);
+  let resolver = StaticClientCertResolver {
+    certified: client.open(URI).unwrap(),
+  };
+  assert_eq!(protocol_versions(&resolver).len(), 1);
+
+  client.reader.card().sign_gives = None;
+  let key = Object::key(&client.leaf.key, LEAF, "client").with(Attribute::AlwaysAuthenticate(true));
+  client.reader.card().objects[1] = key;
+  client.reader.card().context_login_gives = Some(RvError::PinIncorrect);
+  let refused = client.open(URI).unwrap_err();
+  assert_eq!(token_error(&refused).kind, TokenErrorKind::PinIncorrect);
+}
+
+#[test]
+fn a_token_that_names_pss_and_refuses_it_signs_in_only_where_the_server_asks_for_none() {
+  use MechanismType as M;
+  let client = client(rsa());
+  client.reader.card().says = Some(HASHING.to_vec());
+  client.reader.card().mechanisms = vec![M::SHA256_RSA_PKCS];
+  let refused = sign_in_with(client.config(), &client.ca, |_| ()).unwrap_err();
+  assert!(refused.to_string().contains("MechanismInvalid"), "{refused}");
+  sign_in_with(client.config(), &client.ca, |acceptor| {
+    only(SslVersion::TLS1_2)(acceptor);
+    let algorithms = "ecdsa_secp256r1_sha256:rsa_pkcs1_sha256";
+    acceptor.set_sigalgs_list(algorithms).unwrap();
+  })
+  .unwrap();
 }
 
 #[test]
@@ -410,7 +482,7 @@ fn a_key_that_always_authenticates_gets_the_pin_for_each_signature() {
   let client = always_authenticating();
   let certified = client.open(URI).unwrap();
   // The card does insist: a plain signature is refused.
-  let plain = client.reader.open(Which::Label(None)).unwrap().session;
+  let plain = client.session();
   let key = plain
     .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
     .unwrap()[0];
@@ -462,13 +534,167 @@ fn a_token_that_signs_in_one_part_alone_refuses_a_key_that_always_authenticates(
   sign(&*client.open(URI).unwrap().key, &client).unwrap();
 }
 
+/// Two cards with a certificate and a key each, both labelled "PIV", and the
+/// readers with the first one in front.
+fn two_cards() -> (Client, Client, FakeReader) {
+  let (first, second) = (client(p256()), client(p256()));
+  let ids = [
+    (&first, ["Maker A", "Model A", "0A"]),
+    (&second, ["Maker B", "Model B", "0B"]),
+  ];
+  for (client, names) in ids {
+    let mut card = client.reader.card();
+    for (field, name) in card.id.0.iter_mut().zip(names) {
+      *field = name.to_string();
+    }
+  }
+  let readers = first.reader.beside(&second.reader);
+  (first, second, readers)
+}
+
+fn open_in(readers: &FakeReader, uri: &str, key_uri: Option<&str>) -> Result<Arc<CertifiedKey>> {
+  certified_key(readers.clone(), Vec::new, uri, key_uri, Some(PIN), 1000)
+}
+
+/// The PINs that the cards got since the last look.
+fn pins_tried(cards: [&Client; 2]) -> [usize; 2] {
+  cards.map(|client| {
+    let mut card = client.reader.card();
+    std::mem::take(&mut card.pins_tried).len()
+  })
+}
+
 #[test]
-fn a_token_is_chosen_by_its_label_whatever_serial_the_uri_names() {
+fn the_pin_goes_only_to_the_card_that_the_uri_names() {
+  let (first, second, readers) = two_cards();
+  for names in [
+    "manufacturer=Maker%20B",
+    "model=Model%20B",
+    "serial=0B",
+    "manufacturer=Maker%20B;model=Model%20B;serial=0B;token=PIV",
+    " serial = 0B ",
+    "serial=0A;serial=0B",
+  ] {
+    // The login of the round before is gone with the card.
+    second.reader.pull();
+    second.reader.put_back();
+    let certified = open_in(&readers, &format!("pkcs11:{names};object=client"), None).unwrap();
+    sign(&*certified.key, &second).unwrap();
+    assert_eq!(pins_tried([&first, &second]), [0, 1], "{names}");
+  }
+
+  for names in [
+    "serial=0C",
+    "serial=",
+    "manufacturer=Maker%20A;serial=0B",
+    "model=Model%20C;token=PIV",
+    "token=PIV%202",
+  ] {
+    let absent = open_in(&readers, &format!("pkcs11:{names};object=client"), None).unwrap_err();
+    assert_eq!(token_error(&absent).kind, TokenErrorKind::TokenRemoved, "{names}");
+    assert_eq!(pins_tried([&first, &second]), [0, 0], "{names}");
+  }
+  let absent = open_in(&readers, "pkcs11:serial=0C;token=PIV", Some("pkcs11:token=PIV;id=%01")).unwrap_err();
+  assert!(
+    absent.to_string().ends_with(r#"matching serial="0C", token="PIV""#),
+    "{absent}"
+  );
+}
+
+#[test]
+fn of_several_cards_the_one_that_shows_the_certificate_gets_the_pin() {
+  let (first, second, readers) = two_cards();
+  second.reader.card().objects = vec![
+    Object::certificate(&second.leaf.cert, &[3], "mine"),
+    Object::key(&second.leaf.key, &[3], "mine"),
+  ];
+  for uri in ["pkcs11:id=%03;type=cert", "pkcs11:token=PIV;object=mine"] {
+    second.reader.pull();
+    second.reader.put_back();
+    let certified = open_in(&readers, uri, None).unwrap();
+    sign(&*certified.key, &second).unwrap();
+    assert_eq!(pins_tried([&first, &second]), [0, 1], "{uri}");
+  }
+  // One that no card has, and one that both have.
+  let absent = open_in(&readers, "pkcs11:object=absent", None).unwrap_err();
+  assert!(token_error(&absent).detail.contains("no certificate"), "{absent:?}");
+  assert_eq!(pins_tried([&first, &second]), [1, 0]);
+  sign(&*open_in(&readers, "pkcs11:type=cert", None).unwrap().key, &first).unwrap();
+}
+
+#[test]
+fn a_certificate_that_no_card_shows_without_a_login_is_looked_for_on_the_first() {
+  let (first, second, readers) = two_cards();
+  for (client, id) in [(&first, LEAF), (&second, &[3])] {
+    let certificate = Object::certificate(&client.leaf.cert, id, "client");
+    client.reader.card().objects = vec![
+      certificate.with(Attribute::Private(true)),
+      Object::key(&client.leaf.key, id, "client"),
+    ];
+  }
+  let missed = open_in(&readers, "pkcs11:id=%03", None).unwrap_err();
+  assert!(token_error(&missed).detail.contains("no certificate"), "{missed:?}");
+  assert_eq!(pins_tried([&first, &second]), [1, 0]);
+
+  let certified = open_in(&readers, "pkcs11:serial=0B;id=%03", None).unwrap();
+  sign(&*certified.key, &second).unwrap();
+  assert_eq!(pins_tried([&first, &second]), [0, 1]);
+
+  // One that does not open, as a token that was never initialized, is not it.
+  first.reader.card().open_gives = Some(RvError::TokenNotRecognized);
+  let certified = open_in(&readers, "pkcs11:id=%03", None).unwrap();
+  sign(&*certified.key, &second).unwrap();
+  let refused = open_in(&readers, "pkcs11:serial=0A;id=%03", None).unwrap_err();
+  assert!(token_error(&refused).detail.contains("C_OpenSession"), "{refused:?}");
+}
+
+#[test]
+fn a_key_on_another_card_than_its_certificate_is_refused_before_any_login() {
+  let (first, second, readers) = two_cards();
+  let (on_first, on_second) = ("pkcs11:serial=0A;object=client", "pkcs11:serial=0B;object=client");
+  let refused = open_in(&readers, on_first, Some(on_second)).unwrap_err();
+  assert_eq!(token_error(&refused).kind, TokenErrorKind::TokenRemoved);
+  assert_eq!(pins_tried([&first, &second]), [0, 0]);
+  open_in(&readers, on_second, Some(on_second)).unwrap();
+  assert_eq!(pins_tried([&first, &second]), [0, 1]);
+}
+
+#[test]
+fn a_card_that_is_pulled_is_not_missed_by_another_with_its_label() {
+  let (first, second, readers) = two_cards();
+  let certified = open_in(&readers, "pkcs11:serial=0A;object=client", None).unwrap();
+  first.reader.pull();
+  let pulled = sign(&*certified.key, &first).unwrap_err();
+  assert_eq!(pulled.kind, TokenErrorKind::TokenRemoved);
+  first.reader.put_back();
+  sign(&*certified.key, &first).unwrap();
+  assert_eq!(pins_tried([&first, &second]), [2, 0]);
+}
+
+/// A reader whose card is changed for another after a look at it.
+struct Swapped(FakeReader);
+
+impl Reader for Swapped {
+  type Session = FakeSession;
+
+  fn tokens(&self) -> Result<Vec<(Slot, TokenId)>, TokenError> {
+    let tokens = self.0.tokens();
+    self.0.card().id.0[2] = "swapped".to_string();
+    tokens
+  }
+
+  fn open(&self, slot: Slot) -> Result<OpenToken<FakeSession>, TokenError> {
+    self.0.open(slot)
+  }
+}
+
+#[test]
+fn a_card_that_is_swapped_after_it_was_chosen_does_not_get_the_pin() {
   let client = client(p256());
-  let uri = "pkcs11:serial=other;model=other;manufacturer=other;token=PIV;object=client";
-  sign(&*client.open(uri).unwrap().key, &client).unwrap();
-  let absent = client.open("pkcs11:token=PIV%202;object=client").unwrap_err();
-  assert_eq!(token_error(&absent).kind, TokenErrorKind::TokenRemoved);
+  let swapped = Swapped(client.reader.clone());
+  let refused = certified_key(swapped, Vec::new, URI, None, Some(PIN), 1000).unwrap_err();
+  assert_eq!(token_error(&refused).kind, TokenErrorKind::TokenRemoved);
+  assert!(client.reader.card().pins_tried.is_empty());
 }
 
 #[test]
@@ -489,11 +715,33 @@ fn a_pin_is_needed_only_by_a_token_that_requires_a_login() {
   client.open_with(&with_pin, None, None).unwrap();
   client.open_with(URI, Some(&with_pin), None).unwrap();
 
+  // Its login ends with it, and the token after it needs none.
+  client.reader.pull();
+  client.reader.put_back();
   client.reader.card().pin = None;
   client.reader.card().pins_tried.clear();
   let certified = client.open_with(URI, None, None).unwrap();
   sign(&*certified.key, &client).unwrap();
   assert!(client.reader.card().pins_tried.is_empty());
+
+  // It would refuse any PIN, so it gets none.
+  let refused = client.session().login(UserType::User, &PIN.into());
+  assert!(matches!(refused, Err(Pkcs11Error::Pkcs11(RvError::PinIncorrect, _))));
+  client.reader.card().pins_tried.clear();
+  for (uri, pin) in [
+    (URI, Some(PIN)),
+    (URI, Some("")),
+    (&with_pin, None),
+    (&format!("{URI}?pin-value="), None),
+  ] {
+    let certified = client.open_with(uri, None, pin).unwrap();
+    sign(&*certified.key, &client).unwrap();
+    // A new session has no use for it either.
+    client.reader.pull();
+    client.reader.put_back();
+    sign(&*certified.key, &client).unwrap();
+    assert!(client.reader.card().pins_tried.is_empty(), "{uri}, {pin:?}");
+  }
 }
 
 #[test]
@@ -667,8 +915,7 @@ fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
 #[test]
 fn the_card_of_these_tests_is_not_more_lenient_than_a_module() {
   let client = client(rsa());
-  let open = || client.reader.open(Which::Label(Some("PIV"))).unwrap().session;
-  let session = open();
+  let session = client.session();
   let find = |class| session.find_objects(&[Attribute::Class(class)]).unwrap();
   assert!(
     find(ObjectClass::PRIVATE_KEY).is_empty(),
@@ -691,5 +938,5 @@ fn the_card_of_these_tests_is_not_more_lenient_than_a_module() {
     gone,
     Err(Pkcs11Error::Pkcs11(RvError::SessionHandleInvalid, _))
   ));
-  open();
+  client.session();
 }

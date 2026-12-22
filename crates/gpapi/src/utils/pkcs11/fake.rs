@@ -13,6 +13,7 @@ use cryptoki::{
   mechanism::{Mechanism, MechanismType, rsa::PkcsPssParams},
   object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle},
   session::UserType,
+  slot::Slot,
   types::AuthPin,
 };
 use openssl::{
@@ -32,7 +33,7 @@ use secrecy::ExposeSecret;
 use super::{
   TokenError, TokenId,
   signer::Mechanisms,
-  token::{OpenToken, Reader, TokenSession, Which},
+  token::{OpenToken, Reader, TokenSession},
 };
 
 pub(super) struct Object {
@@ -87,6 +88,11 @@ impl Object {
     self.attributes.retain(|own| own.attribute_type() != attribute);
   }
 
+  /// Whether it is seen only after a login.
+  fn is_private(&self) -> bool {
+    self.key.is_some() || self.attributes.contains(&Attribute::Private(true))
+  }
+
   fn always_authenticates(&self) -> bool {
     self.attributes.contains(&Attribute::AlwaysAuthenticate(true))
   }
@@ -97,9 +103,15 @@ pub(super) struct Card {
   /// Without one the token needs no login.
   pub(super) pin: Option<String>,
   pub(super) mechanisms: Vec<MechanismType>,
+  /// The ones it says it has, when those are not the ones it has.
+  pub(super) says: Option<Vec<MechanismType>>,
   pub(super) objects: Vec<Object>,
+  /// What a new session on it gives, when it gives none.
+  pub(super) open_gives: Option<RvError>,
   /// What a login for one signature gives, when it is not the PIN's answer.
   pub(super) context_login_gives: Option<RvError>,
+  /// What every signature gives, when it is none.
+  pub(super) sign_gives: Option<RvError>,
   /// Whether it takes a message in parts, as C_SignUpdate gives it.
   pub(super) multi_part: bool,
   present: bool,
@@ -113,9 +125,9 @@ pub(super) struct Card {
   pub(super) most_at_once: usize,
 }
 
-/// The reader with the card in it.
+/// The readers, each with a card in it.
 #[derive(Clone)]
-pub(super) struct FakeReader(Arc<Mutex<Card>>);
+pub(super) struct FakeReader(Vec<Arc<Mutex<Card>>>);
 
 /// Every mechanism the signer knows, where the token hashes.
 pub(super) const HASHING: [MechanismType; 10] = [
@@ -145,12 +157,15 @@ impl FakeReader {
     let mut serial = [0; 8];
     openssl::rand::rand_bytes(&mut serial).unwrap();
     let serial = u64::from_be_bytes(serial).to_string();
-    Self(Arc::new(Mutex::new(Card {
+    Self(vec![Arc::new(Mutex::new(Card {
       id: TokenId(["test", "fake", &serial, "PIV"].map(str::to_string)),
       pin: Some(PIN.to_string()),
       mechanisms: [&HASHING[..], &DIGESTS[..]].concat(),
+      says: None,
       objects,
+      open_gives: None,
       context_login_gives: None,
+      sign_gives: None,
       multi_part: true,
       present: true,
       insertion: 0,
@@ -159,11 +174,17 @@ impl FakeReader {
       signed_with: Vec::new(),
       signing: 0,
       most_at_once: 0,
-    })))
+    }))])
   }
 
+  /// These readers and then those of `others`.
+  pub(super) fn beside(&self, others: &Self) -> Self {
+    Self([&self.0[..], &others.0].concat())
+  }
+
+  /// The card in the first reader.
   pub(super) fn card(&self) -> MutexGuard<'_, Card> {
-    self.0.lock().unwrap()
+    self.0[0].lock().unwrap()
   }
 
   /// Pull the card, which ends its sessions and its login.
@@ -182,25 +203,34 @@ impl FakeReader {
 impl Reader for FakeReader {
   type Session = FakeSession;
 
-  fn open(&self, which: Which<'_>) -> Result<OpenToken<FakeSession>, TokenError> {
-    let card = self.card();
-    let named = match which {
-      Which::Label(label) => label.is_none_or(|label| card.id.0[3] == label),
-      Which::Again(token) => card.id == *token,
-    };
-    if !card.present || !named {
-      return Err(which.missing());
+  fn tokens(&self) -> Result<Vec<(Slot, TokenId)>, TokenError> {
+    let cards = self.0.iter().map(|card| card.lock().unwrap()).enumerate();
+    Ok(
+      cards
+        .filter(|(_, card)| card.present)
+        .map(|(slot, card)| (Slot::try_from(slot as u64).unwrap(), card.id.clone()))
+        .collect(),
+    )
+  }
+
+  fn open(&self, slot: Slot) -> Result<OpenToken<FakeSession>, TokenError> {
+    let shared = &self.0[slot.id() as usize];
+    let card = shared.lock().unwrap();
+    let absent = (!card.present).then_some(RvError::TokenNotPresent);
+    if let Some(rv) = absent.or(card.open_gives) {
+      return refused(rv, Function::OpenSession).map_err(TokenError::from);
     }
+    let says = card.says.as_ref().unwrap_or(&card.mechanisms);
     Ok(OpenToken {
       session: FakeSession {
-        card: Arc::clone(&self.0),
+        card: Arc::clone(shared),
         insertion: card.insertion,
         operation: RefCell::new(None),
         logged_in_for_one: Cell::new(false),
       },
       id: card.id.clone(),
       login_required: card.pin.is_some(),
-      mechanisms: Mechanisms::new(&card.mechanisms, |_| true),
+      mechanisms: Mechanisms::ask(|mechanism| says.contains(&mechanism).then_some(true)),
     })
   }
 }
@@ -275,7 +305,7 @@ impl TokenSession for FakeSession {
       template.iter().all(|wanted| match wanted {
         Attribute::Class(class) => *class == object.class,
         wanted => object.attributes.contains(wanted),
-      }) && (object.key.is_none() || visible)
+      }) && (visible || !object.is_private())
     });
     Ok(found.map(|(index, _)| handle(index)).collect())
   }
@@ -345,6 +375,9 @@ impl TokenSession for FakeSession {
       let enforced = object.always_authenticates() && card.context_login_gives.is_none();
       if (enforced && !self.logged_in_for_one.take()) || !(card.logged_in || card.pin.is_none()) {
         return refused(RvError::UserNotLoggedIn, Function::SignFinal);
+      }
+      if let Some(rv) = card.sign_gives {
+        return refused(rv, Function::SignFinal);
       }
       card.signing += 1;
       card.most_at_once = card.most_at_once.max(card.signing);

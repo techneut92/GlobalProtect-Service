@@ -7,7 +7,7 @@
 - **More smart cards can sign in to the portal and gateway:** those with an
   ECDSA key (P-256, P-384 or P-521) or an Ed25519 key, with a key that asks for
   the PIN at every signature (PIV slot 9c), without RSA-PSS (over TLS 1.2), and
-  tokens that need no PIN.
+  tokens that need no PIN, also when one is given.
 - **The certificates of the issuing CAs are sent along** with that of a smart
   card, from the card and from the system, for a gateway that knows only the
   root.
@@ -23,8 +23,12 @@
 
 ### Fixed
 
-- **A smart card that was taken out and put back** between two requests of one
-  sign-in no longer makes the rest of the sign-in fail.
+- **With several smart cards in the readers, the PIN could go to the wrong
+  one,** which locks after a few tries. The `manufacturer`, `model` and `serial`
+  in a `pkcs11:` URI now choose the card, as `token` did, and of several that
+  fit it is the one that shows the certificate.
+- **A smart card that was taken out and put back** between the requests of a HIP
+  report no longer makes the rest of the report fail.
 - **An error about a damaged key file could quote a line of the key.** It no
   longer does.
 

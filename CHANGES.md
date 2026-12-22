@@ -1601,7 +1601,8 @@ all of it, so it changes how a smart card signs in:
   wants), P-384 and P-521, Ed25519, RSA with SHA-384 and SHA-512, tokens
   without PSS or without the mechanisms that hash, keys that always
   authenticate, tokens without a login, the issuing CAs, the key by the ID or
-  the modulus of the certificate, and a session that is opened again.
+  the modulus of the certificate, the token by all that the URI says of it and
+  by its certificate, and a session that is opened again.
   `TokenError::unsupported_algorithm` names a key that nothing here signs with.
 - **`crates/gpapi/src/utils/request.rs`:** `openssl_identity`, the certificate,
   key and chain of a PEM or PKCS#12 file for OpenSSL.

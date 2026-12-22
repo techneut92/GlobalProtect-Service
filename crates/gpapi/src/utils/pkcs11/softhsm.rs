@@ -1,6 +1,6 @@
 //! The signer on a real PKCS#11 module, SoftHSM.
 
-use std::{env, fs, process::Command, sync::MutexGuard, thread};
+use std::{env, fs, path::Path, process::Command, sync::MutexGuard, thread};
 
 use cryptoki::{
   mechanism::{
@@ -32,7 +32,48 @@ use crate::{
 static SOFTHSM: Mutex<()> = Mutex::new(());
 
 fn softhsm() -> MutexGuard<'static, ()> {
+  only_softhsm();
   SOFTHSM.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// These tests initialize a token and try wrong PINs, which no other module may
+/// get: without the variables, the first one on the system is loaded.
+fn only_softhsm() {
+  let [module, config] = ["GP_PKCS11_MODULE", "SOFTHSM2_CONF"].map(|name| env::var(name).unwrap_or_default());
+  assert!(
+    is_softhsm(&module, &config),
+    "GP_PKCS11_MODULE must name libsofthsm2.so, and SOFTHSM2_CONF its config"
+  );
+}
+
+fn is_softhsm(module: &str, config: &str) -> bool {
+  Path::new(module)
+    .file_name()
+    .is_some_and(|name| name == "libsofthsm2.so")
+    && !config.is_empty()
+}
+
+#[test]
+fn the_tests_with_softhsm_take_no_other_module() {
+  let config = "/tokens/softhsm2.conf";
+  assert!(is_softhsm("/usr/lib64/pkcs11/libsofthsm2.so", config));
+  assert!(is_softhsm("libsofthsm2.so", config));
+  assert!(!is_softhsm("/usr/lib64/pkcs11/libsofthsm2.so", ""));
+  for other in [
+    "",
+    "/usr/lib64/pkcs11/opensc-pkcs11.so",
+    "p11-kit-proxy.so",
+    "/libsofthsm2.so/opensc-pkcs11.so",
+  ] {
+    assert!(!is_softhsm(other, config), "{other}");
+  }
+}
+
+/// The slot of the token `label`.
+fn slot(label: &str) -> Slot {
+  let tokens = Module.tokens().unwrap();
+  let found = tokens.iter().find(|(_, token)| token.0[3] == label);
+  found.unwrap_or_else(|| panic!("no token {label}")).0
 }
 
 /// A context of its own on the SoftHSM module, as the tunnel's GnuTLS has.
@@ -62,8 +103,7 @@ impl Token {
     let so_pin = AuthPin::from("so-pin");
     let pin = AuthPin::from(pin);
     pkcs11.init_token(free, &so_pin, &label).unwrap();
-    let slot = token_slot(pkcs11, Which::Label(Some(&label))).unwrap();
-    let session = pkcs11.open_rw_session(slot).unwrap();
+    let session = pkcs11.open_rw_session(slot(&label)).unwrap();
     session.login(UserType::So, Some(&so_pin)).unwrap();
     session.init_pin(&pin).unwrap();
     session.logout().unwrap();
@@ -234,6 +274,7 @@ fn both_versions(token: &Token, ca: &Issued) {
 /// SoftHSM lacks the mechanisms in `without`. A module reads its
 /// configuration once, so this one starts that process and waits for it.
 fn in_a_process_without(without: &str, test: &str) -> bool {
+  only_softhsm();
   const CHILD: &str = "GPAPI_TEST_SOFTHSM_CHILD";
   if env::var_os(CHILD).is_some() {
     return true;
@@ -401,8 +442,22 @@ fn a_token_key_signs_and_a_refused_pin_or_a_lost_token_keeps_the_module() {
   assert!(signs(&config, &key, b"handshake"));
   assert!(token_present(&format!("pkcs11:token={label}")));
   assert!(!token_present("pkcs11:token=absent"));
+  let (_, id) = Module
+    .tokens()
+    .unwrap()
+    .into_iter()
+    .find(|(_, id)| id.0[3] == label)
+    .unwrap();
+  let serial = &id.0[2];
+  let named = format!("pkcs11:manufacturer=SoftHSM%20project;serial={serial}");
+  assert!(token_present(&named));
+  assert!(!token_present(&format!("{named};model=other")));
+  assert!(!token_present(&format!("pkcs11:token={label};serial=other")));
   assert!(loaded());
   assert!(signs(&config, &key, b"handshake"));
+  drop(config);
+  let config = create_pkcs11_client_config(&format!("{named};object=client"), None, Some("1234"), 1000, true).unwrap();
+  assert!(signs(&config, &key, b"handshake"), "without a label");
   drop(config);
   let config = sign_in(&label, "1234").unwrap();
   assert!(signs(&config, &key, b"handshake"), "logged in again");
@@ -426,9 +481,7 @@ fn a_reset_leaves_another_user_of_the_module_working() {
     ),
     "the module is not initialized"
   );
-  let session = tunnel
-    .open_ro_session(token_slot(&tunnel, Which::Label(Some(&label))).unwrap())
-    .unwrap();
+  let session = tunnel.open_ro_session(slot(&label)).unwrap();
   session.login(UserType::User, Some(&AuthPin::from("1234"))).unwrap();
   let private_key = session
     .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
@@ -476,4 +529,19 @@ fn a_module_another_user_finalized_is_initialized_again() {
   let config = sign_in(&label, "1234").unwrap();
   assert!(signs(&config, &key, b"handshake"));
   assert!(loaded());
+}
+
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn a_sign_in_logs_no_error() {
+  let _softhsm = softhsm();
+  let errors = |lines: Vec<String>| lines.into_iter().filter(|line| line.starts_with("ERROR")).count();
+  let (token, ca) = client_token(rsa(), false);
+  let (seen, lines) = logged(|| sign_in_with(sign_in(&token.label, "1234").unwrap(), &ca, |_| ()));
+  seen.unwrap();
+  assert!(lines.iter().any(|line| line.starts_with("DEBUG")), "{lines:?}");
+  assert_eq!(errors(lines), 0);
+  // SoftHSM has mechanisms that cryptoki does not know, and says so at error.
+  let (_, lines) = logged(|| module().unwrap().get_mechanism_list(slot(&token.label)));
+  assert_ne!(errors(lines), 0);
 }

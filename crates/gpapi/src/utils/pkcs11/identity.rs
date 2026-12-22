@@ -40,12 +40,17 @@ pub(super) fn certified_key<R: Reader>(
   wanted: Wanted<'_>,
   authorities: impl FnOnce() -> Vec<X509>,
 ) -> Result<Arc<CertifiedKey>> {
-  let label = wanted
-    .cert
-    .token
-    .as_deref()
-    .or(wanted.key.as_ref().and_then(|key| key.token.as_deref()));
-  let token = reader.open(Which::Label(label))?;
+  let template = wanted.cert.template(ObjectClass::CERTIFICATE);
+  let by: Vec<_> = [Some(&wanted.cert), wanted.key.as_ref()]
+    .into_iter()
+    .flatten()
+    .map(|uri| &uri.token)
+    .collect();
+  let token = Which::Named {
+    by: &by,
+    certificate: &template,
+  }
+  .open(&reader)?;
   if token.login_required && wanted.login.pin.is_none() {
     bail!(
       "a PIN is required for the PKCS#11 token: pass it with gpclient's --key-password, or in the \
@@ -56,7 +61,7 @@ pub(super) fn certified_key<R: Reader>(
 
   let session = token.session;
   let certificate = *session
-    .find_objects(&wanted.cert.template(ObjectClass::CERTIFICATE))
+    .find_objects(&template)
     .map_err(TokenError::from)?
     .first()
     .ok_or_else(|| {
@@ -118,7 +123,8 @@ pub(super) fn certified_key<R: Reader>(
       chain.push(CertificateDer::from(issuer.to_der()?));
     }
   }
-  let key = TokenKey::new(reader, token.id, wanted.login, search, (kind, token.mechanisms), open);
+  let mut key = TokenKey::new(reader, token.id, wanted.login, search, (kind, token.mechanisms), open);
+  key.try_pss()?;
   Ok(Arc::new(CertifiedKey::new(chain, signing_key(key))))
 }
 

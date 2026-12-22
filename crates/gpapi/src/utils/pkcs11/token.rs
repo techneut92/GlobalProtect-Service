@@ -6,30 +6,85 @@ use cryptoki::{
   mechanism::Mechanism,
   object::{Attribute, AttributeType, ObjectHandle},
   session::{Session, UserType},
+  slot::Slot,
   types::AuthPin,
 };
 use secrecy::ExposeSecret;
 
-use super::{LOGINS, Module, TokenError, TokenErrorKind, TokenId, login, module, signer::Mechanisms, token_slot};
+use super::{
+  LOGINS, Module, TokenError, TokenErrorKind, TokenId, TokenNames, login, module, signer::Mechanisms, tokens,
+};
 
 /// Which token to open.
 #[derive(Clone, Copy)]
 pub(super) enum Which<'a> {
-  /// The first one with this label, or the first one when there is none.
-  Label(Option<&'a str>),
-  /// This one and no other: two cards can have the same label, and a PIN
-  /// tried on the wrong one counts against it.
+  /// One that every URI in `by` fits. Of several it is the first that shows
+  /// `certificate` without a login, as for openconnect, or else the first that
+  /// opens: a PIN tried on the wrong card counts against it.
+  Named {
+    by: &'a [&'a TokenNames],
+    certificate: &'a [Attribute],
+  },
+  /// This one and no other.
   Again(&'a TokenId),
 }
 
 impl Which<'_> {
+  pub(super) fn is(self, token: &TokenId) -> bool {
+    match self {
+      Self::Named { by, .. } => by.iter().all(|names| names.fit(token)),
+      Self::Again(own) => own == token,
+    }
+  }
+
   /// The error when there is no such token.
   pub(super) fn missing(self) -> TokenError {
     let detail = match self {
-      Self::Label(label) => format!("no PKCS#11 token matching {label:?}"),
+      Self::Named { by, .. } => {
+        let mut wanted = Vec::new();
+        for (name, value) in by.iter().flat_map(|names| names.given()) {
+          let attribute = format!("{name}={value:?}");
+          if !wanted.contains(&attribute) {
+            wanted.push(attribute);
+          }
+        }
+        match &wanted[..] {
+          [] => "no PKCS#11 token found".to_string(),
+          wanted => format!("no PKCS#11 token matching {}", wanted.join(", ")),
+        }
+      }
       Self::Again(_) => "the PKCS#11 token of this connection is not there".to_string(),
     };
     TokenError::new(TokenErrorKind::TokenRemoved, detail).resetting()
+  }
+
+  pub(super) fn open<R: Reader>(self, reader: &R) -> Result<OpenToken<R::Session>, TokenError> {
+    let mut found = reader.tokens()?;
+    found.retain(|(_, id)| self.is(id));
+    let shown = match self {
+      Self::Named { certificate, .. } if found.len() > 1 => Some(certificate),
+      _ => None,
+    };
+    let mut first = Err(self.missing());
+    for (slot, id) in found {
+      // Another card can be in the reader by now.
+      let opened = reader
+        .open(slot)
+        .and_then(|token| if token.id == id { Ok(token) } else { Err(self.missing()) });
+      let shows = |token: &OpenToken<R::Session>, certificate| {
+        let certificates = token.session.find_objects(certificate);
+        certificates.is_ok_and(|certificates| !certificates.is_empty())
+      };
+      if let Ok(token) = &opened
+        && shown.is_none_or(|certificate| shows(token, certificate))
+      {
+        return opened;
+      }
+      if first.is_err() {
+        first = opened;
+      }
+    }
+    first
   }
 }
 
@@ -44,7 +99,10 @@ pub(super) struct OpenToken<S> {
 pub(super) trait Reader: Send + Sync + 'static {
   type Session: TokenSession + 'static;
 
-  fn open(&self, which: Which<'_>) -> Result<OpenToken<Self::Session>, TokenError>;
+  /// The tokens in the readers, each with its slot.
+  fn tokens(&self) -> Result<Vec<(Slot, TokenId)>, TokenError>;
+
+  fn open(&self, slot: Slot) -> Result<OpenToken<Self::Session>, TokenError>;
 }
 
 pub(super) trait TokenSession: Send {
@@ -64,9 +122,10 @@ pub(super) struct Login {
 }
 
 impl Login {
-  /// Log in to `token`, unless there is no PIN: then it needs none.
+  /// Log in to `token`, if it requires that. One that does not can refuse any
+  /// PIN, and openconnect gives it none either.
   pub(super) fn log_in<S: TokenSession>(&self, token: &OpenToken<S>) -> Result<(), TokenError> {
-    let Some(pin) = &self.pin else {
+    let Some(pin) = self.pin.as_ref().filter(|_| token.login_required) else {
       return Ok(());
     };
     login(&LOGINS, &token.id, self.user, pin.expose_secret(), || {
@@ -78,19 +137,24 @@ impl Login {
 impl Reader for Module {
   type Session = Session;
 
-  fn open(&self, which: Which<'_>) -> Result<OpenToken<Session>, TokenError> {
+  fn tokens(&self) -> Result<Vec<(Slot, TokenId)>, TokenError> {
+    Ok(tokens(module()?)?)
+  }
+
+  fn open(&self, slot: Slot) -> Result<OpenToken<Session>, TokenError> {
     let pkcs11 = module()?;
-    let slot = token_slot(pkcs11, which)?;
+    // Before its token is asked who it is: a session ends with its card.
+    let session = pkcs11.open_ro_session(slot)?;
     let info = pkcs11.get_token_info(slot)?;
-    let mechanisms = pkcs11.get_mechanism_list(slot).unwrap_or_default();
     Ok(OpenToken {
-      session: pkcs11.open_ro_session(slot)?,
+      session,
       id: TokenId::of(&info),
       login_required: info.login_required(),
-      mechanisms: Mechanisms::new(&mechanisms, |mechanism| {
-        pkcs11
-          .get_mechanism_info(slot, mechanism)
-          .map_or(true, |info| info.sign())
+      // Not by C_GetMechanismList: cryptoki logs an error for each mechanism
+      // in it that it does not know.
+      mechanisms: Mechanisms::ask(|mechanism| {
+        let info = pkcs11.get_mechanism_info(slot, mechanism).ok()?;
+        Some(info.sign())
       }),
     })
   }

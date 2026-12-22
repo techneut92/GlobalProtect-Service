@@ -67,7 +67,7 @@ const MODULE_DIRS: &[&str] = &[
 /// each exposes exactly one real, loginable token. p11-kit-proxy is the last
 /// resort: it aggregates *every* registered token including the system trust
 /// store, whose tokens can't satisfy a client-cert login and would derail slot
-/// selection when the URI carries no `token=`. Overridable via `GP_PKCS11_MODULE`.
+/// selection when the URI names no token. Overridable via `GP_PKCS11_MODULE`.
 const MODULE_NAMES: &[&str] = &[
   "opensc-pkcs11.so", // PIV smart cards incl. YubiKey
   "libykcs11.so.2",   // YubiKey native PIV
@@ -192,9 +192,29 @@ impl From<Pkcs11Error> for TokenError {
   }
 }
 
+/// What a URI says of its token, in the order of [`TokenId`].
+#[derive(Default, Debug)]
+struct TokenNames([Option<String>; 4]);
+
+impl TokenNames {
+  /// Whether nothing in the URI speaks against `token`.
+  fn fit(&self, token: &TokenId) -> bool {
+    let fits = |(wanted, own): (&Option<String>, &String)| wanted.as_ref().is_none_or(|wanted| wanted.trim() == own);
+    self.0.iter().zip(&token.0).all(fits)
+  }
+
+  /// The attributes the URI has, each with its name.
+  fn given(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    let names = ["manufacturer", "model", "serial", "token"].into_iter();
+    names
+      .zip(&self.0)
+      .filter_map(|(name, value)| Some((name, value.as_deref()?)))
+  }
+}
+
 #[derive(Default, Debug)]
 struct Pkcs11Uri {
-  token: Option<String>,
+  token: TokenNames,
   object: Option<String>,
   id: Option<Vec<u8>>,
   pin: Option<AuthPin>,
@@ -273,8 +293,13 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
   let mut out = Pkcs11Uri::default();
   for kv in path_part.split(';') {
     if let Some((k, v)) = kv.split_once('=') {
-      match k {
-        "token" => out.token = Some(pct_decode_str(v)),
+      let [manufacturer, model, serial, label] = &mut out.token.0;
+      // p11-kit takes whitespace out of a name as well.
+      match k.split_whitespace().collect::<String>().as_str() {
+        "manufacturer" => *manufacturer = Some(pct_decode_str(v)),
+        "model" => *model = Some(pct_decode_str(v)),
+        "serial" => *serial = Some(pct_decode_str(v)),
+        "token" => *label = Some(pct_decode_str(v)),
         "object" => out.object = Some(pct_decode_str(v)),
         "id" => out.id = Some(pct_decode_bytes(v)),
         _ => {}
@@ -345,23 +370,28 @@ pub fn token_present(cert_uri: &str) -> bool {
   let Ok(parsed) = parse_pkcs11_uri(cert_uri) else {
     return false;
   };
-  module()
-    .and_then(|pkcs11| token_slot(pkcs11, Which::Label(parsed.token.as_deref())))
+  let which = Which::Named {
+    by: &[&parsed.token],
+    certificate: &[],
+  };
+  Module
+    .tokens()
+    .and_then(|tokens| {
+      let present = tokens.iter().any(|(_, token)| which.is(token));
+      present.then_some(()).ok_or_else(|| which.missing())
+    })
     .inspect_err(reset_after)
     .is_ok()
 }
 
-/// The first slot with the token that `which` names.
-fn token_slot(pkcs11: &Pkcs11, which: Which<'_>) -> Result<Slot, TokenError> {
-  let named = |info: &TokenInfo| match which {
-    Which::Label(label) => label.is_none_or(|label| info.label().trim() == label),
-    Which::Again(token) => TokenId::of(info) == *token,
-  };
-  pkcs11
-    .get_slots_with_token()?
-    .into_iter()
-    .find(|slot| matches!(pkcs11.get_token_info(*slot), Ok(info) if named(&info)))
-    .ok_or_else(|| which.missing())
+/// The tokens in the readers, each with its slot.
+fn tokens(pkcs11: &Pkcs11) -> cryptoki::error::Result<Vec<(Slot, TokenId)>> {
+  let slots = pkcs11.get_slots_with_token()?.into_iter();
+  Ok(
+    slots
+      .filter_map(|slot| Some((slot, TokenId::of(&pkcs11.get_token_info(slot).ok()?))))
+      .collect(),
+  )
 }
 
 #[derive(Debug)]
@@ -453,13 +483,7 @@ fn reset_after(error: &TokenError) {
   let Some(pkcs11) = *module else {
     return;
   };
-  let present = pkcs11.get_slots_with_token().map(|slots| {
-    slots
-      .into_iter()
-      .filter_map(|slot| pkcs11.get_token_info(slot).ok())
-      .map(|info| TokenId::of(&info))
-      .collect::<HashSet<_>>()
-  });
+  let present = tokens(pkcs11).map(|tokens| tokens.into_iter().map(|(_, token)| token).collect::<HashSet<_>>());
   let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
   logins.forget_absent(present.as_ref().ok());
   if let Err(Pkcs11Error::Pkcs11(RvError::CryptokiNotInitialized, _)) = present {
@@ -672,7 +696,7 @@ fn system_authorities() -> Vec<X509> {
 }
 
 /// The TLS versions to offer with `identity`: 1.2 alone for a key that cannot
-/// sign in 1.3, an RSA key on a token without PSS. openconnect does the same.
+/// sign in 1.3, an RSA key on a token without PSS, as openconnect does.
 pub fn protocol_versions(identity: &dyn ResolvesClientCert) -> &'static [&'static SupportedProtocolVersion] {
   const TLS13_SCHEMES: [SignatureScheme; 7] = [
     SignatureScheme::RSA_PSS_SHA256,
@@ -878,7 +902,7 @@ mod tests {
     }
     assert_names("pkcs11:token=R&D;id=%01&PinFile=/x", &[(Path, "token"), (Path, "id")]);
     assert_eq!(
-      parse_pkcs11_uri("pkcs11:token=R&D;id=%01").unwrap().token.as_deref(),
+      parse_pkcs11_uri("pkcs11:token=R&D;id=%01").unwrap().token.0[3].as_deref(),
       Some("R&D")
     );
   }
