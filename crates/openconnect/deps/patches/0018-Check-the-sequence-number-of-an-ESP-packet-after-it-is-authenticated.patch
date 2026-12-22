@@ -1,0 +1,95 @@
+Subject: [PATCH] Check the sequence number of an ESP packet after it is authenticated
+
+The replay window moved with the sequence number of every packet that carried
+the right SPI, authentic or not. One forged or stray packet with a high number
+made every later packet of the gateway too old to accept.
+
+Check the packet first, and the sequence number after that, as RFC 4303 3.4.3
+has it and as openconnect does upstream.
+
+A GlobalProtect rekey frees the ciphers of the old keys. The check of the
+sequence number happened to stop a late packet with the old SPI before those
+were used, so take none under the old keys: it would now crash the process.
+---
+diff --git a/esp.c b/esp.c
+index bb600b9..33f2f09 100644
+--- a/esp.c
++++ b/esp.c
+@@ -201,6 +201,18 @@ int construct_esp_packet(struct openconnect_info *vpninfo, struct pkt *pkt, uint
+ 	return esp_wire_hdr_len(vpninfo) + crypt_len + esp_trailer_len(vpninfo);
+ }
+ 
++/* The sequence number counts only once the packet is known to be the peer's
++ * (RFC 4303, 3.4.3): one forged or stray packet would otherwise move the
++ * window, and every packet after it would be too old. */
++static int receive_esp_packet(struct openconnect_info *vpninfo, struct esp *esp, struct pkt *pkt)
++{
++	int ret = decrypt_esp_packet(vpninfo, esp, pkt);
++
++	if (!ret)
++		ret = verify_packet_seqno(vpninfo, esp, ntohl(pkt->esp.seq));
++	return ret;
++}
++
+ int esp_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+ {
+ 	struct esp *esp = &vpninfo->esp_in[vpninfo->current_esp_in];
+@@ -287,14 +299,14 @@ int esp_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+ 		pkt->len = len;
+ 
+ 		if (pkt->esp.spi == esp->spi) {
+-			if (decrypt_esp_packet(vpninfo, esp, pkt))
++			if (receive_esp_packet(vpninfo, esp, pkt))
+ 				continue;
+ 		} else if (pkt->esp.spi == old_esp->spi &&
+ 			   ntohl(pkt->esp.seq) + esp->seq < vpninfo->old_esp_maxseq) {
+ 			vpn_progress(vpninfo, PRG_TRACE,
+ 				     _("Received ESP packet from old SPI 0x%x, seq %u\n"),
+ 				     (unsigned)ntohl(old_esp->spi), (unsigned)ntohl(pkt->esp.seq));
+-			if (decrypt_esp_packet(vpninfo, old_esp, pkt))
++			if (receive_esp_packet(vpninfo, old_esp, pkt))
+ 				continue;
+ 		} else {
+ 			vpn_progress(vpninfo, PRG_DEBUG,
+diff --git a/gnutls-esp.c b/gnutls-esp.c
+index a9006e8..0de4148 100644
+--- a/gnutls-esp.c
++++ b/gnutls-esp.c
+@@ -282,9 +282,6 @@ int decrypt_esp_packet(struct openconnect_info *vpninfo, struct esp *esp, struct
+ 	gnutls_cipher_hd_t hd = NULL;
+ 	int err;
+ 
+-	if (verify_packet_seqno(vpninfo, esp, ntohl(pkt->esp.seq)))
+-		return -EINVAL;
+-
+ 	if (esp_uses_gcm(vpninfo)) {
+ 		int icv_len = vpninfo->esp_gcm_icv;
+ 		int auth_len = esp_gcm_auth_len(vpninfo);
+diff --git a/gpst.c b/gpst.c
+index 84d318d..5a19e14 100644
+--- a/gpst.c
++++ b/gpst.c
+@@ -678,7 +678,8 @@ static int gpst_parse_config_xml(struct openconnect_info *vpninfo, xmlNode *xml_
+ 			if (vpninfo->dtls_state != DTLS_DISABLED) {
+ 				int c = (vpninfo->current_esp_in ^= 1);
+ 				struct esp *ei = &vpninfo->esp_in[c], *eo = &vpninfo->esp_out;
+-				vpninfo->old_esp_maxseq = vpninfo->esp_in[c^1].seq + 32;
++				/* The old keys are gone: gpst_setup() shut ESP down. */
++				vpninfo->old_esp_maxseq = 0;
+ 				for (member = xml_node->children; member; member=member->next) {
+ 					if (!xmlnode_get_val(member, "udp-port", &s))		udp_sockaddr(vpninfo, atoi(s));
+ 					else if (!xmlnode_get_val(member, "enc-algo", &s))	vpninfo->esp_enc = check_enc_algo(vpninfo, s);
+diff --git a/openssl-esp.c b/openssl-esp.c
+index 9153046..4e27a27 100644
+--- a/openssl-esp.c
++++ b/openssl-esp.c
+@@ -286,9 +286,6 @@ int decrypt_esp_packet(struct openconnect_info *vpninfo, struct esp *esp, struct
+ 	int crypt_len = pkt->len;
+ 	EVP_CIPHER_CTX *ctx;
+ 
+-	if (verify_packet_seqno(vpninfo, esp, ntohl(pkt->esp.seq)))
+-		return -EINVAL;
+-
+ 	if (esp_uses_gcm(vpninfo)) {
+ 		int outlen = 0;
+ 		int icv_len = vpninfo->esp_gcm_icv;

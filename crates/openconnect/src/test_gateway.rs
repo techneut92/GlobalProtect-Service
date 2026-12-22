@@ -1,11 +1,15 @@
 use std::{
   ffi::{CStr, c_char, c_int, c_uint, c_void},
   io::Read,
-  net::{TcpListener, TcpStream},
+  net::{TcpListener, TcpStream, UdpSocket},
   os::fd::AsRawFd,
   ptr,
-  sync::mpsc,
-  time::Duration,
+  sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+    mpsc,
+  },
+  time::{Duration, Instant},
 };
 
 /// Where a [`silent_gateway`] stops answering.
@@ -77,6 +81,201 @@ pub(crate) fn tunnel_gateway(config: &'static str) -> String {
     drop(listener.accept());
   });
   url
+}
+
+/// What carries the tunnel to a [`slow_gateway`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Carrier {
+  Esp,
+  /// ESP comes up after a rekey, but the gateway then answers no probe, and
+  /// sends a packet every second or so.
+  LossyEspAfterRekey,
+  Tls,
+}
+
+/// The request that opens the TLS tunnel, as [`SlowGateway::requests`] has it.
+pub(crate) const TLS_TUNNEL: &str = "TLS tunnel";
+
+/// A request's connection, counted from 0, and path.
+pub(crate) type Request = (usize, String);
+
+/// When a packet sent through the tunnel came in, and whether over TLS.
+pub(crate) type Packet = (Instant, bool);
+
+/// What a [`slow_gateway`] saw.
+pub(crate) struct SlowGateway {
+  pub(crate) url: String,
+  pub(crate) requests: mpsc::Receiver<Request>,
+  pub(crate) packets: mpsc::Receiver<Packet>,
+}
+
+/// The gateway's ESP keys, the same ones for both directions and each rekey.
+const ESP_CIPHER_KEY: [u8; 16] = [0x11; 16];
+const ESP_MAC_KEY: [u8; 20] = [0x22; 20];
+/// The address the ESP probes go to.
+const ESP_PROBE_ADDRESS: [u8; 4] = [10, 99, 0, 1];
+/// An ESP probe's size on the wire. The packets of a test are smaller.
+const ESP_PROBE_SIZE: usize = 84;
+
+/// A gateway on 127.0.0.1 with a tunnel over ESP or TLS that is due a rekey
+/// `rekey` after each configuration. It drops the old ESP keys as it hands out
+/// new ones, and takes `delay` over the first answer on every connection after
+/// the first.
+pub(crate) fn slow_gateway(carrier: Carrier, rekey: Duration, delay: Duration) -> SlowGateway {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let url = format!("https://{}/", listener.local_addr().unwrap());
+  let esp = UdpSocket::bind("127.0.0.1:0").unwrap();
+  let esp_port = esp.local_addr().unwrap().port();
+  let (requested, requests) = mpsc::channel();
+  let (received, packets) = mpsc::channel();
+  // The number of the current keys, which is also the SPI of both directions.
+  let keys = Arc::new(AtomicU32::new(0));
+
+  std::thread::spawn({
+    let (keys, received) = (Arc::clone(&keys), received.clone());
+    move || answer_esp(&esp, &keys, carrier, &received)
+  });
+  std::thread::spawn(move || {
+    for (connection, stream) in listener.incoming().flatten().enumerate() {
+      let (requested, received) = (requested.clone(), received.clone());
+      let keys = Arc::clone(&keys);
+      std::thread::spawn(move || {
+        let tls = TlsSession::accept(&stream, None);
+        let mut wait = if connection == 0 { Duration::ZERO } else { delay };
+        while let Some(path) = tls.next_request() {
+          // Only this request has the cookie in its path.
+          let path = if path.contains("authcookie=") {
+            TLS_TUNNEL.to_owned()
+          } else {
+            path
+          };
+          let _ = requested.send((connection, path.clone()));
+          std::thread::sleep(std::mem::take(&mut wait));
+          if path == TLS_TUNNEL {
+            tls.send(b"START_TUNNEL");
+            return tls.receive_packets(&received);
+          }
+          tls.send_response(&match path.as_str() {
+            "/ssl-vpn/getconfig.esp" => {
+              let spi = keys.fetch_add(1, Ordering::SeqCst) + 1;
+              tunnel_config(rekey, (carrier != Carrier::Tls).then_some((spi, esp_port)))
+            }
+            "/ssl-vpn/hipreportcheck.esp" => {
+              "<response><hip-report-needed>no</hip-report-needed></response>".to_owned()
+            }
+            _ => r#"<response status="success"/>"#.to_owned(),
+          });
+        }
+      });
+    }
+  });
+  SlowGateway { url, requests, packets }
+}
+
+/// A tunnel configuration, with ESP on the given SPI and port.
+fn tunnel_config(rekey: Duration, esp: Option<(u32, u16)>) -> String {
+  let key = |name: &str, key: &[u8]| {
+    let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("<{name}><bits>{}</bits><val>{hex}</val></{name}>", key.len() * 8)
+  };
+  let ipsec = esp.map_or_else(String::new, |(spi, port)| {
+    format!(
+      "<ipsec><udp-port>{port}</udp-port>\
+       <ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-128-cbc</enc-algo><hmac-algo>sha1</hmac-algo>\
+       <c2s-spi>0x{spi:08x}</c2s-spi><s2c-spi>0x{spi:08x}</s2c-spi>{}{}{}{}</ipsec>",
+      key("akey-s2c", &ESP_MAC_KEY),
+      key("ekey-s2c", &ESP_CIPHER_KEY),
+      key("akey-c2s", &ESP_MAC_KEY),
+      key("ekey-c2s", &ESP_CIPHER_KEY),
+    )
+  });
+  let [a, b, c, d] = ESP_PROBE_ADDRESS;
+  format!(
+    "<response><ip-address>10.0.0.2</ip-address><netmask>255.255.255.255</netmask>\
+     <gw-address>{a}.{b}.{c}.{d}</gw-address><timeout>{}</timeout>{ipsec}</response>",
+    // openconnect rekeys a minute early.
+    rekey.as_secs() + 60,
+  )
+}
+
+/// Answer the ESP probes under the current keys, as far as `carrier` has it,
+/// and report other packets.
+fn answer_esp(socket: &UdpSocket, keys: &AtomicU32, carrier: Carrier, received: &mpsc::Sender<Packet>) {
+  let mut packet = [0u8; 2048];
+  let mut sequence = 0u32;
+  let mut answered = 0;
+  let mut packets = 0;
+  while let Ok((size, tunnel)) = socket.recv_from(&mut packet) {
+    let key = keys.load(Ordering::SeqCst);
+    let spi = key.to_be_bytes();
+    if packet[..4] != spi {
+      continue;
+    }
+    let lossy = carrier == Carrier::LossyEspAfterRekey && key > 1;
+    let payload = if size < ESP_PROBE_SIZE {
+      let _ = received.send((Instant::now(), false));
+      packets += 1;
+      if !lossy || packets % 50 != 0 {
+        continue;
+      }
+      b"stray packet    "
+    } else {
+      // ESP comes up with the first answer.
+      if lossy && answered == key {
+        continue;
+      }
+      answered = key;
+      b"monitor\0\0pan ha "
+    };
+    sequence += 1;
+    let _ = socket.send_to(&esp_echo_reply(spi, sequence, payload), tunnel);
+  }
+}
+
+/// An ESP packet with an ICMP echo reply. openconnect waits for the one with
+/// its probe's payload.
+fn esp_echo_reply(spi: [u8; 4], sequence: u32, payload: &[u8; 16]) -> Vec<u8> {
+  let mut inner = Vec::with_capacity(48);
+  inner.extend([0x45, 0, 0, 44, 0, 0, 0, 0, 64, 1, 0, 0]);
+  inner.extend(ESP_PROBE_ADDRESS);
+  inner.extend([10, 0, 0, 2]);
+  inner.extend([0; 8]);
+  inner.extend(payload);
+  // Two bytes of padding, their number, and IPv4 as the next header.
+  inner.extend([1, 2, 2, 4]);
+
+  let iv = [0x33u8; 16];
+  let mut mac = [0u8; 20];
+  let mut packet = Vec::with_capacity(ESP_PROBE_SIZE);
+  // SAFETY: a cipher this function owns, which encrypts in place, and a MAC
+  // written to a buffer of SHA-1's size.
+  unsafe {
+    let mut cipher = ptr::null_mut();
+    let created = gnutls_cipher_init(
+      &mut cipher,
+      GNUTLS_CIPHER_AES_128_CBC,
+      &Datum::of(&ESP_CIPHER_KEY),
+      &Datum::of(&iv),
+    );
+    assert_eq!(created, 0);
+    assert_eq!(gnutls_cipher_encrypt(cipher, inner.as_mut_ptr().cast(), inner.len()), 0);
+    gnutls_cipher_deinit(cipher);
+    packet.extend(spi);
+    packet.extend(sequence.to_be_bytes());
+    packet.extend(iv);
+    packet.extend(&inner);
+    let signed = gnutls_hmac_fast(
+      GNUTLS_MAC_SHA1,
+      ESP_MAC_KEY.as_ptr().cast(),
+      ESP_MAC_KEY.len(),
+      packet.as_ptr().cast(),
+      packet.len(),
+      mac.as_mut_ptr().cast(),
+    );
+    assert_eq!(signed, 0);
+  }
+  packet.extend(&mac[..12]);
+  packet
 }
 
 /// A TLS 1.2 gateway on 127.0.0.1 that takes one connection and refuses the
@@ -166,12 +365,37 @@ impl TlsSession {
     tls
   }
 
-  /// Read one request, which openconnect writes in one record.
   fn read_request(&self) {
+    self.next_request().expect("no request");
+  }
+
+  /// Read one request, which openconnect writes in one record, and return its
+  /// path. `None` once the connection is closed.
+  fn next_request(&self) -> Option<String> {
     let mut request = [0u8; 16384];
     // SAFETY: reads into a buffer of the given size.
     let read = unsafe { gnutls_record_recv(self.session, request.as_mut_ptr().cast(), request.len()) };
-    assert!(read > 0, "no request: {read}");
+    let request = &request[..usize::try_from(read).ok().filter(|&read| read > 0)?];
+    let path = request.split(|&byte| byte == b' ').nth(1)?;
+    Some(String::from_utf8_lossy(path).into_owned())
+  }
+
+  /// Report the packets that come in through a TLS tunnel, until it closes.
+  fn receive_packets(&self, received: &mpsc::Sender<Packet>) {
+    let mut frame = [0u8; 16384];
+    loop {
+      // SAFETY: reads into a buffer of the given size.
+      let read = unsafe { gnutls_record_recv(self.session, frame.as_mut_ptr().cast(), frame.len()) };
+      if read <= 0 {
+        return;
+      }
+      // The type of the packet, which is 0 for a keepalive.
+      if frame[4..6] == [0, 0] {
+        self.send(&frame[..16]);
+      } else {
+        let _ = received.send((Instant::now(), true));
+      }
+    }
   }
 
   fn send_response(&self, body: &str) {
@@ -220,6 +444,8 @@ const GNUTLS_X509_FMT_PEM: c_int = 1;
 const GNUTLS_AL_FATAL: c_int = 2;
 const GNUTLS_A_HANDSHAKE_FAILURE: c_int = 40;
 const GNUTLS_E_REHANDSHAKE: isize = -37;
+const GNUTLS_CIPHER_AES_128_CBC: c_int = 4;
+const GNUTLS_MAC_SHA1: c_int = 3;
 
 unsafe extern "C" {
   fn gnutls_certificate_allocate_credentials(credentials: *mut *mut c_void) -> c_int;
@@ -241,4 +467,15 @@ unsafe extern "C" {
   fn gnutls_record_recv(session: *mut c_void, data: *mut c_void, size: usize) -> isize;
   fn gnutls_record_send(session: *mut c_void, data: *const c_void, size: usize) -> isize;
   fn gnutls_deinit(session: *mut c_void);
+  fn gnutls_cipher_init(cipher: *mut *mut c_void, algorithm: c_int, key: *const Datum, iv: *const Datum) -> c_int;
+  fn gnutls_cipher_encrypt(cipher: *mut c_void, text: *mut c_void, size: usize) -> c_int;
+  fn gnutls_cipher_deinit(cipher: *mut c_void);
+  fn gnutls_hmac_fast(
+    algorithm: c_int,
+    key: *const c_void,
+    key_size: usize,
+    text: *const c_void,
+    size: usize,
+    digest: *mut c_void,
+  ) -> c_int;
 }
