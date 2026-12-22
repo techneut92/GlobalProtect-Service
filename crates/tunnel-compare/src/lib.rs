@@ -1,7 +1,7 @@
 //! openconnect against gp-testgw in the scenarios of design §8.5, for the
 //! baseline the Rust engine is compared with; the golden vectors captured
-//! from openconnect; and openconnect's own C for the replay window, the MTU
-//! and LZO, as oracles.
+//! from openconnect; and openconnect's own C for the replay window, the MTU,
+//! LZO and NLB, as oracles.
 
 pub mod build_id;
 pub mod logs;

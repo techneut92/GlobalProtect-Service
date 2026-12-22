@@ -18,6 +18,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 gpst-core = { path = "../gpst-core" }
+openssl.workspace = true
 
 [build-dependencies]
 cc = "1"

@@ -1,5 +1,7 @@
-//! openconnect's own C for the replay window, the MTUs and LZO, built
+//! openconnect's own C for the replay window, the MTUs, LZO and NLB, built
 //! against its patched tree, so that the Rust engine can be held against it.
+
+pub mod nlb;
 
 use std::ffi::{c_int, c_void};
 

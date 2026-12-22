@@ -24,16 +24,19 @@ fn main() {
       .compile(library);
   }
 
-  let mut mtu = cc::Build::new();
-  mtu.file("csrc/mtu.c").include(&build).include(&src).warnings(false);
-  for flag in library_cppflags(&build) {
-    mtu.flag(&flag);
+  let flags = library_cppflags(&build);
+  for (file, library) in [("mtu", "tc_mtu_oracle"), ("nlb", "tc_nlb_oracle")] {
+    let mut oracle = cc::Build::new();
+    oracle.file(format!("csrc/{file}.c")).include(&build).include(&src);
+    for flag in &flags {
+      oracle.flag(flag);
+    }
+    oracle.warnings(false).compile(library);
   }
-  mtu.compile("tc_mtu_oracle");
 }
 
 /// The `-I` and `-D` flags libopenconnect was compiled with, from the
-/// variables of its generated Makefile, so that the oracle sees
+/// variables of its generated Makefile, so that an oracle sees
 /// `struct openconnect_info` as the library does.
 fn library_cppflags(build: &Path) -> Vec<String> {
   let makefile = fs::read_to_string(build.join("Makefile")).expect("openconnect's generated Makefile");
