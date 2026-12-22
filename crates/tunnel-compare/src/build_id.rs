@@ -11,12 +11,26 @@ unsafe extern "C" {
   fn gnutls_check_version(required: *const c_char) -> *const c_char;
 }
 
-/// The repository's commit, with `-dirty` for changes on top of it, the
-/// openconnect submodule's commit, a digest of the patches the build applies
-/// to it, and the GnuTLS it runs on.
+/// What the baseline and the capture write. A change there leaves the tree
+/// they were recorded from as it was, so recording one row after another
+/// keeps the same build id.
+const OUTPUTS: [&str; 5] = [
+  "crates/tunnel-compare/baseline",
+  "crates/gpst-core/tests/vectors/esp",
+  "crates/gpst-core/tests/vectors/frames.txt",
+  "crates/gpst-core/tests/vectors/requests",
+  "crates/gpst-core/tests/vectors/env",
+];
+
+/// The repository's commit, with `-dirty` for changes on top of it but in
+/// the recorded output, the openconnect submodule's commit, a digest of the
+/// patches the build applies to it, and the GnuTLS it runs on.
 pub fn build_id() -> String {
   let root = root();
-  let tree = git(&root, &["describe", "--always", "--dirty", "--abbrev=12"]);
+  let mut tree = git(&root, &["describe", "--always", "--abbrev=12"]);
+  if changed(&root) {
+    tree.push_str("-dirty");
+  }
   let openconnect = git(
     &root.join("crates/openconnect/deps/openconnect"),
     &["rev-parse", "--short=12", "HEAD"],
@@ -31,6 +45,19 @@ pub fn build_id() -> String {
 /// The repository's root.
 pub fn root() -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Whether a tracked file but the recorded output differs from the commit.
+fn changed(root: &Path) -> bool {
+  let excluded = OUTPUTS.map(|path| format!(":(exclude){path}"));
+  let same = Command::new("git")
+    .arg("-C")
+    .arg(root)
+    .args(["diff", "--quiet", "HEAD", "--", "."])
+    .args(&excluded)
+    .status()
+    .is_ok_and(|status| status.success());
+  !same
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -72,4 +99,16 @@ fn gnutls_version() -> String {
   }
   // SAFETY: a NUL-terminated static string.
   unsafe { CStr::from_ptr(version) }.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_recorded_output_is_where_the_recordings_write_it() {
+    for path in OUTPUTS {
+      assert!(root().join(path).exists(), "{path}");
+    }
+  }
 }
