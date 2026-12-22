@@ -1356,11 +1356,12 @@ The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   GPST frame encoder and stream decoder; the decoder of the tunnel GET answer;
   the gateway's XML, its error forms and JavaScript answers, the HIP check
   answer and the getconfig document, parsed with `xml` (xml-rs, already in
-  the lock) through an iterative, depth-limited tree builder that refuses a
-  DTD; the ESP suites, the keys a configuration brings and the MTU; the
-  settings of a configuration, with openconnect's address-change rule; the
-  vpnc-script environment as openconnect's `script.c` builds it; and the
-  certificate verdict after a failed WebPKI check. The modules that read
+  the lock) through an iterative tree builder that refuses a DTD and bounds
+  the depth, the attributes and the namespaces; the ESP suites, the keys a
+  configuration brings and the MTU; the settings of a configuration, with
+  openconnect's address-change rule; the vpnc-script environment as
+  openconnect's `script.c` builds it; and the certificate verdict after a
+  failed WebPKI check. The modules that read
   gateway input deny unwrap, expect, panic, indexing and unchecked
   arithmetic. New dependencies: `md-5` 0.11, and `httparse`, `xml` and
   `zeroize` from the lock.
@@ -1377,6 +1378,8 @@ The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   cookie, the script environment and the configuration, with a synthetic
   corpus. Each target also runs in gpst-core's default `cargo test` over the
   corpus and 20,000 seeded inputs.
+- **Linear time:** a test per shape of a gateway document, up to the 1 MiB a
+  body may have, measures how the CPU time to read and apply it grows.
 - **Workspace:** `crates/gpst-core`, which held only the golden vectors, is
   now a member.
 

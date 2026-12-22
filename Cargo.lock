@@ -1057,6 +1057,7 @@ name = "gpst-core"
 version = "1.7.1"
 dependencies = [
  "httparse",
+ "libc",
  "md-5",
  "tunnel-types",
  "xml",

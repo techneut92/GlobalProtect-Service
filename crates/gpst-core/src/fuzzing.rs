@@ -2,6 +2,8 @@
 //! from `fuzz/fuzz_targets/`, and fuzz-lite below runs them in every
 //! `cargo test` over the committed corpus and seeded inputs.
 
+use std::collections::BTreeSet;
+
 use tunnel_types::configuration::{self, IpInfo, MAX_ENTRIES, MAX_TEXT, MAX_TOTAL};
 
 use crate::{
@@ -228,8 +230,8 @@ fn fields(data: &[u8]) -> Vec<String> {
     .collect()
 }
 
-/// `script_env`: arbitrary settings strings; no NUL reaches the
-/// environment.
+/// `script_env`: arbitrary settings strings; no NUL reaches the environment,
+/// and no name is in it twice.
 pub fn script_env(data: &[u8]) {
   let fields = fields(data);
   let field = |index: usize| fields.get(index).cloned();
@@ -261,7 +263,9 @@ pub fn script_env(data: &[u8]) {
     dns_domains: dns_domains.as_deref(),
   };
   let env = script_env::build(&settings, &inputs, &mut Vec::new());
+  let mut names = BTreeSet::new();
   for (name, value) in env.vars() {
+    assert!(names.insert(name), "{name} twice");
     assert!(!name.contains('\0'));
     assert!(value.as_ref().is_none_or(|value| !value.contains('\0')), "{name}");
   }

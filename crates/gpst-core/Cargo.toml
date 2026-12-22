@@ -14,5 +14,8 @@ md-5 = "0.11"
 xml = "1"
 zeroize = "1"
 
+[dev-dependencies]
+libc = "0.2"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

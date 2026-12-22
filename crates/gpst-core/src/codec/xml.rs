@@ -5,7 +5,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use xml::reader::{EventReader, ParserConfig, XmlEvent};
+use xml::{
+  attribute::OwnedAttribute,
+  namespace::Namespace,
+  reader::{EventReader, ParserConfig, XmlEvent},
+};
 
 use crate::{
   Failure, Line,
@@ -17,6 +21,15 @@ use tunnel_types::cparse::{atoi, atol, inet_pton4, inet_pton6, is_space, strtoul
 
 /// The deepest nesting read; the gateway's documents use four levels.
 const MAX_DEPTH: usize = 256;
+/// The most attributes of an element, and the most bytes of a value.
+const MAX_ATTRIBUTES: usize = 256;
+const MAX_ATTRIBUTE: usize = 4 * 1024;
+/// The most xml-rs may copy of a document's namespaces. It copies every
+/// declaration in scope for each element, and the URI for each attribute with
+/// a prefix, so without a bound the time is their number times the elements'.
+const MAX_NAMESPACE_COPIES: usize = 4 * MAX_BODY;
+/// What the map entry of a copied declaration counts for.
+const NAMESPACE_ENTRY: usize = 64;
 /// The path of the tunnel GET that needs no line.
 pub const STANDARD_TUNNEL_PATH: &str = "/ssl-tunnel-connect.sslvpn";
 
@@ -69,6 +82,21 @@ impl Element {
   }
 }
 
+/// What xml-rs copied for one element of the namespaces the document
+/// declares, which leaves out the three that every document has.
+fn namespace_copies(attributes: &[OwnedAttribute], scope: &Namespace) -> usize {
+  let declared = scope
+    .iter()
+    .filter(|(prefix, uri)| !matches!((*prefix, *uri), ("xml" | "xmlns", _) | ("", "")))
+    .flat_map(|(prefix, uri)| [NAMESPACE_ENTRY, prefix.len(), uri.len()]);
+  let of_attributes = attributes
+    .iter()
+    .filter(|attribute| attribute.name.prefix.as_deref() != Some("xml"))
+    .filter_map(|attribute| attribute.name.namespace.as_ref())
+    .map(String::len);
+  declared.chain(of_attributes).sum()
+}
+
 /// The first root element of `body`, parsed strictly, with an explicit stack
 /// so that no nesting can exhaust the thread's.
 fn parse_strict(body: &[u8]) -> Option<Element> {
@@ -79,22 +107,34 @@ fn parse_strict(body: &[u8]) -> Option<Element> {
     .ignore_comments(true)
     .trim_whitespace(false)
     .max_data_length(MAX_BODY)
-    .max_attribute_length(MAX_BODY)
+    .max_attributes(MAX_ATTRIBUTES)
+    .max_attribute_length(MAX_ATTRIBUTE)
     .max_entity_expansion_length(1024);
   let reader = EventReader::new_with_config(body, config);
   let mut stack: Vec<Element> = Vec::new();
+  let mut copied = 0usize;
   for event in reader {
     match event.ok()? {
-      XmlEvent::StartElement { name, attributes, .. } => {
-        if stack.len() >= MAX_DEPTH {
+      XmlEvent::StartElement {
+        name,
+        attributes: given,
+        namespace,
+      } => {
+        copied = copied.saturating_add(namespace_copies(&given, &namespace));
+        if stack.len() >= MAX_DEPTH || copied > MAX_NAMESPACE_COPIES {
           return None;
         }
+        // Not collected in place, which keeps the room xml-rs reserves for
+        // each element's attributes, 768 bytes, as long as the element lives.
+        let mut attributes = Vec::with_capacity(given.len());
+        attributes.extend(
+          given
+            .into_iter()
+            .map(|attribute| (attribute.name.local_name, attribute.value)),
+        );
         stack.push(Element {
           name: name.local_name,
-          attributes: attributes
-            .into_iter()
-            .map(|attribute| (attribute.name.local_name, attribute.value))
-            .collect(),
+          attributes,
           children: Vec::new(),
         });
       }
@@ -493,9 +533,9 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
-  /// Prepends a CSTP option, as openconnect's `add_option_steal` does.
+  /// Adds a CSTP option, in document order until [`getconfig`] is done.
   fn option(&mut self, name: &str, value: &str) {
-    self.options.insert(0, (name.to_owned(), value.to_owned()));
+    self.options.push((name.to_owned(), value.to_owned()));
   }
 }
 
@@ -752,10 +792,10 @@ apparent loss of connectivity or performance."
           let route = member.content();
           if exclude {
             config.option("split-exclude", &route);
-            config.split_excludes.insert(0, route);
+            config.split_excludes.push(route);
           } else {
             config.option("split-include", &route);
-            config.split_includes.insert(0, route);
+            config.split_includes.push(route);
           }
         }
       }
@@ -792,6 +832,10 @@ apparent loss of connectivity or performance."
   if nlb {
     return Err(Failure::NotSupported("NLB gateway".into()));
   }
+  // openconnect prepends to these lists; a Vec would move them each time.
+  config.options.reverse();
+  config.split_includes.reverse();
+  config.split_excludes.reverse();
   if config.keys.is_some() {
     if let (Some(gw6), Some(_)) = (gw6, &config.addr6) {
       config.probe_target = Some(IpAddr::V6(gw6));
@@ -1500,6 +1544,47 @@ mod tests {
     assert!(document(deep.as_bytes()).is_none());
     let fine = format!("{}{}", "<a>".repeat(100), "</a>".repeat(100));
     assert!(document(fine.as_bytes()).is_some());
+  }
+
+  #[test]
+  fn namespaces_are_read_up_to_their_bound() {
+    let with = |declarations: usize, members: usize| {
+      let namespaces: String = (0..declarations)
+        .map(|number| format!(" xmlns:n{number}=\"urn:example:namespace:{number}\""))
+        .collect();
+      let member = "<member xmlns=\"\">10.0.0.0/8</member>".repeat(members);
+      format!("<response{namespaces}><access-routes>{member}</access-routes></response>")
+    };
+    let root = document(with(5, 5_000).as_bytes()).unwrap();
+    assert_eq!(root.elements().next().unwrap().children.len(), 5_000);
+    assert_eq!(
+      root.attributes,
+      [],
+      "a declaration is no attribute, as in openconnect's xmlGetProp"
+    );
+    assert!(document(with(500, 50).as_bytes()).is_some());
+    assert!(document(with(500, 500).as_bytes()).is_none());
+  }
+
+  #[test]
+  fn attributes_are_read_up_to_their_bounds() {
+    let with = |count: usize, len: usize| {
+      let attributes: String = (0..count)
+        .map(|number| format!(" a{number}=\"{}\"", "x".repeat(len)))
+        .collect();
+      format!("<response{attributes}/>")
+    };
+    assert_eq!(document(with(256, 1).as_bytes()).unwrap().attributes.len(), 256);
+    assert!(document(with(257, 1).as_bytes()).is_none());
+    assert!(document(with(1, MAX_ATTRIBUTE).as_bytes()).is_some());
+    assert!(document(with(1, MAX_ATTRIBUTE + 2).as_bytes()).is_none());
+  }
+
+  #[test]
+  fn an_element_holds_no_room_for_attributes_it_does_not_have() {
+    let root = document(b"<r><a/><a b=\"1\"/></r>").unwrap();
+    let room: Vec<usize> = root.elements().map(|child| child.attributes.capacity()).collect();
+    assert_eq!(room, [0, 1]);
   }
 
   #[test]

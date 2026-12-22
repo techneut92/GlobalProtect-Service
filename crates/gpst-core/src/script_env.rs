@@ -9,7 +9,7 @@
   clippy::arithmetic_side_effects
 )]
 
-use std::net::Ipv4Addr;
+use std::{collections::BTreeMap, net::Ipv4Addr};
 
 use tunnel_types::cparse::{inet_aton, inet_pton6, is_space, strtol};
 
@@ -23,6 +23,9 @@ pub const LOG_LEVEL: i32 = 3;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Environment {
   vars: Vec<(String, Option<String>)>,
+  /// Where each name is in `vars`. A list of routes can set a few hundred
+  /// thousand.
+  places: BTreeMap<String, usize>,
 }
 
 impl Environment {
@@ -31,7 +34,7 @@ impl Environment {
   /// new entry's value to that many bytes; an entry already listed takes
   /// the whole value, as in openconnect.
   fn set(&mut self, name: &str, value: Option<&str>, truncate: usize, append: bool) {
-    if let Some((_, old)) = self.vars.iter_mut().find(|(have, _)| have == name) {
+    if let Some((_, old)) = self.places.get(name).and_then(|at| self.vars.get_mut(*at)) {
       match (append, old.as_mut(), value) {
         (true, Some(old), Some(value)) => {
           old.push(' ');
@@ -46,6 +49,7 @@ impl Environment {
       let cut = if truncate == 0 { None } else { value.get(..truncate) };
       cut.unwrap_or(value).to_owned()
     });
+    self.places.insert(name.to_owned(), self.vars.len());
     self.vars.push((name.to_owned(), value));
   }
 
@@ -55,11 +59,8 @@ impl Environment {
 
   /// The value of `name`, if it is set.
   pub fn get(&self, name: &str) -> Option<&str> {
-    self
-      .vars
-      .iter()
-      .find(|(have, _)| have == name)
-      .and_then(|(_, value)| value.as_deref())
+    let (_, value) = self.vars.get(*self.places.get(name)?)?;
+    value.as_deref()
   }
 
   /// Every name with its value, None for one to unset.
@@ -458,6 +459,8 @@ mod tests {
     // The mask ending inside a byte is refused, and the next route, at the
     // same index, sets the address untruncated.
     assert_eq!(env.get("CISCO_IPV6_SPLIT_INC_3_ADDR"), Some("fd00:60::/-5"));
+    let set_twice = |(name, _): &&(String, Option<String>)| name == "CISCO_IPV6_SPLIT_INC_3_ADDR";
+    assert_eq!(env.vars().iter().filter(set_twice).count(), 1);
     assert_eq!(env.get("CISCO_IPV6_SPLIT_INC_3_MASKLEN"), Some("-5"));
     assert_eq!(env.get("CISCO_IPV6_SPLIT_INC_4_MASKLEN"), Some("64"));
     assert_eq!(
