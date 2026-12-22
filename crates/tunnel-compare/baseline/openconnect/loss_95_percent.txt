@@ -1,0 +1,5 @@
+# Design §8.5, row loss_95_percent: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-32-g551bfb6a1338, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+loss_95_percent seed 1: gap_rtt 4.30 s, gap_up 4.30 s, first_answer 0.13 s, time_to_tls 12.15 s, time_back_to_esp -, lost 234 (0 outside the window), answers 524, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 1, end running, load 3 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+loss_95_percent seed 2: gap_rtt 3.70 s, gap_up 3.70 s, first_answer 0.10 s, time_to_tls 27.10 s, time_back_to_esp -, lost 517 (0 outside the window), answers 241, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 1, end running, load 3 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+loss_95_percent seed 3: gap_rtt 2.15 s, gap_up 2.15 s, first_answer 0.10 s, time_to_tls 10.15 s, time_back_to_esp -, lost 188 (0 outside the window), answers 570, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 1, end running, load 3 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts

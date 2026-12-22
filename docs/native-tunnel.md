@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 and 2 of §9 (`crates/tunnel-types`, `crates/gp-testgw`) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 3 of §9 (`crates/tunnel-types`, `crates/gp-testgw`, and `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -1723,45 +1723,45 @@ Each row names the tests a module must have; the source in parentheses is what t
 
 ### 8.5 The scenario matrix
 
-Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three seeds for the loss rows). The openconnect column is the baseline from runs on 2026-12-21, which PR 3 records again with the build id. DPD is 2 to 3 s, the rekey 15 to 20 s and HIP 12 to 15 s, compressed as the existing tests are (`crates/openconnect/src/vpn.rs:1111`). With whole-second halves, DPD 2 and DPD 3 both repeat after 1 s (§3.6).
+Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three seeds for the loss rows). The openconnect column is the baseline PR 3 recorded on 2026-12-22 through `Vpn::connect` with `script_tun`, built from openconnect d5094312d26a with patches 5d74e94ecbc51d67 and GnuTLS 3.8.13. `crates/tunnel-compare/baseline/openconnect/<row>.txt` holds every run of a row with its build id; `RECORD_BASELINE=1` writes it again. DPD is 2 to 3 s, the rekey 15 to 20 s and HIP 12 to 15 s, compressed as the existing tests are (`crates/openconnect/src/vpn.rs:1111`). With whole-second halves, DPD 2 and DPD 3 both repeat after 1 s (§3.6).
 
 | Scenario | Setup | openconnect | The engine must also | L2 expectation | Green from |
 |---|---|---|---|---|---|
 | `hip_check_beside_esp` | ESP, HIP 15 s, 7 s first answer | gap 0.05 s | gap at most 0.1 s; background connection = [hipreportcheck] | no gap above 2 ping intervals | 6c |
 | `hip_check_beside_tls` | TLS only, HIP 15 s, 7 s | gap 0.05 s | the same | the same | 6c |
 | `rekey_beside_tls` | TLS only, rekey 15 s, 7 s | gap 0.05 s | the same; rekey connection = [hipreportcheck, getconfig, hipreportcheck, GET] | gap at most one round of those requests | 6c |
-| `rekey_beside_esp_with_a_slow_gateway` | ESP, rekey about 1 s, 3 s first answer | gap under 1 s | connection 0 = [getconfig, hipreportcheck]; connection 1 = [hipreportcheck, getconfig, hipreportcheck] (`vpn.rs:1156-1181`) | exact request order | 6c |
-| `total_silence` | all ESP lost 3 s after the configuration | 6.84 s to TLS | TLS within `2*dpd` + 1 s, plus 5 s for a configuration over 60 s old | tunnel GET at `last_rx + 2*dpd` (+ 5 s when over 60 s) | 6b |
-| `outage_18_s` | outage from 10 to 28 s | gap 18.78 s | no session end; gap at most the outage plus openconnect's recovery | recovery at the first try after the outage, per the backoff | 6b |
-| `outage_right_after_a_rekey` | rekey 18 s, outage from 20 to 32 s | gap 13.88 s | the same | the same | 6c |
-| `loss_25_percent` | 25 % from config 1 + 3 s | stayed on ESP, gap 0.30 s | stay on ESP | no verdict | 6b |
-| `loss_60_percent` (3 seeds) | from config 1 + 8 s; and from config 2 + 6 s | lossy verdict, gaps 0.40 to 0.65 s | verdict no later; TLS until the next login within 10 min of a rekey | verdict after exactly the probes §3.8 prescribes | 6c |
-| `loss_90_percent` | from config 2 + 6 s | verdict 15 s after the rekey, gap 3.05 s | the same or sooner | as above | 6c |
-| `loss_95_percent` (3 seeds) | from config 1 + 8 s | gaps 2.60 to 4.40 s | the same or better | as above | 6b |
-| `loss_answered_with_an_unknown_spi` | 90 % answered on SPI `0xbad` | no switch in 30 s, gap 3.20 s | reproduce openconnect, count unknown SPIs | stays on ESP while `answers_probes` is unset, as openconnect | 6b |
-| `one_way_traffic` | data unanswered 9 s after the configuration, probes answered | 5 of 5 probes answered, stayed on ESP | stay on ESP, no flapping | no verdict | 6b |
+| `rekey_beside_esp_with_a_slow_gateway` | ESP, rekey about 1 s, 3 s first answer | gap 0.05 s | connection 0 = [getconfig, hipreportcheck]; connection 1 = [hipreportcheck, getconfig, hipreportcheck] (`vpn.rs:1156-1181`) | exact request order | 6c |
+| `total_silence` | all ESP lost 3 s after the configuration | 6.85 s to TLS | TLS within `2*dpd` + 1 s, plus 5 s for a configuration over 60 s old | tunnel GET at `last_rx + 2*dpd` (+ 5 s when over 60 s) | 6b |
+| `outage_18_s` | outage from 10 to 28 s | gap 18.33 s; ESP back at 28.3 s | no session end; gap at most the outage plus openconnect's recovery | recovery at the first try after the outage, per the backoff | 6b |
+| `outage_right_after_a_rekey` | rekey 18 s, outage from 20 to 32 s | gap 13.86 s | the same | the same | 6c |
+| `loss_25_percent` | 25 % from config 1 + 3 s | stayed on ESP, gaps 0.25 to 0.35 s | stay on ESP | no verdict | 6b |
+| `loss_60_percent` (3 seeds) | from config 1 + 8 s; and from config 2 + 6 s | no verdict in any of the six runs: the gateway answered five probes, or none after ESP came up; gaps 0.50 to 0.70 s | verdict no later; TLS until the next login within 10 min of a rekey | verdict after exactly the probes §3.8 prescribes | 6c |
+| `loss_90_percent` | from config 2 + 6 s | verdict 16 to 17 s after the rekey in seeds 1 and 3, then TLS until the next login; seed 2, with no probe answered after ESP came up, stayed on ESP; gaps 1.40 to 2.65 s | the same or sooner | as above | 6c |
+| `loss_95_percent` (3 seeds) | from config 1 + 8 s | verdict in every seed, TLS 10.15 to 27.10 s after the loss started; gaps 2.15 to 4.30 s | the same or better | as above | 6b |
+| `loss_answered_with_an_unknown_spi` | 90 % answered on SPI `0xbad` | seeds 1 and 2 stayed on ESP; seed 3, with a probe answered, left it after 10.10 s and logged the drops on SPI `0xbad`; gaps 1.90 to 2.65 s | reproduce openconnect, count unknown SPIs | stays on ESP while `answers_probes` is unset, as openconnect | 6b |
+| `one_way_traffic` | data unanswered 9 s after the configuration, probes answered | 5 of 5 probes answered, stayed on ESP; no answer at the device for 30.97 s | stay on ESP, no flapping | no verdict | 6b |
 | `stray_packets_on_old_spis` | every 5th answer on the previous SPI after a rekey | gap 0.10 s | gap at most 0.15 s; window undamaged | dropped as `unknown_spi` | 6c |
 | `upload_with_few_answers` | probes unanswered after 3 s, 1 in 4 data answered | stayed on ESP, gap 0.20 s | stay on ESP | no verdict | 6b |
-| `probes_answered_only_while_esp_comes_up` | lossy ESP after each rekey | TLS after the first rekey, never back | the same request order on 4 connections (`vpn.rs:1183-1209`) | exact | 6c |
-| `hip_check_dropped`, `_redirected`, `_refused` | on later connections | recorded anew in PR 3 | retry after 60 s; quit with a logout when refused | exact | 6c |
-| `hip_report_needed` | | | report submitted, tunnel up | | 6a |
-| `gateway_gone_after_the_first_connection` | | | the tunnel stays while it works; the background retries every 60 s | | 6c |
-| `silent_at_handshake`, `_getconfig`, `_hip_check` | | gives up after 30 to 32 s | the same or sooner; a cancel within 1 s | ends at 30 s exactly | 6a |
-| `no_listener` | nothing listens on the port | a negative `Exited` at once (`vpn.rs:877-902`) | `Exited(-EIO)` at once | `Exited(-EIO)` at once: `Refused` from every address | 6a |
-| `full_backlog` | the listener's backlog is full, so the SYN goes unanswered | `-EIO` after 10 to 12 s (`vpn.rs:1342-1368`) | the same | `-EIO` at 10 s per address | 6a |
-| `udp_port_unreachable` | the gateway's UDP socket closes 10 s after ESP came up | recorded in PR 3 | the same `time_to_tls` and `switches`; ESP back at the next rekey | "ESP receive error", TLS in the same step, no health failure (§3.6) | 6b |
-| `unanswered_logout` | | ends after 5 to 7 s | the same | 5 s plus the disconnect script | 6a |
-| `pause_and_disconnect_at_each_stage` | | the end codes of `vpn.rs:1280-1287` | the same class (§3.13) | `Cancelled`, or `Exited(-EINTR)` | 6a |
-| `pause_on_esp`, `pause_on_esp_quiet` | ESP carries the tunnel; a pause at 20 s. `_quiet`: no pings from 18 to 21 s | recorded in PR 3 | `on_reconnected` at once; ESP back no later | `pause_on_esp`: a new attempt at once, one probe from a new socket, `Esp` on its answer, no tunnel GET; `_quiet`: one probe and the tunnel GET in the same step (§3.13) | 6b |
-| `getconfig_redirected_to_another_host` | second listener with its own certificate | recorded in PR 3 | the same requests per host | the first try fails, the next succeeds there | 6a |
-| `outage_on_tls` | TLS only, outage from 10 to 28 s | recorded in PR 3 | no session end; recovery no later | the TLS dead peer line at `last_rx + 2*dpd`, tries per the backoff, recovery at the first try after the outage, "Tunnel re-established" | 6a |
-| `reconnect_budget_spent` | TLS only, `reconnect_timeout` 60 s; the gateway closes the tunnel connection at 10 s and refuses every connection from then on | recorded in PR 3 | the same tries and the same end | tries at 10, 20, 40 and 70 s, after logged waits of 10, 20 and 30 s; then "Reconnect failed", a logout that fails, `Exited(-EIO)` | 6a |
-| `refused_at_a_reconnect` | TLS only; the gateway closes the tunnel connection at 10 s and answers the next getconfig with `<error>Invalid authentication cookie</error>` | recorded in PR 3 | the same end; one logout | "Cookie is no longer valid, ending session" after the first try, no second try, `Exited(-EPERM)` | 6a |
-| `bad_credentials_at_a_reconnect` | as `refused_at_a_reconnect`, but HTTP 512 for the first reconnect getconfig and 200 after it | recorded in PR 3 | the same | up again at the second try, 10 s after the first, with `Event::Reconnected` | 6a |
-| `pause_during_the_reconnect_loop` | TLS only; the gateway closes the tunnel connection at 10 s and refuses connections from 10 to 14 s; a pause at 15 s | recorded in PR 3 | `on_reconnected` and the tunnel up no later | "Resuming after a pause; reconnecting" and `Event::Reconnected` at 15 s, then a try at once with a fresh budget, which succeeds, instead of the try at 20 s | 6a |
-| `rekey_policy_*` | 55 s run, `<timeout>` 75, `<lifetime>` 85 in every configuration, HIP 20 s, the floor shrunk to 10 s (`TestHooks::limits` in L4), `Interval` 12 s; times from the first configuration | `rekey_policy_openconnect` only, as openconnect has no other policy: recorded in PR 3 | rekeys, and the first one: `openconnect` 3, at 15 s; `lifetime` 2, at 25 s; `interval` 4, at 12 s; `off` none. HIP checks beside the tunnel: `off` at 20 and 40 s, `lifetime` at 20 and 45 s, none under the others, since each rekey's setup restarts the HIP clock (§3.9). No session end | those times exactly | 6c |
+| `probes_answered_only_while_esp_comes_up` | lossy ESP after each rekey | TLS after the first rekey, never back; gap 2.50 s | the same request order on 4 connections (`vpn.rs:1183-1209`) | exact | 6c |
+| `hip_check_dropped`, `_redirected`, `_refused` | on later connections | `_dropped`, `_redirected`: a retry after 60 s, whose failure ends the session with a logout, `Exited(-EINVAL)` at 74.6 and 74.4 s. `_refused`: a logout and `Exited(-EPERM)` at the first check, 14.4 s | retry after 60 s; quit with a logout when refused | exact | 6c |
+| `hip_report_needed` | | one report, gap 0.05 s | report submitted, tunnel up | | 6a |
+| `gateway_gone_after_the_first_connection` | | the tunnel stays, gap 0.05 s; the background checks at 14.8 and 74.8 s fail | the tunnel stays while it works; the background retries every 60 s | | 6c |
+| `silent_at_handshake`, `_getconfig`, `_hip_check` | | `Exited(-EIO)` after 30.03 to 30.15 s | the same or sooner; a cancel within 1 s | ends at 30 s exactly | 6a |
+| `no_listener` | nothing listens on the port | `Exited(-EIO)` at once (`vpn.rs:877-902`) | `Exited(-EIO)` at once | `Exited(-EIO)` at once: `Refused` from every address | 6a |
+| `full_backlog` | the listener's backlog is full, so the SYN goes unanswered | `Exited(-EIO)` after 10.01 s (`vpn.rs:1342-1368`) | the same | `-EIO` at 10 s per address | 6a |
+| `udp_port_unreachable` | the gateway's UDP socket closes 10 s after ESP came up | "ESP receive error", TLS 0.06 s after the socket closed, one ping lost; ESP not back, as the run has no rekey | the same `time_to_tls` and `switches`; ESP back at the next rekey | "ESP receive error", TLS in the same step, no health failure (§3.6) | 6b |
+| `unanswered_logout` | | `Cancelled` 5.02 s after the disconnect | the same | 5 s plus the disconnect script | 6a |
+| `pause_and_disconnect_at_each_stage` | | the end codes of `vpn.rs:1280-1287`: a pause gives `Exited(-EIO)` in the handshake and the HIP check, `Exited(-EINTR)` in the getconfig, and a reconnect on a running tunnel; a disconnect gives `Cancelled` | the same class (§3.13) | `Cancelled`, or `Exited(-EINTR)` | 6a |
+| `pause_on_esp`, `pause_on_esp_quiet` | ESP carries the tunnel; a pause at 20 s. `_quiet`: no pings from 18 to 21 s | `pause_on_esp`: reconnected at once, ESP again, gap 0.05 s. `_quiet`: reconnected at once onto TLS ("Failed to connect ESP tunnel; using HTTPS instead"), gap 3.05 s | `on_reconnected` at once; ESP back no later | `pause_on_esp`: a new attempt at once, one probe from a new socket, `Esp` on its answer, no tunnel GET; `_quiet`: one probe and the tunnel GET in the same step (§3.13) | 6b |
+| `getconfig_redirected_to_another_host` | second listener with its own certificate | follows no redirect: `Exited(-EINVAL)` at 0.11 s; the second host sees nothing | the same requests per host | the first try fails, the next succeeds there | 6a |
+| `outage_on_tls` | TLS only, outage from 10 to 28 s | no session end; the dead peer at 16.2 s, a try that timed out at 26.2 s, recovery at 36.3 s; gap 26.32 s | no session end; recovery no later | the TLS dead peer line at `last_rx + 2*dpd`, tries per the backoff, recovery at the first try after the outage, "Tunnel re-established" | 6a |
+| `reconnect_budget_spent` | TLS only, `reconnect_timeout` 60 s; the gateway closes the tunnel connection at 10 s and refuses every connection from then on | tries at 10, 20, 40 and 70 s, after logged waits of 10, 20 and 30 s; "Reconnect failed", a logout that fails, `Exited(-EIO)` at 70.06 s | the same tries and the same end | tries at 10, 20, 40 and 70 s, after logged waits of 10, 20 and 30 s; then "Reconnect failed", a logout that fails, `Exited(-EIO)` | 6a |
+| `refused_at_a_reconnect` | TLS only; the gateway closes the tunnel connection at 10 s and answers the next getconfig with `<error>Invalid authentication cookie</error>` | "Cookie is no longer valid, ending session" at the first try, one logout, `Exited(-EPERM)` at 10.11 s | the same end; one logout | "Cookie is no longer valid, ending session" after the first try, no second try, `Exited(-EPERM)` | 6a |
+| `bad_credentials_at_a_reconnect` | as `refused_at_a_reconnect`, but HTTP 512 for the first reconnect getconfig and 200 after it | up again at the second try, 10 s after the first; gap 10.08 s | the same | up again at the second try, 10 s after the first, with `Event::Reconnected` | 6a |
+| `pause_during_the_reconnect_loop` | TLS only; the gateway closes the tunnel connection at 10 s and refuses connections from 10 to 14 s; a pause at 15 s | a try at once at the pause, up at 15.05 s; gap 5.07 s | `on_reconnected` and the tunnel up no later | "Resuming after a pause; reconnecting" and `Event::Reconnected` at 15 s, then a try at once with a fresh budget, which succeeds, instead of the try at 20 s | 6a |
+| `rekey_policy_*` | 55 s run, `<timeout>` 75, `<lifetime>` 85 in every configuration, HIP 20 s, the floor shrunk to 10 s (`TestHooks::limits` in L4), `Interval` 12 s; times from the first configuration | `rekey_policy_openconnect` only, as openconnect has no other policy: 3 rekeys, at 15.1, 30.1 and 45.1 s; no HIP check beside the tunnel | rekeys, and the first one: `openconnect` 3, at 15 s; `lifetime` 2, at 25 s; `interval` 4, at 12 s; `off` none. HIP checks beside the tunnel: `off` at 20 and 40 s, `lifetime` at 20 and 45 s, none under the others, since each rekey's setup restarts the HIP clock (§3.9). No session end | those times exactly | 6c |
 
-`loss_answered_with_an_unknown_spi` reproduces openconnect first. `answers_probes` is set only by a probe answered more than 5 s after ESP came up (§3.8). With steady pings, no probe goes out before the loss starts, so the first probing episodes end without a verdict. That is the likely reason why openconnect stayed on ESP in its run. Whether the engine should leave ESP sooner there is decided after L2 has reproduced it.
+`loss_answered_with_an_unknown_spi` reproduces openconnect first. `answers_probes` is set only by a probe answered more than 5 s after ESP came up (§3.8). With steady pings, no probe goes out before the loss starts, so the first probing episodes end without a verdict. That is why openconnect stayed on ESP in seeds 1 and 2 of PR 3's baseline; seed 3, whose probe was answered, left it. Whether the engine should leave ESP sooner there is decided after L2 has reproduced it.
 
 ### 8.6 Comparison rules ("at least as good")
 
@@ -1777,7 +1777,7 @@ The measures, per scenario and seed:
 | `lost` | pings sent minus answered, in total and outside fault windows; pings sent in the last second of the run are left out, as their answers may still be on the way |
 | `answers` | total answers |
 | `rtt_p50`, `rtt_p99` | round trips |
-| `switches` | transport changes reported |
+| `switches` | moves between ESP and TLS that the client reported; `Negotiating`, while ESP is set up, is none |
 | `end` | the `ConnectEnd` and when, or still running |
 | `gateway_load` | TLS connections, getconfig requests, HIP checks and reports, logouts |
 | `requests_per_connection` | the request sequence per connection |
