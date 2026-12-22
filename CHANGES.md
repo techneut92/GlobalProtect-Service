@@ -1252,6 +1252,21 @@ Two new patches to openconnect, in `crates/openconnect/deps/patches`:
 of this, and `vpn_run_mainloop()` in `vpn.c`, which only tests call, allows
 ESP.
 
+## 2026-12-22 - Neutral tunnel types (#86)
+
+The first step of the native tunnel engine of `docs/native-tunnel.md`:
+
+- **`crates/tunnel-types` (new):** the types a tunnel engine reports and
+  gpservice consumes, moved from the openconnect crate without a change in
+  behaviour: `Transport`, `InterfaceAddress`, `Configuration`, `Statistics`,
+  `CertificateProblem` and `PeerCertRejection` from `src/tunnel.rs`,
+  `ConnectEnd`, `VpnSessionInfo`, `VpnSessionWarning` and `LOGOUT_TIMEOUT` from
+  `src/vpn.rs`. The documentation of `Transport::Negotiating` now says that
+  packets wait in a queue while ESP is set up, as openconnect does, instead of
+  taking the TLS channel.
+- **openconnect crate:** depends on tunnel-types and re-exports every moved
+  item from its root, so gpservice and gpclient compile unchanged.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
