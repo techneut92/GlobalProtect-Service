@@ -7,6 +7,9 @@ members = [
   "apps/gpservice",
   "apps/gpauth",
 ]
+# What a build without -p or --workspace builds, as the Nix package does: the
+# shipped crates only, so that no test-only crate or feature reaches a package.
+default-members = ["apps/gpclient", "apps/gpservice", "apps/gpauth"]
 
 [workspace.package]
 rust-version = "1.95"

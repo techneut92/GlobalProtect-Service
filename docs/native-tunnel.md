@@ -80,7 +80,7 @@ It exists for two reasons. The tunnel's behaviour then lives in Rust that the pr
 | `crates/tunnel-compare` | dev only, `publish = false` | gp-testgw, gpst (feature `testing`), gpst-core, tunnel-types, openconnect (feature `testing`); cc as a build dependency | One scenario set run against openconnect and the engine; byte-compatibility tests; the differential route test; the C oracles (§8.7) |
 | `fuzz/` | outside the workspace | gpst-core | cargo-fuzz targets, run by hand on nightly |
 
-The workspace takes `crates/*` as members (`Cargo.toml:4-9`), so the new crates join it without a change there. `fuzz/` sits outside that glob. The Makefile builds only `-p gpclient -p gpservice -p gpauth` (`Makefile:103`), so the two dev-only crates never reach a package.
+The workspace takes `crates/*` as members (`Cargo.toml:4-9`), so the new crates join it without a change there. `fuzz/` sits outside that glob. A build that selects every member would unify the dev-only crates' features, such as `gpapi/test-support`, into the shipped binaries. So the Makefile builds only `-p gpclient -p gpservice -p gpauth` (`Makefile:103`), and the workspace's `default-members` lists only those three (`Cargo.toml`), which is what the Nix package builds, as it passes no `-p`. The two dev-only crates therefore never reach a package; the CI guard of §8.10 checks it.
 
 ```
 tunnel-types <------------------ openconnect (re-exports the moved types)
@@ -1864,7 +1864,7 @@ The existing `FakeLink` tests stay as they are. New tests:
 
 Added to `.github/workflows/build.yaml`, beside `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` (`build.yaml:91-97`):
 
-- `cargo tree -e normal,build,features -p gpservice` must show neither `openconnect/testing` nor `gpst/testing`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
+- `cargo tree -e normal,build,features` without `-p`, so over the default members gpclient, gpservice and gpauth together, as a package build takes them (§2.1), must show none of `openconnect/testing`, `gpst/testing` and `gpapi/test-support`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
 - `cargo tree -e normal -p gpst-core` must show neither `tokio` nor `rustls`, and `cargo build -p gpst-core` must succeed on its own. `-e normal` leaves out dev-dependencies: gpst-core's tests use gp-testgw, which pulls in gpapi and with it tokio and rustls, and a plain `cargo tree` would show them.
 - `readelf -d target/release/gpservice | grep NEEDED` must equal a committed list in `packaging/tests/`.
 - The existing Alpine, arm64 and Nix builds and `packaging/tests/gpservice.sh` must pass.

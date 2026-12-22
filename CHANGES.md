@@ -1284,11 +1284,15 @@ The second step of `docs/native-tunnel.md`, for tests only:
   `src/test_gateway.rs` is removed. A `testing` feature exposes
   `testing::run_mainloop`, `testing::split_route` and a HIP interval option
   (a `hip_interval` field in `vpn_options`, set with
-  `openconnect_set_trojan_interval()`). CI checks that gpservice's normal build
-  does not have that feature.
+  `openconnect_set_trojan_interval()`).
 - **gpapi:** certificate issuance for tests moves from the `cfg(test)` module
   `src/test_support.rs` into the `testing` module of the `test-support`
   feature, which is now also built for gpapi's own tests.
+- **Workspace:** `default-members` lists gpclient, gpservice and gpauth, so a
+  build without `-p`, such as the Nix package, builds only the shipped crates
+  and none of the test features. CI checks that their normal build has
+  neither the openconnect crate's `testing` feature nor gpapi's
+  `test-support`.
 
 ### Third-party components
 

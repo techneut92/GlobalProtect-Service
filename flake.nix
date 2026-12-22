@@ -34,9 +34,9 @@
         };
       in
       {
-        # For `nix build`. Builds the whole backend workspace (gpservice, the
-        # gpclient CLI, gpauth) straight from source. The graphical client is a
-        # separate project (gp-client) and is not built here.
+        # For `nix build`. Builds the workspace's default members (gpservice,
+        # the gpclient CLI, gpauth) straight from source. The graphical client
+        # is a separate project (gp-client) and is not built here.
         #
         # The openconnect/libxml2 git submodules are compiled by
         # crates/openconnect/build.rs, so the flake source must include them.
