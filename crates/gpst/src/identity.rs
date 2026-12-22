@@ -1,0 +1,507 @@
+//! The client certificate: from a PKCS#11 token, or from a file.
+
+use std::{
+  fmt,
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use gpapi::utils::{
+  pkcs11::{TokenError, TokenErrorKind, client_cert_resolver, protocol_versions},
+  redact::redact_pkcs11_pin,
+  request::{OpenSslIdentity, openssl_identity},
+};
+use gpst_core::Line;
+use openssl::{
+  asn1::{Asn1Time, Asn1TimeRef},
+  nid::Nid,
+  pkey::Id,
+  x509::{X509, X509NameEntryRef, X509Ref},
+};
+use rustls::{
+  Error, SignatureAlgorithm, SignatureScheme, SupportedProtocolVersion,
+  client::ResolvesClientCert,
+  sign::{CertifiedKey, Signer, SigningKey},
+};
+use zeroize::Zeroizing;
+
+/// How long before its end a client certificate gets a line, as
+/// openconnect's default.
+const EXPIRES_SOON: i64 = 60 * 86_400;
+
+/// Where the client certificate comes from. The secrets in it are cleared on
+/// drop.
+pub enum Source {
+  Pkcs11 {
+    uri: Zeroizing<String>,
+    key_uri: Option<Zeroizing<String>>,
+    uid: u32,
+    present: Present,
+  },
+  File {
+    cert: Zeroizing<Vec<u8>>,
+    key: Option<Zeroizing<Vec<u8>>>,
+    password: Option<Zeroizing<String>>,
+  },
+  /// A signer of a test, and whether its token is there.
+  #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+  Signer {
+    resolver: Arc<dyn ResolvesClientCert>,
+    present: Present,
+  },
+}
+
+/// Whether the token is there. It can block.
+pub type Present = Arc<dyn Fn() -> bool + Send + Sync>;
+/// The token's words when it refused the PIN, for all that share it.
+pub type Refused = Arc<Mutex<Option<String>>>;
+
+pub enum Identity {
+  File(OpenSslIdentity),
+  Token(Token),
+}
+
+/// The identity on a token, which every connection of an attempt shares.
+pub struct Token {
+  pub resolver: Arc<dyn ResolvesClientCert>,
+  pub versions: &'static [&'static SupportedProtocolVersion],
+  pub present: Present,
+  pub refused: Refused,
+}
+
+/// Why there is no identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoIdentity {
+  /// The token is absent.
+  Gone(String),
+  /// The token refused the PIN.
+  PinRefused(String),
+  /// Nothing here signs with such a key (design §4.7).
+  Unsupported(String),
+  Failed(String),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Source {
+  /// Opens the identity, with the lines to log. It can block for as long as
+  /// a token takes. A card locks after a few wrong PINs, so once `refused`
+  /// holds the token's words nothing asks it again.
+  pub fn open(&self, refused: &Refused) -> Result<(Identity, Vec<Line>), NoIdentity> {
+    let mut asked = lock(refused);
+    if let Some(text) = &*asked {
+      return Err(NoIdentity::PinRefused(text.clone()));
+    }
+    let opened = self.open_once(refused);
+    if let Err(NoIdentity::PinRefused(text)) = &opened {
+      *asked = Some(text.clone());
+    }
+    opened
+  }
+
+  fn open_once(&self, refused: &Refused) -> Result<(Identity, Vec<Line>), NoIdentity> {
+    let identity = match self {
+      Source::Pkcs11 {
+        uri,
+        key_uri,
+        uid,
+        present,
+      } => {
+        let key_uri = key_uri.as_ref().map(|uri| uri.as_str());
+        let resolver = client_cert_resolver(uri, key_uri, None, *uid).map_err(|error| no_token(&error, present))?;
+        Identity::Token(Token::new(resolver, present, refused)?)
+      }
+      Source::File { cert, key, password } => {
+        let key = key.as_ref().map(|key| key.as_slice());
+        let password = password.as_ref().map(|password| password.as_str());
+        let identity = openssl_identity(cert, key, password).map_err(|error| NoIdentity::Failed(chain(&error)))?;
+        file_key_signs(identity.key.id())?;
+        Identity::File(identity)
+      }
+      Source::Signer { resolver, present } => Identity::Token(Token::new(Arc::clone(resolver), present, refused)?),
+    };
+    let lines = identity.certificate().map(|cert| lines(&cert)).unwrap_or_default();
+    Ok((identity, lines))
+  }
+}
+
+impl Identity {
+  fn certificate(&self) -> Option<X509> {
+    match self {
+      Identity::File(identity) => Some(identity.certificate.clone()),
+      Identity::Token(token) => X509::from_der(token.resolver.resolve(&[], &SCHEMES)?.cert.first()?).ok(),
+    }
+  }
+}
+
+impl Token {
+  fn new(resolver: Arc<dyn ResolvesClientCert>, present: &Present, refused: &Refused) -> Result<Token, NoIdentity> {
+    if let Some(certified) = resolver.resolve(&[], &SCHEMES)
+      && certified.key.choose_scheme(&SCHEMES).is_none()
+    {
+      return Err(cannot_sign(&format!("{:?}", certified.key.algorithm())));
+    }
+    Ok(Token {
+      versions: protocol_versions(resolver.as_ref()),
+      resolver,
+      present: Arc::clone(present),
+      refused: Arc::clone(refused),
+    })
+  }
+}
+
+/// Every scheme a client key can sign with.
+const SCHEMES: [SignatureScheme; 11] = [
+  SignatureScheme::RSA_PSS_SHA256,
+  SignatureScheme::RSA_PSS_SHA384,
+  SignatureScheme::RSA_PSS_SHA512,
+  SignatureScheme::ECDSA_NISTP256_SHA256,
+  SignatureScheme::ECDSA_NISTP384_SHA384,
+  SignatureScheme::ECDSA_NISTP521_SHA512,
+  SignatureScheme::ED25519,
+  SignatureScheme::ED448,
+  SignatureScheme::RSA_PKCS1_SHA256,
+  SignatureScheme::RSA_PKCS1_SHA384,
+  SignatureScheme::RSA_PKCS1_SHA512,
+];
+
+fn cannot_sign(algorithm: &str) -> NoIdentity {
+  NoIdentity::Unsupported(format!("client key: {algorithm} is not supported"))
+}
+
+fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
+  let text = chain(error);
+  let Some(token) = TokenError::from_error(error) else {
+    return NoIdentity::Failed(text);
+  };
+  match token.unsupported_algorithm() {
+    Some(algorithm) => cannot_sign(algorithm),
+    None if is_pin(token.kind) => NoIdentity::PinRefused(text),
+    None if !present() => NoIdentity::Gone(text),
+    None => NoIdentity::Failed(text),
+  }
+}
+
+/// An error with its causes, without a PIN.
+fn chain(error: &anyhow::Error) -> String {
+  redact_pkcs11_pin(&format!("{error:#}"))
+}
+
+/// The token refused the PIN, so trying it again could lock the token.
+fn is_pin(kind: TokenErrorKind) -> bool {
+  match kind {
+    TokenErrorKind::PinIncorrect | TokenErrorKind::PinLocked | TokenErrorKind::PinRejected => true,
+    TokenErrorKind::TokenRemoved | TokenErrorKind::TokenError => false,
+  }
+}
+
+fn file_key_signs(id: Id) -> Result<(), NoIdentity> {
+  match id {
+    Id::RSA | Id::RSA_PSS | Id::EC | Id::ED25519 | Id::ED448 => Ok(()),
+    Id::DSA => Err(cannot_sign("DSA")),
+    id => Err(cannot_sign(&format!("key type {}", id.as_raw()))),
+  }
+}
+
+/// openconnect's lines for the certificate in use (`oc/gnutls.c:363-408`,
+/// `:1678-1684`).
+fn lines(certificate: &X509Ref) -> Vec<Line> {
+  let mut lines = Vec::new();
+  if let Some((left, date)) = expiry(certificate.not_after()) {
+    if left < 0 {
+      lines.push(Line::error(format!("Client certificate has expired at: {date}")));
+    } else if left < EXPIRES_SOON {
+      lines.push(Line::error(format!("Client certificate expires soon at: {date}")));
+    }
+  }
+  lines.push(Line::info(format!("Using client certificate '{}'", name(certificate))));
+  lines
+}
+
+/// The common name, or the whole subject without one.
+fn name(certificate: &X509Ref) -> String {
+  let subject = certificate.subject_name();
+  let text = |entry: &X509NameEntryRef| entry.data().to_string().unwrap_or_default();
+  if let Some(name) = subject.entries_by_nid(Nid::COMMONNAME).next() {
+    return text(name);
+  }
+  let parts = subject.entries().map(|entry| {
+    let kind = entry.object().nid().short_name().unwrap_or("?");
+    format!("{kind}={}", text(entry))
+  });
+  parts.collect::<Vec<_>>().join(",")
+}
+
+/// The seconds until `time`, and its date as openconnect writes it.
+fn expiry(time: &Asn1TimeRef) -> Option<(i64, String)> {
+  const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ];
+  let since = |from: &Asn1TimeRef| {
+    let diff = from.diff(time).ok()?;
+    Some(i64::from(diff.days) * 86_400 + i64::from(diff.secs))
+  };
+  let left = since(&*Asn1Time::days_from_now(0).ok()?)?;
+  let unix: libc::time_t = since(&*Asn1Time::from_unix(0).ok()?)?;
+  // SAFETY: a tm of zeros is valid, and gmtime_r fills it from a valid time.
+  let tm = unsafe {
+    let mut tm: libc::tm = std::mem::zeroed();
+    (!libc::gmtime_r(&raw const unix, &raw mut tm).is_null()).then_some(tm)?
+  };
+  let day = DAYS.get(usize::try_from(tm.tm_wday).ok()?)?;
+  let month = MONTHS.get(usize::try_from(tm.tm_mon).ok()?)?;
+  let year = i64::from(tm.tm_year) + 1900;
+  let date = format!(
+    "{day}, {:02} {month} {year} {:02}:{:02}:{:02} GMT",
+    tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+  );
+  Some((left, date))
+}
+
+/// What the signer of one handshake did. The engine learns from it why the
+/// handshake failed, and never asks a token twice that refused the PIN.
+#[derive(Debug)]
+pub struct Watch {
+  outcome: Mutex<Outcome>,
+  refused: Refused,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Outcome {
+  #[default]
+  Nothing,
+  /// The key signs with none of the schemes the gateway accepts.
+  NoScheme,
+  Failed(String),
+  PinRefused(String),
+}
+
+impl Watch {
+  pub fn new(refused: Refused) -> Arc<Watch> {
+    Arc::new(Watch {
+      outcome: Mutex::default(),
+      refused,
+    })
+  }
+
+  pub fn outcome(&self) -> Outcome {
+    lock(&self.outcome).clone()
+  }
+
+  fn set(&self, outcome: Outcome) {
+    *lock(&self.outcome) = outcome;
+  }
+
+  /// Signs with `sign`, unless the token refused the PIN before. The lock is
+  /// held meanwhile, so that of two handshakes at once only one gives a wrong
+  /// PIN.
+  fn sign(&self, sign: impl FnOnce() -> Result<Vec<u8>, Error>) -> Result<Vec<u8>, Error> {
+    let mut refused = lock(&self.refused);
+    if let Some(text) = &*refused {
+      self.set(Outcome::PinRefused(text.clone()));
+      return Err(Error::General(text.clone()));
+    }
+    sign().inspect_err(|error| {
+      let token = match error {
+        Error::Other(other) => other.0.downcast_ref::<TokenError>(),
+        _ => None,
+      };
+      let text = redact_pkcs11_pin(&token.map_or_else(|| error.to_string(), TokenError::to_string));
+      if token.is_some_and(|token| is_pin(token.kind)) {
+        *refused = Some(text.clone());
+        self.set(Outcome::PinRefused(text));
+      } else {
+        self.set(Outcome::Failed(text));
+      }
+    })
+  }
+}
+
+/// The identity of the token, watched for one connection.
+pub struct Watched {
+  pub inner: Arc<dyn ResolvesClientCert>,
+  pub watch: Arc<Watch>,
+}
+
+impl fmt::Debug for Watched {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("Watched")
+  }
+}
+
+impl ResolvesClientCert for Watched {
+  fn resolve(&self, hints: &[&[u8]], schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+    let certified = self.inner.resolve(hints, schemes)?;
+    let key = WatchedKey {
+      inner: Arc::clone(&certified.key),
+      watch: Arc::clone(&self.watch),
+    };
+    Some(Arc::new(CertifiedKey {
+      cert: certified.cert.clone(),
+      key: Arc::new(key),
+      ocsp: certified.ocsp.clone(),
+    }))
+  }
+
+  fn has_certs(&self) -> bool {
+    self.inner.has_certs()
+  }
+}
+
+#[derive(Debug)]
+struct WatchedKey {
+  inner: Arc<dyn SigningKey>,
+  watch: Arc<Watch>,
+}
+
+impl SigningKey for WatchedKey {
+  fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+    let Some(inner) = self.inner.choose_scheme(offered) else {
+      self.watch.set(Outcome::NoScheme);
+      return None;
+    };
+    Some(Box::new(WatchedSigner {
+      inner,
+      watch: Arc::clone(&self.watch),
+    }))
+  }
+
+  fn algorithm(&self) -> SignatureAlgorithm {
+    self.inner.algorithm()
+  }
+}
+
+#[derive(Debug)]
+struct WatchedSigner {
+  inner: Box<dyn Signer>,
+  watch: Arc<Watch>,
+}
+
+impl Signer for WatchedSigner {
+  fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+    self.watch.sign(|| self.inner.sign(message))
+  }
+
+  fn scheme(&self) -> SignatureScheme {
+    self.inner.scheme()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use gpapi::testing::{Issued, issue, issue_for};
+  use gpst_core::Level;
+  use openssl::{dsa::Dsa, pkey::PKey};
+
+  use super::*;
+
+  fn texts(certificate: &X509Ref) -> Vec<(Level, String)> {
+    lines(certificate)
+      .into_iter()
+      .map(|line| (line.level, line.text))
+      .collect()
+  }
+
+  #[test]
+  fn the_certificate_and_its_end_get_openconnects_lines() {
+    let using = (Level::Info, "Using client certificate 'client'".to_owned());
+    let valid = issue("client", (-1, 61), None, false);
+    assert_eq!(texts(&valid.cert), std::slice::from_ref(&using));
+
+    let shown = |days| {
+      let issued = issue("client", (-30, days), None, false);
+      let lines = texts(&issued.cert);
+      assert_eq!((lines.len(), &lines[1]), (2, &using));
+      assert_eq!(lines[0].0, Level::Error);
+      lines[0].1.clone()
+    };
+    assert!(shown(59).starts_with("Client certificate expires soon at: "));
+    assert!(shown(-1).starts_with("Client certificate has expired at: "));
+  }
+
+  #[test]
+  fn a_date_is_written_as_openconnect_writes_it() {
+    let time = Asn1Time::from_unix(1_792_938_605).unwrap();
+    assert_eq!(expiry(&time).unwrap().1, "Sun, 25 Oct 2026 14:30:05 GMT");
+    let time = Asn1Time::from_unix(951_782_400).unwrap();
+    let (left, date) = expiry(&time).unwrap();
+    assert_eq!(date, "Tue, 29 Feb 2000 00:00:00 GMT");
+    assert!(left < 0);
+  }
+
+  #[test]
+  fn a_certificate_without_a_common_name_is_named_by_its_subject() {
+    let mut name_of = openssl::x509::X509NameBuilder::new().unwrap();
+    name_of.append_entry_by_text("O", "Example").unwrap();
+    name_of.append_entry_by_text("OU", "Clients").unwrap();
+    let mut builder = X509::builder().unwrap();
+    builder.set_subject_name(&name_of.build()).unwrap();
+    assert_eq!(name(&builder.build()), "O=Example,OU=Clients");
+  }
+
+  fn file(issued: &Issued) -> Source {
+    Source::File {
+      cert: Zeroizing::new(issued.cert.to_pem().unwrap()),
+      key: Some(Zeroizing::new(issued.key.private_key_to_pem_pkcs8().unwrap())),
+      password: None,
+    }
+  }
+
+  #[test]
+  fn a_key_no_library_signs_with_is_told_before_any_connection() {
+    let ca = issue("CA", (-1, 30), None, true);
+    let dsa = PKey::from_dsa(Dsa::generate(2048).unwrap()).unwrap();
+    let client = issue_for(dsa, "client", (-1, 30), Some(&ca), false);
+    let Err(error) = file(&client).open(&Refused::default()) else {
+      panic!("a DSA key was taken");
+    };
+    let reason = "client key: DSA is not supported";
+    assert_eq!(error, NoIdentity::Unsupported(reason.into()));
+
+    let client = issue("client", (-1, 90), Some(&ca), false);
+    let (identity, lines) = file(&client)
+      .open(&Refused::default())
+      .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(matches!(identity, Identity::File(_)) && lines.len() == 1);
+  }
+
+  #[test]
+  fn a_file_that_does_not_load_says_why_without_its_bytes() {
+    let source = Source::File {
+      cert: Zeroizing::new(b"-----BEGIN CERTIFICATE-----\nsecret\n-----END CERTIFICATE-----\n".to_vec()),
+      key: None,
+      password: Some(Zeroizing::new("hunter2".into())),
+    };
+    let Err(NoIdentity::Failed(text)) = source.open(&Refused::default()) else {
+      panic!("a broken file was taken");
+    };
+    assert!(
+      !text.is_empty() && !text.contains("secret") && !text.contains("hunter2"),
+      "{text}"
+    );
+  }
+
+  #[test]
+  fn a_token_that_refused_the_pin_is_not_asked_again() {
+    let refused = Refused::default();
+    let token_error = |kind| Error::Other(rustls::OtherError(Arc::new(TokenError::new(kind, "C_Login failed"))));
+
+    let watch = Watch::new(Arc::clone(&refused));
+    watch
+      .sign(|| Err(token_error(TokenErrorKind::TokenRemoved)))
+      .unwrap_err();
+    assert!(matches!(watch.outcome(), Outcome::Failed(_)));
+    watch.sign(|| Ok(vec![1])).unwrap();
+    watch
+      .sign(|| Err(token_error(TokenErrorKind::PinIncorrect)))
+      .unwrap_err();
+    let told = Outcome::PinRefused("Incorrect PIN: C_Login failed".into());
+    assert_eq!(watch.outcome(), told);
+
+    let next = Watch::new(refused);
+    next.sign(|| panic!("the token was asked again")).unwrap_err();
+    assert_eq!(next.outcome(), told);
+  }
+}

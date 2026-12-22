@@ -1,0 +1,38 @@
+[package]
+name = "gpst"
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpapi = { path = "../gpapi" }
+gpst-core = { path = "../gpst-core" }
+tunnel-types = { path = "../tunnel-types" }
+getrandom = "0.4"
+libc = "0.2"
+log.workspace = true
+openssl.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+socket2 = "0.6"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+uzers.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+gpst = { path = ".", features = ["testing"] }
+gpapi = { path = "../gpapi", features = ["test-support"] }
+gp-testgw = { path = "../gp-testgw" }
+tempfile.workspace = true
+
+[[test]]
+name = "l3"
+path = "tests/l3/main.rs"
+
+[features]
+# TestHooks and an injected tun device. No shipped crate enables it.
+testing = []
