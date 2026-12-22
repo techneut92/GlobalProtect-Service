@@ -237,7 +237,9 @@ impl EspHealth {
   }
 
   /// When the core must poll again: the next probe while probing, otherwise
-  /// the end of a window that holds enough sends to be judged.
+  /// the end of a window that holds enough sends to be judged. It counts
+  /// only in `Esp`, like [`poll`](Self::poll): a rekey, a pause or a receive
+  /// error leaves `Esp` without telling the health.
   pub fn deadline(&self) -> Option<Time> {
     if let Some(due) = self.next_probe {
       return Some(due);
@@ -275,6 +277,7 @@ impl EspHealth {
       )));
     }
     self.next_probe = None;
+    self.window_sent = 0;
   }
 
   /// The gateway handed out new keys, for a rekey or for a new connection
@@ -452,10 +455,11 @@ mod tests {
     assert_eq!(health.deadline(), None, "probing ended");
     let probed = now + 100;
 
-    send(&mut health, probed + 1000, 10);
-    assert_eq!(poll(&mut health, probed + 3000), Verdict::None, "within the pause");
-    send(&mut health, probed + 10_000, 10);
-    assert_eq!(poll(&mut health, probed + 12_000), Verdict::Probe, "after the pause");
+    let mut later = health.clone();
+    send(&mut health, probed + 7999, 10);
+    assert_eq!(poll(&mut health, probed + 9999), Verdict::None, "within the pause");
+    send(&mut later, probed + 8000, 10);
+    assert_eq!(poll(&mut later, probed + 10_000), Verdict::Probe, "the pause is over");
   }
 
   #[test]
@@ -717,6 +721,19 @@ mod tests {
       ]
     );
     assert_eq!(health.deadline(), None);
+  }
+
+  /// ESP that failed is not polled again before it comes back, so a window
+  /// it left behind must not ask for that.
+  #[test]
+  fn a_failure_leaves_no_deadline() {
+    for lossy in [false, true] {
+      let mut health = running();
+      send(&mut health, 110_000, 10);
+      assert_eq!(health.deadline(), Some(ms(112_000)));
+      health.failed(ms(111_000), lossy, &mut Vec::new());
+      assert_eq!(health.deadline(), None);
+    }
   }
 
   #[test]

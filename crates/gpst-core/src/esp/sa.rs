@@ -17,6 +17,7 @@ use hmac::{Hmac, Mac as _};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use super::{
   keys::{DirectionKeys, EspKeys},
@@ -34,7 +35,7 @@ pub const SEQ_REKEY: u64 = (1 << 32) - (1 << 20);
 pub const SEQ_END: u64 = (1 << 32) - 1;
 
 const BLOCK: usize = 16;
-/// The padding bytes `1, 2, ...`, at most a block less one.
+/// The padding bytes `seal` adds: `1, 2, ...`, at most a block less one.
 const PAD: [u8; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 /// Blocks decrypted together, which the AES backends do in parallel.
 const PARALLEL: usize = 8;
@@ -262,7 +263,7 @@ impl Gcm {
 
 enum Cipher {
   Cbc { aes: Aes, mac: Hmacs },
-  Gcm { gcm: Gcm, salt: [u8; 4] },
+  Gcm { gcm: Gcm, salt: Zeroizing<[u8; 4]> },
 }
 
 impl Cipher {
@@ -277,7 +278,7 @@ impl Cipher {
       }),
       None => Ok(Cipher::Gcm {
         gcm: Gcm::new(suite, &keys.enc)?,
-        salt: keys.salt,
+        salt: Zeroizing::new(keys.salt),
       }),
     }
   }
@@ -399,7 +400,7 @@ impl Outbound {
   /// number spent.
   pub fn seal(
     &mut self,
-    packet: Packet,
+    mut packet: Packet,
     next_header: Option<u8>,
     rng: &mut dyn Rng,
     lines: &mut Vec<Line>,
@@ -410,9 +411,10 @@ impl Outbound {
     let seq = self.next_seq as u32;
     self.next_seq = self.next_seq.saturating_add(1);
     let next_header = next_header.unwrap_or_else(|| next_header_of(packet.data()));
+    self.pad(&mut packet, next_header);
     match &self.cipher {
       Cipher::Cbc { aes, mac } => {
-        let (datagram, next_iv) = self.seal_cbc(aes, mac, packet, next_header, seq, self.iv);
+        let (datagram, next_iv) = self.seal_cbc(aes, mac, packet, seq, self.iv);
         self.iv = next_iv;
         Ok(datagram)
       }
@@ -422,7 +424,7 @@ impl Outbound {
           lines.push(Line::error(SealError::Rng.to_string()));
           return Err(SealError::Rng);
         }
-        self.seal_gcm(gcm, *salt, packet, next_header, seq, iv)
+        self.seal_gcm(gcm, salt, packet, seq, iv)
       }
     }
   }
@@ -430,33 +432,42 @@ impl Outbound {
   /// The datagram that [`seal`](Self::seal) gives `packet` with `seq` and
   /// `iv`, which has the suite's IV length; the association's own state
   /// stays as it is.
-  pub fn seal_with_iv(&self, packet: Packet, next_header: u8, seq: u32, iv: &[u8]) -> Result<Packet, SealError> {
+  pub fn seal_with_iv(&self, mut packet: Packet, next_header: u8, seq: u32, iv: &[u8]) -> Result<Packet, SealError> {
+    self.pad(&mut packet, next_header);
+    self.seal_payload(packet, seq, iv)
+  }
+
+  /// The datagram for a whole `payload`, trailer included. The peer holds
+  /// the keys too, so it may send one that [`seal`](Self::seal) never builds.
+  pub(crate) fn seal_payload(&self, payload: Packet, seq: u32, iv: &[u8]) -> Result<Packet, SealError> {
     match &self.cipher {
       Cipher::Cbc { aes, mac } => {
         let iv = iv.try_into().map_err(|_| SealError::Cipher)?;
-        Ok(self.seal_cbc(aes, mac, packet, next_header, seq, iv).0)
+        Ok(self.seal_cbc(aes, mac, payload, seq, iv).0)
       }
       Cipher::Gcm { gcm, salt } => {
         let iv = iv.try_into().map_err(|_| SealError::Cipher)?;
-        self.seal_gcm(gcm, *salt, packet, next_header, seq, iv)
+        self.seal_gcm(gcm, salt, payload, seq, iv)
       }
     }
+  }
+
+  /// openconnect's padding and the trailer: whole blocks, which GCM counts
+  /// from its 8-byte IV on.
+  fn pad(&self, packet: &mut Packet, next_header: u8) {
+    let padlen = if self.suite.is_gcm() {
+      let aligned = packet.len().saturating_add(2).saturating_add(self.suite.iv_len()) % BLOCK;
+      BLOCK.saturating_sub(aligned) % BLOCK
+    } else {
+      15usize.saturating_sub(packet.len().saturating_add(1) % BLOCK)
+    };
+    trailer(packet, padlen, next_header);
   }
 
   /// Encrypt, then MAC over SPI, sequence number, IV and ciphertext. The
   /// next IV is the AES encryption, in the continuing chain, of the first
   /// block of the whole MAC, as in GnuTLS's build (`oc/gnutls-esp.c:410-416`).
-  fn seal_cbc(
-    &self,
-    aes: &Aes,
-    mac: &Hmacs,
-    mut packet: Packet,
-    next_header: u8,
-    seq: u32,
-    iv: [u8; BLOCK],
-  ) -> (Packet, [u8; BLOCK]) {
-    let padlen = 15usize.saturating_sub(packet.len().saturating_add(1) % BLOCK);
-    trailer(&mut packet, padlen, next_header);
+  fn seal_cbc(&self, aes: &Aes, mac: &Hmacs, mut packet: Packet, seq: u32, iv: [u8; BLOCK]) -> (Packet, [u8; BLOCK]) {
     let last = cbc_encrypt(aes, iv, packet.data_mut());
     packet.push_front(&iv);
     packet.push_front(&seq.to_be_bytes());
@@ -474,15 +485,11 @@ impl Outbound {
   fn seal_gcm(
     &self,
     gcm: &Gcm,
-    salt: [u8; 4],
+    salt: &[u8; 4],
     mut packet: Packet,
-    next_header: u8,
     seq: u32,
     iv: [u8; 8],
   ) -> Result<Packet, SealError> {
-    let aligned = packet.len().saturating_add(2).saturating_add(iv.len()) % BLOCK;
-    let padlen = BLOCK.saturating_sub(aligned) % BLOCK;
-    trailer(&mut packet, padlen, next_header);
     let mut aad = [0u8; 8];
     aad
       .iter_mut()
@@ -500,11 +507,11 @@ impl Outbound {
   }
 }
 
-fn nonce(salt: [u8; 4], iv: [u8; 8]) -> [u8; 12] {
+fn nonce(salt: &[u8; 4], iv: [u8; 8]) -> [u8; 12] {
   let mut nonce = [0u8; 12];
   nonce
     .iter_mut()
-    .zip(salt.into_iter().chain(iv))
+    .zip(salt.iter().copied().chain(iv))
     .for_each(|(nonce, byte)| *nonce = byte);
   nonce
 }
@@ -610,7 +617,7 @@ impl Inbound {
         let tag = tag.get_mut(..icv).ok_or(Dropped::Short)?;
         tag.copy_from_slice(data.get(payload_end..).ok_or(Dropped::Short)?);
         let sealed = datagram.data_mut().get_mut(header..payload_end).ok_or(Dropped::Short)?;
-        if !gcm.open(nonce(*salt, iv), &aad, sealed, tag) {
+        if !gcm.open(nonce(salt, iv), &aad, sealed, tag) {
           return Err(Dropped::Forged);
         }
       }
@@ -649,10 +656,11 @@ impl Inbound {
       return Err(padding);
     };
     if !self.suite.is_gcm() {
+      // A gateway may pad by more than the least that fills a block.
       let pad = payload
         .get(inner_len..inner_len.saturating_add(padlen))
         .unwrap_or_default();
-      if pad != PAD.get(..padlen).unwrap_or_default() {
+      if pad.iter().zip(1..=u8::MAX).any(|(byte, expected)| *byte != expected) {
         return Err(padding);
       }
     }
@@ -681,6 +689,7 @@ mod tests {
   use std::collections::{HashSet, VecDeque};
 
   use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
+  use zeroize::ZeroizeOnDrop;
 
   use super::*;
   use crate::{
@@ -768,7 +777,7 @@ mod tests {
         cbc_decrypt(&aes, wire[8..24].try_into().unwrap(), &mut payload);
       }
       Cipher::Gcm { gcm, salt } => {
-        let nonce = nonce(salt, wire[8..16].try_into().unwrap());
+        let nonce = nonce(&salt, wire[8..16].try_into().unwrap());
         assert!(gcm.open(nonce, &wire[..8], &mut payload, &wire[end..]));
       }
     }
@@ -778,28 +787,10 @@ mod tests {
   /// An authentic datagram with any `payload`, which ends in the trailer:
   /// one that `seal` would never build.
   fn authentic(suite: Suite, seq: u32, payload: &[u8]) -> Vec<u8> {
-    let keys = test_keys(suite);
-    let mut wire = SPI.to_be_bytes().to_vec();
-    wire.extend_from_slice(&seq.to_be_bytes());
-    let mut sealed = payload.to_vec();
-    match Cipher::new(suite, &keys).unwrap() {
-      Cipher::Cbc { aes, mac } => {
-        wire.extend_from_slice(&FIRST_IV);
-        cbc_encrypt(&aes, FIRST_IV, &mut sealed);
-        wire.extend_from_slice(&sealed);
-        let full = mac.compute(&wire);
-        wire.extend_from_slice(&full[..suite.icv_len()]);
-      }
-      Cipher::Gcm { gcm, salt } => {
-        let iv = [0x22; 8];
-        let mut tag = vec![0; suite.icv_len()];
-        assert!(gcm.seal(nonce(salt, iv), &wire.clone(), &mut sealed, &mut tag));
-        wire.extend_from_slice(&iv);
-        wire.extend_from_slice(&sealed);
-        wire.extend_from_slice(&tag);
-      }
-    }
-    wire
+    outbound(suite)
+      .seal_payload(Packet::new(payload), seq, &FIRST_IV[..suite.iv_len()])
+      .unwrap()
+      .to_vec()
   }
 
   #[test]
@@ -1147,6 +1138,10 @@ mod tests {
       let gcm = suite.is_gcm();
       // Lengths that fit each cipher's block rule.
       let (len, good): (usize, &[u8]) = if gcm { (19, &[1, 2, 3]) } else { (11, &[1, 2, 3]) };
+      let long: Vec<u8> = (1..=26).collect();
+      let longest: Vec<u8> = (1..=255).collect();
+      let mut wrong = long.clone();
+      wrong[20] = 0;
       let malformed = |next_header| Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
       let padding = Err(Dropped::Malformed(Malformed::Padding));
       let cases: Vec<(Vec<u8>, Result<usize, Dropped>)> = vec![
@@ -1163,7 +1158,12 @@ mod tests {
           if gcm { Ok(1) } else { padding },
         ),
         (payload(len, good, 255, 4), padding),
+        // More padding than a block takes, up to the longest there is.
+        (payload(20, &long, 26, 4), Ok(20)),
+        (payload(15, &longest, 255, 41), Ok(15)),
+        (payload(20, &wrong, 26, 4), if gcm { Ok(20) } else { padding }),
       ];
+      let count = cases.len() as u64;
       let mut sa = inbound(suite);
       for (seq, (payload, expected)) in cases.into_iter().enumerate() {
         let seq = seq as u32 + 1;
@@ -1178,7 +1178,7 @@ mod tests {
         );
       }
       let counts = sa.counts();
-      assert_eq!(counts.malformed + counts.packets, 10);
+      assert_eq!(counts.malformed + counts.packets, count);
     }
   }
 
@@ -1291,6 +1291,22 @@ mod tests {
       Inbound::new(Suite::Aes128CbcMd5, SPI, &keys).is_ok(),
       "HMAC takes any key length"
     );
+  }
+
+  /// Compiles only while each crate behind [`Cipher`] has its `zeroize`
+  /// feature: the ciphers and the hashes that hold the keyed HMAC states
+  /// clear themselves on drop.
+  #[test]
+  fn the_cipher_state_is_cleared_on_drop() {
+    fn cleared<T: ZeroizeOnDrop>() {}
+    cleared::<Aes128>();
+    cleared::<Aes256>();
+    cleared::<Md5>();
+    cleared::<Sha1>();
+    cleared::<Sha256>();
+    cleared::<AesGcm<Aes128, U12, U16>>();
+    cleared::<AesGcm<Aes256, U12, U16>>();
+    cleared::<Zeroizing<[u8; 4]>>();
   }
 
   // Known answers.
@@ -1485,7 +1501,7 @@ mod tests {
       let Cipher::Gcm { gcm, salt } = Cipher::new(suite, &keys).unwrap() else {
         panic!("not GCM");
       };
-      let nonce = nonce(salt, packet[8..16].try_into().unwrap());
+      let nonce = nonce(&salt, packet[8..16].try_into().unwrap());
       let mut data = plain.clone();
       let mut tag = [0u8; 16];
       assert!(gcm.seal(nonce, &packet[..8], &mut data, &mut tag));

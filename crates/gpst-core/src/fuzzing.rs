@@ -21,7 +21,7 @@ use crate::{
   esp::{
     Inbound, Outbound, PathInfo, Probe, ReplayWindow, Suite,
     keys::DirectionKeys,
-    sa::{Dropped, InboundCounts, next_header_of},
+    sa::{Dropped, InboundCounts, Malformed, next_header_of},
   },
   rng::{Rng, RngError},
   script_env,
@@ -400,10 +400,47 @@ pub fn test_keys(suite: Suite) -> DirectionKeys {
 
 const FUZZ_SPI: u32 = 0x6400_0001;
 
-/// `esp_open`: the first byte chooses the suite. The rest, as a datagram,
-/// is dropped or opened without a panic; as a tunnel packet, it is sealed
-/// and opens to itself once, while a copy with one byte flipped fails and
-/// moves neither the window nor any count but `forged` or `unknown_spi`.
+/// Opens `wire`: the sequence number, the next header and the inner packet,
+/// which holds no more memory than the datagram and a packet's room.
+fn open(inbound: &mut Inbound, wire: &[u8]) -> Result<(u32, u8, Vec<u8>), Dropped> {
+  let opened = inbound.open(Packet::new(wire))?;
+  assert!(opened.packet.capacity() <= wire.len() + Packet::HEADROOM + Packet::TAILROOM);
+  Ok((opened.seq, opened.next_header, opened.packet.to_vec()))
+}
+
+/// What `oc/esp.c:296-398` makes of an authentic datagram with `payload`,
+/// except that the engine takes no LZO (next header 5): the length of the
+/// inner packet and its next header.
+fn openconnects_trailer(suite: Suite, payload: &[u8]) -> Result<(usize, u8), Dropped> {
+  let len = payload.len();
+  if len == 0 {
+    return Err(Dropped::Short);
+  }
+  if !suite.is_gcm() && !len.is_multiple_of(16) {
+    return Err(Dropped::Forged);
+  }
+  let next_header = payload[len - 1];
+  if next_header != 4 && next_header != 41 {
+    return Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
+  }
+  let padding = Err(Dropped::Malformed(Malformed::Padding));
+  if len < 2 || len <= 2 + usize::from(payload[len - 2]) {
+    return padding;
+  }
+  let padlen = usize::from(payload[len - 2]);
+  let inner = len - 2 - padlen;
+  if !suite.is_gcm() && (0..padlen).any(|at| usize::from(payload[inner + at]) != at + 1) {
+    return padding;
+  }
+  Ok((inner, next_header))
+}
+
+/// `esp_open`: the first byte chooses the suite. The rest is a datagram,
+/// which is dropped or opened without a panic; the payload of an authentic
+/// datagram, trailer included, which opens only as openconnect takes it and
+/// moves the window once; and a tunnel packet, which is sealed and opens to
+/// itself once, while a copy with one byte flipped fails and moves neither
+/// the window nor any count but `forged` or `unknown_spi`.
 pub fn esp_open(data: &[u8]) {
   let Some((&choice, data)) = data.split_first() else {
     return;
@@ -411,12 +448,33 @@ pub fn esp_open(data: &[u8]) {
   let suite = Suite::ALL[usize::from(choice) % Suite::ALL.len()];
   let keys = test_keys(suite);
   let mut inbound = Inbound::new(suite, FUZZ_SPI, &keys).unwrap();
-  if let Ok(opened) = inbound.open(Packet::new(data)) {
-    assert!(opened.packet.len() < data.len());
+  if let Ok((_, _, packet)) = open(&mut inbound, data) {
+    assert!(packet.len() < data.len());
   }
 
   let mut rng = CountingRng(u64::from(choice));
   let mut outbound = Outbound::new(suite, FUZZ_SPI, &keys, &mut rng).unwrap();
+
+  let seq = u32::from(choice) + 1;
+  let wire = outbound
+    .seal_payload(Packet::new(data), seq, &[choice; 16][..suite.iv_len()])
+    .unwrap()
+    .to_vec();
+  let mut inbound = Inbound::new(suite, FUZZ_SPI, &keys).unwrap();
+  let expected = openconnects_trailer(suite, data);
+  assert_eq!(
+    open(&mut inbound, &wire),
+    expected.map(|(len, next_header)| (seq, next_header, data[..len].to_vec()))
+  );
+  if matches!(expected, Err(Dropped::Short | Dropped::Forged)) {
+    assert_eq!(*inbound.window(), ReplayWindow::new());
+  } else {
+    let window = *inbound.window();
+    assert_eq!(window.next(), u64::from(seq) + 1);
+    assert_eq!(open(&mut inbound, &wire), Err(Dropped::Stale(seq)));
+    assert_eq!(*inbound.window(), window);
+  }
+
   let mut inbound = Inbound::new(suite, FUZZ_SPI, &keys).unwrap();
   let wire = outbound
     .seal(Packet::new(data), None, &mut rng, &mut Vec::new())
@@ -430,30 +488,20 @@ pub fn esp_open(data: &[u8]) {
   let mut expected = counts;
   if at < 4 {
     let spi = u32::from_be_bytes(flipped[..4].try_into().unwrap());
-    assert_eq!(
-      inbound.open(Packet::new(&flipped)).unwrap_err(),
-      Dropped::UnknownSpi(spi)
-    );
+    assert_eq!(open(&mut inbound, &flipped), Err(Dropped::UnknownSpi(spi)));
     expected.unknown_spi += 1;
     expected.last_unknown_spi = spi;
   } else {
-    assert_eq!(
-      inbound.open(Packet::new(&flipped)).unwrap_err(),
-      Dropped::Forged,
-      "byte {at}"
-    );
+    assert_eq!(open(&mut inbound, &flipped), Err(Dropped::Forged), "byte {at}");
     expected.forged += 1;
   }
   assert_eq!((inbound.counts(), *inbound.window()), (expected, window));
 
-  match inbound.open(Packet::new(&wire)) {
-    Ok(opened) => {
-      assert_eq!(opened.packet.data(), data);
-      assert_eq!((opened.seq, opened.next_header), (1, next_header_of(data)));
-    }
+  match open(&mut inbound, &wire) {
+    Ok(opened) => assert_eq!(opened, (1, next_header_of(data), data.to_vec())),
     Err(dropped) => assert!(data.is_empty(), "{dropped:?}"),
   }
-  assert_eq!(inbound.open(Packet::new(&wire)).unwrap_err(), Dropped::Stale(1));
+  assert_eq!(open(&mut inbound, &wire), Err(Dropped::Stale(1)));
   let InboundCounts { stale, .. } = inbound.counts();
   assert_eq!(stale, 1);
 }

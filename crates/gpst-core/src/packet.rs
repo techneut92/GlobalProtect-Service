@@ -38,6 +38,12 @@ impl Packet {
     self.buf.len().saturating_sub(self.start)
   }
 
+  /// The memory it holds, room included.
+  #[cfg(any(test, fuzzing))]
+  pub fn capacity(&self) -> usize {
+    self.buf.capacity()
+  }
+
   pub fn is_empty(&self) -> bool {
     self.len() == 0
   }

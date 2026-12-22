@@ -9,13 +9,13 @@ license.workspace = true
 
 [dependencies]
 tunnel-types = { path = "../tunnel-types" }
-aes = "0.9.4"
-aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "hazmat"] }
-hmac = "0.13"
+aes = { version = "0.9.4", features = ["zeroize"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "hazmat", "zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
 httparse = "1"
-md-5 = "0.11"
-sha1 = "0.11"
-sha2 = "0.11"
+md-5 = { version = "0.11", features = ["zeroize"] }
+sha1 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
 xml = "1"
 zeroize = "1"
 

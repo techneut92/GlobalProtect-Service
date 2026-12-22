@@ -1407,7 +1407,8 @@ The fifth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   bytes. Known-answer tests from RFC 3602, RFC 2202, RFC 4231 and the GCM ESP
   test vectors. An ignored test measures throughput. New dependencies:
   `aes` 0.9.4, `aes-gcm` 0.11.1 (without default features, with `aes` and
-  `hazmat`), `hmac` 0.13, `sha1` 0.11 and `sha2` 0.11.
+  `hazmat`), `hmac` 0.13, `sha1` 0.11 and `sha2` 0.11. They and `md-5` have
+  their `zeroize` feature on, so the ciphers and MACs clear their keys on drop.
 - **`crates/tunnel-compare`:** the replay window against openconnect's C
   oracle over random sequences with late, repeated and wrapping numbers, in
   default `cargo test`.

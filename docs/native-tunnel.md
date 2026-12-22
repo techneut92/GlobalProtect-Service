@@ -104,8 +104,10 @@ Licences:
 **New crates compiled into gpservice:**
 
 - `aes` 0.9.4;
-- `aes-gcm` 0.11.1 with `default-features = false, features = ["aes", "hazmat"]`. `hazmat` provides the 8-byte ICV. It pulls in `ctr`, `ghash` and `polyval`;
+- `aes-gcm` 0.11.1 with `default-features = false, features = ["aes", "hazmat", "zeroize"]`. `hazmat` provides the 8-byte ICV. It pulls in `ctr`, `ghash` and `polyval`;
 - `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `md-5`, of the same digest generation.
+
+Each has its `zeroize` feature on (§7.5). The hashes need their own: `hmac`'s covers its buffer and output, not the keyed states.
 
 These all belong to the RustCrypto generation whose base crates (`cipher`, `aead`, `crypto-common`, `hybrid-array`, `inout`, `ctutils`) are already compiled for `chacha20poly1305 = "0.11"` (`crates/gpapi/Cargo.toml:30`).
 
@@ -850,7 +852,7 @@ A `Packet` has headroom for the 24-byte header and tailroom for 81 bytes (`oc/es
 
    A failure counts as `forged`, and the replay window is not touched.
 4. **Replay.** `ReplayWindow::accept(seq)` is an exact port of `verify_packet_seqno` (`oc/esp-seqno.c:32-141`), and replay protection is always on (`oc/gpst.c:540`). A failure counts as `stale`.
-5. **Trailer.** Next header 4 or 41 is accepted; anything else, LZO's 5 included, counts as `malformed` and is dropped. CBC pad bytes must be `1..padlen` (`oc/esp.c:384-392`). GCM pad bytes are not checked, as openconnect does not check them. `padlen + 2` must fit (`oc/esp.c:370-383`).
+5. **Trailer.** Next header 4 or 41 is accepted; anything else, LZO's 5 included, counts as `malformed` and is dropped. CBC pad bytes must be `1..padlen` (`oc/esp.c:384-392`), for any `padlen` up to 255, as RFC 4303 lets a sender pad beyond a block. GCM pad bytes are not checked, as openconnect does not check them. `padlen + 2` must fit (`oc/esp.c:370-383`).
 
 **On success:**
 
@@ -887,7 +889,7 @@ A `Packet` has headroom for the 24-byte header and tailroom for 81 bytes (`oc/es
 
 - **`poll(now)`** returns `None`, `Probe` or `Lossy`.
   - On `Probe`, the core sends a probe and reports whether it left the machine, by the synchronous rule of §2.7. A probe that did not leave does not count (`oc/gpst.c:2279-2281`).
-  - `deadline()` gives the next probe time while probing. Otherwise it gives the window's end only once the window holds at least 5 sends. A window with fewer sends arms no timer, as `gpst_esp_lossy` arms none (`oc/gpst.c:2240-2247`). It is judged at the first `poll` after its end, whenever an input or another timer brings one, and sends made after its nominal end until then still count in it.
+  - `deadline()` gives the next probe time while probing. Otherwise it gives the window's end only once the window holds at least 5 sends. A window with fewer sends arms no timer, as `gpst_esp_lossy` arms none (`oc/gpst.c:2240-2247`). It is judged at the first `poll` after its end, whenever an input or another timer brings one, and sends made after its nominal end until then still count in it. The core takes `deadline()` into `poll_deadline()` only in `Esp`, where `poll` runs. `failed()` ends the window, but a rekey, a pause and a receive error leave `Esp` without telling the health.
 - **Counting sends.** The core counts a send at seal time with `sent`, and takes it back with `unsent` on `UdpSendFailed`.
 - **Probes that left.** After `Probe`, the core reports a probe that left the machine with `probe_left`.
 - **Drops.** `dropped` counts the datagrams the inbound SA dropped with an unknown SPI, as forged or as stale, for the failure report, as openconnect's `gp_esp` counts them (`oc/esp.c:207-221`, `:318-324`). Short and malformed ones are not counted there.
@@ -1641,7 +1643,7 @@ std applies the gid, the groups and the uid before it sets the process group, wh
 ### 7.5 Secrets
 
 - **Never logged, at any level:** ESP keys, the cookie or any of its values, the PIN, and getconfig or HIP XML bodies. `Cookie`, `EspKeys` and `Packet` have a redacted `Debug`. An L3 test runs a full scenario at trace and searches every line for key hex, the `authcookie` value and the PIN (§8.4).
-- **Zeroized on drop:** `Cookie` and `EspKeys` (`zeroize`). The `gpst::Spec` cookie string is moved into a `Cookie` in `Tunnel::new`.
+- **Zeroized on drop:** `Cookie`, `EspKeys` and the cipher state of the SAs: the AES round keys, the keyed HMAC states, the GHASH key and the GCM salt (`zeroize`, and the features of §2.2). The `gpst::Spec` cookie string is moved into a `Cookie` in `Tunnel::new`.
 - **No command line carries** `authcookie` or `persistent-cookie`.
 - **Real-gateway material** (getconfig answers, captures, logs with addresses) never enters the repository. The golden vectors use test keys from gp-testgw only. The parser check against a real document reads a local file named by `GP_REAL_CONFIG` and prints only field names (§8.11).
 
@@ -1680,7 +1682,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 | Module | Tests |
 |---|---|
 | `codec::gpst` | the 16-byte header (`oc/gpst.c:2656-2665`); ethertype 0x86DD for IPv6; the keepalive frame; frames split or joined across reads; bad magic and unknown ethertype end the session; a keepalive answer with a non-zero tail is accepted; every frame counts for DPD; openconnect's captured frames, encoded to the same bytes and decoded over any split |
-| `esp::sa` | CBC and GCM padding; next header 4 and 41; the first sequence number is 1; the MAC covers SPI, sequence, IV and ciphertext; MAC lengths; the GCM nonce is salt then wire IV; AAD is SPI then sequence; no extra MAC with GCM; wire header 16 or 24 bytes; bad pad bytes rejected; a pad length beyond the payload rejected; unknown next header dropped; short datagrams dropped; CBC IV chaining (`oc/gnutls-esp.c:410-416`); `the_gcm_iv_comes_from_the_rng` (each packet's wire IV is the next 8 bytes of the test `Rng`, and no two of 10,000 packets share one; a failing `Rng` drops the packet with its line) (`oc/esp.c:175-179`); the exhaustion marks, with a counter started near them: the rekey request at 2^32 - 2^20, and nothing sealed at 2^32 - 1 (§3.17, row 6) |
+| `esp::sa` | CBC and GCM padding; next header 4 and 41; the first sequence number is 1; the MAC covers SPI, sequence, IV and ciphertext; MAC lengths; the GCM nonce is salt then wire IV; AAD is SPI then sequence; no extra MAC with GCM; wire header 16 or 24 bytes; bad pad bytes rejected; padding longer than a block, up to 255 bytes, accepted; a pad length beyond the payload rejected; the cipher state cleared on drop; unknown next header dropped; short datagrams dropped; CBC IV chaining (`oc/gnutls-esp.c:410-416`); `the_gcm_iv_comes_from_the_rng` (each packet's wire IV is the next 8 bytes of the test `Rng`, and no two of 10,000 packets share one; a failing `Rng` drops the packet with its line) (`oc/esp.c:175-179`); the exhaustion marks, with a counter started near them: the rekey request at 2^32 - 2^20, and nothing sealed at 2^32 - 1 (§3.17, row 6) |
 | `esp::replay` | the 41 checks of `oc/tests/seqtest.c:45-85` in order; a forged packet does not move the window; wrap at `0xffffffff` (`oc/esp-seqno.c:55-58`). Equality with the C oracle runs in tunnel-compare (§8.7) |
 | `esp::keys`, `settings` | no packet under the old SPI after new keys (P0018); unknown SPI counted; key bits not a multiple of 8, or hex not matching them, rejected (`oc/gpst.c:437-450`); GCM keys carry 4 salt bytes; directions not mixed up; inbound counts restart with new keys; `a_first_config_without_esp_keys_keeps_esp_off_for_the_session` (`crates/openconnect/src/ffi/vpn.c:511-512`); an encryption key too long is cut and one too short zero-filled and logged at debug; each MAC key used at its own length (§3.5) |
 | `codec::xml`, `settings` | one test per getconfig element of §3.5, present, absent and malformed, against openconnect's reading (`oc/gpst.c:536-800`), `quarantine`, `connected-gw-ip`, the NLB-only elements, `ipsec-mode` and an unknown child of `<ipsec>` included, each with its line or none; rekey at timeout minus 60 (`oc/gpst.c:584-589`); `<timeout>` and `<lifetime>` read as `atoi` reads them; DPD 10 s unless forced, a forced 1 raised to 2, keepalive follows (`:788-792`, `oc/library.c:1303-1310`); a non-standard `ssl-tunnel-url` is used and logged, one with a space or a control character is `Invalid`, a missing one keeps the path; SPI `0x` prefix, sign and trailing text as `strtoul` reads them, and a value beyond 32 bits keeps its low 32 bits; a later configuration without `udp-port` keeps the UDP target; DNS servers de-duplicated, at most 3; suffixes joined with spaces; route order reversed; `gw-address` `0.0.0.0` valid; the IPv6 probe address wins with an IPv6 client; incomplete ESP config means TLS only; MTU computed when 0, and from the TLS calculation with `no_dtls`; "errors getting SSL/VPN config" is `Refused`; each NLB element gives `NotSupported`; a leading BOM, which xml-rs drops itself; each repair of the recovery pass, each XML declaration that openconnect reads, and a test that pins what is still refused (§3.17, row 27); `crates/gpst-core/tests/linear.rs`: per shape of a document, whether read, repaired, refused or applied, bodies of 2 KiB to 1 MiB, where eight times the body may take at most three times the thread's CPU time of eight runs of the shorter one; a DTD is not XML, the parameter-entity amplification of the fuzz corpus included |
@@ -1695,7 +1697,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 | `core::conn` | `each_address_gets_10_s_to_connect` (two addresses, the first silent: `Close` at 10 s, then the second under a new `ConnId`) (`oc/ssl.c:136-170`); `refused_moves_to_the_next_address_at_once`; `a_handshake_failure_tries_no_next_address` (`Tls` gives `OutOfReach`, the second address untouched) (`oc/gnutls.c:2274`); every address failed gives `OutOfReach`; the address that connected serves every later connection and the UDP target; the exchange's 30 s deadline includes the connect |
 | `core::setup`, `core::hip` | `no_dtls_sends_the_tunnel_get_in_the_first_setup` (no SA, the GET on the main connection, the TLS MTU) (§3.17, row 1); NLB elements at the first setup give `NotSupported` before the HIP check, with `unsupported` set, no logout, no tun and no script (§4.7); each row of the wrapper-failure table of §3.9 gives its failure, a spawn failure `Invalid` (§3.17, row 8), none `OutOfReach`; the 60 s wrapper timer sends `Abandon` |
 | `core::background` | `a_pause_or_cancel_stops_the_background_work_and_makes_it_due_again`, and the same on entering `Probing` and at a reconnect: the connection closed, the HIP task abandoned, a prepared connection freed except the one the rekey takes, the stopped check or rekey due at the next check (`oc/gpst.c:1993-2013`, `:2374-2377`); `a_rekey_due_during_a_hip_only_run_joins_it` (the run's `rekey` flag set, §3.10: one connection with [hipreportcheck, getconfig, hipreportcheck], then the reconnect on it); `out_of_reach_between_two_other_failures_resets_the_count` (other, out of reach, other: three retries 60 s apart and no quit; other, other: the quit with a logout) (`oc/gpst.c:2069-2081`); `Refused` and `BadCredentials` quit; `TokenGone` counts as out of reach; the check order in `Esp` and in `Tls` (§3.10); NLB elements in a rekey's getconfig end the attempt as at a reconnect (§3.12); `the_sequence_numbers_never_wrap` (a counter started near the end: a rekey at 2^32 - 2^20 under every policy, `off` included, logged with the reason "ESP sequence numbers used up"; at 2^32 - 1 the fallback to TLS) (§3.17, row 6) |
-| `esp::health` | the P0020 rules one by one: window of 2 s with at least 5 sent and ratio 2; five answers end probing for 10 s; six unanswered leave ESP only with `answers_probes`; a 5 s silence is left to DPD; one silence forgiven; a probe that did not leave does not count; lossy within 10 min of a rekey keeps TLS until the next login; a silent failure after a rekey counts only the second time; ESP that lived 10 min forgets failed rekeys; `answers_probes` survives a rekey; the failure report names what came in and what was dropped; a window that spans a suspend |
+| `esp::health` | the P0020 rules one by one: window of 2 s with at least 5 sent and ratio 2; five answers end probing for 10 s; six unanswered leave ESP only with `answers_probes`; a 5 s silence is left to DPD; one silence forgiven; a probe that did not leave does not count; lossy within 10 min of a rekey keeps TLS until the next login; a silent failure after a rekey counts only the second time; ESP that lived 10 min forgets failed rekeys; `answers_probes` survives a rekey; the failure report names what came in and what was dropped; a window that spans a suspend; no deadline after a failure |
 | `verify` | each row of §3.16; the pin as gpapi computes it; `KnownKey` only on WebPKI failure; the `Acceptance` each verdict gives |
 | `script_env` | the environment for each getconfig document of the fixed corpus, against the environment PR 3 captured from openconnect for it (§8.7); the generated corpus runs against openconnect live in PR 9 |
 | `tunnel_types::configuration` | the budget, in tunnel-types' own tests; route normalisation equal to `vpn_split_route` on a generated corpus, in tunnel-compare through `openconnect::testing::split_route` (§2.9) |
@@ -1853,7 +1855,7 @@ Loss scenarios run three seeds, and both the worst and the median must pass. ope
 | `gpst_stream` | the same | no panic; encode then decode is the identity over any split; no frame claims more than its 16-bit length |
 | `tunnel_get_answer` | arbitrary bytes | only the exact forms openconnect accepts are accepted |
 | `gateway_xml` | error forms, hipreportcheck answers, getconfig | no panic; parsing does not depend on where unknown tags sit; the recovery pass changes nothing of a document that parses without it |
-| `esp_open` | per suite, fixed keys, arbitrary datagrams and valid packets with one byte flipped | no panic; reads stay in bounds; allocation at most the input plus a constant; a flipped byte fails authentication and changes only `forged`; a replayed packet is refused |
+| `esp_open` | per suite, fixed keys, arbitrary datagrams, authentic datagrams with an arbitrary payload and trailer, and valid packets with one byte flipped | no panic; reads stay in bounds; an opened packet holds at most the input plus a constant; an authentic datagram opens only with a trailer that `oc/esp.c:328-398` accepts, and moves the window once; a flipped byte fails authentication and changes only `forged`; a replayed packet is refused |
 | `replay_window` | sequences | equal to a plain reference model of the same window (a set of the numbers seen, judged against the highest) |
 | `probe_answer` | arbitrary inner packets | no panic |
 | `cookie` | arbitrary cookies | `filter_opts` and the md5 never panic |
@@ -1902,7 +1904,7 @@ CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo
 
 | Release build | Time (cargo) | Peak memory, anonymous | Stripped size |
 |---|---|---|---|
-| `gpservice`, before (`0522303`) | 54.3 s, 230 crates | 0.78 GiB | 6,315,664 bytes |
+| `gpservice`, before (PR 4) | 54.3 s, 230 crates | 0.78 GiB | 6,315,664 bytes |
 | `gpservice`, after | 55.3 s, 230 crates | 0.78 GiB | 6,315,600 bytes |
 | `gpst-core` on its own | 3.1 s, 30 crates | 0.21 GiB | |
 
@@ -1912,16 +1914,16 @@ Throughput, 1400-byte IPv4 packets, `cargo test -p gpst-core --release --test th
 
 | Suite | Seal | Open |
 |---|---|---|
-| aes-128-cbc-md5 | 3.37 Gbit/s | 5.65 Gbit/s |
-| aes-128-cbc-sha1 | 5.26 Gbit/s | 14.66 Gbit/s |
-| aes-128-cbc-sha256 | 5.18 Gbit/s | 14.13 Gbit/s |
-| aes-256-cbc-md5 | 3.15 Gbit/s | 5.61 Gbit/s |
-| aes-256-cbc-sha1 | 4.69 Gbit/s | 13.84 Gbit/s |
-| aes-256-cbc-sha256 | 4.61 Gbit/s | 13.50 Gbit/s |
-| aes-128-gcm-16 | 31.43 Gbit/s | 29.00 Gbit/s |
-| aes-128-gcm-12 | 30.78 Gbit/s | 28.70 Gbit/s |
-| aes-128-gcm-8 | 31.34 Gbit/s | 28.52 Gbit/s |
-| aes-256-gcm-16 | 29.05 Gbit/s | 25.95 Gbit/s |
+| aes-128-cbc-md5 | 3.37 Gbit/s | 5.63 Gbit/s |
+| aes-128-cbc-sha1 | 5.25 Gbit/s | 14.35 Gbit/s |
+| aes-128-cbc-sha256 | 5.16 Gbit/s | 14.11 Gbit/s |
+| aes-256-cbc-md5 | 3.13 Gbit/s | 5.58 Gbit/s |
+| aes-256-cbc-sha1 | 4.73 Gbit/s | 14.05 Gbit/s |
+| aes-256-cbc-sha256 | 4.65 Gbit/s | 13.28 Gbit/s |
+| aes-128-gcm-16 | 28.08 Gbit/s | 28.77 Gbit/s |
+| aes-128-gcm-12 | 30.42 Gbit/s | 28.23 Gbit/s |
+| aes-128-gcm-8 | 30.33 Gbit/s | 28.24 Gbit/s |
+| aes-256-gcm-16 | 28.06 Gbit/s | 24.27 Gbit/s |
 
 AES-128-CBC with HMAC-SHA1 seals at 5.3 Gbit/s, well above 1 Gbit/s, so the CBC suites need no `openssl` backend. Sealing CBC is serial, while opening decrypts eight blocks at a time.
 
