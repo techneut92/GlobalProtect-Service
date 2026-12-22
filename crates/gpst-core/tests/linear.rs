@@ -1,6 +1,7 @@
-//! A gateway's document, the HTTP answer it comes in, an LZO stream and the
-//! tunnel's frames are read in time linear in their size, whatever shape a
-//! body's 1 MiB takes and however the reads cut it (design §7.1).
+//! A gateway's document, the HTTP answer it comes in, an LZO stream, the
+//! tunnel's frames and its datagrams are read in time linear in their size,
+//! whatever shape a body's 1 MiB takes and however the reads cut it (design
+//! §7.1).
 //!
 //! The clock only compares: one body against eight runs of a body an eighth
 //! as long. A linear reader takes as long for both, a quadratic one eight
@@ -17,7 +18,11 @@ use gpst_core::{
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
   core::{ScriptReason, ScriptStatus},
-  esp::{PathInfo, lzo},
+  esp::{
+    PathInfo, Probe, Suite,
+    keys::{DirectionKeys, EspKeys},
+    lzo, sa,
+  },
   script_env,
   settings::{self, Attempt, Inputs},
   verify::Acceptance,
@@ -392,10 +397,23 @@ impl Rng for NoRng {
   }
 }
 
+struct Zeros;
+
+impl Rng for Zeros {
+  fn fill(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+    out.fill(0);
+    Ok(())
+  }
+}
+
 /// A core that waits for the answer to its first request, on the connection.
 fn asking() -> (Core, ConnId) {
+  asking_with(NoRng)
+}
+
+fn asking_with(rng: impl Rng + Send + 'static) -> (Core, ConnId) {
   let config = CoreConfig::new("192.0.2.10", Cookie::new("authcookie=x"));
-  let mut core = Core::new(config, Box::new(NoRng));
+  let mut core = Core::new(config, Box::new(rng));
   core.handle(Time::ZERO, Input::Start { unix: 0 });
   loop {
     match core.poll_action().unwrap() {
@@ -430,33 +448,39 @@ fn script_done(core: &mut Core, task: TaskId) {
   core.handle(Time::ZERO, Input::ScriptDone { task, status });
 }
 
-/// A core whose tunnel is up over TLS, while the connect script runs.
-fn coming_up() -> (Core, ConnId, TaskId) {
-  let (mut core, conn) = asking();
+/// Answers the getconfig, whose configuration has `elements`, and the HIP
+/// check.
+fn configure(core: &mut Core, conn: ConnId, elements: &str) {
   let answer = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-  feed(
-    &mut core,
-    conn,
-    answer("<response><ip-address>10.0.0.2</ip-address></response>").as_bytes(),
-  );
-  feed(
-    &mut core,
-    conn,
-    answer("<response><hip-report-needed>no</hip-report-needed></response>").as_bytes(),
-  );
-  feed(&mut core, conn, b"START_TUNNEL");
+  let configuration = format!("<response><ip-address>10.0.0.2</ip-address>{elements}</response>");
+  feed(core, conn, answer(&configuration).as_bytes());
+  let no_report = "<response><hip-report-needed>no</hip-report-needed></response>";
+  feed(core, conn, answer(no_report).as_bytes());
+}
+
+/// Brings the device up as far as the connect script; its task.
+fn connect_script(core: &mut Core) -> TaskId {
   loop {
     match core.poll_action().unwrap() {
       Action::RunScript {
         task,
         reason: ScriptReason::Connect,
         ..
-      } => return (core, conn, task),
-      Action::RunScript { task, .. } => script_done(&mut core, task),
+      } => return task,
+      Action::RunScript { task, .. } => script_done(core, task),
       Action::CreateTun => core.handle(Time::ZERO, Input::TunUp { name: "tun0".into() }),
       _ => {}
     }
   }
+}
+
+/// A core whose tunnel is up over TLS, while the connect script runs.
+fn coming_up() -> (Core, ConnId, TaskId) {
+  let (mut core, conn) = asking();
+  configure(&mut core, conn, "");
+  feed(&mut core, conn, b"START_TUNNEL");
+  let script = connect_script(&mut core);
+  (core, conn, script)
 }
 
 /// A core whose tunnel is up over TLS, with its device.
@@ -520,6 +544,80 @@ fn many_small_frames_before_the_device_is_up() {
       black_box(before_the_device(stream));
     },
   );
+}
+
+const GATEWAY: [u8; 4] = [10, 99, 0, 1];
+
+/// Datagrams of the gateway: the answer to a probe and `count` small packets.
+fn datagrams(count: usize) -> Vec<Packet> {
+  let suite = Suite::Aes128CbcSha1;
+  let keys = || DirectionKeys {
+    enc: vec![0; 16],
+    salt: [0; 4],
+    mac: vec![0; 20],
+  };
+  let keys = EspKeys {
+    suite,
+    spi_out: 2,
+    spi_in: 1,
+    outbound: keys(),
+    inbound: keys(),
+  };
+  let (mut gateway, _) = sa::install(&keys, &mut Zeros).unwrap();
+  let mut answer = Probe::new(suite, GATEWAY.into(), [10, 0, 0, 2].into())
+    .unwrap()
+    .packet(0, &mut Zeros);
+  answer.data_mut()[20] = 0;
+  let packets = once(answer).chain((0..count).map(|_| Packet::new(&[0x45])));
+  packets
+    .map(|packet| gateway.seal(packet, None, &mut Zeros, &mut Vec::new()).unwrap())
+    .collect()
+}
+
+/// Feeds what [`datagrams`] gave before the device is up; the packets for it.
+fn over_esp_before_the_device(datagrams: &[Packet]) -> usize {
+  let (mut core, conn) = asking_with(Zeros);
+  let zeros = |len: usize| "00".repeat(len);
+  let keys: String = ["c2s", "s2c"]
+    .map(|way| {
+      format!(
+        "<ekey-{way}><bits>128</bits><val>{}</val></ekey-{way}><akey-{way}><bits>160</bits><val>{}</val></akey-{way}>",
+        zeros(16),
+        zeros(20)
+      )
+    })
+    .concat();
+  let elements = format!(
+    "<gw-address>10.99.0.1</gw-address><ipsec><udp-port>4501</udp-port><enc-algo>aes-128-cbc</enc-algo>\
+     <hmac-algo>sha1</hmac-algo><c2s-spi>0x1</c2s-spi><s2c-spi>0x2</s2c-spi>{keys}</ipsec>"
+  );
+  configure(&mut core, conn, &elements);
+  let socket = loop {
+    if let Action::OpenUdp { socket, .. } = core.poll_action().unwrap() {
+      break socket;
+    }
+  };
+  let receive_datagram = |core: &mut Core, datagram: &Packet| {
+    let datagram = datagram.clone();
+    core.handle(Time::ZERO, Input::Udp { socket, datagram });
+  };
+  receive_datagram(&mut core, &datagrams[0]);
+  let script = connect_script(&mut core);
+  for datagram in &datagrams[1..] {
+    receive_datagram(&mut core, datagram);
+  }
+  assert_eq!(written(&mut core), 0);
+  script_done(&mut core, script);
+  written(&mut core)
+}
+
+/// Also from a driver that reads on past the core's bound.
+#[test]
+fn many_small_datagrams_before_the_device_is_up() {
+  assert_eq!(over_esp_before_the_device(&datagrams(100)), 100);
+  assert_linear_over(&[128, 1024, 8192], datagrams, |datagrams| {
+    black_box(over_esp_before_the_device(datagrams));
+  });
 }
 
 #[test]

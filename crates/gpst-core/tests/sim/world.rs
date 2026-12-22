@@ -6,12 +6,17 @@
 use std::{
   collections::{BTreeMap, VecDeque},
   net::{IpAddr, Ipv4Addr, SocketAddr},
+  sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+  },
   time::Duration,
 };
 
 use gp_testgw::{
-  ClientReport, DeviceLog, GatewayModel, Measures, Records, Scenario,
+  ClientEspDrops, ClientReport, DeviceLog, GatewayModel, Measures, Records, Scenario,
   device::{Answer, DEVICE, ECHO_ID, HOST, ping},
+  esp::{EspCodec, OpenError, Opened, OpensslEsp, Sa},
   frame,
   icmp::Echo,
   model::{self, Addresses, ListenerState, Output},
@@ -20,9 +25,9 @@ use gp_testgw::{
 };
 use gpst_core::{
   Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, HipConfig, Input, Line, Packet, RngError, TaskId, Time,
-  VerifyPolicy,
+  UdpGen, VerifyPolicy,
   config::ClientOs,
-  core::{ConnError, ScriptReason, ScriptStatus},
+  core::{ConnError, EspCounts, NetError, ScriptReason, ScriptStatus},
   esp::PathInfo,
   verify::Acceptance,
 };
@@ -30,11 +35,19 @@ use tunnel_types::{ConnectEnd, Transport};
 
 pub const PORT: u16 = 4443;
 pub const SECOND_PORT: u16 = 4444;
+const UDP_PORT: u16 = 4501;
+/// The client's UDP port is this and the number of the socket.
+const CLIENT_UDP: u16 = 50_000;
+/// The length of a datagram with a probe or its answer, with AES-CBC and
+/// HMAC-SHA-1: no other packet here has it.
+pub const PROBE: usize = 84;
 const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&\
                       domain=EXAMPLE&preferred-ip=10.0.0.2&computer=host";
 const HIP_REPORT: &str = "<hip-report name=\"hip-report\"><host-name>host</host-name></hip-report>";
 /// The core's clock when the gateway starts: no test may lean on 0.
 const EPOCH: Duration = Duration::from_secs(5000);
+const TO_GATEWAY: usize = 0;
+const TO_CORE: usize = 1;
 /// The most plaintext of a TLS record.
 const RECORD: usize = 16 * 1024;
 /// When Linux sends a SYN again that got no answer.
@@ -64,8 +77,8 @@ pub enum Sabotage {
   DeviceUpLate,
 }
 
-/// Packets of 1000 bytes that the gateway sends behind each `START_TUNNEL`,
-/// at once or spread over a time.
+/// Packets of 1000 bytes that the gateway sends behind each `START_TUNNEL`
+/// and behind its first answer to a probe, at once or spread over a time.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Greeting {
   pub packets: u16,
@@ -117,6 +130,12 @@ pub struct Run {
   pub greeted: Vec<(Duration, u16)>,
   /// Reads of the tunnel that waited in the socket for the core.
   pub left_in_the_socket: usize,
+  pub sockets: Vec<Duration>,
+  /// The datagrams the core sent, and those it read of the socket it had: when
+  /// and how long.
+  pub esp_out: Vec<(Duration, usize)>,
+  pub esp_in: Vec<(Duration, usize)>,
+  pub esp: EspCounts,
 }
 
 impl Run {
@@ -153,6 +172,26 @@ impl Run {
     self.scripts.iter().map(|(_, _, reason)| *reason).collect()
   }
 
+  /// The transports in the order the core reported them.
+  pub fn carriers(&self) -> Vec<Transport> {
+    self.transports.iter().map(|(_, transport)| *transport).collect()
+  }
+
+  /// When the core sent the probes from `from` on.
+  pub fn probes(&self, from: Duration) -> Vec<Duration> {
+    let probes = self.esp_out.iter().filter(|(at, len)| *at >= from && *len == PROBE);
+    probes.map(|(at, _)| *at).collect()
+  }
+
+  /// When the core last read a datagram before `until`.
+  #[track_caller]
+  pub fn last_heard(&self, until: Duration) -> Duration {
+    let before = self.esp_in.iter().rfind(|(at, _)| *at < until);
+    before
+      .unwrap_or_else(|| panic!("nothing came before {until:?}: {self}"))
+      .0
+  }
+
   pub fn last_error(&self) -> Option<&str> {
     let causes = self.lines.iter().rev().map(|(_, line)| line);
     causes.filter(|line| line.cause).map(|line| line.text.as_str()).next()
@@ -162,6 +201,7 @@ impl Run {
 impl std::fmt::Display for Run {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     writeln!(f, "{} seed {}: end {:?}", self.name, self.seed, self.end)?;
+    writeln!(f, "transports: {:?}", self.transports)?;
     writeln!(f, "scripts: {:?}", self.scripts)?;
     writeln!(f, "requests: {:?}", self.records.requests_per_connection())?;
     writeln!(f, "violations: {:?}", self.records.violations)?;
@@ -181,6 +221,29 @@ impl gpst_core::Rng for NoRng {
   }
 }
 
+struct Random(Rng);
+
+impl gpst_core::Rng for Random {
+  fn fill(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+    out.copy_from_slice(&self.0.bytes(out.len()));
+    Ok(())
+  }
+}
+
+/// The gateway's ESP, whose sequence numbers leave room for those of the
+/// greeting.
+struct Shifted(Arc<AtomicU32>);
+
+impl EspCodec for Shifted {
+  fn seal(&mut self, sa: &Sa, seq: u32, iv: &[u8], inner: &[u8], next_header: u8) -> Vec<u8> {
+    OpensslEsp.seal(sa, seq + self.0.load(Ordering::Relaxed), iv, inner, next_header)
+  }
+
+  fn open(&mut self, sa: &Sa, datagram: &[u8]) -> Result<Opened, OpenError> {
+    OpensslEsp.open(sa, datagram)
+  }
+}
+
 #[derive(Debug)]
 enum What {
   ToCore(Input),
@@ -193,6 +256,7 @@ enum What {
   ClientHello(usize),
   Records(usize, Vec<u8>),
   Closed(usize),
+  Datagram(UdpGen, Vec<u8>),
   /// A record of the plan's greeting leaves the gateway.
   Greets(ConnId, Vec<u8>),
   Ping,
@@ -212,6 +276,15 @@ struct Wire {
   to_gateway: Duration,
 }
 
+/// One direction of the UDP path: when the last datagram arrives, its place
+/// among the events, and whether another one passed it.
+#[derive(Clone, Copy, Default)]
+struct Lane {
+  at: Duration,
+  serial: u64,
+  passed: bool,
+}
+
 struct World {
   plan: Plan,
   now: Duration,
@@ -223,7 +296,16 @@ struct World {
   serial: u64,
   wires: BTreeMap<ConnId, Wire>,
   accepted: Vec<ConnId>,
-  /// What the core does not read yet of the tunnel's connection.
+  /// The core's UDP socket.
+  socket: Option<UdpGen>,
+  /// Whether the gateway has its own.
+  udp_open: bool,
+  /// The UDP path to the gateway and back.
+  lanes: [Lane; 2],
+  /// The greeting's sequence numbers over ESP, once it came.
+  greeting: Arc<AtomicU32>,
+  /// What the core does not read yet of the tunnel's connection and of the
+  /// UDP socket.
   unread: VecDeque<Input>,
   /// Packets in the device that the core did not take yet.
   tun: VecDeque<Packet>,
@@ -242,18 +324,25 @@ struct World {
 /// rules, and the gateway runs in strict mode.
 pub fn run(plan: &Plan, seed: u64) -> Run {
   let scenario = &plan.scenario;
-  let gateway = GatewayModel::new(
+  let greeting = Arc::new(AtomicU32::new(0));
+  let gateway = GatewayModel::with_codec(
     scenario.gateway_for(seed).strict(),
     Addresses {
       port: PORT,
-      udp_port: 4501,
+      udp_port: UDP_PORT,
       second_port: scenario.gateway.second_listener.then_some(SECOND_PORT),
     },
+    Box::new(Shifted(greeting.clone())),
   );
   let mut rng = Rng::new(seed ^ 0x5eed);
   let latency = Duration::from_micros(50 + rng.next_u64() % 1950);
+  let random: Box<dyn gpst_core::Rng + Send> = if scenario.client.no_esp {
+    Box::new(NoRng)
+  } else {
+    Box::new(Random(Rng::new(seed ^ 0xe5b)))
+  };
   let mut world = World {
-    core: Core::new(config(scenario), Box::new(NoRng)),
+    core: Core::new(config(scenario), random),
     plan: plan.clone(),
     now: Duration::ZERO,
     gateway,
@@ -263,6 +352,10 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
     serial: 0,
     wires: BTreeMap::new(),
     accepted: Vec::new(),
+    socket: None,
+    udp_open: true,
+    lanes: [Lane::default(); 2],
+    greeting,
     unread: VecDeque::new(),
     tun: VecDeque::new(),
     tun_made: false,
@@ -293,6 +386,10 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
       connects: Vec::new(),
       greeted: Vec::new(),
       left_in_the_socket: 0,
+      sockets: Vec::new(),
+      esp_out: Vec::new(),
+      esp_in: Vec::new(),
+      esp: EspCounts::default(),
     },
   };
   world.go();
@@ -307,7 +404,7 @@ fn config(scenario: &Scenario) -> CoreConfig {
     os_version: "Linux".into(),
     app_version: "6.3.0-33".into(),
     dpd: Some(knobs.dpd),
-    esp: false,
+    esp: !knobs.no_esp,
     reconnect_timeout: secs(knobs.reconnect_timeout.into()),
     hip: Some(HipConfig {
       interval: secs(knobs.hip_interval.unwrap_or(3600).into()),
@@ -318,6 +415,26 @@ fn config(scenario: &Scenario) -> CoreConfig {
     },
     ..CoreConfig::new("127.0.0.1", Cookie::new(knobs.cookie.as_deref().unwrap_or(COOKIE)))
   }
+}
+
+fn greeting(number: u16) -> Echo {
+  Echo {
+    source: IpAddr::V4(HOST),
+    destination: IpAddr::V4(DEVICE),
+    request: true,
+    id: GREETING_ID,
+    seq: number,
+    payload: vec![0; 972],
+  }
+}
+
+/// When the tunnel moved between ESP and TLS, as the comparison of the engines
+/// counts it.
+fn switches(transports: &[(Duration, Transport)]) -> Vec<Duration> {
+  let carriers = transports.iter().filter(|(_, on)| *on != Transport::Negotiating);
+  let carriers: Vec<_> = carriers.collect();
+  let changes = carriers.windows(2).filter(|pair| pair[0].1 != pair[1].1);
+  changes.map(|pair| pair[1].0).collect()
 }
 
 impl World {
@@ -368,15 +485,21 @@ impl World {
       log.until = run.end.as_ref().map_or(self.now, |(_, at)| *at);
     }
     let records = self.gateway.records().clone();
+    run.esp = self.core.counters().esp;
     let report = ClientReport {
-      switches: run.transports.iter().skip(1).map(|(at, _)| *at).collect(),
+      switches: switches(&run.transports),
       // A ping under way when the client learned of the loss is cut off too.
       reconnects: run.reconnects.iter().chain(&self.tunnels_lost).copied().collect(),
       end: run
         .end
         .as_ref()
         .map(|(end, at)| (format!("{:?}", end.connect_end()), *at)),
-      esp_drops: Default::default(),
+      esp_drops: ClientEspDrops {
+        unknown_spi: run.esp.unknown_spi,
+        forged: run.esp.forged,
+        replayed: run.esp.stale,
+        malformed: run.esp.malformed,
+      },
     };
     let window = self.plan.scenario.window.and_then(|(from, until)| {
       let from = from.time(&records)?;
@@ -389,8 +512,31 @@ impl World {
   }
 
   fn at(&mut self, at: Duration, what: What) {
-    self.serial += 1;
+    // Each leaves room for one that passes it.
+    self.serial += 2;
     self.events.insert((at.max(self.now), self.serial), what);
+  }
+
+  /// A datagram on its way on a lane, behind the one before it, or now and
+  /// then ahead of that one.
+  fn fly(&mut self, lane: usize, what: What) {
+    let at = self.now + self.trip();
+    let last = self.lanes[lane];
+    if last.at > self.now && !last.passed && self.rng.next_u64().is_multiple_of(8) {
+      self.events.insert((last.at, last.serial - 1), what);
+      self.lanes[lane].passed = true;
+    } else {
+      self.fly_at(lane, at.max(last.at), what);
+    }
+  }
+
+  fn fly_at(&mut self, lane: usize, at: Duration, what: What) {
+    self.at(at, what);
+    self.lanes[lane] = Lane {
+      at,
+      serial: self.serial,
+      passed: false,
+    };
   }
 
   fn under(&mut self, most: Duration) -> Duration {
@@ -436,6 +582,7 @@ impl World {
         self.gateway.handle(self.now, model::Input::Closed { conn });
         self.gateway_outputs();
       }
+      What::Datagram(socket, data) => self.datagram(socket, &data),
       What::Greets(conn, record) => self.record(conn, record),
       What::Ping => self.ping(),
       What::Act(ClientAction::Pause) => self.tell(Input::Pause),
@@ -449,13 +596,14 @@ impl World {
   }
 
   /// An input that got here. What the core does not read of the tunnel waits
-  /// in the socket, and so does all that comes behind it.
+  /// in the socket, and so does all that comes behind it. What comes on an
+  /// old UDP socket was on its way to the core as it closed.
   fn arrives(&mut self, input: Input) {
-    let conn = match &input {
-      Input::TlsData { conn, .. } | Input::TlsClosed { conn, .. } => Some(*conn),
-      _ => None,
+    let tunnel = match &input {
+      Input::TlsData { conn, .. } | Input::TlsClosed { conn, .. } => Some(*conn) == self.core.tunnel_conn(),
+      Input::Udp { socket, .. } | Input::UdpError { socket, .. } => Some(*socket) == self.socket,
+      _ => false,
     };
-    let tunnel = conn.is_some() && conn == self.core.tunnel_conn();
     if tunnel && (!self.core.accepts_data() || !self.unread.is_empty()) {
       self.run.left_in_the_socket += 1;
       self.unread.push_back(input);
@@ -467,6 +615,11 @@ impl World {
   /// One input, with everything the core asks for and the check of its
   /// rules.
   fn tell(&mut self, input: Input) {
+    if let Input::Udp { socket, datagram } = &input
+      && self.socket == Some(*socket)
+    {
+      self.run.esp_in.push((self.now, datagram.len()));
+    }
     let now = Time(EPOCH + self.now);
     self.core.handle(now, input);
     self.checked();
@@ -527,9 +680,22 @@ impl World {
           self.carry(conn, What::Closed);
         }
       }
-      Action::OpenUdp { .. } | Action::SendUdp { .. } | Action::CloseUdp { .. } => {
-        panic!("a UDP socket without ESP")
+      Action::OpenUdp {
+        socket, local, remote, ..
+      } => {
+        assert_eq!(self.socket.replace(socket), None, "a second socket");
+        assert_eq!(remote, SocketAddr::from(([127, 0, 0, 1], UDP_PORT)));
+        assert_eq!(local, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        self.run.sockets.push(self.now);
+        self.core.handle(Time(EPOCH + self.now), Input::UdpOpened { socket });
+        self.checked();
       }
+      Action::SendUdp { socket, datagram } => {
+        assert_eq!(self.socket, Some(socket));
+        self.run.esp_out.push((self.now, datagram.len()));
+        self.fly(TO_GATEWAY, What::Datagram(socket, datagram.to_vec()));
+      }
+      Action::CloseUdp { socket } => assert_eq!(self.socket.take(), Some(socket)),
       Action::CreateTun => {
         assert!(!self.tun_made, "a second device");
         self.tun_made = true;
@@ -573,6 +739,45 @@ impl World {
           self.run.end = Some((end, self.now));
         }
       }
+    }
+  }
+
+  /// A datagram at the gateway. If nothing has its port, the client's socket
+  /// hears of it.
+  fn datagram(&mut self, socket: UdpGen, data: &[u8]) {
+    if !self.udp_open {
+      let trip = self.trip();
+      let error = NetError("Connection refused".into());
+      return self.at(self.now + trip, What::ToCore(Input::UdpError { socket, error }));
+    }
+    let port = CLIENT_UDP + u16::try_from(socket.0).unwrap();
+    let from = SocketAddr::from(([127, 0, 0, 1], port));
+    self.gateway.handle(self.now, model::Input::Datagram { from, data });
+    self.gateway_outputs();
+  }
+
+  /// To the client's socket behind `to`; the first one with the greeting right
+  /// behind it.
+  fn answer(&mut self, to: SocketAddr, data: Vec<u8>) {
+    let socket = UdpGen((to.port() - CLIENT_UDP).into());
+    let seq = u32::from_be_bytes(data[4..8].try_into().unwrap());
+    let datagram = Packet::new(&data);
+    self.fly(TO_CORE, What::ToCore(Input::Udp { socket, datagram }));
+    let Greeting { packets, over } = self.plan.greeting;
+    if packets == 0 || self.greeting.load(Ordering::Relaxed) > 0 {
+      return;
+    }
+    self.greeting.store(packets.into(), Ordering::Relaxed);
+    let sa = self.gateway.keys().unwrap().1.clone();
+    let mut at = self.lanes[TO_CORE].at;
+    for number in 0..packets {
+      let greeting = greeting(number).packet();
+      let sealed = OpensslEsp.seal(&sa, seq + 1 + u32::from(number), &[7; 16], &greeting, 4);
+      let datagram = Packet::new(&sealed);
+      if !over.is_zero() {
+        at += self.under(over / u32::from(packets));
+      }
+      self.fly_at(TO_CORE, at, What::ToCore(Input::Udp { socket, datagram }));
     }
   }
 
@@ -681,9 +886,11 @@ impl World {
             self.tunnels_lost.push(at);
           }
         }
+        Output::Datagram { to, data } => self.answer(to, data),
+        Output::CloseUdp => self.udp_open = false,
         // The shell asks for the state at each SYN.
-        Output::Listener { .. } | Output::CloseUdp => {}
-        Output::StopReading { .. } | Output::Datagram { .. } => panic!("{output:?} without ESP or a full socket"),
+        Output::Listener { .. } => {}
+        Output::StopReading { .. } => panic!("{output:?} without a full socket"),
       }
     }
   }
@@ -696,17 +903,7 @@ impl World {
     if data != b"START_TUNNEL" || packets == 0 {
       return vec![data];
     }
-    let records = (0..packets).map(|seq| {
-      let packet = Echo {
-        source: IpAddr::V4(HOST),
-        destination: IpAddr::V4(DEVICE),
-        request: true,
-        id: GREETING_ID,
-        seq,
-        payload: vec![0; 972],
-      };
-      frame::data(&packet.packet())
-    });
+    let records = (0..packets).map(|number| frame::data(&greeting(number).packet()));
     let mut records: VecDeque<Vec<u8>> = records.collect();
     if !over.is_zero() {
       let mut at = self.now;
