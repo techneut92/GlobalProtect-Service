@@ -6,6 +6,8 @@ use crate::{
   scenario::{ConfigTemplate, Conns, Setup},
 };
 
+mod nlb;
+
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -25,7 +27,7 @@ fn drain(model: &mut GatewayModel) -> Vec<Output> {
 }
 
 fn post(path: &str) -> Vec<u8> {
-  format!("POST {path} HTTP/1.1\r\nHost: gw\r\nContent-Length: 5\r\n\r\nab=cd").into_bytes()
+  format!("POST {path} HTTP/1.1\r\nHost: gw\r\nContent-Length: 19\r\n\r\nuser=u&authcookie=c").into_bytes()
 }
 
 const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
@@ -829,17 +831,6 @@ fn connections_can_be_closed_or_held_at_the_handshake() {
   assert_eq!(records.connections[0].closed_by_gateway, Some(Duration::ZERO));
   assert_eq!(records.connections[1].client_hello, Some(SECOND * 2));
   assert_eq!(records.connections[1].silent, Some(SECOND * 2));
-}
-
-#[test]
-fn nlb_elements_come_from_their_configuration_on() {
-  let mut model = model(Setup::default().fault(Fault::Nlb {
-    element: NlbElement::TunnelOpaque,
-    from_config: 2,
-  }));
-  open(&mut model, Duration::ZERO, 0);
-  assert!(!sent(&bytes(&mut model, Duration::ZERO, 0, &post(GETCONFIG)))[0].contains("<tunnel-opaque>"));
-  assert!(sent(&bytes(&mut model, Duration::ZERO, 0, &post(GETCONFIG)))[0].contains("<tunnel-opaque>"));
 }
 
 #[test]

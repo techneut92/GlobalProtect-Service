@@ -9,6 +9,7 @@ use tunnel_types::RekeyPolicy;
 use crate::{
   certs::CertKind,
   esp::Suite,
+  nlb::{Framing, Line, ResponseFault},
   records::{Records, RequestKind},
 };
 
@@ -113,6 +114,77 @@ pub enum NlbElement {
   TunnelOpaque,
 }
 
+impl NlbElement {
+  pub const ALL: [NlbElement; 3] = [NlbElement::HsKey, NlbElement::EncHsKey, NlbElement::TunnelOpaque];
+}
+
+/// The control side on the UDP socket of a gateway behind a load balancer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlSide {
+  /// The first control request of each configuration that gets a response,
+  /// counted from 1, as do the ones after it; `None` for a silent side.
+  pub answers_from: Option<u32>,
+  pub framing: Framing,
+  pub fault: Option<ResponseFault>,
+}
+
+/// A gateway behind GlobalProtect's network load balancing. It gives the
+/// client its address in the tunnel with a control response, or with the
+/// `110 ` line on a tunnel over TLS (design §3.18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nlb {
+  /// What every configuration from the `from_config`-th on carries, counted
+  /// from 1.
+  pub elements: Vec<NlbElement>,
+  pub from_config: u32,
+  /// The size of the `hs-key`; the exchange takes 256.
+  pub hs_key_bits: usize,
+  pub control: ControlSide,
+  /// The answer to a tunnel GET; `None` for `START_TUNNEL`.
+  pub line: Option<Line>,
+  /// Whether every configuration names the address of the first one. The
+  /// others name the one the client has by then, as openconnect takes no
+  /// other.
+  pub repeats_the_first_address: bool,
+}
+
+impl Default for Nlb {
+  /// All elements, and a response to every request.
+  fn default() -> Self {
+    Nlb {
+      elements: NlbElement::ALL.to_vec(),
+      from_config: 1,
+      hs_key_bits: 256,
+      control: ControlSide {
+        answers_from: Some(1),
+        framing: Framing::ZeroPrefix,
+        fault: None,
+      },
+      line: Some(Line::Ipv4),
+      repeats_the_first_address: false,
+    }
+  }
+}
+
+impl Nlb {
+  /// A gateway whose control side answers the n-th request of each
+  /// configuration, or none.
+  pub fn answers_from(request: Option<u32>) -> Nlb {
+    let mut nlb = Nlb::default();
+    nlb.control.answers_from = request;
+    nlb
+  }
+
+  pub fn line(self, line: Option<Line>) -> Nlb {
+    Nlb { line, ..self }
+  }
+
+  /// Whether configuration `n` carries NLB elements.
+  pub fn is_on(&self, n: u32) -> bool {
+    n >= self.from_config && !self.elements.is_empty()
+  }
+}
+
 /// A fault on the scenario's timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fault {
@@ -169,8 +241,6 @@ pub enum Fault {
   ClosedAtAccept { connections: Conns },
   /// The TLS handshake of these connections is never answered.
   SilentHandshake { connections: Conns },
-  /// Every configuration from the n-th one on carries `element`.
-  Nlb { element: NlbElement, from_config: u32 },
   /// The gateway closes its UDP socket at `at`, so the client's datagrams
   /// get an ICMP port unreachable.
   UdpClosed { at: At },
@@ -266,6 +336,13 @@ impl ConfigTemplate {
     self.timeout = Some((interval.as_secs() + 60).to_string());
     self
   }
+
+  /// An address of each family for the client.
+  pub fn dual_stack(mut self) -> Self {
+    self.ip_address_v6 = Some("fd00::2".into());
+    self.gw_address_v6 = Some("fd00:99::1".into());
+    self
+  }
 }
 
 /// The gateway's side of a scenario.
@@ -274,6 +351,7 @@ pub struct Setup {
   pub config: ConfigTemplate,
   /// The ESP suite of every configuration; `None` for a tunnel over TLS only.
   pub esp: Option<Suite>,
+  pub nlb: Option<Nlb>,
   pub faults: Vec<Fault>,
   /// Record as a violation what openconnect never does: a request or a
   /// frame that does not come in a TLS record of its own, an ESP sequence
@@ -296,6 +374,7 @@ impl Default for Setup {
     Setup {
       config: ConfigTemplate::default(),
       esp: Some(Suite::Aes128CbcSha1),
+      nlb: None,
       faults: Vec::new(),
       strict: false,
       seed: 7,
@@ -321,6 +400,11 @@ impl Setup {
       esp: None,
       ..Setup::default()
     }
+  }
+
+  pub fn nlb(mut self, nlb: Nlb) -> Setup {
+    self.nlb = Some(nlb);
+    self
   }
 
   pub fn fault(mut self, fault: Fault) -> Setup {

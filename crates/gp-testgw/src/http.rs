@@ -95,6 +95,22 @@ pub fn parse(buffer: &[u8]) -> Result<Option<(HttpRequest, usize)>, HttpError> {
   )))
 }
 
+/// The value of the first field `name` of a form, decoded.
+pub fn form_value(form: &[u8], name: &str) -> Option<String> {
+  let value = form
+    .split(|byte| *byte == b'&')
+    .find_map(|field| field.strip_prefix(name.as_bytes())?.strip_prefix(b"="))?;
+  let mut decoded = Vec::with_capacity(value.len());
+  let mut rest = value;
+  while let [byte, after @ ..] = rest {
+    let escape = (*byte == b'%').then(|| after.get(..2)).flatten();
+    let escape = escape.and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok());
+    decoded.push(escape.unwrap_or(*byte));
+    rest = if escape.is_some() { &after[2..] } else { after };
+  }
+  Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
 fn reason(status: u16) -> &'static str {
   match status {
     200 => "OK",
@@ -155,6 +171,16 @@ mod tests {
     assert_eq!(request.path(), "/ssl-tunnel-connect.sslvpn");
     assert_eq!(request.query(), Some("user=u&authcookie=c"));
     assert!(request.body.is_empty());
+  }
+
+  #[test]
+  fn a_form_value_is_decoded() {
+    let form = b"client-ip=10.0.0.2&client-ipv6=fd00%3A%3a7&empty=&odd=%3&client-ip=10.0.0.3";
+    assert_eq!(form_value(form, "client-ip").as_deref(), Some("10.0.0.2"));
+    assert_eq!(form_value(form, "client-ipv6").as_deref(), Some("fd00::7"));
+    assert_eq!(form_value(form, "empty").as_deref(), Some(""));
+    assert_eq!(form_value(form, "odd").as_deref(), Some("%3"));
+    assert_eq!(form_value(form, "client"), None);
   }
 
   #[test]

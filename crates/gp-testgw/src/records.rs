@@ -58,8 +58,11 @@ pub struct Connection {
   pub client_hello: Option<Duration>,
   pub handshake: Option<Duration>,
   pub requests: Vec<Request>,
-  /// When the tunnel GET was answered with `START_TUNNEL`.
+  /// When the tunnel GET was answered with `START_TUNNEL`, or with the
+  /// `110 ` line.
   pub tunnel: Option<Duration>,
+  /// Whether that was the `110 ` line.
+  pub nlb_line: bool,
   /// Since when the gateway leaves the client waiting here: at the
   /// handshake, or at a request it does not answer.
   pub silent: Option<Duration>,
@@ -114,6 +117,19 @@ pub struct ConfigRecord {
   pub s2c: Option<Sa>,
 }
 
+/// A control request that the control side of a gateway behind a load
+/// balancer took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlRequest {
+  pub at: Duration,
+  /// The configuration whose elements it carries, counted from 1.
+  pub config: u32,
+  pub len: usize,
+  /// Its time, in seconds of the client's wall clock.
+  pub time: u32,
+  pub answered: bool,
+}
+
 /// The ESP datagrams the gateway did not take.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EspDrops {
@@ -136,6 +152,7 @@ pub struct Records {
   pub configs: Vec<ConfigRecord>,
   pub arrivals: Vec<Arrival>,
   pub departures: Vec<Departure>,
+  pub control_requests: Vec<ControlRequest>,
   pub esp: EspDrops,
   /// When the gateway first answered a probe.
   pub esp_up: Option<Duration>,

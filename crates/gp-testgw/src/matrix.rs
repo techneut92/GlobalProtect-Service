@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use tunnel_types::RekeyPolicy;
 
-use crate::{Answer, At, ConfigTemplate, Conns, Fault, Location, RequestKind, Scenario, Setup, scenario::ClientAction};
+use crate::{
+  Answer, At, ConfigTemplate, Conns, Fault, Location, Nlb, RequestKind, Scenario, Setup, nlb::Line,
+  scenario::ClientAction,
+};
 
 /// The rows that both engines run, in the order of §8.5.
 pub const ROWS: &[&str] = &[
@@ -51,6 +54,18 @@ pub const ROWS: &[&str] = &[
   "pause_during_the_reconnect_loop",
   "rekey_policy_openconnect",
   "lzo_from_the_gateway",
+  "nlb_on_esp",
+  "nlb_answer_lost_twice",
+  "nlb_without_an_answer",
+  "nlb_on_tls",
+  "nlb_on_tls_ipv6",
+  "nlb_rekey",
+  "nlb_outage_18_s",
+  "nlb_pause",
+  "nlb_110_line_without_elements",
+  "nlb_plain_start_tunnel",
+  "nlb_incomplete",
+  "nlb_first_address_repeated",
 ];
 
 /// The rows of what openconnect does not have.
@@ -69,6 +84,13 @@ fn scenario(name: &str, seconds: u64, gateway: Setup) -> Scenario {
 
 fn rekey(seconds: u64) -> impl FnOnce(ConfigTemplate) -> ConfigTemplate {
   move |config| config.rekey_every(secs(seconds))
+}
+
+/// A split tunnel: with access routes, the route to the private gateway is
+/// one of several (design §3.18, N6).
+fn split(mut config: ConfigTemplate) -> ConfigTemplate {
+  config.access_routes = vec!["10.107.0.0/24".to_owned(), "10.1.0.0/16".to_owned()];
+  config
 }
 
 fn delay(seconds: u64) -> Fault {
@@ -95,6 +117,11 @@ fn loss(from: At, rate: f64) -> Fault {
 
 fn with_hip(mut scenario: Scenario, seconds: u32) -> Scenario {
   scenario.client.hip_interval = Some(seconds);
+  scenario
+}
+
+fn without_esp(mut scenario: Scenario) -> Scenario {
+  scenario.client.no_esp = true;
   scenario
 }
 
@@ -399,6 +426,75 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
     "rekey_policy_interval" => vec![with_rekey_policy(row, RekeyPolicy::Interval(secs(12)))],
     "rekey_policy_off" => vec![with_rekey_policy(row, RekeyPolicy::Off)],
     "lzo_from_the_gateway" => vec![scenario(row, 20, esp().fault(Fault::EspCompressed))],
+    "nlb_on_esp" => vec![
+      scenario(row, 15, esp().config(split).nlb(Nlb::default())),
+      scenario("nlb_on_esp_as_a_full_tunnel", 15, esp().nlb(Nlb::default())),
+    ],
+    "nlb_answer_lost_twice" => vec![scenario(row, 15, esp().nlb(Nlb::answers_from(Some(3))))],
+    "nlb_without_an_answer" => vec![scenario(row, 20, esp().nlb(Nlb::answers_from(None)))],
+    "nlb_on_tls" => vec![
+      without_esp(scenario(row, 10, esp().nlb(Nlb::default()))),
+      without_esp(scenario(
+        "nlb_on_tls_with_a_longer_line",
+        10,
+        esp().nlb(Nlb::default().line(Some(Line::Long))),
+      )),
+    ],
+    "nlb_on_tls_ipv6" => vec![without_esp(scenario(
+      row,
+      10,
+      esp()
+        .config(ConfigTemplate::dual_stack)
+        .nlb(Nlb::default().line(Some(Line::Both))),
+    ))],
+    "nlb_rekey" => vec![scenario(row, 40, esp().config(rekey(15)).nlb(Nlb::default()))],
+    "nlb_outage_18_s" => {
+      let outage = Fault::Outage {
+        from: At::secs(10),
+        until: At::secs(28),
+      };
+      vec![with_window(
+        scenario(row, 40, esp().nlb(Nlb::default()).fault(outage)),
+        At::secs(10),
+        Some(At::secs(28)),
+      )]
+    }
+    "nlb_pause" => vec![with_actions(
+      scenario(row, 35, esp().nlb(Nlb::default())),
+      &[(20, ClientAction::Pause)],
+    )],
+    "nlb_110_line_without_elements" => {
+      let nlb = Nlb {
+        elements: Vec::new(),
+        ..Nlb::default()
+      };
+      let setup = esp().nlb(nlb).fault(tunnel_closed_at_10_s());
+      let mut scenario = without_esp(with_window(scenario(row, 60, setup), At::secs(10), None));
+      scenario.client.reconnect_timeout = 20;
+      vec![scenario]
+    }
+    "nlb_plain_start_tunnel" => vec![scenario(row, 15, esp().nlb(Nlb::answers_from(None).line(None)))],
+    "nlb_incomplete" => {
+      let nlb = Nlb {
+        hs_key_bits: 128,
+        ..Nlb::default()
+      };
+      vec![scenario(row, 15, esp().nlb(nlb))]
+    }
+    "nlb_first_address_repeated" => {
+      let nlb = Nlb {
+        repeats_the_first_address: true,
+        ..Nlb::default()
+      };
+      vec![
+        without_esp(scenario(row, 25, esp().nlb(nlb.clone()).fault(tunnel_closed_at_10_s()))),
+        scenario(
+          "nlb_first_address_repeated_at_a_rekey",
+          30,
+          esp().config(rekey(15)).nlb(nlb),
+        ),
+      ]
+    }
     _ => panic!("no row {row}"),
   }
 }

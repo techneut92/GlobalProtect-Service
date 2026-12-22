@@ -51,7 +51,7 @@ fn exchange(tls: &mut SslStream<TcpStream>, request: &[u8]) -> String {
 }
 
 fn post(path: &str) -> Vec<u8> {
-  format!("POST {path} HTTP/1.1\r\nHost: gw\r\nContent-Length: 3\r\n\r\na=b").into_bytes()
+  format!("POST {path} HTTP/1.1\r\nHost: gw\r\nContent-Length: 19\r\n\r\nuser=u&authcookie=c").into_bytes()
 }
 
 /// Sends a probe over ESP under the first configuration's keys, and checks

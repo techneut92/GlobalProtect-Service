@@ -16,7 +16,8 @@ use crate::{
   http::{self, HttpRequest},
   icmp::Echo,
   lzo,
-  records::{Arrival, Carrier, ConfigRecord, Connection, Departure, Records, Request, RequestKind},
+  nlb::{self, Expected, Families, Line, ResponseFault},
+  records::{Arrival, Carrier, ConfigRecord, Connection, ControlRequest, Departure, Records, Request, RequestKind},
   rng::{Rng, keyed},
   scenario::{Answer, At, Fault, Location, NlbElement, Setup},
 };
@@ -155,6 +156,15 @@ struct Keys {
   answered_probes: u32,
 }
 
+/// What the control side of the UDP socket knows of the latest
+/// configuration, when that has all NLB elements.
+struct Control {
+  hs_key: Vec<u8>,
+  enc_hs_key: String,
+  tunnel_opaque: String,
+  requests: u32,
+}
+
 /// An input that came during an outage and waits for its end.
 #[derive(Debug)]
 enum Frozen {
@@ -182,6 +192,13 @@ pub struct GatewayModel {
   /// The path of the tunnel GET, as the latest configuration that named one
   /// gave it.
   tunnel_path: Option<String>,
+  /// The `user` and `authcookie` fields of the latest getconfig, which a
+  /// tunnel GET repeats.
+  cookie_fields: String,
+  /// The client's addresses in the tunnel, as the gateway gave them last.
+  ip: Option<String>,
+  ipv6: Option<String>,
+  control: Option<Control>,
 }
 
 impl GatewayModel {
@@ -208,6 +225,10 @@ impl GatewayModel {
       frozen: Vec::new(),
       in_outage: false,
       tunnel_path: None,
+      cookie_fields: String::new(),
+      ip: None,
+      ipv6: None,
+      control: None,
     };
     model.on_time();
     model
@@ -533,11 +554,11 @@ impl GatewayModel {
 
   fn on_request(&mut self, conn: usize, request: HttpRequest) {
     let kind = RequestKind::of(&request);
-    if kind == RequestKind::TunnelGet && !self.is_tunnel_target(&request.target) {
-      self.violation(format!(
-        "connection {conn}: a tunnel GET for {:?}, while the tunnel path is {:?}",
-        request.target, self.tunnel_path
-      ));
+    if let Err(fault) = self.check_request(kind, &request) {
+      self.violation(format!("connection {conn}: {fault}"));
+    }
+    if kind == RequestKind::Getconfig {
+      self.cookie_fields = cookie_fields(&request.body);
     }
     let opening = self.records.connections[conn].requests.is_empty();
     self.records.connections[conn].requests.push(Request {
@@ -551,14 +572,74 @@ impl GatewayModel {
     }
   }
 
-  /// Whether `target` is the tunnel path followed by a query, as the tunnel
-  /// GET reads `GET <ssl-tunnel-url>?<cookie fields>`.
-  fn is_tunnel_target(&self, target: &str) -> bool {
-    self
-      .tunnel_path
-      .as_deref()
+  /// Whether the latest configuration has NLB elements.
+  fn nlb_is_on(&self) -> bool {
+    let n = self.records.configs.len() as u32;
+    self.setup.nlb.as_ref().is_some_and(|nlb| nlb.is_on(n))
+  }
+
+  /// What is wrong with the target of a tunnel GET, or with the addresses a
+  /// request gives as the client's own. Neither error repeats the cookie.
+  fn check_request(&self, kind: RequestKind, request: &HttpRequest) -> Result<(), String> {
+    let fields = match kind {
+      RequestKind::TunnelGet => return self.check_tunnel_target(&request.target),
+      RequestKind::Getconfig => ["preferred-ip", "preferred-ipv6"],
+      RequestKind::HipCheck | RequestKind::HipReport => ["client-ip", "client-ipv6"],
+      RequestKind::Logout | RequestKind::Other => return Ok(()),
+    };
+    if self.setup.nlb.is_none() || self.records.configs.is_empty() {
+      return Ok(());
+    }
+    for (name, address) in fields.into_iter().zip([&self.ip, &self.ipv6]) {
+      let value = http::form_value(&request.body, name).unwrap_or_default();
+      let address = address.as_deref().unwrap_or_default();
+      if value != address {
+        return Err(format!("{kind:?} with {name} {value:?} instead of {address:?}"));
+      }
+    }
+    Ok(())
+  }
+
+  /// The tunnel GET reads `GET <ssl-tunnel-url>?<user and authcookie>`, and
+  /// with NLB `install=yes` and the client's addresses follow.
+  fn check_tunnel_target(&self, target: &str) -> Result<(), String> {
+    let path = self.tunnel_path.as_deref();
+    let Some(query) = path
       .and_then(|path| target.strip_prefix(path))
-      .is_some_and(|rest| rest.starts_with('?'))
+      .and_then(|rest| rest.strip_prefix('?'))
+    else {
+      let asked = target.split_once('?').map_or(target, |(asked, _)| asked);
+      return Err(format!("a tunnel GET for {asked:?}, while the tunnel path is {path:?}"));
+    };
+    let Some(rest) = query.strip_prefix(&self.cookie_fields) else {
+      return Err("a tunnel GET without the user and authcookie of the getconfig".into());
+    };
+    let mut expected = String::new();
+    if self.nlb_is_on() {
+      expected.push_str("&install=yes");
+      for (name, address) in [("preferred-ip", &self.ip), ("preferred-ipv6", &self.ipv6)] {
+        if let Some(address) = address {
+          expected.push_str(&format!("&{name}={}", address.replace(':', "%3a")));
+        }
+      }
+    }
+    if rest != expected {
+      let shown = |field: &str| {
+        let ours = ["", "install", "preferred-ip", "preferred-ipv6"];
+        let name = field.split('=').next().unwrap_or_default();
+        if ours.contains(&name) {
+          field.to_owned()
+        } else {
+          format!("{name}=...")
+        }
+      };
+      let rest: Vec<String> = rest.split('&').map(shown).collect();
+      return Err(format!(
+        "a tunnel GET with {:?} behind the cookie, instead of {expected:?}",
+        rest.join("&")
+      ));
+    }
+    Ok(())
   }
 
   fn answer_fault(&mut self, kind: RequestKind, conn: usize, opening: bool) -> Option<Answer> {
@@ -632,8 +713,19 @@ impl GatewayModel {
       RequestKind::HipReport | RequestKind::Logout => self.send(conn, ok("<response status=\"success\"/>")),
       RequestKind::TunnelGet => {
         self.conns[conn].phase = Phase::Tunnel;
+        let line = self.setup.nlb.as_ref().and_then(|nlb| nlb.line);
         self.records.connections[conn].tunnel = Some(self.now);
-        self.send(conn, b"START_TUNNEL".to_vec());
+        self.records.connections[conn].nlb_line = line.is_some();
+        if let Some(line) = line {
+          self.ip = Some(nlb::VIP.into());
+          if line == Line::Both {
+            self.ipv6 = Some(nlb::VIP6.into());
+          }
+        }
+        self.send(
+          conn,
+          line.map_or_else(|| b"START_TUNNEL".to_vec(), |line| line.text().into_bytes()),
+        );
         if self.has(|fault| matches!(fault, Fault::TunnelNotRead { at } if self.reached(*at))) {
           self.stop_reading_tunnel(conn);
         }
@@ -680,7 +772,48 @@ impl GatewayModel {
       c2s: self.keys.as_ref().map(|keys| keys.c2s.clone()),
       s2c: self.keys.as_ref().map(|keys| keys.s2c.clone()),
     });
-    self.config_xml(n)
+    if n == 1 || self.setup.nlb.as_ref().is_none_or(|nlb| nlb.repeats_the_first_address) {
+      self.ip = self.setup.config.ip_address.clone();
+      self.ipv6 = self.setup.config.ip_address_v6.clone();
+    }
+    let nlb = self.new_nlb_elements(n);
+    self.config_xml(&nlb)
+  }
+
+  /// The NLB elements of configuration `n`, with new keys and texts. The two
+  /// texts have what a client must keep, white space, and what it must
+  /// decode, an entity.
+  fn new_nlb_elements(&mut self, n: u32) -> String {
+    self.control = None;
+    let Some(nlb) = self.setup.nlb.as_ref().filter(|nlb| nlb.is_on(n)) else {
+      return String::new();
+    };
+    let control = Control {
+      hs_key: self.rng.bytes(nlb.hs_key_bits / 8),
+      enc_hs_key: format!(" enc & hs-key\n{n}\n"),
+      tunnel_opaque: format!("opaque\t<{n}> "),
+      requests: 0,
+    };
+    let mut xml = format!(
+      "<default-gateway>{}</default-gateway><connected-gw-ip>{}</connected-gw-ip>\
+       <in-tunnel-gw-cert-chksum>{}</in-tunnel-gw-cert-chksum>",
+      nlb::DEFAULT_GATEWAY,
+      nlb::CONNECTED_GW_IP,
+      nlb::CERT_CHECKSUM
+    );
+    for element in &nlb.elements {
+      xml.push_str(&match element {
+        NlbElement::HsKey => key("hs-key", &control.hs_key),
+        NlbElement::EncHsKey => format!("<enc-hs-key>{}</enc-hs-key>", escape(&control.enc_hs_key)),
+        NlbElement::TunnelOpaque => format!(
+          "<tunnel-opaque><val>{}</val><valid-period>3600</valid-period></tunnel-opaque>",
+          escape(&control.tunnel_opaque)
+        ),
+      });
+    }
+    let whole = NlbElement::ALL.iter().all(|element| nlb.elements.contains(element));
+    self.control = (whole && nlb.hs_key_bits == 256).then_some(control);
+    xml
   }
 
   fn new_keys(&mut self, suite: Suite) -> Keys {
@@ -718,7 +851,7 @@ impl GatewayModel {
     }
   }
 
-  fn config_xml(&mut self, n: u32) -> String {
+  fn config_xml(&self, nlb: &str) -> String {
     let template = &self.setup.config;
     let mut xml = String::from("<response status=\"success\">");
     let mut element = |name: &str, value: &Option<String>| {
@@ -727,9 +860,9 @@ impl GatewayModel {
       }
     };
     element("ssl-tunnel-url", &template.ssl_tunnel_url);
-    element("ip-address", &template.ip_address);
+    element("ip-address", &self.ip);
     element("netmask", &template.netmask);
-    element("ip-address-v6", &template.ip_address_v6);
+    element("ip-address-v6", &self.ipv6);
     element("gw-address", &template.gw_address);
     element("gw-address-v6", &template.gw_address_v6);
     element("timeout", &template.timeout);
@@ -746,10 +879,6 @@ impl GatewayModel {
     }
     xml.push_str(&template.extra);
     if let Some(keys) = &self.keys {
-      let key = |name: &str, bytes: &[u8]| {
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("<{name}><bits>{}</bits><val>{hex}</val></{name}>", bytes.len() * 8)
-      };
       let suite = keys.c2s.suite;
       xml.push_str(&format!(
         "<ipsec><udp-port>{}</udp-port><ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>{}</enc-algo>",
@@ -773,19 +902,7 @@ impl GatewayModel {
       xml.push_str(&key("ekey-c2s", &keys.c2s.enc_key));
       xml.push_str("</ipsec>");
     }
-    let nlb = self.setup.faults.iter().find_map(|fault| match fault {
-      Fault::Nlb { element, from_config } if n >= *from_config => Some(*element),
-      _ => None,
-    });
-    match nlb {
-      Some(NlbElement::HsKey) => {
-        let hex: String = self.rng.bytes(32).iter().map(|byte| format!("{byte:02x}")).collect();
-        xml.push_str(&format!("<hs-key><bits>256</bits><val>{hex}</val></hs-key>"));
-      }
-      Some(NlbElement::EncHsKey) => xml.push_str("<enc-hs-key>Z3AtdGVzdGd3IGhzLWtleQ==</enc-hs-key>"),
-      Some(NlbElement::TunnelOpaque) => xml.push_str("<tunnel-opaque>Z3AtdGVzdGd3IG9wYXF1ZQ==</tunnel-opaque>"),
-      None => {}
-    }
+    xml.push_str(nlb);
     xml.push_str("</response>");
     xml
   }
@@ -860,7 +977,53 @@ impl GatewayModel {
     }
   }
 
-  fn is_probe(&self, echo: &Echo) -> bool {
+  /// Whether `echo` is a probe that the gateway answers. With NLB that is one
+  /// from the client's address to the private gateway, and any other echo to
+  /// an address of the gateway is an error.
+  fn is_probe(&self, echo: &Echo) -> Result<bool, String> {
+    if !self.nlb_is_on() {
+      return Ok(self.is_probe_without_nlb(echo));
+    }
+    let (client, gateway) = match echo.destination {
+      IpAddr::V4(_) => (&self.ip, nlb::PRIVATE_GATEWAY),
+      IpAddr::V6(_) => (&self.ipv6, nlb::PRIVATE_GATEWAY6),
+    };
+    let is = |address: IpAddr, text: &str| text.parse() == Ok(address);
+    if is(echo.destination, gateway)
+      && client.as_deref().is_some_and(|client| is(echo.source, client))
+      && echo.payload == nlb::PROBE_PAYLOAD
+    {
+      return Ok(true);
+    }
+    let config = &self.setup.config;
+    let others = [
+      &config.ip_address,
+      &config.ip_address_v6,
+      &config.gw_address,
+      &config.gw_address_v6,
+    ];
+    let own = [
+      nlb::DEFAULT_GATEWAY,
+      nlb::CONNECTED_GW_IP,
+      nlb::VIP,
+      nlb::VIP6,
+      nlb::PRIVATE_GATEWAY,
+      nlb::PRIVATE_GATEWAY6,
+    ];
+    let mut addresses = others.into_iter().flatten().map(String::as_str).chain(own);
+    if addresses.any(|address| is(echo.destination, address)) {
+      return Err(format!(
+        "an echo from {} to {} with {} bytes, while the client has {:?} and the gateway {gateway}",
+        echo.source,
+        echo.destination,
+        echo.payload.len(),
+        client
+      ));
+    }
+    Ok(false)
+  }
+
+  fn is_probe_without_nlb(&self, echo: &Echo) -> bool {
     let probe_address = match echo.destination {
       IpAddr::V4(_) => &self.setup.config.gw_address,
       IpAddr::V6(_) => &self.setup.config.gw_address_v6,
@@ -876,6 +1039,10 @@ impl GatewayModel {
     let ignored = self.has(|fault| matches!(fault, Fault::EspIgnored { from } if self.reached(*from)));
     if self.in_outage || ignored || !self.udp_open {
       self.records.esp.ignored += 1;
+      return;
+    }
+    if self.setup.nlb.is_some() && data.starts_with(&nlb::NOT_ESP) {
+      self.on_control_request(from, data);
       return;
     }
     let Some(keys) = &self.keys else {
@@ -900,7 +1067,13 @@ impl GatewayModel {
       }
     };
     let echo = Echo::parse(&opened.inner).filter(|echo| echo.request);
-    let probe = echo.as_ref().is_some_and(|echo| self.is_probe(echo));
+    let probe = match echo.as_ref().map_or(Ok(false), |echo| self.is_probe(echo)) {
+      Ok(probe) => probe,
+      Err(fault) => {
+        self.violation(fault);
+        return;
+      }
+    };
     let (id, seq) = echo.as_ref().map_or_else(
       || (fnv(&opened.inner), 0),
       |echo| (u64::from(echo.id), u64::from(echo.seq)),
@@ -967,6 +1140,57 @@ impl GatewayModel {
       self.records.esp_up.get_or_insert(self.now);
     }
     self.send_esp(from, &echo, probe, bad_spi);
+  }
+
+  fn on_control_request(&mut self, from: SocketAddr, data: &[u8]) {
+    let (Some(control), Some(nlb)) = (&mut self.control, &self.setup.nlb) else {
+      self.violation("a control request, though the configuration has not all NLB elements".into());
+      return;
+    };
+    let expected = Expected {
+      enc_hs_key: &control.enc_hs_key,
+      tunnel_opaque: &control.tunnel_opaque,
+      ip: self.ip.as_deref(),
+      ipv6: self.ipv6.as_deref(),
+    };
+    let time = match nlb::check_request(data, &expected) {
+      Ok(time) => time,
+      Err(fault) => {
+        self.violation(format!("a control request with a fault: {fault}"));
+        return;
+      }
+    };
+    control.requests += 1;
+    let side = nlb.control;
+    let answered = side.answers_from.is_some_and(|first| control.requests >= first);
+    self.records.control_requests.push(ControlRequest {
+      at: self.now,
+      config: self.records.configs.len() as u32,
+      len: data.len(),
+      time,
+      answered,
+    });
+    if !answered {
+      return;
+    }
+    let families = Families {
+      ipv4: self.ip.is_some(),
+      ipv6: self.ipv6.is_some(),
+    };
+    let mut iv = [0; 12];
+    self.rng.fill(&mut iv);
+    let data = nlb::response(side.framing, side.fault, &control.hs_key, &iv, families);
+    let valid = match side.fault {
+      None => true,
+      Some(ResponseFault::NoIpv4) => !families.ipv4,
+      Some(ResponseFault::NoIpv6) => !families.ipv6,
+      Some(_) => false,
+    };
+    if valid {
+      self.ip = self.ip.take().map(|_| nlb::VIP.into());
+      self.ipv6 = self.ipv6.take().map(|_| nlb::VIP6.into());
+    }
+    self.out.push_back(Output::Datagram { to: from, data });
   }
 
   /// Whether the gateway answers this echo over ESP now.
@@ -1053,6 +1277,20 @@ fn describe(packet: &[u8]) -> String {
     Some(byte) => format!("a packet of IP version {}", byte >> 4),
     None => "an empty packet".to_owned(),
   }
+}
+
+/// The `user` and `authcookie` fields of a getconfig, in its order.
+fn cookie_fields(body: &[u8]) -> String {
+  let body = String::from_utf8_lossy(body);
+  let fields = body.split('&');
+  let fields = fields.filter(|field| field.starts_with("user=") || field.starts_with("authcookie="));
+  fields.collect::<Vec<_>>().join("&")
+}
+
+/// A key as a configuration has it.
+fn key(name: &str, bytes: &[u8]) -> String {
+  let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+  format!("<{name}><bits>{}</bits><val>{hex}</val></{name}>", bytes.len() * 8)
 }
 
 fn escape(text: &str) -> String {
