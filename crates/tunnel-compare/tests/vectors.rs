@@ -29,7 +29,7 @@ fn stale(recordings: Vec<PathBuf>) -> Vec<PathBuf> {
 /// openconnect that ships.
 #[test]
 fn every_vector_is_from_the_openconnect_of_this_tree() {
-  let mut recordings = vec![vectors::dir().join("frames.txt")];
+  let mut recordings = ["frames.txt", "lzo.txt"].map(|file| vectors::dir().join(file)).to_vec();
   for kind in ["esp", "requests", "env"] {
     recordings.extend(vectors::files(&vectors::dir().join(kind), "txt"));
   }
@@ -37,7 +37,7 @@ fn every_vector_is_from_the_openconnect_of_this_tree() {
   assert!(
     stale.is_empty(),
     "not from {}: {stale:#?}\ncapture them again: CAPTURE_VECTORS=1 cargo test -p tunnel-compare --test capture -- \
-     --ignored --exact capture_vectors",
+     --ignored",
     openconnect_id()
   );
 }
@@ -117,6 +117,13 @@ fn the_frame_vectors_carry_the_packets_written() {
     frames.last().unwrap().1.is_empty(),
     "no dead peer detection frame at the end"
   );
+}
+
+/// The committed LZO vectors are what openconnect's decoder gives now.
+#[test]
+fn the_lzo_vectors_are_openconnects() {
+  let text = fs::read_to_string(vectors::dir().join("lzo.txt")).unwrap();
+  assert_eq!(blocks(&text), blocks(&vectors::lzo_blocks()));
 }
 
 /// Every committed request file names its cookie, and every request in it
