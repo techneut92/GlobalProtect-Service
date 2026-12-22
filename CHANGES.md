@@ -1267,6 +1267,29 @@ The first step of the native tunnel engine of `docs/native-tunnel.md`:
 - **openconnect crate:** depends on tunnel-types and re-exports every moved
   item from its root, so gpservice and gpclient compile unchanged.
 
+## 2026-12-22 - Test gateway (#86)
+
+The second step of `docs/native-tunnel.md`, for tests only:
+
+- **`crates/gp-testgw` (new):** a GlobalProtect gateway for tests. A sans-IO
+  model parses requests and GPST frames, hands out configurations with random
+  keys and SPIs per direction for every ESP suite, echoes ICMP over ESP and
+  TLS, and records every request and packet. Faults on a scenario's timeline
+  cover delays, outages, ESP loss, refused or silent requests, listener states,
+  NLB elements, a closed UDP socket and a refused renegotiation. A shell runs
+  the model on loopback sockets with OpenSSL; a device pings through a tun
+  socketpair; the measures of a run are computed from both. Its ESP and
+  framing are its own, on OpenSSL.
+- **openconnect crate:** its tests run against gp-testgw, in strict mode, and
+  `src/test_gateway.rs` is removed. A `testing` feature exposes
+  `testing::run_mainloop`, `testing::split_route` and a HIP interval option
+  (a `hip_interval` field in `vpn_options`, set with
+  `openconnect_set_trojan_interval()`). CI checks that gpservice's normal build
+  does not have that feature.
+- **gpapi:** certificate issuance for tests moves from the `cfg(test)` module
+  `src/test_support.rs` into the `testing` module of the `test-support`
+  feature, which is now also built for gpapi's own tests.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
