@@ -35,6 +35,7 @@ pub(crate) struct ConnectOptions {
   pub sslkey: *const c_char,
   pub key_password: *const c_char,
   pub servercert: *const c_char,
+  pub proxy: *const c_char,
 
   pub csd_uid: u32,
   pub csd_gid: u32,

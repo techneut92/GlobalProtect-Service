@@ -385,6 +385,13 @@ static int start_attempt(struct vpn_context *context)
 	if (options->gateway_ip_family) {
 		openconnect_override_getaddrinfo(vpninfo, resolve_gateway);
 	}
+	/* Basic is off by default; naming it turns the other methods off. */
+	if (options->proxy &&
+	    (openconnect_set_http_proxy(vpninfo, options->proxy) ||
+	     openconnect_set_proxy_auth(vpninfo, "Basic"))) {
+		attempt_error(context, "Failed to set the proxy");
+		return 1;
+	}
 	openconnect_set_cookie(vpninfo, options->cookie);
 	openconnect_set_useragent(vpninfo, options->user_agent);
 

@@ -80,6 +80,7 @@ pub struct Vpn {
   sslkey: Option<CString>,
   key_password: Option<CString>,
   servercert: Option<CString>,
+  proxy: Option<CString>,
 
   csd_uid: u32,
   csd_gid: u32,
@@ -298,6 +299,7 @@ impl Vpn {
       sslkey: Self::option_to_ptr(&self.sslkey),
       key_password: Self::option_to_ptr(&self.key_password),
       servercert: Self::option_to_ptr(&self.servercert),
+      proxy: Self::option_to_ptr(&self.proxy),
 
       csd_uid: self.csd_uid,
       csd_gid: self.csd_gid,
@@ -391,6 +393,8 @@ pub struct VpnBuilder {
   ignore_tls_errors: bool,
   gateway_ip_family: u8,
   peer_cert_pin: Option<String>,
+  proxy: Option<String>,
+  proxy_login: Option<(String, String)>,
   hip_interval: u32,
 }
 
@@ -428,6 +432,8 @@ impl VpnBuilder {
       ignore_tls_errors: false,
       gateway_ip_family: 0,
       peer_cert_pin: None,
+      proxy: None,
+      proxy_login: None,
       hip_interval: 0,
     }
   }
@@ -574,6 +580,22 @@ impl VpnBuilder {
     self
   }
 
+  /// The proxy that every connection to the gateway goes through:
+  /// `http://<host>:<port>` for HTTP CONNECT, or `socks5://<host>:<port>`.
+  /// ESP cannot, so [`no_dtls`](Self::no_dtls) belongs with it: without that,
+  /// openconnect sends its ESP probes to the proxy's address.
+  pub fn proxy<T: Into<Option<String>>>(mut self, proxy: T) -> Self {
+    self.proxy = proxy.into();
+    self
+  }
+
+  /// The user name and password for the proxy. An HTTP proxy gets them as
+  /// Basic, and only once it asks for them.
+  pub fn proxy_login(mut self, user: String, password: String) -> Self {
+    self.proxy_login = Some((user, password));
+    self
+  }
+
   fn determine_script(&self) -> Result<&str, VpnError> {
     match &self.script {
       Some(script) => {
@@ -611,6 +633,7 @@ impl VpnBuilder {
     if let Some(pin) = &self.peer_cert_pin {
       check_peer_cert_pin(pin)?;
     }
+    let proxy = proxy_url(self.proxy.as_deref(), self.proxy_login.as_ref())?;
     let script = self.determine_script()?.to_owned();
     let csd_wrapper = self.determine_csd_wrapper()?.map(|s| s.to_owned());
     let csd_gid = match csd_wrapper {
@@ -640,6 +663,7 @@ impl VpnBuilder {
       sslkey: opt_c_string("client key", self.sslkey.as_deref())?,
       key_password: opt_c_string("key password", self.key_password.as_deref())?,
       servercert: opt_c_string("server certificate pin", self.peer_cert_pin.as_deref())?,
+      proxy: opt_c_string("proxy", proxy.as_deref())?,
 
       csd_uid: self.csd_uid,
       csd_gid,
@@ -682,6 +706,64 @@ fn check_peer_cert_pin(pin: &str) -> Result<(), VpnError> {
   }
 }
 
+/// The proxy's URL for openconnect, with the user name and password in it,
+/// which openconnect splits at `/`, `@` and `:`. It logs a URL it cannot read
+/// in full, so it gets none but what this function has read. No error repeats
+/// the URL, the user name or the password.
+fn proxy_url(proxy: Option<&str>, login: Option<&(String, String)>) -> Result<Option<String>, VpnError> {
+  let error = |message: &str| Err(VpnError::new(message.to_owned()));
+  let Some(proxy) = proxy else {
+    return match login {
+      Some(_) => error("There is a user name for a proxy, but no proxy"),
+      None => Ok(None),
+    };
+  };
+  let parts = proxy.split_once("://").and_then(|(scheme, address)| {
+    let (host, port) = address.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some((scheme, host, port))
+  });
+  let Some((scheme @ ("http" | "socks5"), host, port)) = parts.filter(|(_, host, _)| is_proxy_host(host)) else {
+    return error("The proxy is not http://<host>:<port> or socks5://<host>:<port>");
+  };
+  let Some((user, password)) = login else {
+    return Ok(Some(format!("{scheme}://{host}:{port}")));
+  };
+  if user.is_empty() {
+    return error("The user name for the proxy is empty");
+  }
+  if user.contains('\0') || password.contains('\0') {
+    return error("The user name or password for the proxy contains a NUL character");
+  }
+  if scheme == "http" && user.contains(':') {
+    return error("The user name for the proxy contains a colon, which Basic cannot carry");
+  }
+  if scheme == "socks5" && (user.len() > 255 || password.len() > 255) {
+    return error("The user name or password for the proxy is longer than the 255 bytes of SOCKS5");
+  }
+  let (user, password) = (percent_encoded(user), percent_encoded(password));
+  Ok(Some(format!("{scheme}://{user}:{password}@{host}:{port}")))
+}
+
+/// A host name, an IPv4 address or an IPv6 address in brackets.
+fn is_proxy_host(host: &str) -> bool {
+  match host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+    Some(address) => address.parse::<std::net::Ipv6Addr>().is_ok(),
+    None => !host.is_empty() && host.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c)),
+  }
+}
+
+fn percent_encoded(value: &str) -> String {
+  value.bytes().fold(String::new(), |mut encoded, byte| {
+    if byte.is_ascii_alphanumeric() {
+      encoded.push(byte.into());
+    } else {
+      encoded.push_str(&format!("%{byte:02X}"));
+    }
+    encoded
+  })
+}
+
 /// `value` for the C side. The error names the setting, never its value, which
 /// can be a secret.
 fn c_string(setting: &str, value: &str) -> Result<CString, VpnError> {
@@ -715,7 +797,10 @@ fn csd_group_of(uid: u32, primary_gid: Option<u32>) -> Result<u32, VpnError> {
 mod tests {
   use super::*;
   use gp_testgw::{
-    At, Carrier, ConfigTemplate, Conns, Device, Fault, Gateway, Records, RequestKind, Setup, Suite, device::ECHO_ID,
+    At, Carrier, ConfigTemplate, Conns, Device, Fault, Gateway, Records, RequestKind, Setup, Suite,
+    certs::HOST,
+    device::ECHO_ID,
+    proxy::{Access, Credentials, Exchange, Proxy, ProxyKind, ProxySetup},
     scenario::DeviceKnobs,
   };
   use std::ffi::{CString, c_void};
@@ -800,6 +885,99 @@ mod tests {
       .unwrap();
     let servercert = unsafe { CStr::from_ptr(vpn.build_connect_options().servercert) };
     assert_eq!(servercert.to_str(), Ok(PRESENTED_PIN));
+  }
+
+  fn proxy_given_to_openconnect(builder: VpnBuilder) -> Result<Option<String>, String> {
+    let vpn = builder.build().map_err(|error| error.to_string())?;
+    let proxy = vpn.build_connect_options().proxy;
+    Ok((!proxy.is_null()).then(|| unsafe { CStr::from_ptr(proxy) }.to_str().unwrap().to_owned()))
+  }
+
+  #[test]
+  fn a_proxy_reaches_openconnect_with_its_login_percent_encoded() {
+    let given = |proxy: &str, login: Option<(&str, &str)>| {
+      let builder = builder().proxy(proxy.to_owned());
+      let builder = match login {
+        Some((user, password)) => builder.proxy_login(user.to_owned(), password.to_owned()),
+        None => builder,
+      };
+      proxy_given_to_openconnect(builder)
+    };
+    assert_eq!(proxy_given_to_openconnect(builder()), Ok(None));
+    assert_eq!(proxy_given_to_openconnect(builder().proxy(None::<String>)), Ok(None));
+    for proxy in [
+      "http://proxy.example.com:3128",
+      "socks5://127.0.0.2:1080",
+      "http://[::1]:65535",
+    ] {
+      assert_eq!(given(proxy, None), Ok(Some(proxy.to_owned())));
+    }
+    for (proxy, login, expected) in [
+      (
+        "http://proxy:80",
+        ("jdoe", "p@ss:w/rd%41"),
+        "http://jdoe:p%40ss%3Aw%2Frd%2541@proxy:80",
+      ),
+      (
+        "socks5://proxy:1080",
+        ("EXAMPLE\\j:doe", "\u{e9} #?\r\n"),
+        "socks5://EXAMPLE%5Cj%3Adoe:%C3%A9%20%23%3F%0D%0A@proxy:1080",
+      ),
+      ("http://proxy:80", ("jdoe", ""), "http://jdoe:@proxy:80"),
+    ] {
+      assert_eq!(given(proxy, Some(login)), Ok(Some(expected.to_owned())));
+    }
+  }
+
+  #[test]
+  fn a_proxy_that_openconnect_would_misread_is_refused_without_repeating_it() {
+    let secret = "battery-staple";
+    let long = secret.repeat(20);
+    let refused = |builder: VpnBuilder| {
+      let error = proxy_given_to_openconnect(builder).unwrap_err();
+      for part in [secret, "jdoe", "example"] {
+        assert!(!error.contains(part), "{error}");
+      }
+    };
+    for proxy in [
+      "",
+      "proxy.example.com:3128",
+      "http://proxy.example.com",
+      "http://proxy.example.com:",
+      "http://proxy.example.com:0",
+      "http://proxy.example.com:65536",
+      "http://proxy.example.com:3128/",
+      "http://proxy.example.com:3128/path:80",
+      "http://:3128",
+      "https://proxy.example.com:3128",
+      "socks4://proxy.example.com:1080",
+      "HTTP://proxy.example.com:3128",
+      "http://jdoe:battery-staple@proxy.example.com:3128",
+      "http://jdoe@proxy.example.com:3128",
+      "http://proxy.example.com\r\nX: y:3128",
+      "http://proxy .example.com:3128",
+      "http://proxy\0:3128",
+      "http://::1:3128",
+      "http://[::1:3128",
+      "http://[example]:3128",
+    ] {
+      refused(builder().proxy(proxy.to_owned()));
+    }
+    for (proxy, user, password) in [
+      ("http://proxy:80", "", secret),
+      ("http://proxy:80", "jdoe:battery-staple", "x"),
+      ("http://proxy:80", "jdoe", "battery-staple\0"),
+      ("http://proxy:80", "jdoe\0", secret),
+      ("socks5://proxy:80", "jdoe", &long),
+      ("socks5://proxy:80", &long, secret),
+    ] {
+      refused(
+        builder()
+          .proxy(proxy.to_owned())
+          .proxy_login(user.to_owned(), password.to_owned()),
+      );
+    }
+    refused(builder().proxy_login("jdoe".to_owned(), secret.to_owned()));
   }
 
   #[test]
@@ -932,6 +1110,49 @@ mod tests {
     let gateway = Gateway::start(setup.strict());
     let builder = Vpn::builder(&gateway.url(), "authcookie=x").script("/bin/sh".to_string());
     (gateway, builder)
+  }
+
+  /// Without ESP, by a name that only the proxy knows, and with a user name
+  /// and password of characters that a URL has a use for.
+  #[test]
+  fn the_tunnel_and_the_logout_go_through_the_proxy() {
+    let credentials = Credentials::new("EXAMPLE\\jdoe", "p@ss:w/rd%41 \u{e9}?#&+");
+    for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+      let gateway = Gateway::start(Setup::tls_only().strict());
+      let setup = ProxySetup::new(kind).access(Access::Password(credentials.clone()));
+      let proxy = Proxy::start(setup, &gateway);
+      let vpn = Vpn::builder(&format!("https://{HOST}:{}/", gateway.port()), "authcookie=x")
+        .script("/bin/sh".to_string())
+        .ignore_tls_errors(true)
+        .no_dtls(true)
+        .proxy(proxy.url())
+        .proxy_login(credentials.user.clone(), credentials.password.clone())
+        .build()
+        .unwrap();
+      let vpn = Arc::new(vpn);
+
+      let (_device, ended) = run_on_tun(&vpn);
+      let up = gateway.wait(Duration::from_secs(10), |records| {
+        records.connections.iter().find_map(|connection| connection.tunnel)
+      });
+      assert!(up.is_some(), "{kind:?}: no tunnel: {:?}", vpn.last_error_line());
+      vpn.disconnect();
+      assert_eq!(ended.recv_timeout(Duration::from_secs(10)), Ok(ConnectEnd::Cancelled));
+
+      let records = gateway.stop();
+      let seen = proxy.stop();
+      assert_eq!(seen.violations, [""; 0], "{kind:?}");
+      assert_eq!(seen.opened.len(), records.connections.len(), "{kind:?}");
+      assert_eq!(records.count(RequestKind::Logout), 1, "{kind:?}");
+      let logins = seen.requests.iter().filter_map(|request| match &request.exchange {
+        Exchange::Connect { login, .. } | Exchange::Socks5 { login, .. } => *login,
+      });
+      let logins: Vec<_> = logins.collect();
+      assert_eq!(logins.len(), records.connections.len(), "{kind:?}");
+      for login in logins {
+        assert_eq!((login.hash, login.taken), (credentials.hash(), true), "{kind:?}");
+      }
+    }
   }
 
   /// Runs `vpn`'s main loop on one end of a socketpair; returns the other end,

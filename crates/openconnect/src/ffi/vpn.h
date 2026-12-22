@@ -44,6 +44,9 @@ typedef struct vpn_options {
 	/* "pin-sha256:<base64>": a server certificate that fails verification
 	 * is accepted when its public key has this hash. */
 	const char *servercert;
+	/* The URL of the proxy, with its user name and password percent-encoded;
+	 * NULL without a proxy. */
+	const char *proxy;
 
 	const uid_t csd_uid;
 	const gid_t csd_gid;
