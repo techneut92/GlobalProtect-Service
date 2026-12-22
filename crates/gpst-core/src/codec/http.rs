@@ -15,6 +15,14 @@ pub const MAX_HEAD: usize = 16 * 1024;
 /// The largest body read.
 pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_CHUNK_LINE: usize = 1024;
+/// The headers the engine reads.
+const READ: [&str; 5] = [
+  "Set-Cookie",
+  "Connection",
+  "Location",
+  "Content-Length",
+  "Transfer-Encoding",
+];
 
 /// The cookies the gateway set in this session, in the order they came.
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -297,6 +305,12 @@ impl ResponseParser {
     if len > MAX_HEAD {
       return Err(HttpError::Malformed("HTTP response headers too large".into()));
     }
+    if self.buf.get(..len).is_some_and(skips_a_read_header) {
+      return Err(HttpError::Malformed(format!(
+        "Failed to parse HTTP response: {}",
+        httparse::Error::HeaderValue
+      )));
+    }
     let status = parsed.code.unwrap_or(0);
     if status == 0 {
       return Err(HttpError::Malformed("Failed to parse HTTP response".into()));
@@ -314,31 +328,29 @@ impl ResponseParser {
         .filter(|byte| !matches!(byte, b'\r' | b'\n'))
         .collect();
       let value = value.as_slice();
-      if header.name.eq_ignore_ascii_case("Set-Cookie") {
-        let (name, value) = set_cookie(value, lines)?;
-        cookies.push((name, value));
-      } else if header.name.eq_ignore_ascii_case("Connection") {
-        if value.eq_ignore_ascii_case(b"close") {
-          close = true;
+      match read_header(header.name.as_bytes()) {
+        Some("Set-Cookie") => cookies.push(set_cookie(value, lines)?),
+        Some("Connection") => close |= value.eq_ignore_ascii_case(b"close"),
+        Some("Location") => location = Some(String::from_utf8_lossy(value).into_owned()),
+        Some("Content-Length") => {
+          let len = atoi(value);
+          let len = usize::try_from(len)
+            .map_err(|_| HttpError::Malformed(format!("Response body has negative size ({len})")))?;
+          if len > MAX_BODY {
+            return Err(too_large());
+          }
+          kind = BodyKind::Length(len);
         }
-      } else if header.name.eq_ignore_ascii_case("Location") {
-        location = Some(String::from_utf8_lossy(value).into_owned());
-      } else if header.name.eq_ignore_ascii_case("Content-Length") {
-        let len = atoi(value);
-        let len =
-          usize::try_from(len).map_err(|_| HttpError::Malformed(format!("Response body has negative size ({len})")))?;
-        if len > MAX_BODY {
-          return Err(too_large());
+        Some("Transfer-Encoding") => {
+          if !value.eq_ignore_ascii_case(b"chunked") {
+            return Err(HttpError::Malformed(format!(
+              "Unknown Transfer-Encoding: {}",
+              String::from_utf8_lossy(value)
+            )));
+          }
+          kind = BodyKind::Chunked;
         }
-        kind = BodyKind::Length(len);
-      } else if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
-        if !value.eq_ignore_ascii_case(b"chunked") {
-          return Err(HttpError::Malformed(format!(
-            "Unknown Transfer-Encoding: {}",
-            String::from_utf8_lossy(value)
-          )));
-        }
-        kind = BodyKind::Chunked;
+        _ => {}
       }
     }
     self.buf.drain(..len);
@@ -438,6 +450,26 @@ impl ResponseParser {
       }
     }
   }
+}
+
+/// The name in [`READ`] that `name` is, in any case.
+fn read_header(name: &[u8]) -> Option<&'static str> {
+  READ.into_iter().find(|read| name.eq_ignore_ascii_case(read.as_bytes()))
+}
+
+/// Whether `head`, which httparse read whole, has a control character in the
+/// value of a header the engine reads. httparse skips such a header, without
+/// a sign that it did.
+fn skips_a_read_header(head: &[u8]) -> bool {
+  let mut read = false;
+  head.split(|byte| *byte == b'\n').any(|line| {
+    if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+      let colon = line.iter().position(|byte| *byte == b':');
+      read = colon.and_then(|colon| read_header(line.get(..colon)?)).is_some();
+    }
+    let mut control = line.iter().filter(|byte| byte.is_ascii_control());
+    read && control.any(|byte| !matches!(byte, b'\t' | b'\r'))
+  })
 }
 
 fn too_large() -> HttpError {
@@ -690,6 +722,7 @@ X-Pad: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 
       b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabX\r\n",
       b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-2\r\n",
       b"SSH-2.0-OpenSSH\r\n\r\n",
+      b"HTTP/1.1 200 OK\x01\r\nContent-Length: 0\r\n\r\n",
       b"HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n",
     ] {
       assert!(
@@ -741,8 +774,48 @@ Content-Length: 1\r\n 2\r\n\r\nx";
         assert_eq!(response.map(|response| response.body), Ok(b"ok".to_vec()), "{odd}");
       }
     }
-    let nul = b"HTTP/1.1 200 OK\r\nodd\0line\r\nContent-Length: 2\r\n\r\nok";
-    assert!(matches!(parse(&[nul]), Err(HttpError::Malformed(_))));
+    for odd in ["odd\0line", "X-Odd: a\0b", "X-Odd: a\rb", "X-Odd: \x01\rb"] {
+      let answer = format!("HTTP/1.1 200 OK\r\n{odd}\r\nContent-Length: 2\r\n\r\nok");
+      let result = parse(&[answer.as_bytes()]);
+      assert!(matches!(result, Err(HttpError::Malformed(_))), "{odd:?}");
+    }
+  }
+
+  #[test]
+  fn a_control_character_in_a_header_that_is_read_is_refused() {
+    let refused = Err(HttpError::Malformed(
+      "Failed to parse HTTP response: invalid header value".into(),
+    ));
+    for header in [
+      "Set-Cookie: SESSID=a\x01b",
+      "set-cookie:\x7f",
+      "SET-COOKIE: a=b;\r\n\tPath=\x1b",
+      "Connection: close\x01",
+      "Location: \x0b/x",
+      "Content-Length: 2\x01",
+      "Transfer-Encoding: chunked\x02",
+      "X-Odd: a\x01b\r\nSet-Cookie: a=1\r\nSet-Cookie: b=\x01",
+    ] {
+      for before in ["", "HTTP/1.1 100 Continue\r\n\r\n"] {
+        let answer = format!("{before}HTTP/1.1 200 OK\r\n{header}\r\nContent-Length: 2\r\n\r\nok");
+        for size in [1, answer.len()] {
+          assert_eq!(parse(&split_every(answer.as_bytes(), size)), refused, "{answer:?}");
+        }
+      }
+    }
+    for header in [
+      "X-Odd: a\x01b",
+      "X-Odd: a\r\n Location: \x01",
+      "Set-Cookie : a=\x01",
+      "Set-Cookie\x01: a=b",
+      "Set-Cookie\r\n a: \x01",
+    ] {
+      let answer = format!("HTTP/1.1 200 OK\r\n{header}\r\nSet-Cookie: a=\tb\r\nContent-Length: 3\r\n\r\n\x01ok");
+      let response = parse(&[answer.as_bytes()]).unwrap();
+      assert_eq!(response.cookies, [("a".into(), "\tb".into())], "{header:?}");
+      assert_eq!(response.location, None, "{header:?}");
+      assert_eq!(response.body, b"\x01ok", "{header:?}");
+    }
   }
 
   #[test]
