@@ -17,9 +17,10 @@ use std::{
 };
 
 use gp_testgw::{
-  Answer, Certificates, ConfigTemplate, Conns, Fault, Gateway, RequestKind, Scenario, Setup, Suite,
+  Answer, Certificates, ConfigTemplate, Conns, Fault, Gateway, Nlb, RequestKind, Scenario, Setup, Suite,
   esp::{EspCodec, OpenError, Opened, OpensslEsp, Sa},
   frame,
+  nlb::Line,
 };
 use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, VpnBuilder};
 use tunnel_compare::{
@@ -63,6 +64,55 @@ fn capture_lzo_vectors() {
               unread, and its output.";
   let text = header(what, &build_id()) + &vectors::lzo_blocks();
   write_files(&[(PathBuf::from("lzo.txt"), text)]);
+}
+
+/// The control exchange and the answers to a tunnel GET as openconnect's NLB
+/// code has them, over fixed keys, times and random numbers; and a client of
+/// a gateway behind a load balancer, over TLS.
+#[test]
+#[ignore = "captures the NLB vectors from openconnect; CAPTURE_VECTORS=1 writes them"]
+fn capture_nlb_vectors() {
+  let build = build_id();
+  let file = |name: &str, what: &str, blocks: String| {
+    let head = "A line `difference` names the points of design §3.18 where the engine does otherwise.";
+    let text = header(&format!("{what}\n# {head}"), &build) + &blocks;
+    (PathBuf::from(format!("nlb/{name}.txt")), text)
+  };
+  let mut files = vec![
+    file(
+      "requests",
+      "NLB control requests, or the negative errno openconnect gives instead.",
+      vectors::nlb::request_blocks(),
+    ),
+    file(
+      "responses",
+      "Datagrams to a client that sent its control request, and what openconnect makes of them: its error and info \
+       lines, and with a valid response the client's settings after it, the latest route first.",
+      vectors::nlb::response_blocks(),
+    ),
+    file(
+      "answers",
+      "What one read of a tunnel GET's answer gave, and what openconnect makes of it, as in responses.txt.",
+      vectors::nlb::answer_blocks(),
+    ),
+  ];
+  let client = Variant {
+    name: "nlb-client",
+    description: "Linux behind a load balancer, both address families, TLS only; the `110 ` line gives it its \
+                  addresses; a rekey every 4 s; the run ends with a disconnect",
+    setup: Setup::tls_only()
+      .config(|config| config.dual_stack().rekey_every(Duration::from_secs(4)))
+      .nlb(Nlb::default().line(Some(Line::Both))),
+    seconds: 6,
+    cookie: run::COOKIE,
+    getconfigs: 2,
+    prepare: linux,
+  };
+  files.push((
+    PathBuf::from("nlb/client.txt"),
+    capture_client(&tools(), &build, client),
+  ));
+  write_files(&files);
 }
 
 fn write_files(files: &[(PathBuf, String)]) {
@@ -241,6 +291,13 @@ struct Variant {
   prepare: Prepare,
 }
 
+fn linux(builder: VpnBuilder) -> VpnBuilder {
+  builder
+    .os("linux".to_owned())
+    .client_version("6.3.0-33".to_owned())
+    .local_hostname("host".to_owned())
+}
+
 /// The requests of four clients, with the gateway's address as
 /// `{gateway}`. The Linux clients rekey over TLS, so their captures hold the
 /// getconfig of a rekey too, which filters the cookie.
@@ -254,12 +311,7 @@ fn capture_requests(tools: &Tools, build: &str) -> Vec<(PathBuf, String)> {
       seconds: 10,
       cookie: run::COOKIE,
       getconfigs: 2,
-      prepare: |builder| {
-        builder
-          .os("linux".to_owned())
-          .client_version("6.3.0-33".to_owned())
-          .local_hostname("host".to_owned())
-      },
+      prepare: linux,
     },
     Variant {
       name: "linux-cookie-fields",
@@ -312,51 +364,57 @@ fn capture_requests(tools: &Tools, build: &str) -> Vec<(PathBuf, String)> {
   variants
     .into_iter()
     .map(|variant| {
-      let name = variant.name;
-      let mut scenario = Scenario::new(
-        &format!("requests-{name}"),
-        Duration::from_secs(variant.seconds),
-        variant.setup,
-      );
-      scenario.client.cookie = Some(variant.cookie.to_owned());
-      let gateway = Gateway::start(scenario.gateway_for(7).strict());
-      let address = format!("127.0.0.1:{}", gateway.port());
-      let run = run::run_on(gateway, &scenario, 7, Openconnect::Mainloop, tools, variant.prepare);
-      run.write_report(&tools.reports, build);
-      let mut text = header(
-        &format!(
-          "Requests from openconnect to the gateway: {}. The gateway's address reads {{gateway}}.",
-          variant.description
-        ),
-        build,
-      );
-      let _ = write!(text, "\ncookie {}\n", variant.cookie);
-      for (conn, connection) in run.records.connections.iter().enumerate() {
-        for (index, request) in connection.requests.iter().enumerate() {
-          let raw = replace(&request.http.raw, address.as_bytes(), b"{gateway}");
-          let _ = write!(
-            text,
-            "\nconnection {conn} request {index} {:?}\n{}",
-            request.kind,
-            escape(&raw)
-          );
-          if !text.ends_with('\n') {
-            text.push('\n');
-          }
-        }
-      }
-      let kinds = run.records.requests_per_connection().concat();
-      for kind in [RequestKind::Getconfig, RequestKind::HipCheck, RequestKind::Logout] {
-        assert!(kinds.contains(&kind), "{name}: no {kind:?}: {}", run.summary());
-      }
-      assert!(
-        run.records.count(RequestKind::Getconfig) >= variant.getconfigs,
-        "{name}: {}",
-        run.summary()
-      );
-      (PathBuf::from(format!("requests/{name}.txt")), text)
+      let path = PathBuf::from(format!("requests/{}.txt", variant.name));
+      (path, capture_client(tools, build, variant))
     })
     .collect()
+}
+
+/// Every request of one client's run.
+fn capture_client(tools: &Tools, build: &str, variant: Variant) -> String {
+  let name = variant.name;
+  let mut scenario = Scenario::new(
+    &format!("requests-{name}"),
+    Duration::from_secs(variant.seconds),
+    variant.setup,
+  );
+  scenario.client.cookie = Some(variant.cookie.to_owned());
+  let gateway = Gateway::start(scenario.gateway_for(7).strict());
+  let address = format!("127.0.0.1:{}", gateway.port());
+  let run = run::run_on(gateway, &scenario, 7, Openconnect::Mainloop, tools, variant.prepare);
+  run.write_report(&tools.reports, build);
+  let mut text = header(
+    &format!(
+      "Requests from openconnect to the gateway: {}. The gateway's address reads {{gateway}}.",
+      variant.description
+    ),
+    build,
+  );
+  let _ = write!(text, "\ncookie {}\n", variant.cookie);
+  for (conn, connection) in run.records.connections.iter().enumerate() {
+    for (index, request) in connection.requests.iter().enumerate() {
+      let raw = replace(&request.http.raw, address.as_bytes(), b"{gateway}");
+      let _ = write!(
+        text,
+        "\nconnection {conn} request {index} {:?}\n{}",
+        request.kind,
+        escape(&raw)
+      );
+      if !text.ends_with('\n') {
+        text.push('\n');
+      }
+    }
+  }
+  let kinds = run.records.requests_per_connection().concat();
+  for kind in [RequestKind::Getconfig, RequestKind::HipCheck, RequestKind::Logout] {
+    assert!(kinds.contains(&kind), "{name}: no {kind:?}: {}", run.summary());
+  }
+  assert!(
+    run.records.count(RequestKind::Getconfig) >= variant.getconfigs,
+    "{name}: {}",
+    run.summary()
+  );
+  text
 }
 
 fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
