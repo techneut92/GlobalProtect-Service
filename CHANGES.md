@@ -1554,6 +1554,39 @@ the engine itself does not know NLB yet:
   answers to the tunnel GET with what openconnect makes of each, and the
   requests of a client of such a gateway.
 
+## 2026-12-22 - gpst-core, NLB (#86)
+
+Pull request 6e of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core`:** the core now serves a gateway behind GlobalProtect's
+  network load balancing, by the rules of openconnect's `gpst_nlb.c`.
+  `codec::nlb` writes the control request, openconnect's byte for byte, and
+  reads the response; `codec::xml` reads the elements that turn it on;
+  `codec::tunnel_get` writes the longer tunnel GET and reads the `110 ` line
+  that answers it; and `core::nlb` has the exchange ahead of the probes, the
+  keepalives, and the restoration after a pause or a dead peer. The client
+  takes its address, its DNS and WINS servers and the route to the private
+  gateway from the response or the line. The HIP check and the rekey beside
+  the tunnel, a prepared rekey, a pause and the fallback to TLS work as at any
+  other gateway. Fifteen faults of openconnect on its own side are not carried
+  over: §3.18 of the design lists them, N1 to N15. The last one is new: a CDATA
+  section in a response crashes openconnect. `base64` is a new dependency of
+  the crate; the workspace had it already.
+- **`crates/gpst-core/tests/sim`:** the rows `nlb_on_esp`,
+  `nlb_on_esp_as_a_full_tunnel`, `nlb_answer_lost_twice`,
+  `nlb_without_an_answer`, `nlb_plain_start_tunnel`, `nlb_on_tls`,
+  `nlb_on_tls_ipv6`, `nlb_rekey`, `nlb_outage_18_s`, `nlb_pause`,
+  `nlb_110_line_without_elements`, `nlb_incomplete` and
+  `nlb_first_address_repeated` run at 100 seeds each. Every earlier row, and
+  the runs that disconnect or pause at any moment, also run behind a load
+  balancer.
+- **`crates/tunnel-compare`:** the request, the response and the `110 ` line
+  against openconnect's C oracle over generated inputs, in default
+  `cargo test`. The vectors name one more case of N13.
+- **`fuzz/`:** the target `nlb_response`, with a synthetic corpus, and
+  `core_inputs` has a gateway behind a load balancer; both run in gpst-core's
+  default `cargo test`. The crate builds with cargo-fuzz on nightly.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
