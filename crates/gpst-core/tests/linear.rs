@@ -6,11 +6,11 @@
 //! times as long for the first. It counts the thread's own CPU time, so that
 //! a slow machine slows both alike and other work on it counts for neither.
 
-use std::{hint::black_box, time::Duration};
+use std::{hint::black_box, iter::once, time::Duration};
 
 use gpst_core::{
   codec::{
-    http::{MAX_BODY, ResponseParser},
+    http::{MAX_BODY, MAX_HEAD, ResponseParser},
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
   esp::PathInfo,
@@ -44,10 +44,15 @@ fn time(runs: usize, run: impl Fn()) -> Duration {
   cpu_time() - started
 }
 
-/// Compares each size with the next, so that a reader that is not linear
-/// fails on a short body instead of running for minutes on the longest.
 fn assert_linear<T>(make: impl Fn(usize) -> T, run: impl Fn(&T)) {
-  for sizes in SIZES.windows(2) {
+  assert_linear_over(&SIZES, make, run);
+}
+
+/// Compares each size with the next, [`STEP`] times as long, so that a reader
+/// that is not linear fails on a short body instead of running for minutes on
+/// the longest.
+fn assert_linear_over<T>(sizes: &[usize], make: impl Fn(usize) -> T, run: impl Fn(&T)) {
+  for sizes in sizes.windows(2) {
     let (short, long) = (make(sizes[0]), make(sizes[1]));
     let mut best = (Duration::MAX, Duration::MAX);
     let linear = (0..TRIES).any(|_| {
@@ -61,6 +66,20 @@ fn assert_linear<T>(make: impl Fn(usize) -> T, run: impl Fn(&T)) {
       sizes[1], best.1, sizes[0], best.0
     );
   }
+}
+
+#[test]
+#[should_panic(expected = "bytes took")]
+fn a_reader_that_starts_over_at_every_byte_fails() {
+  assert_linear_over(
+    &[MAX_HEAD / 64, MAX_HEAD / 8],
+    |len| vec![b'x'; len],
+    |body: &Vec<u8>| {
+      for end in 0..body.len() {
+        black_box(body[..end].iter().position(|byte| *byte == b'\n'));
+      }
+    },
+  );
 }
 
 /// `unit` over and over between `open` and `close`, `len` bytes in all.
@@ -156,12 +175,11 @@ refused_in_linear_time! {
   javascript: "var respStatus = \"Error\";\nvar respMsg = \"", "\\\"<b>&", "\";\nthisForm.inputStr.value = \"\";\n";
 }
 
-/// The parser after `answer`, which must complete in reads of `size` bytes.
-fn receive(answer: &[u8], size: usize) -> ResponseParser {
+/// The parser after an answer, which must complete in these reads.
+fn receive<'a>(mut reads: impl Iterator<Item = &'a [u8]>) -> ResponseParser {
   let mut parser = ResponseParser::new();
   let lines = &mut Vec::new();
-  let reads = answer.chunks(size);
-  let whole = reads.fold(None, |_, read| parser.feed(read, lines).unwrap());
+  let whole = reads.try_fold(None, |_, read| parser.feed(read, lines)).unwrap();
   assert!(whole.is_some(), "the answer is not whole");
   parser
 }
@@ -172,8 +190,8 @@ macro_rules! received_in_linear_time {
     #[test]
     fn $name() {
       let make = |len| filled($open.as_ref(), $unit.as_ref(), $close.as_ref(), len);
-      assert_linear(make, |answer| drop(black_box(receive(answer, answer.len()))));
-      assert_linear(make, |answer| drop(black_box(receive(answer, 1))));
+      assert_linear(make, |answer| drop(black_box(receive(once(&answer[..])))));
+      assert_linear(make, |answer| drop(black_box(receive(answer.chunks(1)))));
     }
   )*};
 }
@@ -185,6 +203,48 @@ received_in_linear_time! {
   chunks_with_short_line_ends: CHUNKED, "1\nx\n", "0\n\n";
   chunks_with_extensions: CHUNKED, format!("1;{}\r\nx\r\n", "e".repeat(1000)), "0\r\n\r\n";
   continues: "", "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+}
+
+const EMPTY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n";
+
+/// One head of up to the 16 KiB it may have, in reads of a byte, and the same
+/// head as an interim answer.
+macro_rules! head_received_in_linear_time {
+  ($($name:ident: $open:expr, $unit:expr, $close:expr;)*) => {$(
+    #[test]
+    fn $name() {
+      let sizes = [MAX_HEAD / STEP, MAX_HEAD];
+      let head = |len| filled($open.as_ref(), $unit.as_ref(), $close.as_ref(), len);
+      let interim = |len| {
+        let head = String::from_utf8(head(len)).unwrap();
+        (head.replacen(" 200 ", " 100 ", 1) + EMPTY + "\r\n").into_bytes()
+      };
+      assert_linear_over(&sizes, head, |head| drop(black_box(receive(head.chunks(1)))));
+      assert_linear_over(&sizes, interim, |answer| drop(black_box(receive(answer.chunks(1)))));
+    }
+  )*};
+}
+
+head_received_in_linear_time! {
+  a_long_status_line: "HTTP/1.1 200 ", "x", "\r\nContent-Length: 0\r\n\r\n";
+  a_long_header: format!("{EMPTY}X: "), "x", "\r\n\r\n";
+  a_long_header_name: format!("{EMPTY}X"), "x", ": x\r\n\r\n";
+  a_header_of_many_lines: format!("{EMPTY}X: x"), "\r\n x", "\r\n\r\n";
+  a_header_of_control_characters: format!("{EMPTY}X: "), "\x01", "\r\n\r\n";
+  many_lines_that_are_no_header: EMPTY, "x\n", "\n";
+  many_lines_of_white_space: EMPTY, " \r\n", "\r\n";
+  line_breaks_before_a_head: "", "\r\n", format!("{EMPTY}\r\n");
+}
+
+/// Eight chunks after a line of up to the 1024 bytes it may have, in reads of
+/// a byte.
+#[test]
+fn long_chunk_lines() {
+  assert_linear_over(
+    &[1024 / STEP, 1024],
+    |len| [&filled(b"1;", b"e", b"\r\nx\r\n", len).repeat(8)[..], b"0\r\n\r\n"].concat(),
+    |body| drop(black_box(receive(once(CHUNKED.as_bytes()).chain(body.chunks(1))))),
+  );
 }
 
 /// Half of the body declares namespaces, the other half has elements in

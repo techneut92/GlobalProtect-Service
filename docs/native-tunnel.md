@@ -599,7 +599,7 @@ A failure ends the run with a `Failure` (§3.15):
 
 **Parsing the response:**
 
-- `httparse` reads the status line and at most 64 headers in 16 KiB.
+- `httparse` reads the status line and at most 64 headers in 16 KiB. It starts over at every call, so the parser searches the bytes that arrive, each once, and calls it only where it can take or refuse the head: at the end of the head, and before that at the version and the status code, a control character in the status line, a NUL, or a CR without a LF. So a head is refused at the same byte in whatever reads it arrives. The exception is a 65th header in a head that never ends: it is refused at the latest beyond 16 KiB or when the connection closes.
 - The line breaks inside a folded header value are dropped, as openconnect drops them (`oc/http.c:179-229`), so none reaches a later request or a log line.
 - A line without a colon, or with a name that HTTP does not allow, is skipped, as openconnect skips it (`oc/http.c:291-297`), but without a log line. One with a NUL is refused.
 - A header with another control character than a tab in its value is skipped, unless it is one of the five the engine reads: `Set-Cookie`, `Connection`, `Location`, `Content-Length` and `Transfer-Encoding`. The answer is then `Invalid` (§3.17, row 28).
@@ -1599,7 +1599,7 @@ An error-level line with `cause: true` becomes the attempt's last error line, un
 | bytes after an HTTP answer | those of the read that completed it; a later read is refused |
 | gateway XML | no DTD; 256 levels; 256 attributes per element and 4 KiB per value, namespace URIs included and what is written as references not; 8 MiB of namespaces copied per document, counted for every declaration of every open element, those of the same prefix included, since xml-rs copies them all for each element; text within the body's 1 MiB; the recovery pass linear in the body |
 | time for a gateway document | linear in the body for every shape of it, from the XML to the script environment (`crates/gpst-core/tests/linear.rs`) |
-| time for an HTTP answer | linear in its bytes, however small the chunks in a read or the reads are; the parser moves the rest of its buffer up once per read (`crates/gpst-core/tests/linear.rs`) |
+| time for an HTTP answer | linear in its bytes, however small the chunks in a read or the reads are; the parser moves the rest of its buffer up once per read, and searches each byte of a head or a chunk line once (§3.4, `crates/gpst-core/tests/linear.rs`) |
 
 ### 7.2 Constant-time checks
 

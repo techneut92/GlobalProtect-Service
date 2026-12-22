@@ -74,7 +74,7 @@ pub fn http_response(data: &[u8]) {
   let split = read_response(data, &splits(*seed, data.len()));
   match (&whole, &split) {
     (Ok(whole), Ok(split)) => assert_eq!(whole, split, "the reads changed the answer"),
-    (Err(_), Err(_)) => {}
+    (Err(whole), Err(split)) => assert_eq!(whole.failure(), split.failure(), "{whole:?} against {split:?}"),
     _ => panic!("the reads changed the outcome: {whole:?} against {split:?}"),
   }
   if let Ok((response, _)) = &whole {
