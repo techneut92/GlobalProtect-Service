@@ -276,6 +276,25 @@ mod tests {
     assert_eq!(Probe::new(Suite::Aes128Gcm16, v4().0, v6().1), None);
   }
 
+  /// gp-testgw has the payload from openconnect's sources as well.
+  #[test]
+  fn with_nlb_the_payload_has_56_bytes_whatever_the_suite() {
+    assert_eq!(PAYLOAD_NLB, &gp_testgw::nlb::PROBE_PAYLOAD);
+    assert_eq!(PAYLOAD_NLB[..48], PAYLOAD_GCM[..]);
+    for ((source, target), headers) in [(v4(), 28), (v6(), 48)] {
+      let probe = Probe::nlb(source, target).unwrap();
+      let packet = probe.packet(2, &mut Fixed(vec![1, 2]));
+      assert_eq!(packet.data()[headers..], PAYLOAD_NLB[..]);
+      let good = answer(&probe);
+      assert!(probe.is_answer(&good));
+      // The answer to a probe without NLB is none.
+      assert!(!probe.is_answer(&good[..good.len() - 1]));
+      let other = Probe::new(Suite::Aes128Gcm16, source, target).unwrap();
+      assert!(!probe.is_answer(&answer(&other)));
+    }
+    assert_eq!(Probe::nlb(v4().0, v6().1), None);
+  }
+
   #[test]
   fn the_sequence_number_is_the_counter_cut_to_16_bits() {
     let (source, target) = v4();

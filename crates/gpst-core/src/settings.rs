@@ -766,4 +766,222 @@ mod tests {
     assert_eq!(configuration.included_routes, ["10.0.0.0/16", "10.0.0.0/8"]);
     assert_eq!(configuration.gateway_ip.as_deref(), Some(PEER));
   }
+
+  const HS_KEY: &str = "<hs-key><bits>256</bits>\
+<val>404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f</val></hs-key>";
+  const BLOBS: &str = "<enc-hs-key>ZW5j</enc-hs-key><tunnel-opaque><val>b3BhcXVl</val></tunnel-opaque>";
+  const BOTH: &str = "<ip-address>10.0.0.2</ip-address><ip-address-v6>fd00::2</ip-address-v6><mtu>1400</mtu>";
+  const VIP: &str = "10.107.0.108";
+  const VIP6: &str = "fd00:107::108";
+
+  /// What a gateway behind a load balancer gives, for both families.
+  fn assigned() -> Assigned {
+    let texts = |texts: [&str; 2]| Some(texts.map(str::to_owned).to_vec());
+    Assigned {
+      vip: Some(VIP.into()),
+      gateway: Some("10.107.0.1".into()),
+      vip6: Some(VIP6.into()),
+      gateway6: Some("fd00:107::1".into()),
+      dns: texts(["10.107.0.53", "10.107.0.54"]),
+      wins: texts(["10.107.0.55", "10.107.0.56"]),
+    }
+  }
+
+  /// The settings of `inner` with `assigned` on top, and the lines about it.
+  fn assigned_to(attempt: &mut Attempt, inner: &str, assigned: &Assigned) -> (Settings, Vec<String>) {
+    let mut settings = apply_to(attempt, inner, &inputs()).0.unwrap().settings;
+    let mut lines = Vec::new();
+    attempt.assign(&mut settings, assigned, &mut lines);
+    assert_eq!(attempt.previous.as_ref(), Some(&settings));
+    (settings, lines.into_iter().map(|line| line.text).collect())
+  }
+
+  fn values<'a>(settings: &'a Settings, name: &str) -> Vec<&'a str> {
+    let options = settings.options.iter().filter(|(option, _)| option == name);
+    options.map(|(_, value)| value.as_str()).collect()
+  }
+
+  #[test]
+  fn an_nlb_gateway_replaces_the_addresses_and_the_servers() {
+    let inner = format!(
+      "{BOTH}<dns><member>10.0.0.53</member><member>10.0.0.54</member><member>10.0.0.55</member></dns>\
+<wins><member>10.0.0.56</member></wins>"
+    );
+    let (settings, lines) = assigned_to(&mut Attempt::default(), &inner, &assigned());
+    assert_eq!(settings.addresses(), (Some(VIP), Some(VIP6)));
+    assert_eq!(settings.dns, ["10.107.0.53", "10.107.0.54"]);
+    let nbns = settings.nbns.each_ref().map(Option::as_deref);
+    assert_eq!(nbns, [Some("10.107.0.55"), Some("10.107.0.56"), None]);
+    // The script reads the options as well, the last value at the head.
+    assert_eq!(values(&settings, "ipaddr"), [VIP]);
+    assert_eq!(values(&settings, "ipaddr6"), [VIP6]);
+    assert_eq!(values(&settings, "DNS"), ["10.107.0.54", "10.107.0.53"]);
+    assert_eq!(values(&settings, "WINS"), ["10.107.0.56", "10.107.0.55"]);
+    assert_eq!(lines, [] as [&str; 0]);
+  }
+
+  /// Without a list the getconfig's servers stay; with an empty one there are
+  /// none.
+  #[test]
+  fn only_a_list_that_came_replaces_the_servers() {
+    let inner = format!("{BOTH}<dns><member>10.0.0.53</member></dns><wins><member>10.0.0.56</member></wins>");
+    let none = Assigned {
+      dns: None,
+      wins: None,
+      ..assigned()
+    };
+    let (settings, _) = assigned_to(&mut Attempt::default(), &inner, &none);
+    assert_eq!(settings.dns, ["10.0.0.53"]);
+    assert_eq!(values(&settings, "DNS"), ["10.0.0.53"]);
+    assert_eq!(settings.nbns[0].as_deref(), Some("10.0.0.56"));
+    let empty = Assigned {
+      dns: Some(Vec::new()),
+      wins: Some(Vec::new()),
+      ..assigned()
+    };
+    let (settings, _) = assigned_to(&mut Attempt::default(), &inner, &empty);
+    assert_eq!((settings.dns.len(), &settings.nbns), (0, &[None, None, None]));
+    assert_eq!(values(&settings, "DNS"), [] as [&str; 0]);
+    assert_eq!(values(&settings, "WINS"), [] as [&str; 0]);
+  }
+
+  /// A client without a family gets no address of it.
+  #[test]
+  fn an_nlb_gateway_gives_no_address_of_a_family_the_client_lacks() {
+    for (inner, addresses) in [
+      ("<ip-address>10.0.0.2</ip-address>", (Some(VIP), None)),
+      ("<ip-address-v6>fd00::2</ip-address-v6>", (None, Some(VIP6))),
+    ] {
+      let (settings, _) = assigned_to(&mut Attempt::default(), inner, &assigned());
+      assert_eq!(settings.addresses(), addresses);
+      let options = (values(&settings, "ipaddr"), values(&settings, "ipaddr6"));
+      assert_eq!(options.0.first().copied(), addresses.0);
+      assert_eq!(options.1.first().copied(), addresses.1);
+    }
+  }
+
+  /// N6 of design §3.18: an access route where there was none would take the
+  /// default route away.
+  #[test]
+  fn the_private_gateway_gets_a_route_only_beside_access_routes() {
+    let line = |ip: &str| format!("NLB: add an access route for NLB private ip: {ip}.");
+    let (v4, v6) = ("10.107.0.1/32", "fd00:107::1/128");
+    let cases: [(&str, &[&str], &[&str]); 5] = [
+      ("", &[], &[]),
+      ("<member>10.1.0.0/16</member>", &[v4, "10.1.0.0/16"], &["10.107.0.1"]),
+      ("<member>fd00:1::/64</member>", &[v6, "fd00:1::/64"], &["fd00:107::1"]),
+      (
+        "<member>10.1.0.0/16</member><member>fd00:1::/64</member>",
+        &[v6, v4, "fd00:1::/64", "10.1.0.0/16"],
+        &["10.107.0.1", "fd00:107::1"],
+      ),
+      ("<member>10.107.0.1/32</member>", &[v4], &[]),
+    ];
+    for (routes, includes, told) in cases {
+      let inner = format!("{BOTH}<access-routes>{routes}</access-routes>");
+      let (settings, lines) = assigned_to(&mut Attempt::default(), &inner, &assigned());
+      let mut had: Vec<&str> = settings.split_includes.iter().map(String::as_str).collect();
+      let mut wanted = includes.to_vec();
+      had.sort_unstable();
+      wanted.sort_unstable();
+      assert_eq!(had, wanted, "{routes}");
+      assert_eq!(values(&settings, "split-include"), settings.split_includes, "{routes}");
+      assert_eq!(lines, told.iter().map(|ip| line(ip)).collect::<Vec<_>>(), "{routes}");
+    }
+  }
+
+  /// N5 of design §3.18: the next getconfig names the address the gateway
+  /// gave, or its own of before.
+  #[test]
+  fn after_a_vip_the_next_configuration_names_either_address() {
+    let mut attempt = Attempt::default();
+    assigned_to(&mut attempt, BOTH, &assigned());
+    let named =
+      |v4: &str, v6: &str| format!("<ip-address>{v4}</ip-address><ip-address-v6>{v6}</ip-address-v6><mtu>1400</mtu>");
+    for v4 in ["10.0.0.2", VIP] {
+      for v6 in ["fd00::2", VIP6] {
+        let mut attempt = attempt.clone();
+        for _ in 0..3 {
+          let (settings, _) = assigned_to(&mut attempt, &named(v4, v6), &assigned());
+          assert_eq!(settings.addresses(), (Some(VIP), Some(VIP6)));
+        }
+      }
+    }
+    // Its own of before is the last one it named.
+    let mut later = attempt.clone();
+    assert!(apply_to(&mut later, &named(VIP, VIP6), &inputs()).0.is_ok());
+    let (result, _) = apply_to(&mut later, &named("10.0.0.2", VIP6), &inputs());
+    assert_eq!(result, Err(Failure::Refused));
+    let refused = [
+      (
+        named("10.0.0.3", "fd00::2"),
+        "Legacy IP address (10.0.0.3 != 10.107.0.108)",
+      ),
+      (named(VIP, "fd00::3"), "IPv6 address (fd00::3 != fd00:107::108)"),
+      (
+        format!("<ip-address>{VIP}</ip-address>"),
+        "IPv6 address ((null) != fd00:107::108)",
+      ),
+    ];
+    for (inner, line) in refused {
+      let (result, lines) = apply_to(&mut attempt.clone(), &inner, &inputs());
+      assert_eq!(result, Err(Failure::Refused), "{inner}");
+      let last = &lines.last().unwrap().text;
+      assert_eq!(last, &format!("Reconnect gave different {line}"));
+    }
+  }
+
+  #[test]
+  fn with_nlb_the_vip_candidate_is_the_target_until_the_exchange() {
+    let inner = format!("{ADDRESS}<default-gateway>10.99.0.2</default-gateway>{ESP}");
+    for (gateway, candidate) in [
+      ("<gw-address>10.99.0.1</gw-address>", "10.99.0.1"),
+      ("<gw-address>0.0.0.0</gw-address>", "10.99.0.2"),
+    ] {
+      let inner = inner.replace("<gw-address>10.99.0.1</gw-address>", gateway);
+      let (applied, _) = apply_to(&mut Attempt::default(), &format!("{inner}{HS_KEY}{BLOBS}"), &inputs());
+      let applied = applied.unwrap();
+      assert!(applied.nlb);
+      let esp = applied.esp.unwrap();
+      assert!(esp.exchange.is_some());
+      assert_eq!(esp.probe_target.to_string(), candidate);
+      let (applied, _) = apply_to(&mut Attempt::default(), &inner, &inputs());
+      let applied = applied.unwrap();
+      assert!(!applied.nlb);
+      assert_eq!(applied.esp.unwrap().exchange, None);
+    }
+  }
+
+  /// N1 and N3 of design §3.18: TLS alone, for a configuration whose exchange
+  /// cannot be, and only for that one.
+  #[test]
+  fn incomplete_nlb_elements_leave_the_configuration_with_tls_alone() {
+    let short = HS_KEY
+      .replace("404142434445464748494a4b4c4d4e4f", "")
+      .replace("256", "128");
+    let key = "NLB requires a 256-bit hs-key for the tunnel-control exchange";
+    let blobs = "NLB requires enc-hs-key and tunnel-opaque for the tunnel-control exchange";
+    let cases = [
+      (format!("{short}{BLOBS}"), key),
+      (BLOBS.to_owned(), key),
+      (HS_KEY.to_owned(), blobs),
+      (format!("{HS_KEY}{}", BLOBS.replace("ZW5j", "")), blobs),
+      (format!("{HS_KEY}{}", BLOBS.replace("b3BhcXVl", "")), blobs),
+    ];
+    for (elements, line) in cases {
+      let mut attempt = Attempt::default();
+      apply_to(&mut attempt, &format!("{ADDRESS}{ESP}"), &inputs()).0.unwrap();
+      let (applied, lines) = apply_to(&mut attempt, &format!("{ADDRESS}{ESP}{elements}"), &inputs());
+      let applied = applied.unwrap();
+      assert!(applied.nlb, "{elements}");
+      assert_eq!(applied.esp, None, "{elements}");
+      let told: Vec<&Line> = lines.iter().filter(|told| told.text == line).collect();
+      assert_eq!(told.len(), 1, "{elements}: {lines:?}");
+      assert_eq!(told[0].level, Level::Error);
+      let (applied, _) = apply_to(&mut attempt, &format!("{ADDRESS}{ESP}"), &inputs());
+      let applied = applied.unwrap();
+      assert!(!applied.nlb);
+      assert!(applied.esp.is_some(), "the next configuration has none of them");
+    }
+  }
 }
