@@ -5,12 +5,12 @@
 
 mod world;
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use gp_testgw::{Answer, At, Conns, Fault, Location, RequestKind, Scenario, matrix, scenario::ClientAction};
 use gpst_core::{Failure, core::ScriptReason};
 use tunnel_types::{ConnectEnd, Transport};
-use world::{Plan, Run, SECOND_PORT, Sabotage, millis, run, secs};
+use world::{Greeting, Plan, Run, SECOND_PORT, Sabotage, millis, run, secs};
 
 const SEEDS: u64 = 100;
 const NANO: Duration = Duration::from_nanos(1);
@@ -404,6 +404,64 @@ fn pause_during_the_reconnect_loop() {
   });
 }
 
+/// Not a row: a gateway that sends before the device is up, as to a client
+/// whose connections outlived its last tunnel. All of it reaches the device,
+/// also what the core leaves in the socket.
+#[test]
+fn packets_from_before_the_device_is_up_reach_it() {
+  for (packets, over) in [(1, 0), (200, 0), (30, 300)] {
+    let plan = Plan {
+      greeting: Greeting {
+        packets,
+        over: millis(over),
+      },
+      ..Plan::new(only("hip_report_needed"))
+    };
+    at_every_seed(&plan, |run| {
+      running(run, 0);
+      greeted(run, packets, 1);
+      assert_eq!(run.left_in_the_socket > 0, packets == 200, "{run}");
+    });
+  }
+}
+
+/// Not a row: the same, from a gateway that closes the tunnel around the time
+/// the device is up.
+#[test]
+fn packets_from_before_a_tunnel_closed_reach_the_device() {
+  let mut scenario = only("hip_report_needed");
+  // The tunnel starts within 320 ms, and the device is up after 0 to 300 ms.
+  let at = At::Config(1, millis(350));
+  scenario.gateway.faults.push(Fault::CloseTunnel { at });
+  for packets in [1, 200] {
+    let plan = Plan {
+      greeting: Greeting {
+        packets,
+        ..Greeting::default()
+      },
+      ..Plan::new(scenario.clone())
+    };
+    let closed_before = Cell::new(0);
+    at_every_seed(&plan, |run| {
+      running(run, 1);
+      greeted(run, packets, 2);
+      let up = run.ups[0];
+      let closed = run.records.configs[0].at + millis(350);
+      closed_before.set(closed_before.get() + u64::from(closed < up));
+    });
+    assert!((1..SEEDS).contains(&closed_before.get()), "{closed_before:?}");
+  }
+}
+
+/// The device got every packet of the greetings of `tunnels` tunnels, in
+/// order, and none before it was up.
+#[track_caller]
+fn greeted(run: &Run, packets: u16, tunnels: usize) {
+  let numbers: Vec<u16> = run.greeted.iter().map(|(_, number)| *number).collect();
+  assert_eq!(numbers, (0..packets).collect::<Vec<_>>().repeat(tunnels), "{run}");
+  assert!(run.greeted[0].0 >= run.ups[0], "{run}");
+}
+
 /// Not a row: a disconnect at any moment of a session with a dead peer, a
 /// reconnect loop and a return ends within the logout's 5 s and the script
 /// that runs.
@@ -473,6 +531,20 @@ mod harness {
     let run = run(&plan, 1);
     assert!(run.measures.lost_outside_window > 0, "{run}");
     assert_eq!(run.records.violations, [] as [String; 0]);
+  }
+
+  #[test]
+  #[should_panic(expected = "a packet for a device that is not up")]
+  fn a_packet_for_a_device_that_is_not_up_shows() {
+    let plan = Plan {
+      greeting: Greeting {
+        packets: 1,
+        ..Greeting::default()
+      },
+      sabotage: Sabotage::DeviceUpLate,
+      ..Plan::new(only("hip_report_needed"))
+    };
+    run(&plan, 1);
   }
 
   #[test]

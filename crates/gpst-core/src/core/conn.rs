@@ -15,9 +15,9 @@ use super::{
   out::Out,
 };
 use crate::{
-  ConnId, CoreConfig, Failure, IpFamily, Line, Packet, TaskId, Time,
+  Bytes, ConnId, CoreConfig, Failure, IpFamily, Line, Packet, TaskId, Time,
   codec::{
-    http::{self, CookieJar, HttpError, Redirect, Response, ResponseParser},
+    http::{self, CookieJar, HttpError, MAX_COOKIE_BYTES, MAX_COOKIES, Redirect, Response, ResponseParser},
     tunnel_get::{self, AnswerDecoder, Progress},
   },
   esp::PathInfo,
@@ -135,9 +135,9 @@ impl Request {
 pub(super) enum Outcome {
   /// The body of a 200 answer; None for a redirect, which reads as an empty
   /// answer.
-  Body(Option<Vec<u8>>),
+  Body(Option<Bytes>),
   /// The connection is the tunnel now; the bytes after `START_TUNNEL`.
-  Tunnel(Vec<u8>),
+  Tunnel(Bytes),
   Failed(Failure),
 }
 
@@ -364,14 +364,15 @@ impl Link {
       None => {
         let line = format!("Failed to connect to host {}", cx.site.host);
         cx.out.line(Line::error(line));
-        self.not_opened(cx, Failure::OutOfReach)
+        self.not_opened(cx, Failure::OutOfReach, true)
       }
     }
   }
 
-  fn not_opened(&mut self, cx: &mut Cx<'_>, failure: Failure) -> Option<Outcome> {
-    let line = format!("Failed to open HTTPS connection to {}", cx.site.host);
-    cx.out.line(Line::error(line));
+  /// Without `cause`, the line before stays the last error line.
+  fn not_opened(&mut self, cx: &mut Cx<'_>, failure: Failure, cause: bool) -> Option<Outcome> {
+    let line = Line::error(format!("Failed to open HTTPS connection to {}", cx.site.host));
+    cx.out.line(Line { cause, ..line });
     self.fail(cx, failure)
   }
 
@@ -428,7 +429,7 @@ impl Link {
     if cx.site.peer.is_some() {
       let line = format!("Failed to reconnect to host {}: {error}", cx.site.host);
       cx.out.line(Line::error(line));
-      return self.not_opened(cx, Failure::OutOfReach);
+      return self.not_opened(cx, Failure::OutOfReach, true);
     }
     cx.out.line(Line::info(format!("Failed to connect to {addr}: {error}")));
     self.next_address(cx)
@@ -436,6 +437,8 @@ impl Link {
 
   fn handshake_failed(&mut self, cx: &mut Cx<'_>, error: ConnError) -> Option<Outcome> {
     let mut failure = Failure::OutOfReach;
+    // The user is to see the pin and the reason of a refusal (design §6.6).
+    let cause = !matches!(error, ConnError::CertRejected(_));
     match error {
       ConnError::CertRejected(rejection) => {
         cx.out.lines(verify::rejected_lines(&cx.config.verify, &rejection));
@@ -453,7 +456,7 @@ impl Link {
         cx.out.line(Line::error(format!("SSL connection failure: {error}")));
       }
     }
-    self.not_opened(cx, failure)
+    self.not_opened(cx, failure, cause)
   }
 
   /// The bytes of a read. Without an exchange nothing was asked for: the next
@@ -490,7 +493,7 @@ impl Link {
           Progress::Pending => None,
           Progress::Started(first) => {
             self.exchange = None;
-            Some(Outcome::Tunnel(first.0))
+            Some(Outcome::Tunnel(first))
           }
           Progress::Failed(failure) => self.fail(cx, failure),
         }
@@ -572,8 +575,14 @@ impl Link {
 
   fn answered(&mut self, cx: &mut Cx<'_>, response: Response) -> Option<Outcome> {
     self.exchange = None;
-    for (name, value) in &response.cookies {
-      cx.site.jar.set(name, value);
+    let jar = &mut cx.site.jar;
+    let set = response.cookies.iter().map(|(name, value)| jar.set(name, value));
+    let dropped = set.filter(|kept| !kept).count();
+    if dropped > 0 {
+      cx.out.line(Line::warning(format!(
+        "Cookies of the gateway dropped: {dropped}. A session keeps at most {MAX_COOKIES}, of {} KiB in all",
+        MAX_COOKIE_BYTES / 1024
+      )));
     }
     if response.close {
       self.close(cx.out);
@@ -581,7 +590,7 @@ impl Link {
     let mut lines = Vec::new();
     let answer = http::answer(&response, &cx.site.host, cx.site.port, &mut lines);
     let outcome = match answer.body {
-      Ok(body) => Outcome::Body(body.map(<[u8]>::to_vec)),
+      Ok(body) => Outcome::Body(body.map(|body| Bytes(body.to_vec()))),
       Err(failure) => Outcome::Failed(failure),
     };
     cx.out.lines(lines);

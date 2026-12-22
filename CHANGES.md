@@ -1451,6 +1451,8 @@ Pull request 6a of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   pause, cancel and logout, and the tun with its scripts, by the rules of
   openconnect's `gpst.c`, `ssl.c`, `http.c` and `mainloop.c`. It has no socket
   and no clock: a driver tells it what happened and does what it asks.
+  What the gateway sends before the tun is up waits for it, as it waits in the
+  socket with openconnect. A session keeps at most 64 cookies of the gateway.
   `timers` has openconnect's keepalive and the waits between reconnect tries.
   In `codec::http` a 401 is now `Invalid`, as in openconnect, so that a
   reconnect goes on after one.
@@ -1462,7 +1464,8 @@ Pull request 6a of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   `getconfig_redirected_to_another_host`, `outage_on_tls`,
   `reconnect_budget_spent`, `refused_at_a_reconnect`,
   `bad_credentials_at_a_reconnect`, `unauthorized_at_a_reconnect` and
-  `pause_during_the_reconnect_loop`.
+  `pause_during_the_reconnect_loop`. More runs disconnect and pause at any
+  moment, and let the gateway send before the tun is up.
 - **`crates/gp-testgw`:** the scenario matrix, moved here from
   `crates/tunnel-compare`, with the new row `unauthorized_at_a_reconnect`,
   whose openconnect baseline is recorded.

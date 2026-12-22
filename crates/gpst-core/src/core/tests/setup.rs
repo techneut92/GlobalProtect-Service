@@ -210,7 +210,11 @@ fn a_refused_certificate_is_the_end_only_before_the_first_setup() {
   rig.quiet();
   assert_eq!(rig.ended().rejected.as_ref(), Some(&rejection));
   assert_eq!(rig.ended().connect_end(), tunnel_types::ConnectEnd::PeerCertRejected);
-  assert!(rig.logged("Rejecting the server certificate pin-sha256:abc: certificate expired"));
+  assert_eq!(
+    rig.last_error(),
+    Some("Rejecting the server certificate pin-sha256:abc: certificate expired")
+  );
+  assert!(rig.logged("Failed to open HTTPS connection to gw.example.com"));
 
   let (mut rig, conn) = Rig::up(config());
   rig.closed_by_gateway(conn);

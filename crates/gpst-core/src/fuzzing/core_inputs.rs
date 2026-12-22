@@ -6,7 +6,7 @@ use super::CountingRng;
 use crate::{
   Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, Failure, HipConfig, Input, Packet, TaskId, Time,
   codec::gpst,
-  core::{ConnError, HipError, NetError, ScriptStatus},
+  core::{ConnError, HipError, NetError, ScriptReason, ScriptStatus},
   esp::PathInfo,
   verify::{Acceptance, Rejection},
 };
@@ -19,6 +19,8 @@ const CONFIG: &str = "<response status=\"success\"><ssl-tunnel-url>/ssl-tunnel-c
 const NO_HIP: &str = "<response><hip-report-needed>no</hip-report-needed></response>";
 const HIP: &str = "<response><hip-report-needed>yes</hip-report-needed></response>";
 const DONE: &str = "<response status=\"success\"/>";
+/// The packet of a gateway that sends one with its `START_TUNNEL`.
+const EARLY: [u8; 40] = [0x46; 40];
 
 /// Answers that are not the one a request asks for.
 const OTHERS: [(&str, &str, &str); 9] = [
@@ -46,6 +48,7 @@ pub(super) struct Reached {
   pub cancelled: bool,
   pub refused: bool,
   pub failed_first: bool,
+  pub early_packet: bool,
 }
 
 /// What the driver owes the core.
@@ -65,6 +68,11 @@ struct Run<'a> {
   last_conn: ConnId,
   last_task: TaskId,
   no_device: bool,
+  /// The connect script, and whether it is done.
+  connect: Option<TaskId>,
+  device_up: bool,
+  /// Whether a packet comes with each `START_TUNNEL`.
+  greets: bool,
   end: Option<End>,
   reached: Reached,
 }
@@ -107,6 +115,9 @@ impl Run<'_> {
   }
 
   fn tell(&mut self, input: Input) {
+    if let Input::ScriptDone { task, .. } = &input {
+      self.device_up |= self.connect == Some(*task);
+    }
     self.core.handle(self.now, input);
     self.check();
     while let Some(action) = self.core.poll_action() {
@@ -150,9 +161,16 @@ impl Run<'_> {
         self.core.handle(self.now, input);
         self.check();
       }
-      Action::WriteTun(packet) => assert!(!packet.is_empty()),
-      Action::RunScript { task, .. } => {
+      Action::WriteTun(packet) => {
+        assert!(!packet.is_empty());
+        assert!(self.device_up, "a packet for a device that is not up");
+        self.reached.early_packet |= packet.data() == EARLY;
+      }
+      Action::RunScript { task, reason, .. } => {
         self.last_task = task;
+        if reason == ScriptReason::Connect {
+          self.connect = Some(task);
+        }
         self.owed.push_back(Owed::Script(task));
       }
       Action::RunHip { task, args, .. } => {
@@ -203,8 +221,14 @@ impl Run<'_> {
       }),
       Some(Owed::Connection(conn)) => self.connected(conn),
       Some(Owed::Answer(conn, "")) => {
-        let data = Bytes(b"START_TUNNEL".to_vec());
-        self.tell(Input::TlsData { conn, data });
+        let mut data = b"START_TUNNEL".to_vec();
+        if self.greets {
+          data.extend_from_slice(gpst::encode(Packet::new(&EARLY)).data());
+        }
+        self.tell(Input::TlsData {
+          conn,
+          data: Bytes(data),
+        });
       }
       Some(Owed::Answer(conn, body)) => {
         let data = response(("200 OK", "", body));
@@ -354,6 +378,9 @@ pub(super) fn run(data: &[u8]) -> Reached {
     last_conn: ConnId(0),
     last_task: TaskId(0),
     no_device: false,
+    connect: None,
+    device_up: false,
+    greets: flags & 8 != 0,
     end: None,
     reached: Reached::default(),
   };

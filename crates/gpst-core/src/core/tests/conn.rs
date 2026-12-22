@@ -335,7 +335,6 @@ fn a_connection_that_closed_while_idle_is_not_used() {
 
 #[test]
 fn bytes_that_no_request_asked_for_cost_the_connection() {
-  // With the answer, and after it.
   let (mut rig, conn) = at_the_hip_check();
   let mut twice = response("200 OK", "", NO_HIP);
   twice.extend(response("200 OK", "", HIP_NEEDED));
@@ -379,6 +378,16 @@ fn a_clock_that_goes_back_stands_still() {
 }
 
 #[test]
+fn no_outcome_shows_its_bytes() {
+  let secret = || Bytes(b"<ekey-c2s>secret".to_vec());
+  for outcome in [Outcome::Body(Some(secret())), Outcome::Tunnel(secret())] {
+    let text = format!("{outcome:?}");
+    assert!(text.contains("Bytes(16)"), "{text}");
+    assert!(!text.contains("secret") && !text.contains("115, 101"), "{text}");
+  }
+}
+
+#[test]
 fn cookies_go_back_until_a_redirect_leaves_the_host() {
   let mut rig = Rig::started(config(), &[FIRST]);
   let conn = rig.open(FIRST);
@@ -393,18 +402,45 @@ fn cookies_go_back_until_a_redirect_leaves_the_host() {
   );
   let request = rig.request(conn, "/ssl-vpn/hipreportcheck.esp");
   assert!(request.contains("\r\nCookie: PHPSESSID=abc\r\n"), "{request}");
+  rig.answer(conn, NO_HIP);
+  rig.request(conn, "/ssl-tunnel-connect.sslvpn");
+  rig.data(conn, "START_TUNNEL");
+  rig.bring_up_device();
+
+  let (conn, request) = getconfig_of_a_reconnect(&mut rig, conn);
+  assert!(request.contains("\r\nCookie: PHPSESSID=abc\r\n"), "{request}");
+  let (conn, request) = moved(&mut rig, conn, "");
+  assert!(!request.contains("Cookie:"), "the old host's cookies: {request}");
+  finish_the_reconnect(&mut rig, conn);
 }
 
-#[test]
-fn a_redirect_moves_the_session_and_fails_the_try() {
-  let (mut rig, conn) = Rig::up(config());
+/// Loses the tunnel; the connection of the first try and its getconfig.
+fn getconfig_of_a_reconnect(rig: &mut Rig, conn: ConnId) -> (ConnId, String) {
   rig.closed_by_gateway(conn);
   rig.closes(conn);
   rig.runs(ScriptReason::AttemptReconnect);
   let conn = rig.open(FIRST);
-  rig.request(conn, "/ssl-vpn/getconfig.esp");
-  let headers = "Set-Cookie: PHPSESSID=abc\r\nLocation: https://other.example.com:8443/x\r\n";
-  rig.data(conn, response("302 Found", headers, ""));
+  let request = rig.request(conn, "/ssl-vpn/getconfig.esp");
+  (conn, request)
+}
+
+/// Answers the getconfig of a reconnect, up to the tunnel.
+fn finish_the_reconnect(rig: &mut Rig, conn: ConnId) {
+  rig.answer(conn, &getconfig("10.0.0.2"));
+  rig.request(conn, "/ssl-vpn/hipreportcheck.esp");
+  rig.answer(conn, NO_HIP);
+  rig.request(conn, "/ssl-tunnel-connect.sslvpn");
+  rig.data(conn, "START_TUNNEL");
+  rig.runs(ScriptReason::Reconnect);
+  rig.quiet();
+  assert!(rig.is_running());
+}
+
+/// Redirects the getconfig of a reconnect to another host, with `headers`:
+/// the connection there and its getconfig.
+fn moved(rig: &mut Rig, conn: ConnId, headers: &str) -> (ConnId, String) {
+  let headers = format!("{headers}Location: https://other.example.com:8443/x\r\n");
+  rig.data(conn, response("302 Found", &headers, ""));
   rig.closes(conn);
   rig.quiet();
   assert!(rig.logged("sleep 10s, remaining timeout 300s"));
@@ -436,7 +472,60 @@ fn a_redirect_moves_the_session_and_fails_the_try() {
   rig.connected(conn, peer);
   let request = rig.request(conn, "/ssl-vpn/getconfig.esp");
   assert!(request.contains("\r\nHost: other.example.com:8443\r\n"), "{request}");
+  (conn, request)
+}
+
+#[test]
+fn a_redirect_moves_the_session_and_fails_the_try() {
+  let (mut rig, conn) = Rig::up(config());
+  let (conn, _) = getconfig_of_a_reconnect(&mut rig, conn);
+  let (conn, request) = moved(&mut rig, conn, "Set-Cookie: PHPSESSID=abc\r\n");
   assert!(!request.contains("Cookie:"), "the old host's cookies: {request}");
+  finish_the_reconnect(&mut rig, conn);
+}
+
+/// The names of the cookies a request carries.
+fn cookie_names(request: &str) -> Vec<&str> {
+  let line = request.lines().find_map(|line| line.strip_prefix("Cookie: "));
+  let cookies = line.into_iter().flat_map(|line| line.split("; "));
+  cookies.map(|cookie| cookie.split('=').next().unwrap()).collect()
+}
+
+#[test]
+fn a_gateway_with_ever_new_cookies_fills_the_jar_and_no_more() {
+  let (mut rig, mut conn) = Rig::up(config());
+  let mut request;
+  for round in 0..30 {
+    (conn, request) = getconfig_of_a_reconnect(&mut rig, conn);
+    assert_eq!(cookie_names(&request).len(), (round * 10).min(64), "round {round}");
+    let mut headers = format!("Set-Cookie: c0-0=round{round}\r\n");
+    for n in 0..10 {
+      headers += &format!("Set-Cookie: c{round}-{n}=secret{round}\r\n");
+    }
+    rig.data(conn, response("200 OK", &headers, &getconfig("10.0.0.2")));
+    let request = rig.request(conn, "/ssl-vpn/hipreportcheck.esp");
+    if round > 0 {
+      assert!(
+        request.contains(&format!("\r\nCookie: c0-0=round{round}; c0-1=secret0; ")),
+        "{request}"
+      );
+    }
+    rig.answer(conn, NO_HIP);
+    rig.request(conn, "/ssl-tunnel-connect.sslvpn");
+    rig.data(conn, "START_TUNNEL");
+    rig.runs(ScriptReason::Reconnect);
+    assert!(rig.is_running());
+  }
+  // 64 have room: four of the seventh round's ten, and none after it.
+  assert_eq!(rig.count(&dropped(6)), 1);
+  assert_eq!(rig.count(&dropped(10)), 23);
+  let warnings = rig.lines.iter().filter(|line| line.text.starts_with("Cookies of"));
+  assert!(warnings.clone().all(|line| !line.cause && line.level == Level::Error));
+  assert_eq!(warnings.count(), 24);
+}
+
+fn dropped(count: usize) -> String {
+  format!("Cookies of the gateway dropped: {count}. A session keeps at most 64, of 16 KiB in all")
 }
 
 #[test]

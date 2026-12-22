@@ -25,14 +25,9 @@ fn packets_go_both_ways_one_record_each_and_are_counted() {
   let mut stream = [frame(100), frame(200), frame(300)].concat();
   let rest = stream.split_off(stream.len() - 150);
   rig.data(conn, stream);
-  let written = |rig: &mut Rig| match rig.next() {
-    Action::WriteTun(packet) => packet.len(),
-    other => panic!("{other:?}"),
-  };
-  assert_eq!([written(&mut rig), written(&mut rig)], [100, 200]);
-  rig.quiet();
+  assert_eq!(written(&mut rig), [100, 200]);
   rig.data(conn, rest);
-  assert_eq!(written(&mut rig), 300);
+  assert_eq!(written(&mut rig), [300]);
   assert_eq!(
     rig.core.counters(),
     Counters {
@@ -48,17 +43,130 @@ fn frame_of(packet: &Packet) -> Vec<u8> {
   gpst::encode(packet.clone()).to_vec()
 }
 
-#[test]
-fn packets_that_come_with_start_tunnel_wait_for_no_device() {
+/// The lengths of the packets for the device, with nothing else asked for.
+fn written(rig: &mut Rig) -> Vec<usize> {
+  let actions = std::mem::take(&mut rig.actions);
+  let lengths = actions.into_iter().map(|action| match action {
+    Action::WriteTun(packet) => packet.len(),
+    other => panic!("{other:?}"),
+  });
+  lengths.collect()
+}
+
+fn with_start_tunnel(rest: &[u8]) -> Vec<u8> {
+  [b"START_TUNNEL", rest].concat()
+}
+
+/// The tunnel GET of a first setup waits for its answer.
+fn at_the_tunnel_get() -> (Rig, ConnId) {
   let mut rig = Rig::started(config(), &[FIRST]);
   let conn = rig.open(FIRST);
   rig.serve_configuration(conn);
-  rig.data(conn, [b"START_TUNNEL".to_vec(), frame(100)].concat());
-  rig.bring_up_device();
+  (rig, conn)
+}
+
+/// The connect script runs; its task.
+fn at_the_connect_script(rig: &mut Rig) -> TaskId {
+  rig.runs(ScriptReason::PreInit);
+  assert_eq!(rig.next(), Action::CreateTun);
+  rig.input(Input::TunUp { name: DEVICE.into() });
+  rig.script(ScriptReason::Connect)
+}
+
+#[test]
+fn packets_wait_until_the_connect_script_is_done() {
+  let (mut rig, conn) = at_the_tunnel_get();
+  rig.data(conn, with_start_tunnel(&frame(100)));
+  let script = rig.script(ScriptReason::PreInit);
+  rig.data(conn, frame(200));
+  rig.quiet();
+  rig.script_done(script);
+  assert_eq!(rig.next(), Action::CreateTun);
+  rig.data(conn, frame(300));
+  rig.quiet();
+  rig.input(Input::TunUp { name: DEVICE.into() });
+  let script = rig.script(ScriptReason::Connect);
+  rig.data(conn, frame(400));
   rig.quiet();
   assert_eq!(rig.core.counters(), Counters::default());
-  rig.data(conn, frame(100));
-  assert!(matches!(rig.next(), Action::WriteTun(_)));
+
+  rig.script_done(script);
+  assert_eq!(written(&mut rig), [100, 200, 300, 400]);
+  assert_eq!(rig.core.counters().rx_packets, 4);
+  rig.data(conn, frame(500));
+  assert_eq!(written(&mut rig), [500]);
+  assert!(rig.is_running());
+}
+
+#[test]
+fn a_frame_that_start_tunnel_cuts_goes_on_in_the_next_read() {
+  let frames = [frame(100), frame(200)].concat();
+  // In the first frame's header, in its packet, at its end and beyond it.
+  for cut in [0, 7, 16, 60, 116, 125, 200] {
+    let (first, rest) = frames.split_at(cut);
+    let (mut rig, conn) = at_the_tunnel_get();
+    rig.data(conn, with_start_tunnel(first));
+    let script = at_the_connect_script(&mut rig);
+    rig.data(conn, rest);
+    rig.script_done(script);
+    assert_eq!(written(&mut rig), [100, 200], "a first setup, cut at {cut}");
+    assert!(rig.is_running());
+
+    rig.closed_by_gateway(conn);
+    rig.closes(conn);
+    rig.runs(ScriptReason::AttemptReconnect);
+    let conn = rig.open(FIRST);
+    rig.serve_configuration(conn);
+    rig.data(conn, with_start_tunnel(first));
+    rig.runs(ScriptReason::Reconnect);
+    let mut lengths = written(&mut rig);
+    rig.data(conn, rest);
+    lengths.extend(written(&mut rig));
+    assert_eq!(lengths, [100, 200], "a reconnect, cut at {cut}");
+    assert!(rig.is_running());
+  }
+}
+
+#[test]
+fn a_flood_before_the_device_is_up_stays_in_the_socket() {
+  // Packets of the largest size a tunnel has, and tiny ones, of which the
+  // room around them takes the most.
+  for len in [1400, 1] {
+    let (mut rig, conn) = at_the_tunnel_get();
+    rig.data(conn, "START_TUNNEL");
+    let script = at_the_connect_script(&mut rig);
+    let mut count = 0;
+    while rig.core.accepts_data() {
+      rig.data(conn, frame(len));
+      count += 1;
+      assert!(count * (len + 105) < 80 * 1024, "{count} packets of {len} and no end");
+    }
+    // A read that was under way.
+    rig.data(conn, frame(len));
+    rig.quiet();
+
+    // Nobody hears the gateway now, so it is neither asked nor dead.
+    rig.secs(60);
+    rig.quiet();
+    assert_eq!(rig.count(DEAD), 0);
+
+    rig.script_done(script);
+    assert!(rig.core.accepts_data());
+    let done = std::mem::take(&mut rig.actions);
+    let (packets, others): (Vec<_>, Vec<_>) = done
+      .into_iter()
+      .partition(|action| matches!(action, Action::WriteTun(_)));
+    assert_eq!(packets.len(), count + 1, "of {len} bytes");
+    assert_eq!(others.len(), 1, "the keepalive that is overdue: {others:?}");
+    assert!(rig.is_running());
+
+    // The timers go on from here.
+    rig.secs(20);
+    assert_eq!(rig.count(DEAD), 0);
+    assert!(!sent(&mut rig, conn).is_empty(), "no question");
+    rig.pass(Duration::from_millis(1));
+    assert_eq!(rig.count(DEAD), 1);
+  }
 }
 
 #[test]
@@ -82,10 +190,16 @@ fn a_silent_gateway_is_asked_and_dead_after_two_intervals() {
 #[test]
 fn answers_and_data_keep_the_tunnel_alive() {
   let (mut rig, conn) = Rig::up(config());
-  for _ in 0..20 {
+  for round in 0..20 {
     rig.secs(11);
     assert!(!sent(&mut rig, conn).is_empty(), "no question after 10 s of silence");
-    rig.data(conn, gpst::KEEPALIVE.to_vec());
+    if round % 2 == 0 {
+      rig.data(conn, gpst::KEEPALIVE.to_vec());
+      rig.quiet();
+    } else {
+      rig.data(conn, frame(100));
+      assert_eq!(written(&mut rig), [100]);
+    }
   }
   assert!(rig.is_running());
   assert_eq!(rig.count(DEAD), 0);

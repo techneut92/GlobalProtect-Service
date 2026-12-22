@@ -11,7 +11,8 @@ use std::{
 
 use gp_testgw::{
   ClientReport, DeviceLog, GatewayModel, Measures, Records, Scenario,
-  device::{Answer, ECHO_ID, HOST, ping},
+  device::{Answer, DEVICE, ECHO_ID, HOST, ping},
+  frame,
   icmp::Echo,
   model::{self, Addresses, ListenerState, Output},
   rng::Rng,
@@ -40,6 +41,8 @@ const RECORD: usize = 16 * 1024;
 const SYN_AGAIN: [u64; 3] = [1, 3, 7];
 /// Packets the kernel keeps for a reader of the device.
 const TUN_QUEUE: usize = 500;
+/// The ICMP id of the packets of [`Plan::greeting`].
+const GREETING_ID: u16 = 0x4752;
 
 pub fn millis(millis: u64) -> Duration {
   Duration::from_millis(millis)
@@ -57,6 +60,16 @@ pub enum Sabotage {
   LosePackets(u64),
   /// Two of the client's records reach the gateway as one.
   JoinRecords,
+  /// The connect script ends before the device is up.
+  DeviceUpLate,
+}
+
+/// Packets of 1000 bytes that the gateway sends behind each `START_TUNNEL`,
+/// at once or spread over a time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Greeting {
+  pub packets: u16,
+  pub over: Duration,
 }
 
 /// A scenario with what the shell adds to it.
@@ -65,6 +78,7 @@ pub struct Plan {
   pub scenario: Scenario,
   /// How many addresses the gateway's name has.
   pub addresses: u8,
+  pub greeting: Greeting,
   pub sabotage: Sabotage,
 }
 
@@ -73,6 +87,7 @@ impl Plan {
     Plan {
       scenario,
       addresses: 1,
+      greeting: Greeting::default(),
       sabotage: Sabotage::None,
     }
   }
@@ -98,6 +113,10 @@ pub struct Run {
   /// The scripts that ran: the start, the end and the reason.
   pub scripts: Vec<(Duration, Duration, ScriptReason)>,
   pub connects: Vec<(Duration, SocketAddr)>,
+  /// The numbers of the [`Plan::greeting`] that the device got.
+  pub greeted: Vec<(Duration, u16)>,
+  /// Reads of the tunnel that waited in the socket for the core.
+  pub left_in_the_socket: usize,
 }
 
 impl Run {
@@ -174,6 +193,8 @@ enum What {
   ClientHello(usize),
   Records(usize, Vec<u8>),
   Closed(usize),
+  /// A record of the plan's greeting leaves the gateway.
+  Greets(ConnId, Vec<u8>),
   Ping,
   Act(ClientAction),
   Stop,
@@ -202,8 +223,12 @@ struct World {
   serial: u64,
   wires: BTreeMap<ConnId, Wire>,
   accepted: Vec<ConnId>,
+  /// What the core does not read yet of the tunnel's connection.
+  unread: VecDeque<Input>,
   /// Packets in the device that the core did not take yet.
   tun: VecDeque<Packet>,
+  tun_made: bool,
+  /// The connect script is done; before that, a write to the device fails.
   tun_up: bool,
   packets: u64,
   joined: Option<(usize, Vec<u8>)>,
@@ -238,7 +263,9 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
     serial: 0,
     wires: BTreeMap::new(),
     accepted: Vec::new(),
+    unread: VecDeque::new(),
     tun: VecDeque::new(),
+    tun_made: false,
     tun_up: false,
     packets: 0,
     joined: None,
@@ -264,6 +291,8 @@ pub fn run(plan: &Plan, seed: u64) -> Run {
       lines: Vec::new(),
       scripts: Vec::new(),
       connects: Vec::new(),
+      greeted: Vec::new(),
+      left_in_the_socket: 0,
     },
   };
   world.go();
@@ -316,6 +345,11 @@ impl World {
       } else {
         self.gateway.handle(self.now, model::Input::Tick);
         self.gateway_outputs();
+      }
+      while self.core.accepts_data()
+        && let Some(input) = self.unread.pop_front()
+      {
+        self.tell(input);
       }
     }
     // What was still under way reaches a core that has ended.
@@ -371,13 +405,19 @@ impl World {
 
   fn happens(&mut self, what: What) {
     match what {
-      What::ToCore(input) => self.tell(input),
+      What::ToCore(input) => self.arrives(input),
       What::ScriptEnds(index, task) => {
         self.run.scripts[index].1 = self.now;
+        let brings_up = self.run.scripts[index].2 == ScriptReason::Connect;
+        self.tun_up |= brings_up && self.plan.sabotage != Sabotage::DeviceUpLate;
         self.tell(Input::ScriptDone {
           task,
           status: ScriptStatus::Exited(0),
         });
+        if brings_up {
+          self.tun_up = true;
+          self.at(self.now, What::Ping);
+        }
       }
       What::Syn(conn, nth) => self.syn(conn, nth),
       What::Handshake(conn) => {
@@ -396,6 +436,7 @@ impl World {
         self.gateway.handle(self.now, model::Input::Closed { conn });
         self.gateway_outputs();
       }
+      What::Greets(conn, record) => self.record(conn, record),
       What::Ping => self.ping(),
       What::Act(ClientAction::Pause) => self.tell(Input::Pause),
       What::Act(ClientAction::Disconnect) => self.tell(Input::Cancel),
@@ -404,6 +445,22 @@ impl World {
         self.device.until = self.now;
         self.tell(Input::Cancel);
       }
+    }
+  }
+
+  /// An input that got here. What the core does not read of the tunnel waits
+  /// in the socket, and so does all that comes behind it.
+  fn arrives(&mut self, input: Input) {
+    let conn = match &input {
+      Input::TlsData { conn, .. } | Input::TlsClosed { conn, .. } => Some(*conn),
+      _ => None,
+    };
+    let tunnel = conn.is_some() && conn == self.core.tunnel_conn();
+    if tunnel && (!self.core.accepts_data() || !self.unread.is_empty()) {
+      self.run.left_in_the_socket += 1;
+      self.unread.push_back(input);
+    } else {
+      self.tell(input);
     }
   }
 
@@ -471,9 +528,8 @@ impl World {
         }
       }
       Action::CreateTun => {
-        assert!(!self.tun_up, "a second device");
-        self.tun_up = true;
-        self.at(self.now, What::Ping);
+        assert!(!self.tun_made, "a second device");
+        self.tun_made = true;
         self
           .core
           .handle(Time(EPOCH + self.now), Input::TunUp { name: "tun0".into() });
@@ -485,7 +541,7 @@ impl World {
           .iter()
           .find(|(name, _)| name == "TUNDEV")
           .and_then(|(_, value)| value.as_deref());
-        assert_eq!(device, self.tun_up.then_some("tun0"), "TUNDEV for {reason:?}");
+        assert_eq!(device, self.tun_made.then_some("tun0"), "TUNDEV for {reason:?}");
         let after = self.under(millis(150));
         self.run.scripts.push((self.now, self.now, reason));
         self.at(self.now + after, What::ScriptEnds(self.run.scripts.len() - 1, task));
@@ -601,14 +657,8 @@ impl World {
         }
         Output::Send { conn: number, data } => {
           let conn = self.accepted[number];
-          for piece in self.pieces(data) {
-            self.deliver(
-              conn,
-              Input::TlsData {
-                conn,
-                data: Bytes(piece),
-              },
-            );
+          for record in self.greet(conn, data) {
+            self.record(conn, record);
           }
         }
         Output::Close { conn: number } => {
@@ -632,6 +682,49 @@ impl World {
         Output::Listener { .. } | Output::CloseUdp => {}
         Output::StopReading { .. } | Output::Datagram { .. } => panic!("{output:?} without ESP or a full socket"),
       }
+    }
+  }
+
+  /// The plan's packets, a record each, behind the `START_TUNNEL` in `data`:
+  /// at once, the first one now and then in the same read, or spread over
+  /// the plan's time.
+  fn greet(&mut self, conn: ConnId, mut data: Vec<u8>) -> Vec<Vec<u8>> {
+    let Greeting { packets, over } = self.plan.greeting;
+    if data != b"START_TUNNEL" || packets == 0 {
+      return vec![data];
+    }
+    let records = (0..packets).map(|seq| {
+      let packet = Echo {
+        source: IpAddr::V4(HOST),
+        destination: IpAddr::V4(DEVICE),
+        request: true,
+        id: GREETING_ID,
+        seq,
+        payload: vec![0; 972],
+      };
+      frame::data(&packet.packet())
+    });
+    let mut records: VecDeque<Vec<u8>> = records.collect();
+    if !over.is_zero() {
+      let mut at = self.now;
+      for record in records {
+        at += self.under(over / u32::from(packets));
+        self.at(at, What::Greets(conn, record));
+      }
+      return vec![data];
+    }
+    if self.rng.next_u64().is_multiple_of(2) {
+      data.extend(records.pop_front().unwrap());
+    }
+    records.push_front(data);
+    records.into()
+  }
+
+  /// A record of the gateway on its way to the core.
+  fn record(&mut self, conn: ConnId, record: Vec<u8>) {
+    for piece in self.pieces(record) {
+      let data = Bytes(piece);
+      self.deliver(conn, Input::TlsData { conn, data });
     }
   }
 
@@ -698,8 +791,13 @@ impl World {
   }
 
   fn receive(&mut self, packet: &[u8]) {
-    assert!(self.tun_up, "a packet for no device");
-    let answer = Echo::parse(packet)
+    assert!(self.tun_up, "a packet for a device that is not up");
+    let echo = Echo::parse(packet);
+    if let Some(greeting) = echo.as_ref().filter(|echo| echo.id == GREETING_ID) {
+      self.run.greeted.push((self.now, greeting.seq));
+      return;
+    }
+    let answer = echo
       .filter(|echo| !echo.request && echo.id == ECHO_ID && echo.source == IpAddr::V4(HOST))
       .map(|echo| u64::from_be_bytes(echo.payload[..8].try_into().unwrap()));
     match answer {

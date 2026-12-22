@@ -10,12 +10,13 @@
 use std::{hint::black_box, iter::once, time::Duration};
 
 use gpst_core::{
-  Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Packet, Rng, RngError, Time,
+  Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Packet, Rng, RngError, TaskId, Time,
   codec::{
     gpst,
     http::{MAX_BODY, MAX_HEAD, ResponseParser},
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
+  core::{ScriptReason, ScriptStatus},
   esp::{PathInfo, lzo},
   script_env,
   settings::{self, Attempt, Inputs},
@@ -424,8 +425,13 @@ fn feed(core: &mut Core, conn: ConnId, data: &[u8]) {
   core.handle(Time::ZERO, Input::TlsData { conn, data });
 }
 
-/// A core whose tunnel is up over TLS, with its device.
-fn tunnelling() -> (Core, ConnId) {
+fn script_done(core: &mut Core, task: TaskId) {
+  let status = ScriptStatus::Exited(0);
+  core.handle(Time::ZERO, Input::ScriptDone { task, status });
+}
+
+/// A core whose tunnel is up over TLS, while the connect script runs.
+fn coming_up() -> (Core, ConnId, TaskId) {
   let (mut core, conn) = asking();
   let answer = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
   feed(
@@ -441,15 +447,29 @@ fn tunnelling() -> (Core, ConnId) {
   feed(&mut core, conn, b"START_TUNNEL");
   loop {
     match core.poll_action().unwrap() {
-      Action::RunScript { task, .. } => {
-        let status = gpst_core::core::ScriptStatus::Exited(0);
-        core.handle(Time::ZERO, Input::ScriptDone { task, status });
-      }
+      Action::RunScript {
+        task,
+        reason: ScriptReason::Connect,
+        ..
+      } => return (core, conn, task),
+      Action::RunScript { task, .. } => script_done(&mut core, task),
       Action::CreateTun => core.handle(Time::ZERO, Input::TunUp { name: "tun0".into() }),
-      Action::Event(Event::TunnelUp(_)) => return (core, conn),
       _ => {}
     }
   }
+}
+
+/// A core whose tunnel is up over TLS, with its device.
+fn tunnelling() -> (Core, ConnId) {
+  let (mut core, conn, script) = coming_up();
+  script_done(&mut core, script);
+  while !matches!(core.poll_action().unwrap(), Action::Event(Event::TunnelUp(_))) {}
+  (core, conn)
+}
+
+fn written(core: &mut Core) -> usize {
+  let actions = std::iter::from_fn(|| core.poll_action());
+  actions.filter(|action| matches!(action, Action::WriteTun(_))).count()
 }
 
 /// Feeds `stream` in reads of `cut` bytes; the packets for the device.
@@ -458,11 +478,18 @@ fn through_the_tunnel(stream: &[u8], cut: usize) -> usize {
   let mut packets = 0;
   for read in stream.chunks(cut) {
     feed(&mut core, conn, read);
-    while let Some(action) = core.poll_action() {
-      packets += usize::from(matches!(action, Action::WriteTun(_)));
-    }
+    packets += written(&mut core);
   }
   packets
+}
+
+/// Feeds `stream` in one read before the device is up; the packets for it.
+fn before_the_device(stream: &[u8]) -> usize {
+  let (mut core, conn, script) = coming_up();
+  feed(&mut core, conn, stream);
+  assert_eq!(written(&mut core), 0);
+  script_done(&mut core, script);
+  written(&mut core)
 }
 
 /// Frames with packets of `len` bytes, `total` bytes in all.
@@ -480,6 +507,17 @@ fn many_small_frames_in_one_read_of_the_tunnel() {
     |len| frames(1, len),
     |stream| {
       black_box(through_the_tunnel(stream, usize::MAX));
+    },
+  );
+}
+
+#[test]
+fn many_small_frames_before_the_device_is_up() {
+  assert_eq!(before_the_device(&frames(1, 1700)), 100);
+  assert_linear(
+    |len| frames(1, len),
+    |stream| {
+      black_box(before_the_device(stream));
     },
   );
 }

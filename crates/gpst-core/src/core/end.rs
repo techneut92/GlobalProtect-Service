@@ -4,7 +4,7 @@
 use super::{
   Core, Phase,
   conn::{Outcome, Request},
-  data::Plane,
+  data::{Held, Plane},
   io::{Action, End},
 };
 use crate::{Failure, Line, codec::xml, form};
@@ -54,6 +54,7 @@ impl Core {
     self.main.abort(&mut self.out);
     self.plane = Plane::Off;
     self.queue.clear();
+    self.held = Held::default();
     self.scripts.drop_waiting();
     self.phase = Phase::Quitting(Quit {
       failure,

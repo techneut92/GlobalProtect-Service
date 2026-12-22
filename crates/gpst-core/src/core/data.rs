@@ -1,12 +1,14 @@
-//! The tunnel's packets: the TLS tunnel with its timers, and the short queue
-//! while nothing carries them (design §3.6).
+//! The tunnel's packets: the TLS tunnel with its timers, the short queue
+//! while nothing carries them, and what waits for the device (design §3.6).
+
+use std::collections::VecDeque;
 
 use super::{
   Core, Phase,
   io::{Action, Event},
 };
 use crate::{
-  Failure, Line, Packet,
+  Failure, Line, Packet, Time,
   codec::gpst::{self, Frame, FrameDecoder},
   settings::Applied,
   timers::{Due, Keepalive},
@@ -24,6 +26,32 @@ pub(super) enum Plane {
 pub(super) struct Tunnel {
   decoder: FrameDecoder,
   pub(super) timers: Keepalive,
+}
+
+/// The memory that packets waiting for the device may take before the driver
+/// stops reading the tunnel.
+const MAX_HELD: usize = 64 * 1024;
+
+/// What the gateway sent while the device comes up. openconnect brings it up
+/// before it reads the tunnel (`oc/mainloop.c:220-241`), so there these
+/// packets wait in the socket.
+#[derive(Default)]
+pub(super) struct Held {
+  packets: VecDeque<Packet>,
+  size: usize,
+}
+
+impl Held {
+  pub fn is_empty(&self) -> bool {
+    self.packets.is_empty()
+  }
+
+  /// With the room around the packet, which is most of a small one.
+  fn push(&mut self, packet: Packet) {
+    let room = Packet::HEADROOM.saturating_add(Packet::TAILROOM);
+    self.size = self.size.saturating_add(packet.len()).saturating_add(room);
+    self.packets.push_back(packet);
+  }
 }
 
 /// The tunnel's traffic, as openconnect counts it (`oc/mainloop.c:72-73`,
@@ -105,9 +133,43 @@ impl Core {
   }
 
   fn deliver(&mut self, packet: Packet) {
-    if self.scripts.device().is_some() && !packet.is_empty() {
+    if packet.is_empty() {
+      return;
+    }
+    if self.scripts.is_up() {
       count(&mut self.counters.rx_packets, &mut self.counters.rx_bytes, &packet);
       self.out.push(Action::WriteTun(packet));
+    } else {
+      self.held.push(packet);
+    }
+  }
+
+  /// The device is up now: it gets what waited for it.
+  pub(super) fn release(&mut self) {
+    if !self.accepts_data()
+      && let Plane::Tls(tunnel) = &mut self.plane
+    {
+      // Nobody read what the gateway sent, so its silence says nothing.
+      tunnel.timers.received(self.now);
+    }
+    for packet in std::mem::take(&mut self.held).packets {
+      self.deliver(packet);
+    }
+  }
+
+  /// Whether the driver may read [`Core::tunnel_conn`]. What it leaves there
+  /// waits in the socket until the device is up; the other connections are
+  /// always read.
+  pub fn accepts_data(&self) -> bool {
+    self.held.size < MAX_HELD
+  }
+
+  /// When the tunnel's timers are due. They stand still while nobody reads
+  /// the gateway's answers.
+  pub(super) fn tunnel_deadline(&self) -> Option<Time> {
+    match &self.plane {
+      Plane::Tls(tunnel) if self.accepts_data() => tunnel.timers.deadline(),
+      Plane::Off | Plane::Tls(_) => None,
     }
   }
 
@@ -145,6 +207,9 @@ impl Core {
 
   /// Dead peer detection and the keepalive (`oc/gpst.c:2609-2650`).
   pub(super) fn tunnel_on_time(&mut self) {
+    if !self.accepts_data() {
+      return;
+    }
     let (Plane::Tls(tunnel), Some(conn)) = (&mut self.plane, self.main.conn()) else {
       return;
     };

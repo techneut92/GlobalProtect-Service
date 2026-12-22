@@ -184,6 +184,7 @@ fn a_cancel_waits_for_the_script_that_runs() {
       rig.input(Input::TunUp { name: DEVICE.into() });
     }
     let task = rig.script(reason);
+    rig.data(conn, frame(100));
     rig.input(Input::Cancel);
     rig.closes(conn);
     let logout = rig.open(FIRST);
@@ -199,6 +200,7 @@ fn a_cancel_waits_for_the_script_that_runs() {
     rig.quiet();
     assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
     assert!(!rig.events.iter().any(|event| matches!(event, Event::TunnelUp(_))));
+    assert_eq!(rig.core.counters(), Counters::default(), "a packet after the cancel");
   }
 }
 
@@ -218,6 +220,7 @@ fn a_device_that_comes_up_after_a_cancel_is_left_alone() {
 fn a_tunnel_lost_while_the_device_comes_up_keeps_the_scripts_in_order() {
   let (mut rig, conn) = at_the_first_script();
   let task = rig.script(ScriptReason::PreInit);
+  rig.data(conn, frame(100));
   rig.closed_by_gateway(conn);
   rig.closes(conn);
   rig.quiet();
@@ -226,6 +229,10 @@ fn a_tunnel_lost_while_the_device_comes_up_keeps_the_scripts_in_order() {
   rig.quiet();
   rig.input(Input::TunUp { name: DEVICE.into() });
   rig.runs(ScriptReason::Connect);
+  assert!(
+    matches!(rig.next(), Action::WriteTun(_)),
+    "what came before the end of the connection"
+  );
   rig.runs(ScriptReason::AttemptReconnect);
   let conn = rig.open(FIRST);
   rig.serve_setup(conn);

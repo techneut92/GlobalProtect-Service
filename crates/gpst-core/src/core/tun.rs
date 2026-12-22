@@ -51,6 +51,11 @@ impl Scripts {
     self.tun != Tun::Down
   }
 
+  /// Whether the connect script is done, so that the device takes packets.
+  pub fn is_up(&self) -> bool {
+    matches!(self.tun, Tun::Up(_))
+  }
+
   pub fn running(&self) -> Option<TaskId> {
     self.running.map(|(task, _)| task)
   }
@@ -190,6 +195,7 @@ impl Core {
         } else if !quitting {
           let info = self.session_info();
           self.out.push(Action::Event(Event::TunnelUp(info)));
+          self.release();
         }
       }
       ScriptReason::AttemptReconnect => {

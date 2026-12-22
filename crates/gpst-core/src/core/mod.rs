@@ -34,7 +34,7 @@ use tunnel_types::Transport;
 
 use self::{
   conn::{Cx, Gateway, Link, Outcome, Site},
-  data::Plane,
+  data::{Held, Plane},
   end::Quit,
   out::{Out, Work},
   reconnect::Reconnect,
@@ -96,6 +96,8 @@ pub struct Core {
   plane: Plane,
   /// Packets from the tun that nothing carries yet.
   queue: VecDeque<Packet>,
+  /// Packets for the device, which is not up yet.
+  held: Held,
   reported: Option<Transport>,
   scripts: Scripts,
   counters: Counters,
@@ -131,6 +133,7 @@ impl Core {
       for_tun: None,
       plane: Plane::Off,
       queue: VecDeque::new(),
+      held: Held::default(),
       reported: None,
       scripts: Scripts::default(),
       counters: Counters::default(),
@@ -163,16 +166,12 @@ impl Core {
   /// When [`Core::handle`] is due at the latest, with [`Input::Tick`] if
   /// nothing else came.
   pub fn poll_deadline(&self) -> Option<Time> {
-    let tunnel = match &self.plane {
-      Plane::Off => None,
-      Plane::Tls(tunnel) => tunnel.timers.deadline(),
-    };
     [
       self.main.deadline(),
       self.logout.deadline(),
       self.hip_deadline(),
       self.try_deadline(),
-      tunnel,
+      self.tunnel_deadline(),
     ]
     .into_iter()
     .flatten()
@@ -370,6 +369,10 @@ impl Core {
     rule(
       self.queue.len() <= self.config.limits.queue,
       "more packets than the queue holds",
+    )?;
+    rule(
+      self.held.is_empty() || (self.scripts.brought_up() && !self.scripts.is_up()),
+      "packets that wait for a device that does not come up, or that is up",
     )?;
     if matches!(self.phase, Phase::Ended) {
       rule(

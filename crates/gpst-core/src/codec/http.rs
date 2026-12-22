@@ -15,6 +15,10 @@ pub const MAX_HEAD: usize = 16 * 1024;
 /// The largest body read.
 pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_CHUNK_LINE: usize = 1024;
+/// The most cookies a session keeps, and the most bytes their names and
+/// values may take. Those of one answer always fit: they come in its head.
+pub const MAX_COOKIES: usize = MAX_HEADERS;
+pub const MAX_COOKIE_BYTES: usize = MAX_HEAD;
 /// The bytes of `HTTP/1.1 200 `, each of which httparse can refuse.
 const VERSION_AND_CODE: usize = 13;
 /// The headers the engine reads.
@@ -35,23 +39,32 @@ impl CookieJar {
     self.0.is_empty()
   }
 
-  /// Sets `name`, in place if it is there; an empty value removes it.
-  pub fn set(&mut self, name: &str, value: &str) {
+  /// Sets `name`, in place if it is there; an empty value removes it. False
+  /// if there is no room for the value. An old one goes then too, since the
+  /// gateway has replaced it.
+  pub fn set(&mut self, name: &str, value: &str) -> bool {
     let existing = self.0.iter().position(|(have, _)| have == name);
-    match (existing, value.is_empty()) {
+    let others = self.0.iter().filter(|(have, _)| have != name);
+    let bytes = others
+      .flat_map(|(name, value)| [name.len(), value.len()])
+      .chain([name.len(), value.len()])
+      .fold(0, usize::saturating_add);
+    let fits = bytes <= MAX_COOKIE_BYTES && (existing.is_some() || self.0.len() < MAX_COOKIES);
+    match (existing, fits && !value.is_empty()) {
       (Some(at), true) => {
-        let mut removed = self.0.remove(at);
-        removed.1.zeroize();
-      }
-      (Some(at), false) => {
         if let Some((_, old)) = self.0.get_mut(at) {
           old.zeroize();
           *old = value.to_owned();
         }
       }
-      (None, true) => {}
-      (None, false) => self.0.push((name.to_owned(), value.to_owned())),
+      (Some(at), false) => {
+        let mut removed = self.0.remove(at);
+        removed.1.zeroize();
+      }
+      (None, true) => self.0.push((name.to_owned(), value.to_owned())),
+      (None, false) => {}
     }
+    fits || value.is_empty()
   }
 
   pub fn clear(&mut self) {
@@ -783,6 +796,50 @@ X-Pad: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 
     jar.set("c", "");
     assert_eq!(jar.0.len(), 1);
     assert_eq!(format!("{jar:?}"), "[\"b\"]");
+  }
+
+  #[test]
+  fn the_jar_keeps_64_cookies_and_what_it_has_can_change() {
+    let mut jar = CookieJar::default();
+    for n in 0..MAX_COOKIES {
+      assert!(jar.set(&format!("n{n}"), "old"));
+    }
+    assert!(!jar.set("one-more", "x"));
+    assert_eq!((jar.0.len(), jar.get("one-more")), (MAX_COOKIES, None));
+
+    assert!(jar.set("n0", "new"), "a full jar takes a new value");
+    assert_eq!(jar.0[0], ("n0".into(), "new".into()), "in its place");
+    assert!(jar.set("unknown", ""), "there is nothing to refuse");
+    assert!(jar.set("n1", ""));
+    assert!(jar.set("one-more", "x"), "the place of the one removed");
+    assert!(!jar.set("two-more", "x"));
+  }
+
+  #[test]
+  fn the_jar_keeps_16_kib_and_no_value_the_gateway_replaced() {
+    let mut jar = CookieJar::default();
+    let half = MAX_COOKIE_BYTES / 2;
+    assert!(jar.set("a", &"1".repeat(half - 1)));
+    assert!(jar.set("b", &"2".repeat(half - 1)), "exactly full");
+    assert!(!jar.set("c", "3"));
+    assert!(jar.set("b", &"4".repeat(half - 1)), "the old value makes room");
+    assert!(!jar.set("b", &"5".repeat(half)), "a byte too many");
+    assert_eq!(jar.get("b"), None, "a value that the gateway no longer takes");
+    assert_eq!(jar.get("a").map(str::len), Some(half - 1));
+    assert!(jar.set("c", "3"));
+  }
+
+  #[test]
+  fn the_cookies_of_one_answer_fit_an_empty_jar() {
+    // One header gives the length of the body; each cookie takes 256 bytes.
+    let cookies = (1..MAX_HEADERS).map(|n| format!("Set-Cookie:{n:0>4}={}\r\n", "v".repeat(238)));
+    let cookies: String = cookies.collect();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{cookies}\r\n");
+    assert!((MAX_HEAD - 256..=MAX_HEAD).contains(&head.len()), "{}", head.len());
+    let response = parse(&[head.as_bytes()]).unwrap();
+    assert_eq!(response.cookies.len(), MAX_HEADERS - 1);
+    let mut jar = CookieJar::default();
+    assert!(response.cookies.iter().all(|(name, value)| jar.set(name, value)));
   }
 
   #[test]
