@@ -1,0 +1,2048 @@
+# Native GlobalProtect tunnel engine
+
+Issue: #86. Status: design; nothing of it is implemented yet. Every new crate is licensed GPL-3.0-only.
+
+**Conventions.**
+
+- `oc/` stands for `crates/openconnect/deps/openconnect` with the patches of `crates/openconnect/deps/patches` (0007 to 0020) applied. Line numbers refer to that patched tree.
+- `P0016` and the like name one of those patches.
+- Every other path is relative to the repository root.
+- "openconnect" means libopenconnect with those patches, as gpservice runs it today.
+- "The engine" means the native engine this document describes.
+
+---
+
+## 1. Purpose and scope
+
+### 1.1 Purpose
+
+The engine runs the GlobalProtect tunnel of a gateway session in Rust, starting from the cookie that gpapi's sign-in issued:
+
+- the getconfig request;
+- the HIP check and report;
+- the TLS tunnel;
+- ESP over UDP;
+- the rekey, the reconnect and the logout.
+
+gpservice can choose the engine instead of libopenconnect for each attempt, behind the seam it already has: the `Link` trait (`apps/gpservice/src/vpn_task.rs:215-229`) and the builder trait `Openconnect` (`:274-285`).
+
+It exists for two reasons. The tunnel's behaviour then lives in Rust that the project controls, instead of in patches against C. And every rule becomes testable without root and without a gateway.
+
+### 1.2 The bar
+
+1. **At least as good as openconnect.** In every scenario of §8.5, on the user-visible measures of §8.6, the engine does at least as well as openconnect with P0016 to P0020.
+2. **The patches' behaviour from the first version:**
+   - the HIP check and the rekey run beside the tunnel (P0017, P0019);
+   - limits on connect, request and handshake (P0015, P0016);
+   - the replay check runs only after authentication, and no packet under the old SPI is accepted after a rekey (P0018);
+   - lossy ESP is left, and TLS stays after early failures that follow a rekey (P0020).
+3. **The rekey policy is a setting.** It offers openconnect's `<timeout>` minus 60 s, a rekey on the session `<lifetime>`, a fixed interval, or none. Issue #85 (ESP stops about 6 hours after the login) can then be tested by changing a setting (§3.11, §8.11).
+4. **Least change to the attempt machine.** `apps/gpservice/src/attempt.rs` does not change. The changes in `vpn_task.rs` are listed in §4.1.
+5. **Tests without privileges.** Every automated test runs without root and without a real gateway, on loopback addresses and socketpairs.
+6. **Light builds.** Builds run one at a time in a memory-capped container, so the dependency weight stays low. No C dependency is added beyond what the workspace already has.
+7. **Safe parsing.** Every parser of gateway input is fuzzable, no gateway input can cause a panic, and MAC and ICV checks are constant time.
+
+### 1.3 In the first version
+
+- Linux, for gpservice's attempts from both of its sign-in paths: v6 and the v5 `Connect`.
+- TLS 1.2 and 1.3 through rustls with the ring provider. Client certificates from files and from PKCS#11 tokens, through gpapi.
+- Every ESP suite openconnect parses (`oc/gpst.c:359-392`), whatever the gateway chooses:
+  - AES-128-CBC and AES-256-CBC, each with HMAC-MD5-96, HMAC-SHA1-96 or HMAC-SHA256-128;
+  - AES-128-GCM with a 16-, 12- or 8-byte ICV;
+  - AES-256-GCM with a 16-byte ICV.
+- HIP through the configured wrapper.
+- Network setup through the vpnc-script, as today.
+
+### 1.4 Not in the first version
+
+- **NLB gateways** (`hs-key`, `enc-hs-key` or `tunnel-opaque` in the getconfig). The engine refuses them before its main loop. gpservice then hands the attempt to openconnect (§4.7). NLB elements that first appear in a later getconfig end the attempt (§3.12).
+- **Proxies.** gpservice passes none to openconnect today.
+- **Signing in.** Prelogin, portal and gateway login stay in gpapi. The engine starts from the issued cookie.
+- **gpclient's own tunnel.** `gpclient connect` keeps openconnect; an `--engine` option comes later.
+- **Smaller protocol pieces:**
+  - LZO-compressed ESP (next header 5);
+  - the iOS getconfig body;
+  - the inline HIP check that openconnect falls back to when a background check cannot start. Without proxies, the engine can always start one.
+- **Later work:** Windows and macOS; data-path speed-ups (GSO, GRO, `recvmmsg`, a multi-queue tun); overlapping the old transport with the new getconfig at a rekey.
+
+---
+
+## 2. Architecture
+
+### 2.1 Crates
+
+| Crate | Kind | Depends on | Purpose |
+|---|---|---|---|
+| `crates/tunnel-types` | library | std, libc | The neutral types both engines produce and gpservice consumes (§2.9) |
+| `crates/gpst-core` | library, `#![forbid(unsafe_code)]` | tunnel-types, RustCrypto, xmltree, httparse, zeroize, log | The sans-IO core: codecs, ESP and the session state machine. It has no tokio, no sockets, no clock and no random source of its own |
+| `crates/gpst` | library; feature `testing` for tests only (§2.8) | gpst-core, tunnel-types, gpapi, tokio, rustls, rustls-webpki, rustls-native-certs, socket2, getrandom, libc, uzers, log | The driver, and the public `Tunnel`, whose surface mirrors `openconnect::Vpn` |
+| `crates/gp-testgw` | dev only, `publish = false` | openssl, gpapi (feature `test-support`), std threads | The test gateway that both engines run against (§8.3) |
+| `crates/tunnel-compare` | dev only, `publish = false` | gp-testgw, gpst (feature `testing`), gpst-core, tunnel-types, openconnect (feature `testing`); cc as a build dependency | One scenario set run against openconnect and the engine; byte-compatibility tests; the differential route test; the C oracles (§8.7) |
+| `fuzz/` | outside the workspace | gpst-core | cargo-fuzz targets, run by hand on nightly |
+
+The workspace takes `crates/*` as members (`Cargo.toml:4-9`), so the new crates join it without a change there. `fuzz/` sits outside that glob. The Makefile builds only `-p gpclient -p gpservice -p gpauth` (`Makefile:103`), so the two dev-only crates never reach a package.
+
+```
+tunnel-types <------------------ openconnect (re-exports the moved types)
+   ^     ^
+   |     +---- gpst-core <---- gpst <---- gpservice ----> openconnect (kept)
+   +--------------------------------------------+
+
+dev only: gp-testgw <- gpst-core tests (L2), gpst tests (L3), tunnel-compare (L4), gpservice tests (L5)
+          gpst-core, openconnect's patched build tree <- tunnel-compare (C oracles)
+```
+
+gp-testgw depends on neither gpst-core nor gpst, so gpst-core can dev-depend on it without a second copy of itself. The C oracles live in tunnel-compare for the same reason: a dev-dependency of gpst-core on a crate that depends on gpst-core would link a second copy of gpst-core, whose types do not match the first. Putting them in gpst-core's own build would give it the openconnect crate as a build dependency.
+
+Licences:
+
+- The core translates openconnect's LGPL-2.1 logic. Section 3 of the LGPL-2.1 allows that logic to move to the GPL.
+- The small additions to gpapi (§2.8) are new code and stay under gpapi's MIT licence (`crates/gpapi/Cargo.toml:6`).
+
+### 2.2 Dependencies and build profile
+
+**New crates compiled into gpservice:**
+
+- `aes` 0.9.4;
+- `aes-gcm` 0.11.1 with `default-features = false, features = ["aes", "hazmat"]`. `hazmat` provides the 8-byte ICV. It pulls in `ctr`, `ghash` and `polyval`;
+- `hmac` 0.13, `sha1` 0.11, `sha2` 0.11 and `md-5`, of the same digest generation.
+
+These all belong to the RustCrypto generation whose base crates (`cipher`, `aead`, `crypto-common`, `hybrid-array`, `inout`, `ctutils`) are already compiled for `chacha20poly1305 = "0.11"` (`crates/gpapi/Cargo.toml:30`).
+
+**Already in `Cargo.lock`:**
+
+- `httparse`, `zeroize`;
+- `socket2`, `getrandom`;
+- `rustls` 0.23 with ring, `rustls-native-certs`; `rustls-webpki`, which rustls already compiles and gpst names directly to read the client certificate's key algorithm (§4.7);
+- `xmltree` 0.12, `uzers`, `libc`, `tokio`;
+- `openssl`, which only gp-testgw adds to the graph, as gpapi already has it.
+
+Nothing new is C.
+
+**Not used, and why:**
+
+| Candidate | Why not |
+|---|---|
+| reqwest, for the `.esp` requests | The tunnel GET and the rekey need the very TLS connection the requests used (§3.6, §3.10), and every deadline must run in virtual time. A small HTTP/1.1 client in the core does both |
+| tokio-rustls | The handshake must run `process_new_packets` off the packet path, because a PKCS#11 signature can block (§2.3). The sans-IO `rustls::ClientConnection` allows that; `TlsStream` does not |
+| tun-rs | On Linux, about 60 lines over libc and `AsyncFd` do the job, and tun-rs would pull in `nix` and `ahash` for nothing yet. It stays the candidate for a Windows driver |
+| `cbc` | Hand-written CBC on `aes` is about 40 lines and gives direct control over openconnect's IV chaining (§3.7) |
+| the `md5` crate, in the core | `md-5` is needed for HMAC-MD5 anyway, so one hash family also serves the csd token |
+| proptest, criterion, arbitrary | Dev-dependency weight in the capped container. Seeded generators, fuzz-lite and an ignored throughput test cover the same ground (§8.8) |
+| tokio in gpst-core | The core must run in virtual time and inside fuzzers |
+
+**Build profile.**
+
+- The release profile builds for size: `opt-level = 'z'`, `lto`, `codegen-units = 1`, `panic = 'abort'`, `strip` (`Cargo.toml:65-70`).
+- ESP must not be built for size. So `[profile.release.package.<name>] opt-level = 3` is added for `gpst-core`, `aes`, `aes-gcm`, `ghash`, `polyval`, `ctr`, `hmac`, `sha1`, `sha2` and `md-5`.
+- `panic = 'abort'` stays. An engine panic would therefore abort the whole of gpservice, which is why the no-panic rule of §7.1 is a merge condition.
+
+### 2.3 Threads, runtime and ownership
+
+```
+gpservice process
+  tokio multi-thread runtime: D-Bus, attempt.rs, auth_flow.rs                        (unchanged)
+  thread "tunnel-{attempt}": vpn_task.rs Worker (vpn_task.rs:502-505)                (unchanged)
+    Link::connect -> gpst::Tunnel::connect
+      tokio current_thread runtime, built per connect, owned by this thread
+        driver task: owns the Core, the UDP socket, the tun fd and the single timer
+        one task per TLS connection: owns a TcpStream and a rustls::ClientConnection
+        child processes: vpnc-script, HIP wrapper (tokio::process)
+      blocking pool of that runtime: TLS handshake steps (PKCS#11 signatures), DNS lookups
+  other threads (D-Bus statistics, stop, resume) touch only gpst::Shared and the command channel
+```
+
+Rules:
+
+1. **One owner.** The `Core` has exactly one owner, the driver task. Nothing else reads or writes it, so it needs no lock.
+2. **One way back.** Work that runs outside the driver task reports back as an `Input` over one ordered channel: a TLS connection, a handshake step, a lookup, a child process. Each such piece of work carries an id that the core allocated.
+3. **Late results are dropped.** The core drops any input whose id it no longer tracks. That single rule removes every late-result race (§2.7).
+4. **Callbacks without locks.** Callbacks to gpservice run on the tunnel thread, from the driver, with no lock held. That is the contract openconnect has today: callbacks run on its thread (`crates/openconnect/src/vpn.rs:173-302`).
+
+The runtime is a `current_thread` runtime on the thread gpservice already starts for the attempt. gpservice's own multi-thread runtime is not shared: a tunnel then never competes with D-Bus work for a worker, and a stuck tunnel cannot starve the service.
+
+### 2.4 gpst-core modules
+
+```
+gpst-core/src/
+  lib.rs           re-exports: Core, Input, Action, Event, End
+  time.rs          Time (boot clock), deadline helpers
+  ids.rs           ConnId, UdpGen, TaskId
+  config.rs        CoreConfig, Limits (openconnect's numbers), VerifyPolicy, ClientOs
+  rng.rs           trait Rng
+  packet.rs        Packet: a buffer with head- and tailroom for the ESP and GPST headers
+  cookie.rs        Cookie (secret): filter_opts, the csd token (md5)
+  form.rs          openconnect's append_opt encoding; the getconfig, HIP check, HIP report and logout bodies
+  codec/
+    http.rs        POST encoder (openconnect's header order, X-Pad), response parser, cookie jar
+    gpst.rs        GPST frame encoder and stream decoder
+    tunnel_get.rs  the GET of the TLS tunnel and the decoder of its answer
+    xml.rs         gateway XML: error forms, hipreportcheck answer, getconfig to GatewayConfig
+  esp/
+    suite.rs       the suites: key, IV, ICV and MAC lengths
+    keys.rs        EspKeys from the configuration (zeroized on drop)
+    sa.rs          Outbound::seal, Inbound::open
+    replay.rs      ReplayWindow, a port of esp-seqno.c
+    probe.rs       ICMP and ICMPv6 probe builder, answer test
+    mtu.rs         esp_calculate_mtu and the TLS MTU
+    health.rs      EspHealth, a port of P0020
+  settings.rs      GatewayConfig to Settings; the address-change rule; Configuration through tunnel-types
+  script_env.rs    the vpnc-script environment, as openconnect builds it
+  timers.rs        Keepalive (keepalive_action), ProbeSchedule, HipSchedule, RekeySchedule, Backoff
+  verify.rs        decide(): the certificate verdict as a pure function of facts and policy
+  core/
+    mod.rs         Core: handle, poll_action, poll_deadline, accessors, invariants
+    conn.rs        connection table, exchanges, keep-alive, retry once, redirects
+    setup.rs       SetupRun: one gpst_setup
+    data.rs        DataPlane: transport state, security associations, UDP generation, the 32-packet queue
+    background.rs  Background: a HIP check or a rekey preparation beside the tunnel
+    hip.rs         HIP steps and wrapper requests
+    reconnect.rs   ReconnectLoop
+    end.rs         quit, logout, disconnect script
+  fuzzing.rs       one pure entry point per fuzz target (cfg(any(test, fuzzing)))
+```
+
+`codec` and `esp` are public (`gpst_core::codec::*`, `gpst_core::esp::*`), for the tests, the fuzzers and tunnel-compare.
+
+### 2.5 gpst-core API
+
+```rust
+pub struct Time(Duration);                 // since an arbitrary origin, on the boot clock
+pub struct ConnId(u32);
+pub struct UdpGen(u32);
+pub struct TaskId(u32);
+
+pub trait Rng {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), RngError>;
+}
+
+pub struct CoreConfig {
+    pub host: String,
+    pub port: u16,
+    pub cookie: Cookie,                    // redacted Debug, zeroized on drop
+    pub user_agent: String,
+    pub client_os: ClientOs,               // Linux, Windows, Mac
+    pub os_version: String,
+    pub app_version: String,
+    pub host_id: Option<String>,
+    pub ipv6: bool,
+    pub esp: bool,                         // false for no_dtls: decided before the first getconfig
+    pub mtu: Option<u32>,                  // the user's, at least 576
+    pub dpd: Option<u32>,                  // the forced DPD interval
+    pub reconnect_timeout: Duration,       // 300 s from gpservice (vpn_task.rs:36)
+    pub ip_family: IpFamily,
+    pub hip: Option<HipConfig>,            // interval, 3600 s by default
+    pub dns_domains: Option<String>,       // GP_DNS_DOMAINS for the script
+    pub rekey: RekeyPolicy,                // from tunnel-types (§3.11)
+    pub verify: VerifyPolicy,              // ignore_errors, pin
+    pub limits: Limits,                    // Limits::OPENCONNECT outside tests
+}
+
+impl Core {
+    pub fn new(config: CoreConfig, rng: Box<dyn Rng + Send>) -> Core;
+    pub fn handle(&mut self, now: Time, input: Input);
+    pub fn poll_action(&mut self) -> Option<Action>;
+    pub fn poll_deadline(&self) -> Option<Time>;
+    pub fn accepts_tun(&self) -> bool;
+    pub fn tunnel_conn(&self) -> Option<ConnId>;
+    pub fn transport(&self) -> Option<Transport>;
+    pub fn counters(&self) -> Counters;    // tun bytes and packets; ESP counts and drops by kind
+    pub fn check_invariants(&self) -> Result<(), Violation>;   // tests and the structured fuzzer
+}
+```
+
+`Limits::OPENCONNECT` holds every number openconnect uses, plus the engine's one guard of its own. Tests shrink them through `CoreConfig::limits` in L1 and L2, and through gpst's `TestHooks` above that (§2.8); production never does.
+
+| Limit | Value | openconnect |
+|---|---|---|
+| TCP connect, per address | 10 s | `oc/ssl.c:136-170` (P0016) |
+| exchange, with its connection and handshake | 30 s | `oc/gpst.c:925-947` (P0016) |
+| logout, with its connection | 5 s | `oc/auth-globalprotect.c:861-867` |
+| HIP wrapper run | 60 s, output at most 1 MiB | `oc/gpst.c:1201-1202`, `:1511-1516` |
+| wait for ESP after a configuration | 5 s | `oc/gpst.c:2414-2421` |
+| ESP attempt period | 60 s | `crates/openconnect/src/ffi/vpn.c:511`, `oc/esp.c:452-461` |
+| background retry | 60 s | `oc/gpst.c:1811` |
+| reconnect interval | 10 s, growing by 10 s to at most 100 s | `oc/ssl.c:1344-1356`, `oc/openconnect-internal.h:319-320` |
+| HIP interval | 3600 s | `oc/gpst.c:2134-2135` |
+| DPD and keepalive, unless forced | 10 s | `oc/gpst.c:788-792` |
+| queue while no transport carries packets | 32 packets | `oc/mainloop.c:75-80` |
+| ESP health | window 2 s, at least 5 sent, ratio 2, probe every 1 s, 5 answers enough, 6 lost, pause 10 s, silence 5 s, rekey trial 10 min, starting 5 s, healthy log 10 min | `oc/gpst.c:2149-2163` |
+| shortest timed rekey the engine computes | 60 s | none: the engine's own guard against a rekey storm (§3.11). openconnect's `<timeout> - 60` for a `<timeout>` above 60 s is not subject to it |
+
+The handshake has no limit of its own. Every connection is opened by an exchange (getconfig, HIP check, tunnel GET, logout), and the exchange's deadline covers the handshake. openconnect bounds the handshake at 40 s (`oc/gnutls.c:2497-2509`), but its request deadline of 30 s is the shorter one wherever a GlobalProtect request opens the connection.
+
+### 2.6 Inputs and actions
+
+```rust
+pub enum Input {
+    Start, Cancel, Pause, Tick,
+    Resolved { task: TaskId, addrs: Vec<SocketAddr> },
+    ResolveFailed { task: TaskId },
+    TcpConnected { conn: ConnId },                         // the TLS handshake starts now
+    Connected { conn: ConnId, local: SocketAddr, peer: SocketAddr, spki: [u8; 32], path: PathInfo, accepted: Acceptance },
+    ConnectFailed { conn: ConnId, error: ConnError },
+    TlsData { conn: ConnId, data: Vec<u8> },
+    TlsClosed { conn: ConnId, error: Option<NetError> },
+    UdpOpened { gen: UdpGen },
+    UdpOpenFailed { gen: UdpGen, error: NetError },
+    Udp { gen: UdpGen, datagram: Packet },
+    UdpError { gen: UdpGen, error: NetError },             // a receive error, ECONNREFUSED included
+    UdpSendFailed { gen: UdpGen, error: NetError },        // about the last SendUdp
+    Tun(Packet),
+    TunUp { name: String },
+    TunFailed { error: String },
+    ScriptDone { task: TaskId, status: ExitStatus },
+    HipDone { task: TaskId, result: Result<Vec<u8>, HipError> },
+}
+
+pub enum ConnError {
+    Refused, Unreachable, TimedOut, Reset,
+    Tls(String),                                           // any other handshake failure
+    CertRejected { pin: String, reason: String },
+    Unsupported(String),                                   // only as §4.7 classifies a first-setup handshake
+    TokenGone,                                             // the signer failed and the token is absent
+}
+
+pub enum Acceptance { WebPki, ErrorsIgnored(String), Pinned(String), KnownKey }   // why the certificate passed (§3.16)
+
+pub enum Action {
+    Resolve { task: TaskId, host: String, port: u16 },
+    Connect { conn: ConnId, addr: SocketAddr, server_name: String, verify: VerifyPolicy },
+    SendTls { conn: ConnId, data: Vec<u8> },               // one TLS record each
+    Close { conn: ConnId },
+    OpenUdp { gen: UdpGen, local: Option<IpAddr>, remote: SocketAddr, send_buffer: usize },
+    SendUdp { gen: UdpGen, datagram: Packet },
+    CloseUdp { gen: UdpGen },
+    CreateTun,
+    WriteTun(Packet),
+    RunScript { task: TaskId, reason: ScriptReason, env: Vec<(String, Option<String>)> },
+    RunHip { task: TaskId, args: Vec<String>, app_version: String },
+    Abandon { task: TaskId },                              // kill a child, drop a lookup
+    Log { level: Level, text: String, cause: bool },       // openconnect's four levels (§6.1); cause: may become the last error line (§6.6)
+    Event(Event),
+    End(End),
+}
+
+pub enum Event {
+    Transport(Transport),
+    Settings(Configuration),
+    TunnelUp(SessionReport),
+    Reconnected,
+}
+
+pub struct End {
+    pub failure: Option<Failure>,
+    pub cancelled: bool,
+    pub never_up: bool,
+    pub unsupported: Option<String>,       // set only for an end before the main loop, without a logout (§4.7)
+}
+```
+
+- `PathInfo` carries the TCP path MTU and the MSS of the connection, from `TCP_INFO`, which the MTU calculation needs (`oc/mtucalc.c:42-120`).
+- `VerifyPolicy` has two forms. `Main { ignore_errors, pin }` applies to the main and logout connections. `KnownKey([u8; 32])` applies to background connections (§3.16).
+- `Acceptance` tells the core why a certificate passed, so that the core logs openconnect's lines for an ignored error or a pin (§6.3). A refused certificate comes back as `ConnectFailed { CertRejected }`, and the core logs the refusal.
+- **Actions carry no deadlines.** The core enforces every limit with its own timer, and closes or abandons whatever ran out. The driver has no timeouts of its own, so every limit is visible and exact in virtual time.
+
+### 2.7 Ordering rules and invariants
+
+**Ordering rules:**
+
+1. **Clock.** `now` never decreases. The driver reads it inside each `select!` arm, after the wait that woke it, never before the wait.
+2. **Draining.** After each `handle`, the driver drains `poll_action` until it returns `None` and executes the actions in that order.
+3. **Synchronous results.** These system calls are synchronous, so the driver feeds their results back before it executes the next action:
+   - `UdpOpened` or `UdpOpenFailed` after `OpenUdp`;
+   - `UdpSendFailed` after `SendUdp`;
+   - `TunUp` or `TunFailed` after `CreateTun`.
+
+   The core therefore knows at once whether a probe left the machine. A probe that did not leave never counts (`oc/gpst.c:2279-2281`, P0020).
+4. **Per-connection order.** The inputs of one connection arrive in the order that connection produced them, over one channel.
+5. **Ticks.** A `Tick` comes at or after `poll_deadline()`. An extra tick does no harm.
+6. **Reading the tun.** The driver reads the tun only while `accepts_tun()` holds and the tunnel connection has less than 64 KiB unwritten.
+7. **The end.** Nothing comes after `End`.
+
+**Races, and how each is excluded:**
+
+| Possible race | Exclusion |
+|---|---|
+| Data for a connection the core closed | dropped by `ConnId` |
+| A background HIP result after a reconnect stopped the work | its connection and task ids are gone, so it is dropped |
+| A rekey falls due while a HIP-only run is in flight | the same run takes the rekey (`rekey |= due`), on one connection |
+| A datagram from the previous UDP socket | dropped by `UdpGen` |
+| An old-SPI datagram after a rekey | dropped by SPI and counted as `unknown_spi` |
+| The HIP wrapper finishes after its deadline | the task id was abandoned and its process group killed; the result is dropped |
+| A pause during a handshake that is signing | the connection task is aborted; the signature finishes on its blocking thread and is dropped; the next handshake waits on the token's mutex |
+| A pause after a cancel | dropped, so it cannot interrupt the logout (`crates/openconnect/src/vpn.rs:258-263`) |
+| A second cancel during the logout | the cancel is latched; the second one is a no-op |
+| Two scripts at once | the core runs one at a time and queues the rest |
+| Two tunnels at once | gpservice's `Hub.line` (`vpn_task.rs:416-430`, taken in `:867-895`), unchanged |
+| A callback calls back into the tunnel | callbacks run with no lock held; commands go through the channel |
+| `statistics()` from D-Bus during heavy traffic | reads `Shared` only and never touches the core |
+
+**Invariants**, checked after every step in L2 and in the structured fuzzer through `check_invariants()`:
+
+- `poll_deadline()` is `None` or later than `now`.
+- No `SendUdp` goes out without both an inbound and an outbound security association (SA), and every one is sealed under the current client-to-server keys.
+- No packet is accepted under any SPI but the current inbound one.
+- No data frame goes over TLS while ESP carries the tunnel (`oc/gpst.c:2653-2654`).
+- No getconfig and no tunnel GET is sent while ESP carries the tunnel, except within a reconnect or a rekey.
+- At most one exchange per connection, one background run, one script and one HIP wrapper at a time.
+- Every open connection has a role: main, tunnel, background, prepared or logout.
+- `End` is the last action.
+
+### 2.8 gpst modules and API
+
+```
+gpst/src/
+  lib.rs       Tunnel, Spec, re-exports of tunnel-types
+  spec.rs      Spec, ClientCert, Network, SpecError; Spec to CoreConfig
+  clock.rs     the boot clock (CLOCK_BOOTTIME) and its conversion to tokio deadlines
+  driver.rs    the loop and the execution of actions
+  conn.rs      one TLS connection task: TCP, the rustls pump, the handshake offload
+  verify.rs    the rustls ServerCertVerifier around WebPKI, the pin and the known key
+  identity.rs  the client certificate resolver, from gpapi
+  udp.rs       socket2: SO_SNDBUF, bind, connect
+  tun.rs       /dev/net/tun or an injected fd, behind AsyncFd
+  script.rs    the vpnc-script runner
+  hip.rs       the HIP wrapper runner
+  shared.rs    Shared: what the getters read
+```
+
+```rust
+pub struct Spec {
+    pub server: String,
+    pub cookie: String,                          // moved into a zeroizing Cookie at once
+    pub user_agent: String,
+    pub client_os: ClientOs,
+    pub os_version: Option<String>,
+    pub client_version: Option<String>,
+    pub host_id: Option<String>,
+    pub client_cert: Option<ClientCert>,
+    pub ignore_tls_errors: bool,
+    pub peer_cert_pin: Option<String>,
+    pub hip: Option<HipWrapper>,                 // program path, csd uid
+    pub hip_interval: Duration,
+    pub reconnect_timeout: Duration,
+    pub mtu: u32,
+    pub disable_ipv6: bool,
+    pub no_esp: bool,
+    pub dpd: u32,
+    pub ip_family: IpFamily,
+    pub rekey: RekeyPolicy,
+    pub network: Network,
+}
+
+pub enum ClientCert {
+    Pkcs11 { uri: String, key_uri: Option<String>, uid: u32 },
+    File { cert: Vec<u8>, key: Option<Vec<u8>>, password: Option<String> },
+}
+
+pub enum Network {
+    Device { script: PathBuf, dns_domains: Option<String> },
+    #[cfg(feature = "testing")]
+    Injected { fd: OwnedFd, script: Option<PathBuf> },      // one end of a socketpair instead of /dev/net/tun
+}
+
+// The surface of openconnect::Vpn (crates/openconnect/src/vpn.rs:173-302), plus two accessors.
+impl Tunnel {
+    pub fn new(spec: Spec) -> Result<Tunnel, SpecError>;
+    pub fn connect(&self, on_connected: impl FnOnce(VpnSessionInfo) + Send + Sync + 'static) -> ConnectEnd;
+    pub fn set_on_reconnected(&self, f: impl Fn() + Send + Sync + 'static);
+    pub fn set_on_transport_changed(&self, f: impl Fn(Transport) + Send + Sync + 'static);
+    pub fn disconnect(&self);
+    pub fn pause(&self);
+    pub fn configuration(&self) -> Option<Configuration>;
+    pub fn transport(&self) -> Option<Transport>;
+    pub fn statistics(&self) -> Option<Statistics>;          // never waits
+    pub fn last_error_line(&self) -> Option<String>;
+    pub fn peer_cert_rejection(&self) -> Option<PeerCertRejection>;
+    pub fn unsupported(&self) -> Option<String>;            // §4.7
+    pub fn esp_counters(&self) -> EspCounters;              // tests and diagnostics
+}
+
+// Tests only. Each hook that is set replaces one production path; None keeps it.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct TestHooks {
+    pub roots: Option<Vec<CertificateDer<'static>>>,                // trusted instead of the system store (§3.16)
+    pub limits: Option<Limits>,                                      // instead of Limits::OPENCONNECT (§2.5)
+    pub client_cert: Option<Arc<dyn ResolvesClientCert>>,           // a test signer, slow or failing, instead of spec.client_cert
+    pub token_present: Option<Arc<dyn Fn() -> bool + Send + Sync>>,  // instead of gpapi's token_present (§3.12)
+    pub resolve: Option<Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>>, // instead of the system resolver
+}
+
+#[cfg(feature = "testing")]
+impl Tunnel {
+    pub fn with_test_hooks(spec: Spec, hooks: TestHooks) -> Result<Tunnel, SpecError>;
+}
+```
+
+`Limits` is gpst-core's, re-exported under the feature. gpst wraps a test signer as it wraps gpapi's, so the signer rules of §3.12 and §4.7 apply to it. Three crates enable the feature, each for its tests only: gpst (L3, through a dev-dependency on itself), tunnel-compare (L4) and gpservice (L5, through a dev-dependency). Resolver 2 keeps a dev-dependency's features out of every normal build, and a CI guard checks that gpservice's normal graph never has the feature (§8.10).
+
+**gpapi additions** (PR 7). Two public functions return a rustls client-certificate resolver without a verifier:
+
+- `utils::pkcs11::client_cert_resolver(cert_uri, key_uri, pin, uid) -> Result<Arc<dyn ResolvesClientCert>>`. It wraps the certified key that `create_pkcs11_client_config` builds today (`crates/gpapi/src/utils/pkcs11.rs:643-669`), with the same signer: RSA-PSS, RSA PKCS#1 with SHA-256, and ECDSA P-256 (`:353-388`). It signs synchronously under the session mutex (`:389-397`) and ignores the CA hints.
+- `request::rustls_client_cert(cert, key, password) -> Result<Arc<dyn ResolvesClientCert>>`, for PEM and PKCS#12. It decrypts with OpenSSL, as gpapi's file identities do today, then uses `rustls::crypto::ring::sign::any_supported_type`.
+
+`build_client_config` stays `pub(crate)` (`pkcs11.rs:751-778`). The engine builds its own `ClientConfig`, because its verifier differs (§3.16).
+
+### 2.9 tunnel-types
+
+**Moved from the openconnect crate**, unchanged except for one documentation fix:
+
+| Item | From |
+|---|---|
+| `Transport`. Its doc says packets take the TLS channel while ESP negotiates; in fact they wait in the queue (`oc/gpst.c:2414-2421`). The doc is corrected | `crates/openconnect/src/tunnel.rs:6-15` |
+| `InterfaceAddress`, `Configuration`, `Statistics` | `tunnel.rs:17-58` |
+| `CertificateProblem`, `PeerCertRejection` with `problem()` | `tunnel.rs:60-94` |
+| `ConnectEnd` with `session_ended()` | `crates/openconnect/src/vpn.rs:127-147` |
+| `VpnSessionInfo`, `VpnSessionWarning` | `vpn.rs:31-46` |
+| `LOGOUT_TIMEOUT` | `vpn.rs:23` |
+
+`crates/openconnect/src/lib.rs` keeps `pub use` of every moved item. So `use openconnect::{Configuration, ...}` in gpservice (`vpn_task.rs:21-24`) and in gpclient (`apps/gpclient/src/connect.rs:34`, `session.rs:9`) compiles as it is.
+
+**New in tunnel-types:**
+
+- `configuration::build`: settings to a `Configuration`, within the openconnect crate's budget of 1024 bytes per text, 256 entries and 16 KiB in total (`crates/openconnect/src/ffi/tunnel.rs:57-62`). It includes a Rust port of the route normalisation of `vpn_split_route` (`crates/openconnect/src/ffi/vpn.c:207-261`). The C function stays for openconnect. A differential test in tunnel-compare proves that both give the same routes. It reaches the C through `openconnect::testing::split_route`, a public wrapper over the private `ffi::tunnel::split_route` (`crates/openconnect/src/ffi/tunnel.rs:134-152`) that the openconnect crate's `testing` feature adds in PR 2; the crate's `ffi` module stays private (`crates/openconnect/src/lib.rs:2`).
+- `Engine { Openconnect, Native }` and `RekeyPolicy` (§3.11), which gpservice and gpst share.
+
+**Stays in the openconnect crate:**
+
+- `Vpn`, `VpnBuilder` and the FFI.
+- `find_vpnc_script`, `find_csd_wrapper` and `check_executable`, in `crates/openconnect/src/vpn_utils.rs`. The Nix build rewrites paths in exactly that file (`flake.nix:84-86`, `substituteInPlace ... --replace-fail`). gpservice resolves both programs through these functions and passes the paths to gpst. **Rule:** a pull request that ever moves them must update `flake.nix:84` in the same pull request, or the Nix build breaks.
+
+---
+
+## 3. Behaviour
+
+Each rule names the openconnect source it matches, or says why it differs. §3.17 collects every difference.
+
+### 3.1 Time
+
+- **One clock.** `Time` is the boot clock (`CLOCK_BOOTTIME`), which counts suspend, and it serves every timer. openconnect mixes whole seconds of `time(NULL)` (`oc/mainloop.c:446-520`) with boot-clock milliseconds for ESP health (`oc/gpst.c:2165-2177`).
+- **Resolution.** Timers run at a millisecond or better, so openconnect's whole-second checks become exact durations. The durations themselves keep openconnect's whole-second values, `dpd/2` included (§3.6). Where that shows, the comparison rules of §8.6 allow 1 s: dead peer detection can end up to 1 s sooner, and the 5 s ESP wait up to 1 s later.
+- **No clock in the core.** `now` comes with every `handle`. Wall time is needed only for `user_expires` when the gateway gives none, which is now plus `<lifetime>` (`oc/gpst.c:556-558`). The driver adds it when it builds `VpnSessionInfo`.
+- **Suspend.** tokio's timers stop during suspend. The driver converts a boot-clock deadline into a tokio deadline at every wake, and the core judges by the boot clock on that wake. logind's resume makes gpservice pause the tunnel anyway (§3.13).
+
+### 3.2 Phases and data-plane states
+
+```
+Idle --Start--> FirstSetup --ok--> Running
+                    |                 | DPD dead, TLS error, rekey, fallback out of reach
+                    |                 v
+                    |            Reconnecting --ok--> Running (+ Reconnected)
+                    |                 | budget spent, or refused
+                    v                 v
+     Ended (no logout) <--+       Quitting: close main, logout (5 s),
+       first failure      |       disconnect script if the tun is up --> Ended
+       or cancel          +--- Cancel before FirstSetup succeeded
+```
+
+Inside `Running`, the data plane is in one of four states:
+
+| State | openconnect `dtls_state` | Reported `Transport` |
+|---|---|---|
+| `Off`: no SA and no TLS tunnel (inside a setup or a reconnect) | NOSECRET without TLS | `Tls` |
+| `Probing`: SA installed, waiting for a probe answer; UDP open, or closed until the next probe after a dead peer, a lossy verdict, a receive error or a pause (§3.6) | SECRET, SLEEPING | `Negotiating` |
+| `Esp`: a probe was answered, and ESP carries the tunnel | ESTABLISHED | `Esp` |
+| `Tls { conn }`: `START_TUNNEL` arrived on `conn` | NOSECRET with TLS | `Tls` |
+
+- **`esp_disabled`** stands for DISABLED. It lasts until the attempt ends, and three things set it:
+  - `no_dtls`, from the start;
+  - a first configuration without usable ESP keys (§3.5);
+  - the P0020 verdict "until the next login" (§3.8).
+- **Reporting** follows openconnect's mapping of its UDP state (`crates/openconnect/src/ffi/tunnel.rs:49-55`). The core reports the transport after a `handle` in which it changed. The first report comes when `FirstSetup` succeeds, which is where openconnect's main loop starts (`oc/mainloop.c:170-188`).
+
+### 3.3 Session setup
+
+A `SetupRun` is one `gpst_setup` (`oc/gpst.c:2100-2142`). It serves the first connect, each reconnect try and each rekey. Its steps:
+
+1. **Main connection.** On a rekey, the prepared connection (§3.10) becomes the main connection (`oc/gpst.c:2015-2023`). Otherwise the main connection opens on first use (§3.4).
+2. **ESP shutdown.** The SA is dropped, `CloseUdp` goes out and the data plane goes `Off`. A new getconfig invalidates the old keys (`oc/gpst.c:2106-2108`).
+3. **getconfig.** `POST /ssl-vpn/getconfig.esp`, with the body of `oc/gpst.c:870-923`:
+   - on the first connect, the whole cookie;
+   - later, `preferred-ip` and `preferred-ipv6` set to the current tunnel addresses, then the cookie without them.
+
+   The body equals openconnect's byte for byte; the golden requests of PR 3 check that.
+4. **Apply the configuration** (§3.5). NLB elements end the step as `NotSupported`.
+5. **HIP check** (§3.9). The wrapper runs and the report goes out only if the gateway asks.
+6. **HIP bookkeeping.** The HIP clock restarts and the "failed once" flag clears (`oc/gpst.c:2121-2136`).
+7. **Tunnel GET**, on the main connection, without a usable SA or with ESP disabled (§3.6). openconnect's `gpst_connect` does nothing while ESP has keys (`oc/gpst.c:2137-2138`, `:2428`).
+8. **Result.** `Probing` when an SA was installed, else `Tls(main)`.
+
+A failure ends the run with a `Failure` (§3.15):
+
+- A first setup that fails ends the attempt without a logout. gpservice then logs the ticket out itself (`apps/gpservice/src/gateway_sessions.rs:59-64`, `:71-113`).
+- A reconnect try that fails goes to the backoff of §3.12.
+
+### 3.4 Connections and HTTP
+
+**Opening a connection.**
+
+1. On first use, the core resolves the gateway and orders the addresses with the preferred family first (`gateway_ip_family`).
+2. It keeps that list. From the first successful connection on, it uses that one address, which is openconnect's same-address reconnect (`oc/ssl.c:343`).
+3. `Connect { addr }` starts a 10 s timer for the address. `TcpConnected` stops it; the handshake then runs within the exchange's deadline.
+4. If the timer expires or `ConnectFailed` arrives with a TCP error (`Refused`, `Unreachable`, `TimedOut`, `Reset`), the core sends `Close` and tries the next address under a new `ConnId`. When every address has failed, the result is `OutOfReach`: openconnect turns every open failure into -EIO (`oc/http.c:915-924`).
+5. A handshake failure does not try the next address. openconnect's handshake runs once, after `connect_https_socket` has picked an address (`oc/gnutls.c:2274`, `:2485-2487`). The exchange fails: `Tls` as `OutOfReach`, `CertRejected` as §3.15 says, `TokenGone` as §3.12 says, and `Unsupported` as §4.7 says.
+
+**Exchanges.** An exchange is one request and its answer. Its deadline is start plus 30 s, and that deadline includes opening the connection (P0016, `oc/gpst.c:925-947`).
+
+1. The request goes out as one `SendTls`, which is one TLS record, as openconnect writes it.
+2. The answer goes into the parser.
+3. When the deadline passes, the core sends `Close` and the exchange fails as `OutOfReach`.
+
+**Encoding the POST** (`oc/http.c:865-890`):
+
+- Headers, in this order: `Host` (with `:port` unless the port is 443), `User-Agent`, `Cookie` (only once the jar holds something), `X-Pad`, `Content-Type`, `Content-Length`.
+- `X-Pad` is `64 * (1 + len/64) - len` zeros.
+- There is no `Connection` header.
+
+**Parsing the response:**
+
+- `httparse` reads the status line and at most 64 headers in 16 KiB.
+- The body is read by `Content-Length`, as chunks, or until the connection closes; in each case at most 1 MiB.
+- `Set-Cookie` values go into the session's jar, `name=value` only.
+- `Connection: close` closes the connection after the answer.
+
+**Keep-alive:**
+
+- A connection that closed while idle is not reused; the request opens a new one. This is openconnect's 0-byte `MSG_PEEK` check (`oc/http.c:787-801`).
+- A request that fails on a reused connection is retried once on a new connection, within the same 30 s deadline (`oc/http.c:907-957`). "Fails" means the connection closed or errored before the whole answer arrived.
+
+**Answer status** (`oc/http.c:961-996`), checked in this order:
+
+| Status | Result |
+|---|---|
+| 200 | the body, whether or not a `Location` header came with it |
+| any other status with a `Location` header, 401, 403 and 512 included | the redirect rule below; the request fails as `Invalid` |
+| 401, 403 | `Refused` |
+| 512 | `BadCredentials` |
+| 405 | `NotSupported` |
+| any other, or an empty body | `Invalid` |
+
+**Redirects.** openconnect records any `Location` header (`oc/http.c:356-357`) and runs `handle_redirect` for every answer other than 200 that carried one (`oc/http.c:965-978`). GlobalProtect requests run with `HTTP_NO_FLAGS` (`oc/gpst.c:940-941`), so the redirect is not followed: the request ends without a body, which `gpst_xml_or_error` turns into -EINVAL, "Empty response from server" (`oc/gpst.c:225-229`). A failing `handle_redirect` gives -EINVAL as well. So a redirect is always `Invalid`, never `Refused` or `BadCredentials`, whatever its status. What else happens depends on the `Location` (`oc/http.c:646-728`), compared byte for byte as openconnect compares it:
+
+| `Location` | Effect beyond the failed request |
+|---|---|
+| starts with `https://`, another host or port | the session switches host and port, closes the connection and clears the cookie jar (`oc/library.c:1021-1035`) |
+| starts with `https://`, the same host and port | none |
+| starts with `https://` but does not parse | none; "Failed to parse redirected URL '%s': %s" (error) |
+| empty, or starting with `#` | none |
+| contains `://` with another scheme, `HTTPS://` included | none; "Cannot follow redirection to non-https URL '%s'" (error) |
+| a path, absolute or relative | none. `handle_redirect` sets the session's path, but `gpst_request` restores the path it saved once the request is done (`oc/gpst.c:928-946`), and `gpst_bye` does the same for the logout (`oc/auth-globalprotect.c:870-876`). The tunnel GET's path, from `<ssl-tunnel-url>`, never changes |
+
+The engine does the same. On the main session, after a host switch, later connections go to the new host, resolved anew, with full certificate verification under the main policy against the new name. A first setup that is redirected therefore fails, and a reconnect try that is redirected to another host succeeds on the next try against that host. A redirect on a background connection only fails that background run (§3.10), as it changes only openconnect's session copy (`oc/gpst.c:1844-1915`).
+
+**XML or error** (`gpst_xml_or_error`, `oc/gpst.c:214-356`), after the status. The engine ports its branches in their order:
+
+| Answer | Result |
+|---|---|
+| no body | `Invalid`, "Empty response from server" (error) |
+| root `<response status="error">` with an `<error>` child | the error text, by the table below |
+| root `<response status="error">` without one | `Invalid` |
+| root `<prelogin-response>` whose `<status>` is not `Success` | its `<msg>`, by the same table; without a `<msg>`, `Invalid` (`oc/gpst.c:280-297`) |
+| root `<prelogin-response>` with `<status>` `Success`, or without a `<status>` | the request's own parser, as for any other root |
+| root `<challenge>` | `Invalid`: no request of the tunnel takes a challenge |
+| root `<html>` | the text of its `<body>` is read as JavaScript, below; without a `<body>`, `Invalid` |
+| not XML | read as JavaScript |
+| any other root | the request's own parser: getconfig and the HIP check need `<response>` and give `Invalid` otherwise; the HIP report and the logout have none and accept any such document (`oc/gpst.c:1243`, `oc/auth-globalprotect.c:884`) |
+
+A document that the request's parser refuses logs "Failed to parse XML server response" (error), without the body.
+
+**JavaScript** is `parse_javascript` (`oc/gpst.c:142-211`): `var respStatus = "..."`, `var respMsg = "..."` and `thisForm.inputStr.value = "..."`, separated by `;` and white space, with nothing after them. The message is decoded as a JSON string, as openconnect's build with JSON support decodes it (`oc/gpst.c:108-133`).
+
+- `Error`: the message is logged at error, and the result is `Invalid`. openconnect returns 1 there (§3.17, row 20).
+- `Challenge`: `Invalid`, with the message at debug.
+- Anything else: `Invalid`, with "Failed to parse non-XML server response" (error). Only the answer's length is logged; openconnect logs the answer at debug.
+
+**Error texts,** from `<error>` or from a prelogin `<msg>`, compared exactly (`oc/gpst.c:334-350`):
+
+| Text | Result | Logged |
+|---|---|---|
+| "GlobalProtect gateway does not exist", "GlobalProtect portal does not exist" | `NoSuchGateway` | at debug |
+| "Invalid authentication cookie", "Portal name not found", "Valid client certificate is required", "Allow Automatic Restoration of SSL VPN is disabled" | `Refused` | at error |
+| any other | `Invalid` | at error |
+
+For getconfig, a body that is exactly `errors getting SSL/VPN config` gives `Refused` (`oc/gpst.c:982-984`).
+
+**Leniency.** openconnect parses with libxml2 and `XML_PARSE_RECOVER` (`oc/gpst.c:245-247`). The engine parses with xmltree, strictly, as every gpapi parser does. Before it gives up, it makes one recovery pass that removes a byte-order mark and escapes a bare `&` that starts no entity, then parses again. A body that still fails counts as not XML: unless it is the JavaScript form, it is `Invalid`, logged with the parser's position and no content. The real-gateway stage checks a real document first (§8.11).
+
+### 3.5 Gateway answers and the settings
+
+`codec::xml::getconfig` follows `gpst_parse_config_xml` (`oc/gpst.c:518-868`).
+
+**The document.** The root must be `<response>`. Children are read in document order, and a later one overrides an earlier one.
+
+**Addresses and lifetime:**
+
+- `ip-address`; `ip-address-v6` unless IPv6 is off; `netmask`; `mtu`.
+- `lifetime`, `user-expires` or `user_expires`, the two `lifetime-notify-*` elements, and `disconnect-on-idle` (`oc/gpst.c:552-578`).
+
+**Tunnel:**
+
+- `ssl-tunnel-url` sets the path of the tunnel GET, used as given, as openconnect uses it (`oc/gpst.c:578-583`). A value other than `/ssl-tunnel-connect.sslvpn` logs "Non-standard SSL tunnel path: %s" (info). A configuration without the element keeps the path in use. The engine's one check: a value with a space or a control character, which would break the request line, is `Invalid` (§3.17).
+- `timeout` feeds the rekey schedule (§3.11). The engine logs openconnect's "Tunnel timeout (rekey interval) is %d minutes." (`oc/gpst.c:584-589`). Without the element there is no `<timeout>` rekey, as `oc/gpst.c:541` resets it for each configuration. Its value, like `lifetime`, is read as `atoi` reads it, so text that is not a number reads as 0.
+- `gw-address` and `gw-address-v6` set the probe target; `0.0.0.0` is allowed.
+
+**DNS and routes:**
+
+- `dns` and `dns-v6` share one list of at most 3, without duplicates.
+- `wins` holds at most 3.
+- The members of `dns-suffix` are joined with spaces.
+- The four route lists are prepended, so openconnect's reversed order is kept (`oc/gpst.c:655-675`).
+
+**ESP** (`<ipsec>`, read only while ESP is not disabled, `oc/gpst.c:676-711`):
+
+- `udp-port` gives the UDP target: the main connection's peer address with that port. A first configuration without it has no target, so its keys are not usable and the tunnel is TLS only. A later configuration without it keeps the previous target, address and port, as openconnect keeps `dtls_addr` (`oc/ssl.c:1157-1191`).
+- SPIs are hex, read as `htonl(strtoul(s, NULL, 16))` reads them (`oc/gpst.c:687-688`): leading white space, an optional sign, an optional `0x`, then hex digits up to the first other character. A value beyond 32 bits keeps its low 32 bits, as the conversion to 32 bits does. openconnect logs nothing there; the engine logs it once as a warning (§6.1), which never becomes the last error line.
+- Keys follow `xml_to_key` (`oc/gpst.c:429-450`), including its leniency on hex. `<bits>` must be a multiple of 8, and the byte count must match it. Each of the four keys must pass on its own and hold at most 64 bytes, the size of openconnect's key buffers; otherwise the keys are not usable (§3.17, row 19).
+- **Key lengths.** Each key is used with its own length. An encryption key longer than the cipher's key is cut to it, as GnuTLS takes only the cipher's key size from the buffer (`oc/gnutls-esp.c:54-57`); with GCM the 4 bytes after the key are the salt. A shorter one is zero-filled to the cipher's length, as openconnect's zeroed buffer gives on first use, and logged once at debug, like the missing GCM salt (§10). MAC keys are used per direction at their own length; HMAC zero-pads a short key anyway, so this gives openconnect's MAC wherever openconnect's own keying can match the gateway (§3.17).
+- The keys are usable only with a known `enc-algo` and an encryption key, plus, except for GCM, a known `hmac-algo` and its key.
+- The SA of the previous configuration is gone. A packet under its SPI is no longer accepted (P0018, `oc/gpst.c:681-682`).
+- An `ipsec-mode` other than `esp-tunnel` logs "GlobalProtect config sent ipsec-mode=%s (expected esp-tunnel)" at error, with `cause: true` (`oc/gpst.c:693-694`). Any other child of `<ipsec>` is ignored without a line.
+
+**First configuration without usable keys.** When the first configuration of an attempt brings no usable ESP keys, ESP stays off for the whole attempt. Later configurations that do bring keys are ignored. That is what openconnect does: after the first setup, `connect_gateway` calls `openconnect_setup_dtls`, which fails without keys, and then `openconnect_disable_dtls` (`crates/openconnect/src/ffi/vpn.c:511-512`).
+
+**NLB.** Any of `hs-key`, `enc-hs-key` and `tunnel-opaque` gives `NotSupported("NLB gateway")` before the HIP check of that setup, whether or not openconnect would enable NLB with its value (`oc/gpst.c:715-729`). At the first setup that ends the attempt before any tunnel exists, and gpservice hands it to openconnect (§4.7). In the getconfig of a reconnect or a rekey it ends the attempt (§3.12).
+
+**Other elements,** as openconnect handles them (`oc/gpst.c:569-573`, `:617-629`, `:730-758`):
+
+- `quarantine` other than `no` logs "WARNING: Config XML contains <quarantine> tag with value of "%s". VPN connectivity may be disabled or limited." at debug.
+- `connected-gw-ip` that differs from the connected peer address logs openconnect's "Config XML <connected-gw-ip> address (%s) differs from external gateway address (%s). ..." at debug.
+- `valid-period`, `default-gateway` and `in-tunnel-gw-cert-chksum` serve only NLB and are ignored without a line. On their own they do not make a gateway NLB, in openconnect either.
+- The elements of openconnect's ignore list (`:739-749`) are ignored without a line.
+- Any other element whose name contains a `6` logs "Potential IPv6-related GlobalProtect config tag <%s>: %s" at error, with `cause: true`, so that it can become the last error line as in openconnect; any other unknown one logs "Unknown GlobalProtect config tag <%s>: %s" at debug.
+
+**ESP target** (`oc/gpst.c:810-838`):
+
+1. `gw-address-v6`, when the client got an IPv6 address;
+2. else `gw-address`, when the client got an IPv4 address;
+3. else none, and the tunnel is TLS only, with openconnect's error line.
+
+**Applying a configuration** (`settings.rs`):
+
+1. **No address at all** gives `Invalid` (`oc/library.c:663-681`).
+2. **On a reconnect or a rekey,** a different IPv4 address, IPv4 netmask, IPv6 address or IPv6 netmask gives `Refused` (`oc/library.c:684-717`). Routes and DNS may change, but the reported `Configuration` and the script environment stay those of the first setup.
+3. **MTU,** computed at the first setup only, when `<mtu>` is 0: with an SA, `esp_calculate_mtu` (`oc/esp.c:36-44`); without, the TLS calculation, `calculate_mtu` with `TLS_OVERHEAD` of 5 bytes (`oc/gpst.c:1002`, `oc/openconnect-internal.h:375`). Both take the user's MTU as the payload budget when it is set, else the main connection's `PathInfo` (for TLS the MSS when it is known; otherwise, and always for ESP, the path MTU, raised to at least 1280, less the TCP or UDP and IP headers), and then subtract the transport's overhead (`oc/mtucalc.c:42-120`). A gateway `<mtu>` other than 0 is used as given. Later configurations keep the first MTU (`oc/library.c:717-720`). With `no_dtls` the engine has no SA, so it takes the TLS calculation, where openconnect sizes for ESP (§3.17, row 1).
+4. **DPD:** `dpd` is the forced value, else 10 s, and `keepalive` equals `dpd` (`oc/gpst.c:788-792`). A forced value of 1 becomes 2, as `openconnect_set_dpd` raises it so that `dpd/2` is not 0 (`oc/library.c:1303-1310`); 0 means not forced.
+5. **Rekey:** the rekey schedule restarts from this configuration (§3.11).
+
+### 3.6 Transport
+
+**Entering `Probing`** (`esp_setup`, `oc/esp.c:124-151`). This happens at a setup or reconnect that installed an SA:
+
+1. `OpenUdp` from the main connection's local address (P0009). If that bind fails, the socket stays unbound.
+2. The probe counter is set to 0 (P0020, `oc/esp.c:142-146`), so the probes of the previous keys cannot use up the repeats.
+3. A burst of three probes goes out with ICMP sequence numbers 0, 1 and 2.
+4. Any background work stops (`oc/gpst.c:2374-2377`).
+
+Three other ways into `Probing` run none of these steps: ESP dead peer detection and a lossy verdict (below), a receive error (below) and a pause (§3.13). They keep the SA and the probe counter, close the socket, and leave the next probe to the rules that follow. That probe opens a new socket from the last local address of the main connection, or unbound if that address is gone.
+
+**While `Probing`,** three rules apply. `attempt_started` is the time of the configuration that brought the keys, or of the last new attempt. Rules 1 and 2 exclude each other: the first of them that matches applies (`oc/esp.c:444-470`).
+
+1. **Repeats.** If the probe counter is at most 5 and 1 s has passed since `esp_last_tx`, the counter goes up by one and a probe with that sequence number goes out. `esp_last_tx` is the time of the last ESP transmission: the burst, a probe of rule 1 or 2 whether or not it left, or a data packet that left (`dtls_times.last_tx`, `oc/esp.c:58`, `:469`, `:595`). DPD and health probes raise the counter but do not set `esp_last_tx`. The counter stands at 2 after the burst, so its repeats carry sequence numbers 3 to 6.
+2. **New attempt.** Else, from `attempt_started + 60 s` on: the counter is set to 1, `attempt_started = now`, and a probe goes out.
+3. **Fallback.** From `attempt_started + 5 s` on, or at once after a lossy verdict, the tunnel falls back to TLS (`oc/gpst.c:2414-2433`).
+
+Rule 3 is a check of its own. It runs after rules 1 and 2 in every `handle`, whether or not one of them sent a probe, as `gpst_mainloop` runs after `esp_mainloop` (`oc/mainloop.c:234-241`). One `handle` can therefore send a probe and fall back. Data packets that arrive over ESP are delivered in `Probing` too.
+
+**A probe answer:**
+
+1. The data plane goes to `Esp`.
+2. The main connection closes, with "ESP tunnel connected; exiting HTTPS mainloop." (`oc/gpst.c:2384-2399`).
+3. ESP health starts (§3.8).
+4. The queued packets go out over ESP.
+
+**In `Esp`,** dead peer detection runs `keepalive_action` with `dpd` (`oc/esp.c:473-490`, `oc/mainloop.c:476-520`):
+
+- A probe goes out at `last_rx + dpd`, and again `dpd/2` after an unanswered one. `dpd/2` is openconnect's integer division of whole seconds (`oc/mainloop.c:498`), so DPD 3 repeats after 1 s, not 1.5 s.
+- Dead means `now > last_rx + 2*dpd`. Then the health records the failure, `CloseUdp` goes out, and the data plane goes back to `Probing`, where rules 1 to 3 run in the same `handle` (`oc/esp.c:438-470`).
+- A lossy verdict (§3.8) does the same, with the immediate fallback.
+- **A receive error** (`UdpError`, ECONNREFUSED from an ICMP port unreachable included) follows `oc/esp.c:252-273`:
+  1. "ESP receive error: %s" (error), `CloseUdp`, and the data plane goes back to `Probing` with the same SA and probe counter.
+  2. The health records no failure: `failed()` does not run, so there is no "ESP carried the tunnel" line, and the later `replaced()` cannot disable ESP.
+  3. Rules 1 and 2 are skipped in that `handle`, because `esp_mainloop` returns before its probe block. Rule 3 applies at once. Once `attempt_started + 5 s` has passed, which after ESP carried the tunnel is nearly always, the tunnel falls back to TLS in the same `handle`, and ESP returns only with the next configuration. Within those 5 s, the rules apply from the next `handle` on, and the next probe opens a new socket.
+
+  A receive error in `Probing` does the same: the socket closes, rule 3 still applies in that `handle`, and rules 1 and 2 go on from the next one, whose first probe opens a new socket. The engine reproduces openconnect here, `switches` and `time_to_tls` included: one ICMP error moves openconnect to TLS until the next configuration, and so it moves the engine. Retrying ESP with the same keys instead is a later experiment (§9).
+- The HIP and rekey timers run as §3.10 says. openconnect's ESP rekey timer ("Rekey not implemented for ESP", `oc/esp.c:476-478`) never fires for GlobalProtect and is not ported.
+
+**Fallback to TLS** (`gpst_connect`, `oc/gpst.c:1016-1131`):
+
+1. The data plane goes `Off`, and the core reports `Tls`. The error line is "Failed to connect ESP tunnel; using HTTPS instead.".
+2. **The tunnel GET goes on the main connection when it is still open,** which it is during the first 5 s after a setup: the setup's getconfig and HIP check ran on it, and only an ESP that came up closes it. openconnect's `openconnect_open_https` returns at once while a connection exists (`oc/gpst.c:1039`, `oc/gnutls.c:2261-2262`). A connection that closed meanwhile is replaced by a new one, under the keep-alive rule of §3.4. After ESP ran, the main connection is gone, so the GET opens a new one.
+3. The GET runs under the 30 s exchange deadline (`oc/gpst.c:1035-1038`).
+4. On `START_TUNNEL`:
+   - the SA is dropped, since starting the TLS tunnel invalidates the ESP keys (`oc/gpst.c:1116-1124`);
+   - the data plane goes to `Tls { conn }`;
+   - `last_rx = last_tx = now`;
+   - the health's `replaced()` runs (§3.8).
+5. On failure: `OutOfReach` starts a reconnect; any other failure quits with "GPST connect failed" (`oc/gpst.c:2598-2606`).
+
+**The tunnel GET** (`codec::tunnel_get`):
+
+- **The request** is `GET <path>?<user and authcookie, raw, in cookie order> HTTP/1.1\r\n\r\n`, as one record (`oc/gpst.c:1047-1056`).
+- **The answer,** read incrementally:
+  - The first 12 bytes equal to `START_TUNNEL` mean success. Bytes after them feed the GPST decoder; openconnect drops them.
+  - A line that starts with `HTTP` is read up to CRLF. Status 502 gives `Refused`; any other gives `Invalid` (`oc/gpst.c:1098-1110`).
+  - `110 ` (NLB) gives `NotSupported`.
+  - Anything else, or 512 bytes without a decision, gives `Invalid`. Only the length is logged; openconnect logs the bytes.
+- **EOF** before any byte gives `GatewayClosed` ("Gateway disconnected immediately after GET-tunnel request"). EOF later gives `OutOfReach`.
+
+**In `Tls`:**
+
+- **Framing.** `codec::gpst::FrameDecoder` decodes a byte stream: a 16-byte header with the magic `1a2b3c4d`, the ethertype, the length, `01 00 00 00` and four zero bytes (`oc/gpst.c:2455-2526`, `:2653-2665`).
+  - Each frame sets `last_rx`.
+  - Ethertype 0 is a keepalive answer.
+  - 0x0800 and 0x86DD carry data for the tun.
+  - A bad magic or any other ethertype quits with "Unknown packet received".
+  - Header bytes 8 to 15 that differ from the expected ones are only logged at debug.
+
+  openconnect reads one frame per TLS record and skips a record whose length disagrees with its header. rustls does not expose record boundaries, so the engine cannot do that; for a gateway that sends one frame per record, both give the same frames. The engine sends one frame per record.
+- **Timers** (`oc/gpst.c:2609-2650`): DPD at `last_rx + dpd`, then every `dpd/2` in whole seconds, as in `Esp`, and dead at `now > last_rx + 2*dpd`. The keepalive frame goes out at `last_tx + keepalive`, unless data waits, which then goes instead.
+- **A stalled write** does not stop dead peer detection. Death at `last_rx + 2*dpd` still applies, as `ka_stalled_action` keeps it (`oc/mainloop.c:457-473`). DPD frames then queue behind the unwritten data. A rekey that falls due during a stall is prepared beside the tunnel like any other (§3.10). openconnect instead rekeys at once there, as a reconnect without a background run, because `ka_stalled_action` returns `KA_REKEY` straight to `do_rekey` (`oc/gpst.c:2541-2549`). The core does not track write stalls, so it has one rekey path; the difference is in §3.17.
+- **Reconnect triggers:** DPD death, `TlsClosed` on the tunnel connection (an EOF, a read error or a write error), and the rekey.
+
+**The queue.** While the data plane is `Off` or `Probing`, tun packets wait in a queue of at most 32 (`oc/mainloop.c:75-80`). Then `accepts_tun()` turns false and the driver stops reading the tun. The queue drains through the first transport that carries packets.
+
+### 3.7 ESP data path
+
+The client offers exactly openconnect's list: `enc-algo=aes-256-gcm,aes-128-gcm,aes-128-cbc,` and `hmac-algo=sha1,` (`oc/gpst.c:882-883`). It accepts every suite of §1.3.
+
+**Sending: `Outbound::seal(packet, next_header)`** (`oc/esp.c:153-205`):
+
+1. **Next header** is 41 when the first nibble of the packet is 6, else 4. Probes pass it explicitly.
+2. **Sequence numbers** start at 1 for each SA (`oc/esp.c:690-692`). Internally the counter is a u64.
+3. **Exhaustion:**
+   - At 2^32 - 2^20, the core asks for a rekey, whatever the policy says. The log line gives the reason "ESP sequence numbers used up".
+   - At 2^32 - 1, no more ESP goes out, and the tunnel falls back to TLS.
+
+   openconnect wraps silently, and the gateway's replay window then drops every packet (`oc/esp-seqno.c:55-58`).
+4. **CBC:**
+   - Padding is `1, 2, ..., padlen` with `padlen = 15 - ((len + 1) % 16)`.
+   - Encrypt, then MAC over `SPI | SEQ | IV | ciphertext`, truncated to 12 bytes for MD5 and SHA-1 and to 16 for SHA-256 (`oc/esp.c:658-661`).
+   - The IV chains as in the GnuTLS build that runs today. The first IV is random per SA. Each next one is the AES encryption, in the continuing CBC chain, of the first 16 bytes of the full MAC output, which gives `AES_k(MAC[0..16] XOR C_last)` (`oc/gnutls-esp.c:410-416`). The OpenSSL build of openconnect differs here (`oc/openssl-esp.c:404-405`); the engine follows the build gpservice links. The IV stays unpredictable without the key, and consecutive packets match openconnect's golden vectors byte for byte.
+5. **GCM:**
+   - `padlen = (16 - ((len + 2 + 8) % 16)) % 16`.
+   - The nonce is the 4-byte salt from the key's tail, followed by the 8-byte IV.
+   - **The IV is 8 fresh bytes from the core's `Rng` for every packet,** as openconnect draws them (`oc/esp.c:175-179`). If the `Rng` fails, the packet is dropped with openconnect's "Failed to generate ESP GCM IV" (error) and does not count as sent.
+   - The AAD is `SPI | SEQ`.
+   - The tag is truncated to the suite's ICV, and no extra HMAC is added.
+
+A `Packet` has headroom for the 24-byte header and tailroom for 81 bytes (`oc/esp.c:687-688`), so sealing happens in place.
+
+**Receiving: `Inbound::open`,** in P0018's order (`oc/esp.c:207-221`):
+
+1. **Length.** A datagram no longer than the header plus the ICV or MAC is dropped silently (`oc/esp.c:296-297`).
+2. **SPI.** Only the current inbound SPI is accepted. Anything else counts as `unknown_spi`, with `last_unknown_spi`, and is dropped. No old SA is kept after a new configuration (P0018).
+3. **Authentication,** in constant time (§7.2):
+   - CBC: `Mac::verify_truncated_left` over header and ciphertext, then decryption with the IV from the wire. A ciphertext that is not a whole number of blocks is `forged`.
+   - GCM: detached in-place decryption, which checks the tag in constant time.
+
+   A failure counts as `forged`, and the replay window is not touched.
+4. **Replay.** `ReplayWindow::accept(seq)` is an exact port of `verify_packet_seqno` (`oc/esp-seqno.c:32-141`), and replay protection is always on (`oc/gpst.c:540`). A failure counts as `stale`.
+5. **Trailer.** Next header 4 or 41 is accepted; anything else, LZO's 5 included, counts as `malformed` and is dropped. CBC pad bytes must be `1..padlen` (`oc/esp.c:384-392`). GCM pad bytes are not checked, as openconnect does not check them. `padlen + 2` must fit (`oc/esp.c:370-383`).
+
+**On success:**
+
+1. `esp_last_rx = now`.
+2. The packet is a probe answer when it passes `gpst_esp_catch_probe` (`oc/gpst.c:3001-3034`), by the family of the probe address:
+   - IPv4: at least 21 bytes, version 4, protocol 1, the probe address as source, type 0 (echo reply) at `4*IHL`, and the probe payload at `4*IHL + 8`, all within the packet;
+   - IPv6: at least 41 bytes, version 6, next header 58, the probe address as source, type 129 (echo reply) at byte 40, and the probe payload at byte 48, all within the packet.
+
+   Bytes after the payload are allowed. The id, the sequence number, the checksums and the destination are not checked.
+3. The health records the packet (§3.8).
+4. In `Probing`, an answer establishes ESP.
+5. A data packet becomes `WriteTun` once the tun is up and is dropped before that (`oc/mainloop.c:249-253`).
+
+**Probes** (`oc/gpst.c:2731-2801`, `:2873-2905`):
+
+- The payload is 16 bytes for CBC and 48 for GCM.
+- IPv4: id 0x4747, DF set, TTL 64, ICMP id 0x4747.
+- IPv6: hop limit 128, a random 16-bit id.
+- The ICMP sequence number is the probe counter, which the bring-up, DPD and health probes share (`oc/gpst.c:2894`).
+
+### 3.8 ESP health (P0020)
+
+`esp::health::EspHealth` ports `struct gp_esp_health` and its functions (`oc/gpst.c:2149-2351`), with the constants of §2.5 and the core's `Time`.
+
+| Method | Ports | Called |
+|---|---|---|
+| `started` | `gpst_esp_started` (`:2185-2194`) | at a probe answer that establishes ESP |
+| `sent` | `gpst_esp_sent` (`:2196-2204`) | after every data packet that left over ESP; probes do not count |
+| `received` | `gpst_esp_received` (`:2207-2232`) | after every authentic packet, in every state |
+| `poll` | `gpst_esp_lossy` (`:2234-2293`) | in `Esp`, after the DPD check, as in `esp_mainloop` (`oc/esp.c:497-500`) |
+| `failed` | `gpst_esp_failed` (`:2302-2323`) | at ESP DPD death (lossy = false) and at a lossy verdict (lossy = true) |
+| `new_keys` | `gpst_esp_new_keys` (`:2326-2336`) | after every successful reconnect; only the rekey passes `rekeyed = true` |
+| `replaced` | `gpst_esp_replaced` (`:2339-2351`) | after every successful fallback to TLS |
+
+- **`poll(now)`** returns `None`, `Probe` or `Lossy`.
+  - On `Probe`, the core sends a probe and reports whether it left the machine, by the synchronous rule of §2.7. A probe that did not leave does not count (`oc/gpst.c:2279-2281`).
+  - `deadline()` gives the next probe time while probing. Otherwise it gives the window's end only once the window holds at least 5 sends. A window with fewer sends arms no timer, as `gpst_esp_lossy` arms none (`oc/gpst.c:2240-2247`). It is judged at the first `poll` after its end, whenever an input or another timer brings one, and sends made after its nominal end until then still count in it.
+- **Counting sends.** The core counts a send at seal time and takes it back on `UdpSendFailed`.
+- **`answers_probes`** is set by a probe answer on an established tunnel more than 5 s after ESP started (`oc/gpst.c:2216-2218`). It is never reset within an attempt, as in openconnect. Without it a gateway is left to dead peer detection (`oc/gpst.c:2271-2276`). That rule explains openconnect's `loss-spi` baseline (§8.5).
+- **One silence is forgiven** (`oc/gpst.c:2220-2225`).
+- **Until the next login.** `replaced()` can set `esp_disabled` with "ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login". It does so when ESP failed within 10 minutes of a rekey, either lossy or for the second time. That needs a rekey, so under the policies `lifetime` and `off` it does not trigger while no rekey happens (§3.11).
+
+The log lines of `oc/gpst.c:2240-2323` are kept word for word (§6.3).
+
+### 3.9 HIP
+
+**The check, in every setup** (`oc/gpst.c:1205-1260`):
+
+1. `POST /ssl-vpn/hipreportcheck.esp` with `client-role=global-protect-full&<cookie>&client-ip=..&client-ipv6=..&md5=..`. The addresses go in only when set (`oc/gpst.c:1213-1240`).
+2. The answer `<hip-report-needed>no` means done, and `yes` means a report is needed. Anything else is `Invalid` (`oc/gpst.c:1133-1155`).
+3. **No wrapper configured:** openconnect's "Gateway requested a HIP report, but HIP reporting is not configured. VPN connectivity may be disabled or limited without HIP report submission." at error, with `cause: true`, at the first setup only, and done (`oc/gpst.c:1743-1749`).
+4. **With a wrapper:** `RunHip { args }`, under a 60 s core timer that sends `Abandon` when it runs out. The arguments are those of `oc/gpst.c:1563-1588`:
+
+   ```
+   --client-version V --client-os Linux|Windows|Mac --os-version O [--host-id H]
+     --cookie <portal, user, domain, computer, preferred-ip, preferred-ipv6 only>
+     [--client-ip A] [--client-ipv6 A6] --md5 M
+   ```
+
+   `authcookie` and `persistent-cookie` never appear on a command line (P0008). The output must be non-empty, free of NUL and at most 1 MiB.
+5. `POST /ssl-vpn/hipreport.esp` with `client-role=global-protect-full&<cookie>&client-ip=..&client-ipv6=..&report=<append_opt-encoded XML>`. Any XML answer that is not an error counts as success: "HIP report submitted successfully.".
+
+**The csd token** is computed once per `Core` (`oc/gpst.c:1173-1200`). It is the lowercase hex MD5 of the raw cookie bytes without `authcookie`, `preferred-ip` and `preferred-ipv6`, the remaining fields joined by `&` in cookie order (`filter_opts`, `oc/gpst.c:82-105`). gpapi's `build_csd_token` re-encodes the cookie (`crates/gpapi/src/hip.rs:147-155`) and is not used.
+
+**Wrapper failures:**
+
+| Error | Failure |
+|---|---|
+| timeout | `Invalid` (-EINVAL). The collection gives -ETIMEDOUT, which P0016 turns into -EINVAL, "That was the script, not the gateway" (`oc/gpst.c:1755-1756`), so a slow wrapper never counts as an unreachable gateway |
+| over 1 MiB | `HipTooBig` (-E2BIG) |
+| non-zero or abnormal exit, empty output, a NUL | `Invalid` (-EINVAL) |
+| spawn failure | `Invalid`; openconnect gives -EPERM for a failed `pipe` or `fork`, which would end the session as a refused cookie |
+
+No wrapper failure is ever `OutOfReach`. In the background check of §3.10 every one of them counts as "any other".
+
+**The schedule** (`HipSchedule`): due at `last + interval`, 3600 s by default. When it fires, `last = now`, as `trojan_check_deadline` does. Each setup sets `last = now`, so every reconnect restarts it.
+
+How the wrapper process starts, with its user, group and descriptors, is in §7.4.
+
+### 3.10 Work beside the tunnel (P0017, P0019)
+
+**State:** `background: Option<Background>`, which holds a connection, a purpose flag `rekey` and its HIP steps; and `prepared: Option<ConnId>`.
+
+**When the core checks.** Never in `Probing` or `Off`. The order differs by transport, as in `gpst_mainloop`:
+
+- **In `Esp`,** after ESP's dead peer handling and health poll, since `esp_mainloop` runs first. The rekey timer is read, then the background check runs with its result (`oc/gpst.c:2401-2402`).
+- **In `Tls`,** after the frames read and the write, but before the DPD and keepalive check. The background check runs first without the rekey (`oc/gpst.c:2567`), so a finished run is handled before a dead peer in the same `handle`. Then `keepalive_action` reads the rekey timer first and DPD after it, and a due rekey joins or starts the run through a second check (`oc/gpst.c:2609-2612`).
+
+Each check follows `background_action` (`oc/gpst.c:2030-2082`):
+
+1. `rekey_due` is the rekey timer's result, `rekey.poll(now)`, which fires once and sets `rekey.last = now`. In `Esp` it is read before the check; in `Tls` the first check passes false, and only a due rekey brings the second one.
+2. **No run yet, and a rekey or a HIP check is due:**
+   - open a background connection to the main connection's peer address, with `VerifyPolicy::KnownKey` of the session's key (§3.16);
+   - run the HIP steps of §3.9 on it;
+   - log "GlobalProtect rekey due; preparing it beside the tunnel" or "GlobalProtect HIP check due; doing it beside the tunnel".
+3. **A run exists:** `background.rekey |= rekey_due`. A HIP-only run in flight becomes the rekey preparation.
+4. **The run finished:**
+
+| Purpose | Result | Then |
+|---|---|---|
+| rekey | success | `prepared = Some(conn)`, then the reconnect of §3.12 with `rekeyed = true` |
+| rekey | failure | close the connection, then the reconnect with `rekeyed = true`, which opens a new connection |
+| HIP | success | "GlobalProtect HIP check done"; the "failed once" flag clears |
+| HIP | `Refused` or `BadCredentials` | "HIP check or report failed", quit with a logout (`oc/gpst.c:2067-2068`, `:2405-2412`) |
+| HIP | `OutOfReach` | the "failed once" flag clears; retry in 60 s, without a limit |
+| HIP | any other, while "failed once" is clear | set "failed once", retry in 60 s |
+| HIP | any other, while "failed once" is set | quit as above (`oc/gpst.c:2069-2081`) |
+
+So an out-of-reach failure between two other failures resets the count: the sequence other, out of reach, other retries each time, as `background_action` clears `gp_background_failed` for an out-of-reach result (`oc/gpst.c:2072-2078`). Each retry logs "GlobalProtect HIP check failed; trying again in 60 seconds". A HIP wrapper failure is never `OutOfReach` (§3.9).
+
+openconnect polls for the background result every 100 ms (`oc/gpst.c:1809`). The engine gets it as an input at once.
+
+**Stopping the background work** (`gpst_stop_background`, `oc/gpst.c:1993-2013`): close its connection, `Abandon` its HIP task, free a prepared connection, and make the stopped work due again (`rekey.last = now - interval`, or the same for HIP). This happens on entering `Probing`, at a reconnect (except for the connection the rekey is about to take), at a pause and at the end.
+
+**Connections.** There is one main connection and at most one background connection, under separate `ConnId`s. The tunnel keeps carrying packets while the background connection connects, while its handshake signs on the token (§2.3) and while its first answer takes 7 s. "Beside the tunnel" is a property that the L2 invariants and scenarios check.
+
+**What a rekey does,** in openconnect's order:
+
+1. The old transport closes: the reconnect closes the main connection, and the setup shuts ESP down first.
+2. getconfig, the HIP check and, when needed, the tunnel GET run on the prepared connection, where the gateway answers at once (P0017).
+
+The rekey connection therefore carries `[hipreportcheck, getconfig, hipreportcheck]`, plus the GET on TLS (`crates/openconnect/src/vpn.rs:1205-1230`). Keeping the old transport while the new getconfig runs is a later experiment: how a gateway treats two tunnels of one cookie is unknown.
+
+### 3.11 Rekey policy
+
+`RekeyPolicy` (in tunnel-types) is chosen per attempt (§4.5). `T` is the `<timeout>` and `L` the `<lifetime>` of the latest configuration, both read as `atoi` reads them, so text that is not a number reads as 0 (§3.5). The schedule counts from that configuration. `floor` is the shortest timed rekey the engine computes, 60 s (`Limits`, §2.5).
+
+| Policy | `tunnel.conf` | Value | Rekey due after the configuration |
+|---|---|---|---|
+| `Openconnect` (default) | `rekey = openconnect` | `T > 60` | `T - 60 s`, exactly as openconnect, without the floor (`<timeout>` 61 gives 1 s, as the compressed tests use it) |
+| | | `0 < T <= 60` | `floor`, with a warning |
+| | | `T <= 0`, text that is not a number, or no element | no timed rekey; a warning when the element is present |
+| `Lifetime` | `rekey = lifetime` | `L > 0` | `max(L - 60 s, floor)`. `<timeout>` is not used |
+| | | `L <= 0`, text that is not a number, or no element | no timed rekey; a warning when the element is present |
+| `Interval(d)` | `rekey = <seconds>`, 60 to 86400 | any | `d`, whatever the gateway says (experiments) |
+| `Off` | `rekey = off` | any | never; only a reconnect fetches new keys |
+
+- **`Openconnect`** matches `oc/gpst.c:584-589` for every `T > 60`. For `T <= 60`, a value of 0 or below included, openconnect computes a rekey interval of zero or less and rekeys on every pass of its main loop (`oc/mainloop.c:476-484`). The engine instead rekeys every `floor` for `0 < T <= 60`, and treats `T <= 0` as no timeout, the way a missing element is treated (§3.17).
+- **What `<lifetime>` counts.** Whether a gateway sends the session's total lifetime in every configuration, or what remains of it, is not in the sources. openconnect reads it as counting from the configuration that carries it (`auth_expiration = now + L`, `oc/gpst.c:556-558`), and so does the engine. Both readings stay bounded:
+  - total: every configuration brings the same `L`, so the rekeys come every `L - 60 s`;
+  - remaining: the first rekey comes 60 s before the session's end. The configuration it fetches carries an `L` of about 60 s, so the next rekey is due a `floor` later, at the session's end, where the gateway ends the session anyway. That is one rekey more, and no shrinking series of 30, 15, 7 s.
+
+  Each configuration logs `L`, so the #85 runs show which reading the gateway uses: the second configuration's `L` is either the same as the first, or smaller by the time between them (§8.11).
+- **The floor** applies to every interval the engine computes beyond openconnect's `T - 60`. The file accepts no `Interval` below it (§4.5). Tests shrink it with the other limits.
+- **The exhaustion rekey** of §3.7 applies under every policy.
+- **What the setting changes besides the timer:**
+  - Under `Lifetime` and `Off`, ESP that fell back to TLS comes back only with the next configuration, and without timed rekeys that is the next reconnect. openconnect's `outage-rekey` baseline shows ESP returning at the next rekey (§8.5).
+  - P0020's "until the next login" needs a rekey within the last 10 minutes (§3.8), so without rekeys it never triggers. A lossy ESP still falls back to TLS.
+  - If `L` is at least the length of the session, `Lifetime` behaves as `Off` until a minute before the session's end.
+- **The HIP schedule** does not depend on the policy.
+- **Logging.** Every configuration logs openconnect's "Tunnel timeout (rekey interval) is %d minutes." plus "Session lifetime is %d minutes; rekey policy %s: next rekey in %d s" (or "no timed rekey"). Every rekey logs the policy, the age of the login, the time since the previous rekey, the rekey count and the reason (timer or sequence numbers).
+
+### 3.12 Reconnect
+
+This ports `ssl_reconnect` (`oc/ssl.c:1308-1369`) and `do_reconnect` (`oc/gpst.c:2591-2611`).
+
+**Triggers:** TLS dead peer; `TlsClosed` on the tunnel connection; the rekey (`rekeyed = true`); `OutOfReach` from the tunnel GET of a fallback. An ESP death is not a trigger; it goes to `Probing` (§3.6).
+
+**Steps:**
+
+1. Stop the background work, keeping the connection a rekey prepared.
+2. `Close` the main connection, which on TLS is the tunnel.
+3. The data plane goes `Off`. The tun stays up, and the 32-packet queue applies.
+4. The budget is `reconnect_timeout`, and the interval starts at 10 s.
+5. **Loop:**
+   1. If the tun is up: `RunScript(attempt-reconnect)`, and wait for `ScriptDone`. The packaged script restores the gateway's host route there.
+   2. Run a `SetupRun` of kind reconnect or rekey.
+   3. **Success:**
+      - report the transport;
+      - if the tun was up when this reconnect began: `RunScript(reconnect)`, then `Event::Reconnected`, which is gpservice's `on_reconnected`, with the line "Tunnel re-established" (info). `ssl_reconnect` reads `tun_up` once, at its start, and runs the script and the callback only then (`oc/ssl.c:1313`, `:1360-1366`). A reconnect before the tun came up, such as one after a failed tunnel GET at the first fallback, fires nothing;
+      - `health.new_keys(rekeyed)`;
+      - with an SA, enter `Probing` with a burst.
+   4. **Failure,** checked in this order:
+      1. If the budget is spent, stop.
+      2. On `Refused`: "Cookie is no longer valid, ending session", stop (`oc/ssl.c:1340-1343`).
+      3. On NLB elements in the getconfig (§3.5): stop. openconnect would go on with NLB; the engine does not support it.
+      4. Otherwise: "sleep %ds, remaining timeout %ds", wait the interval, take it from the budget, and add 10 s to the interval, up to 100 s (`oc/ssl.c:1344-1356`).
+6. **Stop:** the error line "Reconnect failed", then quit with "GPST connect failed" (§3.14), which logs out. The attempt ends with the last failure's code, and gpservice's own reconnect with its 600 s budget takes over (`vpn_task.rs:946-1004`).
+
+   **After an NLB stop,** "The gateway now asks for NLB, which the native tunnel engine does not support" (error) follows "Reconnect failed", so it is the last error line (§6.6). The end is `Exited(-EOPNOTSUPP)`, and `unsupported` stays unset, since the session was up: there is no hand-over in the middle of a session (§4.7). gpservice's reconnect then starts the engine again on the logged-out cookie, which the gateway normally refuses, so the session ends (`vpn_task.rs:852`). The next sign-in meets the NLB elements at its first setup and goes to openconnect.
+
+**Interruptions:**
+
+- A pause during the loop restarts it at once with a fresh budget, after `Event::Reconnected` and the line "Resuming after a pause; reconnecting" (§6.3). openconnect's main loop returns 0 there (`oc/ssl.c:1351-1352`), and `vpn.c` fires the callback whether or not the tun is up (`crates/openconnect/src/ffi/vpn.c:519-539`).
+- A cancel quits with a logout.
+
+**`BadCredentials`** (HTTP 512) is retried like any other failure, as openconnect does: only -EPERM ends the loop (`oc/ssl.c:1336-1356`).
+
+**A removed smart card.** When a handshake fails in the signer and gpapi's `token_present(uri)` (`crates/gpapi/src/utils/pkcs11.rs:297`) says the token is gone, the attempt ends at once with `TokenGone` (-ENODEV). openconnect retries for its whole `reconnect_timeout` first. gpservice's own check (`vpn_task.rs:925-938`) then turns the end into `SmartCardRemoved`. A background HIP check that fails this way counts as out of reach.
+
+### 3.13 Pause
+
+gpservice calls `Link::pause` after a resume from sleep (`vpn_task.rs:708-750`).
+
+| Where the attempt is | What happens |
+|---|---|
+| Before `FirstSetup` succeeded | close everything and end with `Interrupted` (-EINTR), `never_up` |
+| In `Reconnecting` | restart the loop, as §3.12 says |
+| In `Running` | the steps below |
+
+**In `Running`** (`oc/mainloop.c:292-318`, `crates/openconnect/src/ffi/vpn.c:519-539`):
+
+1. Stop the background work; it becomes due again.
+2. Close every connection, and `CloseUdp`. "Caller paused the connection" (info, `oc/mainloop.c:314`).
+3. `Event::Reconnected` at once, before the gateway answers, with "Resuming after a pause; reconnecting" (info, §6.3). `vpn.c` fires this whether or not the tun is up.
+4. Then, by data plane:
+   - **with an SA** (`Probing` or `Esp`): `Probing` with the same keys and `attempt_started = 0`. openconnect's pause runs no `esp_setup`, and of the ESP state it resets only `new_dtls_started` (`oc/mainloop.c:292-318`), so there is no burst, and the probe counter and `esp_last_tx` keep their values. The rules of §3.6 then apply in order, at once:
+     - **rule 1 matches,** with the counter at 5 or less and no ESP transmission in the last 1 s: one probe, and rule 3 falls back to TLS in the same `handle`, since `attempt_started + 5 s` is long past;
+     - **otherwise,** with ESP data sent in the last 1 s or the counter above 5: rule 2 starts a new attempt at once, since `attempt_started + 60 s` is long past too: counter 1, `attempt_started = now`, one probe, then up to 5 s of repeats, and either ESP or a fallback (`oc/esp.c:444-470`). While traffic flows this is the usual case, because any packet the tunnel sent over ESP in the second before the pause rules out rule 1.
+
+     The first probe opens a new socket from the last local address, or unbound if that address is gone. A fallback sends the tunnel GET on a new connection, without a new configuration;
+   - **`Tls` or `Off`:** a reconnect (§3.12).
+
+**Before the first setup,** openconnect ends a paused attempt with a code that depends on the stage it was waiting in: -EIO at the handshake and at the HIP check, -EINTR at the getconfig (`crates/openconnect/src/vpn.rs:1320-1355`). The engine always gives -EINTR. gpservice treats every end before the first `Up` the same way (`vpn_task.rs:840-853`), so the code is an artefact of where openconnect's wait sits. The scenario `pause_and_disconnect_at_each_stage` therefore compares the end by class: `Cancelled` for a disconnect, a negative `Exited` for a pause.
+
+### 3.14 Cancel, quit and logout
+
+**Cancel before `Start` or during `FirstSetup`:** close everything, then `End { cancelled, never_up }` without a logout. gpservice logs the ticket out (`gateway_sessions.rs:59-64`). `Tunnel::disconnect()` latches, so a `connect()` after it returns `Cancelled` at once without contacting the gateway (`crates/openconnect/src/vpn.rs:249-262`).
+
+**Quit, once the first setup succeeded.** The quit reasons are openconnect's: "Aborted by caller", "GPST connect failed", "HIP check or report failed", "Unknown packet received", "Set up tun device failed", "Client connection terminated". The steps:
+
+1. Stop the background work.
+2. `Close` the main connection, which ends a TLS tunnel.
+3. **Logout** on a new connection to the session's peer address, under the main `VerifyPolicy` (`oc/auth-globalprotect.c:840-896`):
+   - `POST /ssl-vpn/logout.esp`, with the whole cookie as its body, verbatim;
+   - 5 s for all of it, the connect included;
+   - "Logout successful." or "Logout failed." at info and error. The failure never becomes the last error line (P0014, §6.6).
+4. If the tun is up: `RunScript(disconnect)`, and wait for it.
+5. `End`.
+
+A second `Cancel` during the logout does nothing. Within gpservice's stop limit (`attempt.rs:31-38`), the 5 s of the logout dominate, as with openconnect.
+
+**On `Action::End`, the driver:**
+
+1. aborts the connection tasks;
+2. kills and reaps the HIP wrapper;
+3. drops the UDP socket and the tun fd;
+4. shuts the runtime down with a 1 s limit;
+5. maps `End` to `ConnectEnd` (§3.15);
+6. clears `Shared.running`.
+
+### 3.15 Failures and how an attempt ends
+
+| `Failure` | errno | From |
+|---|---|---|
+| `Refused` | -EPERM | 401 or 403; the four error texts, in `<error>` or in a prelogin `<msg>`; "errors getting SSL/VPN config"; 502 on the tunnel GET; a changed address |
+| `BadCredentials` | -EACCES | HTTP 512 |
+| `NoSuchGateway` | -EEXIST | the error text (`oc/gpst.c:333-338`) |
+| `NotSupported` | -EOPNOTSUPP | 405; NLB; a first-setup handshake or client key that §4.7 classifies as unsupported |
+| `Invalid` | -EINVAL | other errors, malformed answers, a JavaScript error or challenge answer (§3.4), redirects of any status, a failed HIP wrapper, its timeout included (§3.9) |
+| `OutOfReach` | -EIO | connect, any other handshake failure, a certificate refused after the first setup, a deadline, a read or write error |
+| `GatewayClosed` | -EPIPE | EOF right after the tunnel GET |
+| `Interrupted` | -EINTR | a pause before the tunnel was first up |
+| `HipTooBig` | -E2BIG | the HIP wrapper wrote over 1 MiB |
+| `TokenGone` | -ENODEV | the signer failed and the token is absent (§3.12) |
+| `Local` | 1 | tun, random number generator, a script that cannot start |
+
+**`End` to `ConnectEnd`:**
+
+1. `PeerCertRejected` when no setup ever succeeded and the main connection's certificate was refused. This mirrors `connect_gateway` (`crates/openconnect/src/ffi/vpn.c:497-508`).
+2. Else `Cancelled`, when cancelled.
+3. Else `Exited(errno)`. `ConnectEnd::session_ended()` stays `Exited(-EPERM)`.
+
+After the first setup, a refused certificate is `OutOfReach` and is retried, as openconnect gives -EIO for every open failure (`oc/http.c:915-924`). `ended_failure` in gpservice (`vpn_task.rs:1012-1029`) maps both engines' ends with the same code.
+
+### 3.16 Certificates
+
+`gpst::verify::Verifier` implements rustls's `ServerCertVerifier`.
+
+1. **WebPKI first.** An inner `WebPkiServerVerifier`, built once per `Tunnel` from the system roots through `rustls-native-certs`, as gpapi does. No extra CA file, like openconnect today. The one exception is for tests: `TestHooks::roots`, under gpst's `testing` feature (§2.8), builds the same verifier from the given roots instead of the system store. L3 uses it to trust gp-testgw's test CA (§8.3). L4 runs both engines with `ignore_tls_errors`, since openconnect takes no CA file. No environment variable such as `SSL_CERT_FILE` is used for that, since it is global to the process and parallel tests would share it. No normal build of gpservice has the feature (§8.10).
+2. **On success,** the certificate is accepted.
+3. **On failure,** the verifier gathers the facts: the pin (`pin-sha256:` and base64 of the SHA-256 of the SubjectPublicKeyInfo, computed as `crates/gpapi/src/gateway/authentication.rs:103-106` does), the WebPKI error and the policy. `gpst_core::verify::decide(facts)` then gives the verdict, a pure and tested function that ports `validate_peer_cert` (`crates/openconnect/src/ffi/vpn.c:79-107`):
+
+| Policy | Accepted when |
+|---|---|
+| `Main { ignore_errors: true }` | always |
+| `Main { pin: Some(p) }` | the pin equals `p`, all 44 characters |
+| `KnownKey(k)`, background connections | the SPKI hash equals `k`, the key of the session's last main connection. This is openconnect's `known_peer_only` (`oc/gnutls.c:2218-2220`, `oc/gpst.c:1872-1875`): only on a failed verification, and without the session's `ignore_errors` and pin |
+| otherwise | never. The `Rejection { pin, reason }` is kept for `peer_cert_rejection()` |
+
+**What is logged.** The driver passes the verdict to the core: an accepted certificate as `Connected { accepted }`, a refused one as `ConnectFailed { CertRejected { pin, reason } }`. The core logs openconnect's lines for it (`oc/gnutls.c:2213-2228`, `crates/openconnect/src/ffi/vpn.c:79-107`, §6.3). Every verdict other than `WebPki` is preceded by "Server certificate verify failed: %s" (info), with the reason.
+
+| Verdict | Line |
+|---|---|
+| `Acceptance::WebPki`, `Acceptance::KnownKey` | none |
+| `Acceptance::ErrorsIgnored(reason)` | "Accepting the server certificate though %s (TLS errors are ignored for this connection)" (warning) |
+| `Acceptance::Pinned(reason)` | "Accepting the server certificate though %s: it is the one the gateway sign-in verified" (info) |
+| `CertRejected` under `Main` | "Rejecting the server certificate %s: %s" (error), with the pin and the reason; it becomes the last error line (§6.6) |
+| `CertRejected` under `KnownKey` | none; openconnect's `known_peer_only` check calls no callback |
+
+**Reasons** use openconnect's words, so `PeerCertRejection::problem()` maps them as today (`crates/openconnect/src/tunnel.rs:83-93`):
+
+| WebPKI error | Reason |
+|---|---|
+| unknown issuer | "signer not found" |
+| expired | "certificate expired" |
+| not yet valid | "certificate not yet activated" |
+| wrong name | "certificate does not match hostname" |
+| anything else | "certificate invalid" |
+
+**Signatures.** `verify_tls12_signature` and `verify_tls13_signature` always delegate. A pin replaces only the chain and the name check, never the handshake signature.
+
+**TLS settings.** One `ClientConfig` per `Tunnel`:
+
+- the ring provider, TLS 1.2 and 1.3;
+- no ALPN;
+- SNI from the host name. rustls sends none for an IP address, as `oc/gnutls.c:2374-2381` does.
+- **No session resumption.** openconnect does not resume, and a gateway that ties state to a TLS session then sees what it sees today.
+- The client certificate resolver from gpapi (§2.8), or no client authentication.
+
+### 3.17 Deliberate differences from openconnect
+
+Each difference has its own test. Nothing else may differ on the wire, or in timing beyond the 1 s tolerance of §3.1.
+
+| # | openconnect | The engine | Why |
+|---|---|---|---|
+| 1 | `no_dtls` applies after the first setup (`crates/openconnect/src/ffi/vpn.c:511-512`), so that setup sends no tunnel GET while ESP has keys, and a computed MTU is sized for ESP from the first getconfig's keys (`oc/esp.c:36-44`): for example 1422 for AES-CBC with SHA-1 on a 1500-byte IPv4 path | ESP is off before the first getconfig, the first setup sends the tunnel GET, and a computed MTU comes from the TLS calculation: 1455 there, the MSS of 1460 minus `TLS_OVERHEAD`, 5 bytes (`oc/gpst.c:1002`, `oc/openconnect-internal.h:375`, `oc/mtucalc.c:42-120`) | no detour through the fallback; the MTU fits the transport that carries the tunnel. A gateway `<mtu>` other than 0 is used as given by both. A user MTU is not: both take it as the payload budget and subtract the overhead (`oc/mtucalc.c:45`, `:112-114`), so it differs too, for example 1358 against 1395 for a user MTU of 1400 with AES-CBC and SHA-1 |
+| 2 | one GPST frame per TLS record; bytes after `START_TUNNEL` dropped | stream decoder; those bytes kept | rustls does not expose records |
+| 3 | `memcmp` for MAC and ICV | constant time | side channels |
+| 4 | ESP keys at trace (`oc/esp.c:61-122`, with trace set at `crates/openconnect/src/ffi/vpn.c:377`); the getconfig answer at debug (`oc/gpst.c:970-973`) | no secret and no XML body at any level | logs leave the machine |
+| 5 | `time(NULL)` seconds for most timers | one boot clock, in milliseconds | suspend and clock steps |
+| 6 | the 32-bit sequence number wraps | rekey before it wraps; TLS at the limit | RFC 4303 |
+| 7 | a `<timeout>` of 60 s or less, 0, a negative value and text that is not a number included, rekeys on every pass of the main loop (`oc/gpst.c:584-589`, `oc/mainloop.c:476-484`) | `0 < T <= 60` rekeys every 60 s; `T <= 0` means no timed rekey, as a missing element does; both with a warning (§3.11) | no rekey storm |
+| 8 | a failed `pipe` or `fork` for HIP gives -EPERM, "cookie refused" | `Invalid` | a local failure is not the gateway's verdict |
+| 9 | `statistics()` waits up to 1 s | never waits | D-Bus responsiveness |
+| 10 | NLB supported, at the first setup and later | refused before the main loop, where gpservice hands the attempt to openconnect (§4.7); in a later getconfig it ends the attempt (§3.12) | not in v1 |
+| 11 | LZO accepted | dropped and counted | GlobalProtect does not send it |
+| 12 | a pause before the first up gives -EIO or -EINTR by stage | -EINTR | gpservice treats them alike (§3.13) |
+| 13 | reconnects go on while the token is absent | `TokenGone` ends the attempt at once | the session cannot sign again |
+| 14 | a NUL in a gateway string cannot reach the script (libxml2) | such a value is dropped from the script environment with a warning | `Command::env` cannot pass a NUL |
+| 15 | the tunnel GET may go on a connection the gateway closed while idle | a new connection | the keep-alive rule of §3.4 |
+| 16 | the HIP child calls `setpgid` before dropping privileges | after, in std's order (§7.4) | setting one's own process group needs no privilege; the result is the same |
+| 17 | any `<ssl-tunnel-url>` is sent as the GET's path (`oc/gpst.c:578-583`) | the same, except a value with a space or a control character, which is `Invalid` (§3.5) | such a value would break the request line; the gateway could only answer it as a malformed request |
+| 18 | a rekey that falls due while a TLS write is stalled reconnects at once, without the background preparation (`oc/gpst.c:2541-2549`) | every rekey is prepared beside the tunnel (§3.10); the stall itself is still caught by dead peer detection at `2*dpd` | one rekey path; the core does not track write stalls. The cost is at most the one HIP check and getconfig of the preparation, on a connection of its own |
+| 19 | `enc_key_len` and `hmac_key_len` are set from the last key element read and used for both directions; only that last element must parse; a key over 64 bytes is still counted, and the MAC then reads past the buffer (`oc/gpst.c:429-450`, `:676-711`) | each key is used at its own length, and an encryption key of the wrong length is cut or zero-filled to the cipher's length; any key that does not parse or exceeds 64 bytes makes the keys unusable (§3.5) | no read beyond a key, no direction keyed with the other one's length. A gateway that sends each key at the length its algorithm needs gets the same bytes from both engines |
+| 20 | a JavaScript `respStatus = "Error"` answer makes `gpst_xml_or_error` return 1 (`oc/gpst.c:252-256`), which `connect_gateway` passes on as 1, its code for a local setup failure (`crates/openconnect/src/ffi/vpn.c:497-508`); the reconnect loop and the background check treat it as any other failure | `Invalid` (-EINVAL), with the same message at error | 1 is not an errno and names no local failure here. gpservice treats both codes alike: only -EPERM ends a session (`vpn_task.rs:852`), and the user sees the last error line, which is the gateway's message in both (`vpn_task.rs:1012-1029`) |
+
+---
+
+## 4. Integration with gpservice and engine selection
+
+### 4.1 What changes in gpservice
+
+`attempt.rs`, its events (`attempt.rs:106-137`) and its traits (`:212-234`) do not change. Neither do `auth_flow.rs`, `compat_v5.rs`, `failure.rs`, `gateway_pin.rs`, `sleep_monitor.rs` or the D-Bus interfaces, and `gateway_sessions.rs` changes in one log line only (item 7). In `vpn_task.rs` and two new modules:
+
+1. **`TunnelSpec`** (`vpn_task.rs:54-82`) gains `engine: Engine`, `rekey: RekeyPolicy` and `fallback: bool`. `TunnelSpec::new` sets the defaults (`Openconnect`, `Openconnect`, `true`), so `auth_flow.rs:421-458` and `compat_v5.rs:23-41` compile unchanged.
+2. **`Host`** (`vpn_task.rs:289-304`) gains `fn engine_settings(&self) -> EngineSettings`. `System` reads `/etc/gpservice/tunnel.conf` (§4.5); the test fakes return fixed settings.
+3. **`VpnTunnel::launch`** (`vpn_task.rs:464-508`) resolves the engine once per attempt, before the first build (§4.6). It stores the choice in the spec that the `Worker` keeps, and logs it. `Worker::reconnect` rebuilds from that stored spec (`vpn_task.rs:991`), so every rebuild of the attempt asks for the same engine; only a hand-over to openconnect changes what a native spec builds (item 4, §4.7). `tunnel_spec` is called only from `start` (`vpn_task.rs:520`), which is why the resolution belongs in `launch` and not in `tunnel_spec`.
+4. **The builder.** `VpnTunnel::new` (`vpn_task.rs:444-446`) uses `Engines` instead of `Library`. `VpnTunnel` lives as long as the service, and every attempt and every rebuild goes through its one builder (`vpn_task.rs:470`, `:991`), so `Engines` also owns the set of hosts handed to openconnect (§4.7):
+
+   ```rust
+   struct Engines {
+       openconnect: Arc<dyn Openconnect>,     // Library; a fake in L5
+       native: Arc<dyn Openconnect>,          // native::Builder: a FallbackLink when spec.fallback (§4.7)
+       handed_over: HandedOver,               // hosts handed to openconnect, shared with native::Builder
+       // native::Builder also holds `openconnect`, and FallbackLink builds its openconnect side through it
+   }
+   impl Openconnect for Engines {
+       fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
+           match spec.engine {
+               Engine::Native if !self.handed_over.contains(&spec.gateway) => self.native.build(spec),
+               _ => self.openconnect.build(spec),
+           }
+       }
+   }
+   ```
+
+   A native spec whose host is in the set builds openconnect, with the line "The native tunnel engine handed {host} to openconnect earlier; openconnect takes this connection" (info). The trait keeps its name, `Openconnect`, so the diff stays small. Renaming it is a separate mechanical change. `VpnTunnel::with` (`vpn_task.rs:448`) stays as it is for the tests, which pass an `Engines` of fakes where they test the selection.
+5. **`native.rs`** (new, about 200 lines): `TunnelSpec` to `gpst::Spec` (§4.3), `impl Link for gpst::Tunnel` with one-line forwards as in `impl Link for Vpn` (`vpn_task.rs:231-271`), `native::Builder`, and `FallbackLink`. The orphan rule allows the impl, because `Link` is gpservice's trait. Under `cfg(test)`, `native::Builder` has a second constructor that takes a closure giving, per build, one end of a socketpair and the `gpst::TestHooks` (§2.8); it builds `Network::Injected` with them, so no gpservice test opens `/dev/net/tun`.
+6. **`engine_choice.rs`** (new, about 150 lines with its tests): the file parser, its trust checks and the resolution of §4.6.
+7. **Neutral wording,** because the lines name the wrong program once the engine runs:
+   - "Attempt {n}: openconnect cannot take the request: {err}" (`vpn_task.rs:471`) becomes "Attempt {n}: the {engine} tunnel cannot take the request: {err}";
+   - "openconnect cannot start: {err}" (`vpn_task.rs:472`, `:997`) becomes "The tunnel cannot start: {err}";
+   - "Attempt {n}: openconnect started for {server}" (`vpn_task.rs:506`) becomes "Attempt {n}: the {engine} tunnel started for {server}";
+   - "Attempt {n}: openconnect ended ({end:?}): {detail}" (`vpn_task.rs:833-837`) becomes "Attempt {n}: the tunnel ended ({end:?}): {detail}";
+   - "openconnect ended with code {code}" (`vpn_task.rs:1022-1026`) becomes "The tunnel ended with code {code}";
+   - "The session on {gateway} now belongs to openconnect" (`gateway_sessions.rs:62`) becomes "The session on {gateway} now belongs to the tunnel".
+
+   The watch script matches none of these lines (§6.5).
+
+### 4.2 What moves into neutral types
+
+| Item | From | To |
+|---|---|---|
+| `Transport`, `InterfaceAddress`, `Configuration`, `Statistics`, `CertificateProblem`, `PeerCertRejection` | `crates/openconnect/src/tunnel.rs:6-94` | `tunnel-types`, re-exported by openconnect |
+| `ConnectEnd`, `VpnSessionInfo`, `VpnSessionWarning`, `LOGOUT_TIMEOUT` | `crates/openconnect/src/vpn.rs:23-147` | `tunnel-types`, re-exported by openconnect |
+| The configuration budget and route normalisation | `ffi/tunnel.rs:57-62` and `ffi/vpn.c:207-261` | ported to `tunnel_types::configuration`; the C stays for openconnect |
+| `Engine`, `RekeyPolicy` | new | `tunnel-types` |
+| `find_vpnc_script`, `find_csd_wrapper`, `check_executable` | `crates/openconnect/src/vpn_utils.rs` | **stay** (`flake.nix:84-86`, §2.9) |
+| `trait Link`, `TunnelSpec`, `Host` | gpservice | stay |
+
+### 4.3 From TunnelSpec to gpst::Spec
+
+| `gpst::Spec` | From |
+|---|---|
+| `server`, `cookie` | `spec.gateway`, `spec.cookie.expose()` |
+| `user_agent`, `client_os`, `os_version`, `client_version`, `host_id` | the spec. Missing values take the openconnect crate's defaults |
+| `client_cert` | `vetted.certificate` (`apps/gpservice/src/guard.rs:527-571`): `Credential::Pkcs11(uri)` becomes `Pkcs11 { uri, key_uri: vetted.sslkey, uid: vetted.uid }`; `Credential::File(fd)` becomes `File`, with the bytes read from the sealed copy and `key_password` |
+| `ignore_tls_errors`, `peer_cert_pin` | `vetted.ignore_tls_errors`, `spec.peer_cert_pin` |
+| `hip` | when `spec.hip`: `vetted.csd_wrapper`, else `openconnect::find_csd_wrapper()`, with `vetted.uid` |
+| `reconnect_timeout`, `mtu`, `disable_ipv6`, `no_esp`, `dpd`, `ip_family` | the spec's fields |
+| `network` | `Device { script: vetted.vpnc_script` or `openconnect::find_vpnc_script()`, `dns_domains: scoped_dns_domains(..) }` (`vpn_task.rs:186-209`) |
+| `rekey` | `spec.rekey` |
+
+Fields that do not reach the engine:
+
+- `local_hostname`, which openconnect's GlobalProtect requests do not use either;
+- `no_xmlpost`, which matters only for the sign-in;
+- `portal`, which stays in gpservice.
+
+The L5 test `the_spec_reaches_the_chosen_engine` holds `vpn_builder` (`vpn_task.rs:153-179`) and this mapping to the same inputs.
+
+### 4.4 What gpservice relies on, and how the engine provides it
+
+| Mechanism in gpservice | openconnect | The engine |
+|---|---|---|
+| `on_connected(info)` (`Run::connected`, `vpn_task.rs:643-672`) | in `setup_tun_handler`, after the connect script (`ffi/vpn.c:300-335`) | at `Event::TunnelUp`, after the connect script |
+| `on_transport_changed` (`:682-703`) | at each change of its UDP state; the first as the main loop starts | at each change of the reported transport; the first as the main loop starts |
+| `on_reconnected` (`:674-680`) | after `ssl_reconnect`, if the tun was up when it began (`oc/ssl.c:1313`, `:1360-1366`); as a paused loop resumes (`ffi/vpn.c:519-539`) | after §3.12 succeeded, under the same tun condition; as a pause resumes (§3.13) |
+| `statistics()`, polled from D-Bus | waits up to 1 s for a pipe round trip | answers at once from atomics; `None` outside `connect`; the counted events are openconnect's (`oc/mainloop.c:72-99`) |
+| resume (`Run::resume`, `:708-750`) | `pause()` | `pause()` (§3.13) |
+| smart-card check (`:925-938`) | after every end | the same, plus the early `TokenGone` end (§3.12) |
+| logout | on every quit after the main loop started | the same (§3.14) |
+| reconnect budgets | 300 s inside openconnect, then gpservice's 600 s (`vpn_task.rs:946-1004`) | the same numbers and meaning |
+| gateway route pinning (`gateway_pin.rs`) | `Configuration.gateway_ip` is the connected peer | the same value; every connection and the UDP socket use that one address (§3.4) |
+| DNS revert on stop | by interface name | the same |
+| one tunnel at a time (`Hub.line`) | per `VpnTunnel` | the same `Hub`, so it also serialises an openconnect tunnel and a native one |
+
+**Who logs out:**
+
+| Phase | gpservice ticket (`gateway_sessions.rs`) | openconnect | The engine |
+|---|---|---|---|
+| Before the main loop: setup failed or cancelled | logs out within its limit | no logout | no logout |
+| Main loop reached, before `Up` | logs out (not handed over yet) | logs out | logs out; a second logout is harmless |
+| After `Up` (`hand_over`) | never | on cancel and on every quit | on cancel and on every quit |
+| Pause | never | never | never |
+| Handed to openconnect (§4.7) | not handed over until openconnect's `Up` | owns it after its `Up` | never reached its main loop, so never logs out |
+
+**PKCS#11 in one process.** gpapi never finalises the module (`crates/gpapi/src/utils/pkcs11.rs:459-464`), so the sign-in, openconnect and the engine can share it. The engine builds its TLS configuration, and so its PKCS#11 session, at each `connect`. That is its counterpart of `gnutls_pkcs11_reinit` per attempt (`crates/openconnect/src/ffi/vpn.c:433-452`).
+
+### 4.5 Phase 1: `/etc/gpservice/tunnel.conf`
+
+The first switch needs no protocol change. The file is optional; without it everything runs on openconnect, as today.
+
+```
+# Tunnel engine: openconnect (default) or native.
+engine = native
+# Optional: the gateway hosts the engine setting applies to, space-separated.
+# Absent: every gateway.
+gateways = vpn1.example.com vpn2.example.com
+# Native engine only. Rekey policy: openconnect (default), lifetime, off,
+# or a number of seconds from 60 to 86400.
+rekey = openconnect
+# Native engine only. on (default): a gateway the engine cannot serve gets
+# openconnect for that connection.
+fallback = on
+# From phase 2 on: allowed (default) or off. off overrides any request.
+native = allowed
+```
+
+- **Location.** `/etc/gpservice/` already holds trusted scripts (`apps/gpservice/src/guard.rs:41-48`). A file there survives package upgrades, needs root to change, needs no service restart, and needs no D-Bus or protocol change.
+- **Trust.** The file is used only when it is a regular file owned by root and not writable by group or others. It is opened with `O_NOFOLLOW`, is at most 4 KiB, and sits in a directory that meets the same ownership rules. Otherwise gpservice warns "Ignoring /etc/gpservice/tunnel.conf: <why>" and uses the defaults.
+- **Format.** `key = value` lines, `#` comments, whitespace trimmed. An unknown key or a bad value is warned about and ignored. A broken file can therefore only fall back to openconnect, and a bad `rekey`, such as `rekey = 5` or `rekey = soon`, to the `openconnect` policy.
+- **Hosts** match the host part of the gateway address case-insensitively, through the parser of `host_port` (`vpn_task.rs:1160`).
+- **When it is read:** once per attempt, in `launch`, through `Host::engine_settings`. A change takes effect at the next connection.
+- **Scope.** It applies to every attempt gpservice starts, the v5 `Connect` included, because both paths reach `launch`, and the engine needs nothing the v5 spec lacks. `gpclient connect` keeps openconnect.
+- **Packaging.** No package ships the file; the README documents it.
+
+### 4.6 Resolution per attempt
+
+In `launch`, before the first build:
+
+```
+engine = file `native = off`                    -> Openconnect   (kill switch, phase 2)
+         else the request's engine, if any       (phase 2)
+         else file `engine`, if `gateways` is absent or lists the host
+         else Openconnect
+spec.engine = engine; spec.rekey = file `rekey`; spec.fallback = file `fallback`
+log "Attempt {n}: tunnel engine {engine} (from {source}), rekey {policy}"
+```
+
+The choice holds for the whole attempt, through every gpservice-level reconnect, with one exception. The set of hosts handed to openconnect (§4.7) is consulted at every build, in `Engines::build` (§4.1, item 4), not here. So a native spec for such a host builds openconnect at the attempt's first build and at each rebuild of `Worker::reconnect`. After a hand-over, the attempt's own later reconnects and every later attempt to that host therefore go straight to openconnect, without another round of the engine against the gateway.
+
+### 4.7 Handing an attempt to openconnect: `FallbackLink`
+
+With `fallback = on`, `native::Builder` returns a `FallbackLink`, which implements `Link`:
+
+1. **The engine runs first.** `connect()` runs `gpst::Tunnel::connect`. It passes a wrapper around `on_connected` and keeps the callback in an `Option`, so that whichever link reaches its `Up` takes it.
+2. **The hand-over condition.** The engine ends with `Exited(-EOPNOTSUPP)` and `unsupported()` returns a reason. By construction that means the engine ended before its main loop: it sent no logout, created no tun and ran no script. Then:
+   - gpservice logs "The native tunnel engine cannot serve this gateway: {reason}; openconnect takes this connection" at warning;
+   - it adds the host to the set that `Engines` keeps in memory until the service exits, so every later build for that host, the gpservice-level reconnects of this attempt included, goes straight to openconnect (§4.6);
+   - it builds the openconnect side through the `Openconnect` builder that `Engines` holds and shares with `native::Builder`: `Library`, which calls `vpn_builder(spec)`, in production, and the fake `Link` of the L5 tests;
+   - it calls `connect` on that link with the `on_connected` the engine never called, using the same cookie.
+3. **State follows the running link.** The callbacks set on the wrapper, a latched `disconnect`, later `pause` calls and every getter go to whichever link runs.
+
+**Unsupported causes,** all detected before the main loop. Every other failure, a TLS one included, keeps its own class, so a gateway that is down or refuses the session is never handed over.
+
+1. **NLB.** The first setup's getconfig carries NLB elements (§3.5). In a later getconfig they end the attempt instead, without a hand-over (§3.12).
+2. **A PKCS#11 key, before any connection.** For a PKCS#11 identity, `Tunnel::connect` reads the algorithm of the client certificate's SubjectPublicKeyInfo with `rustls-webpki`, and compares its AlgorithmIdentifier with the encodings for `rsaEncryption` and for `id-ecPublicKey` on P-256. Any other key, such as P-384, Ed25519 or DSA, ends with `Unsupported("client key: {algorithm} is not supported")` before the first connection. The gpapi PKCS#11 signer offers RSA-PSS and PKCS#1 with SHA-256 for RSA, and ECDSA P-256 with SHA-256 for EC, and nothing else (`crates/gpapi/src/utils/pkcs11.rs:353-366`, `:731-735`). A file identity has no such check, as ring's `any_supported_type` signs with RSA, ECDSA P-256 and P-384, and Ed25519 (§2.8).
+3. **The first handshakes.** The driver reports `ConnectFailed { Unsupported }` by the rules below for every handshake. The core acts on it only during the first setup, and only until one handshake of the attempt has succeeded; after that it treats `Unsupported` as `Tls`, which is `OutOfReach`, since a gateway that completed a handshake once can serve the engine. The rules for the rustls error:
+   - `Error::PeerIncompatible(_)` is `Unsupported`, with the variant as the reason: no common version (`ServerTlsVersionIsDisabledByOurConfig`, `ServerDoesNotSupportTls12Or13`), no common suite (`NoCipherSuitesInCommon`), no common key-exchange group (`NoKxGroupsInCommon`), and the rest of that enum. rustls returns these only for the gateway's offer, before any key is used;
+   - `Error::AlertReceived` with `ProtocolVersion`, `HandshakeFailure` or `InsufficientSecurity` is `Unsupported` only while `negotiated_cipher_suite()` is `None`. That means no ServerHello came, so the gateway refused the ClientHello itself, before any certificate was sent;
+   - **no signature scheme for the client key:** gpst wraps the identity's `SigningKey`, PKCS#11 or file, and records when `choose_scheme` returns `None`. rustls then sends an empty Certificate message (`rustls` `client/common.rs:93-119`). If that handshake fails, whatever the error, the end is `Unsupported("client key: no signature scheme the gateway accepts")`;
+   - everything else is `Tls`: an alert after the ServerHello (`HandshakeFailure` for an unknown client certificate included), a certificate refusal (`CertRejected`), a vanished token (`TokenGone`), a reset or EOF.
+4. **No next address.** An `Unsupported` handshake ends the attempt; it does not try the gateway's other addresses (§3.4). openconnect's handshake does not try them either.
+
+rustls offers TLS 1.2 and 1.3 with ECDHE and AEAD suites only. A gateway that offers only CBC suites or RSA key exchange therefore ends in rule 3, and openconnect takes it.
+
+With `fallback = off`, the same end reaches gpservice as an ordinary failure before `Up`, with the error line "The native tunnel engine does not support {reason}". The fallback is logged loudly, so an experiment for #85 cannot run on the wrong engine unnoticed. No `ConnectEnd` variant is added, so `ended_failure` stays exhaustive over the existing three.
+
+### 4.8 Phase 2: gp-protocol and the GUI
+
+**gp-protocol 1.8.0** (its own repository, on crates.io) adds, additively:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TunnelEngine { Openconnect, Native }
+
+pub struct TunnelOptions { /* the 1.7.0 fields */ #[serde(default)] pub engine: Option<TunnelEngine> }
+pub struct ConnectedInfo { /* the 1.7.0 fields */ #[serde(default)] pub engine: Option<TunnelEngine> }
+```
+
+**Compatibility.** `PROTOCOL_MIN` and `PROTOCOL_MAX` stay 6.
+
+- On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because `TunnelOptions` has no `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
+- In source it breaks struct-literal construction of `TunnelOptions` and `ConnectedInfo`. So the backend's pin (`Cargo.toml:20`, `gp-protocol = "=1.7.0"`) and the GUI's pin move to `=1.8.0` together, and each construction site gets the field.
+
+**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then openconnect), and fills `ConnectedInfo.engine`.
+
+**The GUI** (gp-client, a pull request in that repository) shows "Tunnel engine: openconnect (default) / native (experimental)" per connection. It shows the option only when the backend's version reads the field, and it shows the running engine in the connection details.
+
+The rekey policy stays out of the protocol: it is a diagnostic for #85. If one policy proves better, it becomes the engine's default, not a user option.
+
+### 4.9 Rollout
+
+| Stage | What | Way back |
+|---|---|---|
+| 0 | PRs 1 to 11 merged (§9). A release ships the engine compiled in, never chosen without the file | nothing to undo: the default is openconnect |
+| 1 | The maintainer's real-gateway stage and the #85 runs (§8.11) | `engine = openconnect` and reconnect |
+| 2 | The release notes announce the file switch as experimental | per user: the file; per gateway: `gateways` and the automatic fallback |
+| 3 | gp-protocol 1.8.0, the backend release that reads it, the GUI option (PR 12) | per connection in the GUI; per machine with `native = off` |
+| 4 | A default flip, only when all of these hold: the L4 matrix green on every release; four weeks of daily use on a real gateway with no problem line openconnect lacks; at least three external users without a regression report; #85 explained, or the engine at least equal there. openconnect stays selectable for at least two releases after the flip | the GUI option, the file, the kill switch |
+
+### 4.10 Packaging
+
+| Target | Change |
+|---|---|
+| rpm, deb, Arch, AUR (`packaging/rpm`, `packaging/deb`, `packaging/pkgbuild`, `packaging/aur`) | none: no new build input, no new runtime dependency |
+| Alpine and musl (`packaging/apk`, `packaging/docker`) | none: socket2, rustls with ring and RustCrypto build on musl; the existing Alpine build covers it |
+| Nix (`flake.nix`) | none, as long as `vpn_utils.rs` keeps its paths (§2.9) |
+| Offline tarball (`make tarball OFFLINE=1`, COPR, PPA) | the vendored crates grow by about ten small crates; `--frozen` needs the lock committed in each pull request |
+
+- **No new system library.** A CI step compares the `NEEDED` entries of the release `gpservice` with a committed list (§8.10).
+- **Size.** The engine and RustCrypto add an estimated few hundred KiB to the stripped LTO binary. PR 10 records the real number.
+- **aarch64.** AES and GHASH use the ARMv8 instructions through runtime detection.
+
+---
+
+## 5. Network setup
+
+### 5.1 Tun
+
+- **The device.** `open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC)`, then `TUNSETIFF` with `IFF_TUN | IFF_NO_PI` and no name, as gpservice asks today. The kernel's name is read back (`oc/tun.c:220-271`). The device is not persistent, so it goes away when the fd closes. It is about 60 lines over libc, wrapped in `AsyncFd<OwnedFd>`.
+- **An injected fd,** one end of a `SOCK_DGRAM` socketpair in tests, takes the same code path after `O_NONBLOCK`. In debug builds, `tun.rs` asserts that a test configuration never opens `/dev/net/tun`.
+- **Reads** take at most MTU bytes per packet, as openconnect reads them. The script sets the device's MTU to the same value (§5.4), so the kernel never hands over a longer packet.
+- **Writes:**
+  - WouldBlock or ENOBUFS: wait for writability, with at most 32 packets queued, and drop beyond that;
+  - ENOTCONN (the peer of a socketpair is gone): `TunFailed`;
+  - any other error: drop the packet and log.
+- **When.** The first time the data plane reaches `Esp` or `Tls` without a tun (`oc/mainloop.c:107-140`):
+  1. `RunScript(pre-init)`, with `TUNDEV` unset;
+  2. `CreateTun`;
+  3. on `TunUp`: `Event::Settings`, then `RunScript(connect)` with `TUNDEV` set to the name;
+  4. on `ScriptDone`: `Event::TunnelUp`, which is gpservice's `on_connected`, as in `setup_tun_handler` (`crates/openconnect/src/ffi/vpn.c:300-335`).
+
+  `TunFailed` quits with "Set up tun device failed".
+
+### 5.2 UDP
+
+**`OpenUdp`:**
+
+1. `socket2::Socket::new(Domain::for_address(remote), DGRAM, UDP)`.
+2. `set_send_buffer_size(mtu * 32)` (`oc/ssl.c:1248`).
+3. `bind((local, 0))`, where `local` is the main connection's local address (P0009). If that fails, the socket stays unbound (`oc/ssl.c:1196-1230`).
+4. Non-blocking `connect(remote)`.
+5. `tokio::net::UdpSocket::from_std`, then `UdpOpened` or `UdpOpenFailed` at once.
+
+**Receive:** `try_recv` into a buffer of `max(2048, mtu + 256)` bytes plus the trailer (`oc/esp.c:234`), until it would block or 64 datagrams have come. Any other error, ECONNREFUSED from an ICMP port unreachable included, becomes `UdpError`. The core then logs "ESP receive error: %s", closes the socket and goes back to `Probing`, as `oc/esp.c:252-273` does; from `Esp` that usually means the fallback to TLS until the next configuration (§3.6). A new socket opens only if a probe goes out before that.
+
+**Send:** `try_send`.
+
+- WouldBlock or ENOBUFS: keep that one datagram and wait for writability. Meanwhile no tun reads happen, which is openconnect's requeue.
+- Any other error becomes `UdpSendFailed`, and the datagram is dropped.
+
+### 5.3 vpnc-script
+
+**The run.** `/bin/sh -c <script>` through `tokio::process::Command` (`oc/script.c:679-738`):
+
+- the environment is gpservice's own, with the core's list applied on top (each name set or removed) and `reason`;
+- stdin is null; stdout and stderr are inherited, so they reach the journal;
+- `ScriptDone` reports the exit. A non-zero exit logs "Script '%s' returned error %d" and is otherwise ignored, as in openconnect without `configure_tun` (`oc/library.c:1883-1884`).
+
+**Order.** Scripts run strictly one after another, and a cancel never kills a running script. The disconnect script runs after the running one ends. openconnect sets no time limit either. A script still running after 10 s logs "The vpnc-script still runs (reason {reason}) after 10 s", once.
+
+**Reasons:**
+
+| Reason | When |
+|---|---|
+| `pre-init` | before the tun exists |
+| `connect` | after the tun exists, before `Up` |
+| `attempt-reconnect` | before each reconnect try, while the tun is up |
+| `reconnect` | after a successful reconnect |
+| `disconnect` | at the end, if the tun was set up |
+
+ESP coming up, the fallback to TLS and a pause run no script.
+
+**The environment** comes from `script_env::build(settings, gateway_ip, mtu, tundev, dns_domains)`, a port of `oc/script.c:303-454`:
+
+- It is computed once, from the first setup, and reused for every reason; only `TUNDEV` changes.
+- It keeps openconnect's quirks: IPv6 servers in `INTERNAL_IP4_DNS`; `INTERNAL_IP4_NBNS` only for `0.0.0.0`; the reversed route indices; `CISCO_CSTP_OPTIONS` in reverse parse order. The scripts in use read them that way.
+- A value that contains a NUL cannot be passed, so it is dropped with a warning. No other filtering applies.
+
+**Variables only the driver knows:**
+
+| Variable | Value | openconnect |
+|---|---|---|
+| `TUNDEV` | unset at pre-init; the kernel's name afterwards | `oc/library.c:1841-1884` |
+| `VPNGATEWAY` | the numeric peer address | `oc/ssl.c:524-527` |
+| `VPNPID` | gpservice's pid; the script keys its backups on it | `oc/script.c` |
+| `LOG_LEVEL` | `3`, as `vpn.c` sets trace (`crates/openconnect/src/ffi/vpn.c:377`) | `oc/script.c` |
+| `INTERNAL_IP4_MTU` | the MTU of §5.4 | `oc/script.c:313` |
+| `IDLE_TIMEOUT` | `<disconnect-on-idle>`, or unset | `oc/script.c:317-318` |
+| `GP_DNS_DOMAINS` | the scoped DNS domains, comma-joined, or empty | `crates/openconnect/src/ffi/vpn.c:419-432` |
+
+`GP_DNS_DOMAINS` differs in mechanism only. openconnect sets it with `setenv` on the whole process (`ffi/vpn.c:16-23`, `:419-432`). The engine sets it on each child explicitly, so a value left by an earlier openconnect attempt never leaks into the engine's scripts, and no `getenv` on another thread can race with it.
+
+### 5.4 MTU, routes and DNS
+
+- **MTU.** The core computes it as §3.5 says. The script sets the device MTU from `INTERNAL_IP4_MTU`; the engine never sets it itself, so the same script gives the same MTU.
+- **Routes** are all the vpnc-script's, including the gateway's host route through `VPNGATEWAY`, which `gateway_pin.rs` captures and re-asserts on resume.
+- **DNS.** The packaged script sets DNS through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on a stop, unchanged, for both engines.
+
+---
+
+## 6. Logging
+
+### 6.1 Bridge and levels
+
+- Each `Action::Log` goes to the `log` crate under target `gpst`, with openconnect's levels mapped as today (`crates/openconnect/src/ffi/mod.rs:222-238`): error becomes `warn!`, info `info!`, debug `debug!` and trace `trace!`.
+- `Level` has only those four values. "A warning" in this document names a line at error level with `cause: false`: the bridge writes it as `warn!`, as the C glue writes its `WARN()` lines (`crates/openconnect/src/ffi/vpn.h:153`), and it never becomes the last error line (§6.6). Warnings are either lines of the C glue, such as "Accepting the server certificate though %s (TLS errors are ignored for this connection)", or the engine's own lines without an openconnect counterpart: an SPI beyond 32 bits (§3.5), the rekey guards (§3.11) and a value dropped for a NUL (§5.3). A line that openconnect logs at error through `vpn_progress` is logged at error with `cause: true`, never as a warning.
+- gpservice's logger prints `[time LEVEL module] message` and applies its redaction (`apps/gpservice/src/cli.rs:89-110`). Only the module path differs between the engines.
+- Per-packet lines are trace, as in openconnect.
+
+### 6.2 Settings at the start
+
+At each `connect`, the driver logs the settings under the keys of `start_attempt` (`crates/openconnect/src/ffi/vpn.c:340-365`): `USER_AGENT`, `OS`, `CLIENT_VERSION`, `HOST_ID`, `VPNC_SCRIPT`, `CSD_USER`, `CSD_GROUP`, `CSD_WRAPPER`, `RECONNECT_TIMEOUT`, `MTU`, `DISABLE_IPV6`, `GATEWAY_IP_FAMILY`, `NO_DTLS`, `DPD_INTERVAL`, `NO_XMLPOST`, `IGNORE_TLS_ERRORS`, `SERVER_CERT_PIN`, `LOCAL_HOSTNAME`, `DNS_DOMAINS`.
+
+Two keys are new: `ENGINE: native` and `REKEY: <policy>`. A PKCS#11 URI is logged through gpapi's `redact_pkcs11_pin`.
+
+### 6.3 Lines kept word for word
+
+The engine emits openconnect's text at openconnect's level for each of these events, so the journal, issue reports and the watch script read the same for both engines. The words the watch script matches are in bold.
+
+| Event | Text | Level |
+|---|---|---|
+| ESP up | "**ESP tunnel connected**; exiting HTTPS mainloop." | info |
+| ESP fallback | "Failed to connect ESP tunnel; **using HTTPS instead**." | error |
+| ESP dead | "ESP detected **dead peer**" | error |
+| TLS dead | "GPST Dead Peer Detection detected **dead peer**!" | error |
+| P0020 | "ESP **loses most packets**"; "**ESP carried the tunnel** for %d s and received %u packets, the last %d ms ago"; "**Since few packets** came in: ..."; "**Few ESP packets** came in, but the gateway answered %d of %d probes"; "ESP failed soon after a rekey, while HTTPS works; using HTTPS **until the next login**" | error, info |
+| HIP | "GlobalProtect **HIP check due**; doing it beside the tunnel"; "GlobalProtect **HIP check done**"; "GlobalProtect HIP check failed; **trying again in** 60 seconds"; "**HIP check or report failed**"; "**HIP report submitted** successfully." | info, error |
+| Rekey | "GlobalProtect **rekey due**; preparing it beside the tunnel"; "GlobalProtect **rekey due**"; "Tunnel timeout (rekey interval) is %d minutes." | info |
+| Reconnect | "sleep %ds, **remaining timeout** %ds"; "**Reconnect failed**"; "Cookie is **no longer valid**, ending session" | info, error |
+| Logout | "Logout successful."; "**Logout failed**." | info, error |
+| Reconnect done | "**Tunnel re-established**", only where §3.12 fires `Event::Reconnected` after a reconnect (`crates/openconnect/src/ffi/vpn.c:296`) | info |
+| Pause | "Caller paused the connection" (`oc/mainloop.c:314`) | info |
+| ESP receive error | "ESP receive error: %s" (`oc/esp.c:260`, `:267`) | error |
+| Certificates | "Server certificate verify failed: %s"; "Accepting the server certificate though %s (TLS errors are ignored for this connection)"; "Accepting the server certificate though %s: it is the one the gateway sign-in verified"; "Rejecting the server certificate %s: %s" (§3.16) | info, warning, info, error |
+| Tunnel path | "Non-standard SSL tunnel path: %s" (`oc/gpst.c:582`) | info |
+| Gateway answers | the gateway's error text or JavaScript message; "Empty response from server"; "Failed to parse XML server response"; "Failed to parse non-XML server response"; "Potential IPv6-related GlobalProtect config tag <%s>: %s"; "Gateway requested a HIP report, but HIP reporting is not configured. ..." (§3.4, §3.5, §3.9) | error, the missing-gateway text at debug |
+
+Lines that are artefacts of openconnect's C or of GnuTLS get the engine's own text, since a copy would mislead:
+
+- "Failed select()" becomes "The gateway did not answer {what} within {n} s" (error). Like the line it replaces, it may become the last error line;
+- "openconnect_make_cstp_connection failed: %d" becomes "Connecting the tunnel failed: {reason}" (error). The C glue writes the original with `ERROR()`, which does not go through `attempt_log` (`crates/openconnect/src/ffi/vpn.c:505`, `vpn.h:151-156`), so it never becomes the last error line; the replacement is logged with `cause: false` for the same reason;
+- "openconnect_mainloop returned 0, reconnecting" (`crates/openconnect/src/ffi/vpn.c:534`), logged where a pause fires `Event::Reconnected`, becomes "Resuming after a pause; reconnecting" (info). The engine has no main loop that returns.
+
+### 6.4 New lines
+
+- **Per SA, when it ends** (at a rekey, reconnect, dead peer, lossy verdict, fallback, pause or end), at info:
+
+  ```
+  ESP keys 0x%08x/0x%08x retired after %d s (%s): in %u, out %u, probes %u/%u answered;
+  dropped %u with an unknown SPI (last 0x%08x), %u not authentic, %u old or repeated,
+  %u malformed; %u send errors, %u receive errors
+  ```
+
+  The SPIs are public header values, not secrets. P0020's two failure lines stay as they are. The new line gives the drop counts for every SA, not only for failed ones, so a long watch log shows silent drops before a failure.
+- **Rekey policy** after each configuration, and each rekey with its policy, login age, time since the last rekey, count and reason (§3.11).
+- **gpservice:** "Attempt {n}: tunnel engine {engine} (from {source}), rekey {policy}" (info), and the hand-over line of §4.7 (warning).
+- **The vpnc-script still runs** (§5.3).
+
+### 6.5 The watch script
+
+The passive watch script moves into the repository as `scripts/tunnel-watch.py`, with its redaction helper, in PR 10. It reads only `journalctl _COMM=gpservice` and `/sys/class/net/tun0/statistics`, so it covers both engines.
+
+- Its event pattern gains `ESP keys .* retired|tunnel engine|rekey policy|Resuming after a pause`. The last replaces the match on `mainloop returned 0` for the engine; the pattern keeps that too, for openconnect.
+- Its problem pattern gains `did not answer .* within|cannot serve this gateway|ESP receive error|Rejecting the server certificate`.
+- A test runs both patterns over the log lines the engine and openconnect produce in the same L4 scenarios (a lossy ESP, a rekey, a HIP check, a pause). It asserts that the same events match, in the same order.
+
+### 6.6 The last error line
+
+An error-level line with `cause: true` becomes the attempt's last error line, unless the attempt already has a quit reason. This ports `attempt_log` (`crates/openconnect/src/ffi/vpn.c:49-57`, P0014). gpservice shows that line to the user through `failure::detail` (`apps/gpservice/src/vpn_task.rs:1012-1029`), so it must say what ended the session, not what failed during the logout.
+
+- `cause: true` is the default for every error-level line openconnect logs through `vpn_progress`, which reaches `attempt_log`: the lines of §6.3, "Rejecting the server certificate %s: %s" and "The gateway did not answer {what} within {n} s" included.
+- `cause: false` marks the error lines the C glue writes with `ERROR()` or `WARN()`, and so outside `attempt_log`, and the engine's own warnings (§6.1). Of the glue's lines that is "Connecting the tunnel failed: {reason}" (§6.3) and the certificate line for ignored errors (§3.16). Without the flag, "Connecting the tunnel failed" would replace the cause, such as the certificate refusal, at the end of every failed first setup.
+- The driver keeps the last error line; `Tunnel::last_error_line()` returns it, as `Vpn::last_error_line()` does today.
+- Lines below error level never become the last error line.
+
+---
+
+## 7. Security
+
+### 7.1 Gateway input: parsers, bounds and the no-panic rule
+
+- **Pure parsers.** Every parser of gateway input is a pure function of bytes or strings: HTTP, GPST frames, the tunnel GET answer, gateway XML, ESP, probe answers, and the gateway's route strings, which `tunnel_types::configuration::build` normalises (§2.9). Each is a fuzz target (§8.8).
+- **Lints, a merge condition.** `gpst-core` is `#![forbid(unsafe_code)]`. Its modules `codec`, `esp`, `settings`, `script_env` and `cookie`, and the module `configuration` of tunnel-types, carry `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]`. Each exception is reviewed and commented. Arithmetic on lengths is checked.
+- **No panic.** A panic aborts gpservice (`Cargo.toml:69`, `panic = 'abort'`). Fuzz-lite therefore runs in every `cargo test` with debug assertions on, so an overflow shows up as a failure.
+- **Bounds.** Every allocation driven by gateway input has one:
+
+| Input | Bound |
+|---|---|
+| HTTP headers | 64 headers, 16 KiB |
+| HTTP body | 1 MiB |
+| tunnel GET answer | 512 bytes before a decision |
+| GPST frame | 16 + 65535 bytes |
+| datagram | `max(2048, mtu + 256)` plus the trailer |
+| HIP wrapper output | 1 MiB + 1 byte read, then refused |
+| `Configuration` | 1024 bytes per text, 256 entries, 16 KiB in total |
+
+### 7.2 Constant-time checks
+
+- **CBC:** `hmac::Mac::verify_truncated_left`, which compares through `ctutils`.
+- **GCM:** the `aes-gcm` detached decryption, which checks the tag through `ctutils`.
+- `esp/sa.rs` has no `==` on a MAC or a tag. Review checks that, and an L1 test asserts that a flipped byte in any position fails without touching the window or any counter but `forged`.
+- Probe payloads and SPKI hashes are not secrets and need no constant time.
+
+### 7.3 Certificates and connections
+
+- The rules of §3.16. A pin never overrides a bad handshake signature.
+- Background connections accept only the session's key when WebPKI fails (`KnownKey`), as openconnect's background does.
+- After a redirect to another host, every connection is verified against the new name under the main policy.
+- The engine opens no listening socket. All its traffic goes to the gateway's one address: TCP connections and the UDP socket alike.
+
+### 7.4 Privileges and processes
+
+gpservice runs as root. The engine runs inside it and uses that privilege for the tun only. It needs `CAP_NET_ADMIN`, which gpservice has.
+
+**The vpnc-script** runs as root, as with openconnect. Its path comes from `Vetted` or the packaged default, which `guard.rs` already checks.
+
+**The HIP wrapper** gets the same resulting state as `set_csd_user` (`oc/auth.c:1140-1206`) and `run_hip_script` (`oc/gpst.c:1433-1604`) give it:
+
+| Property | How the engine gets it |
+|---|---|
+| its own process group, in gpservice's session | `Command::process_group(0)`. openconnect calls `setpgid(0, 0)` in the child (`oc/gpst.c:1546`) and in the parent (`:1508`); its later `setsid()` fails for a group leader, so the session is the same |
+| the CSD user's primary group and no supplementary groups, when the uid differs from gpservice's | `Command::gid(gid)` and `Command::uid(uid)`. std calls `setgroups(0, NULL)` itself when root sets a uid. The gid follows the openconnect crate's rule: no passwd entry, or group 0 for a non-zero uid, refuses the run (`crates/openconnect/src/vpn.rs:725-742`). gpst ports that rule with its tests |
+| `HOME` and the working directory from the passwd entry, only when the uid differs | resolved through `uzers` before the spawn; `Command::env("HOME", ..)` and `current_dir` |
+| only stdout open; stdin and stderr on `/dev/null` when the uid differs | `Stdio::null()` and a pipe; in `pre_exec`, `close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)` marks every inherited descriptor close-on-exec, with an `fcntl(FD_CLOEXEC)` loop before Linux 5.11 |
+| an empty signal mask | std empties the mask in the child before `exec` |
+| `APP_VERSION` replaced | `env_remove`, then `env` (`oc/gpst.c:1404-1430`) |
+| no secret cookie field on the command line | the arguments of §3.9 (P0008) |
+| killed with its group at 60 s or at the end | `killpg(pid, SIGKILL)`, then a wait |
+
+std applies the gid, the groups and the uid before it sets the process group, while openconnect sets the group first. Setting one's own process group needs no privilege, so the result is the same. `std::process::Command::spawn` returns only after `exec` succeeded, so the process group exists before the driver could ever kill it. `pre_exec` makes only async-signal-safe system calls and takes no lock, so a wrapper spawned while another thread holds the log lock cannot hang (`crates/openconnect/src/ffi/vpn.c:108-119`).
+
+### 7.5 Secrets
+
+- **Never logged, at any level:** ESP keys, the cookie or any of its values, the PIN, and getconfig or HIP XML bodies. `Cookie`, `EspKeys` and `Packet` have a redacted `Debug`. An L3 test runs a full scenario at trace and searches every line for key hex, the `authcookie` value and the PIN (§8.4).
+- **Zeroized on drop:** `Cookie` and `EspKeys` (`zeroize`). The `gpst::Spec` cookie string is moved into a `Cookie` in `Tunnel::new`.
+- **No command line carries** `authcookie` or `persistent-cookie`.
+- **Real-gateway material** (getconfig answers, captures, logs with addresses) never enters the repository. The golden vectors use test keys from gp-testgw only. The parser check against a real document reads a local file named by `GP_REAL_CONFIG` and prints only field names (§8.11).
+
+### 7.6 The configuration file
+
+`tunnel.conf` is trusted only under the rules of §4.5. It can select an engine and a rekey policy, nothing more: no paths, no programs, no certificates.
+
+---
+
+## 8. Tests
+
+### 8.1 Levels and ground rules
+
+| Level | What | Crate and place | Runs |
+|---|---|---|---|
+| L1 | codecs and components | `gpst-core` unit tests, `tunnel-types` tests | `cargo test`, CI |
+| L2 | the core in virtual time against `SimGateway`, every scenario | `gpst-core/tests/sim/` | `cargo test`, CI |
+| L3 | the driver on loopback: rustls, UDP, a socketpair tun, child processes | `gpst/tests/`, with gp-testgw's real shell | `cargo test`, CI; slow ones `#[ignore]` |
+| L4 | openconnect and the engine through the same real-time scenarios | `tunnel-compare` | `#[ignore]`, by hand, or a manually started workflow |
+| L5 | gpservice with each engine behind `Link` | `apps/gpservice` tests | `cargo test`, CI |
+| L6 | a real gateway | by the maintainer only | §8.11 |
+
+Ground rules for every automated test:
+
+- Gateways listen on loopback addresses (127.0.0.0/8) only, and that is asserted before a client starts.
+- A socketpair is the tun.
+- A recorder replaces the vpnc-script: it writes its environment to a file and never touches the host.
+- No system D-Bus, no root, no sudo.
+- Fixed seeds.
+- Builds and tests run one cargo command at a time (`scripts/cargo-serial`) in the memory-capped build container.
+
+### 8.2 L1: unit tests
+
+Each row names the tests a module must have; the source in parentheses is what the test reproduces.
+
+| Module | Tests |
+|---|---|
+| `codec::gpst` | the 16-byte header (`oc/gpst.c:2656-2665`); ethertype 0x86DD for IPv6; the keepalive frame; frames split or joined across reads; bad magic and unknown ethertype end the session; a keepalive answer with a non-zero tail is accepted; every frame counts for DPD |
+| `esp::sa` | CBC and GCM padding; next header 4 and 41; the first sequence number is 1; the MAC covers SPI, sequence, IV and ciphertext; MAC lengths; the GCM nonce is salt then wire IV; AAD is SPI then sequence; no extra MAC with GCM; wire header 16 or 24 bytes; bad pad bytes rejected; a pad length beyond the payload rejected; unknown next header dropped; short datagrams dropped; CBC IV chaining (`oc/gnutls-esp.c:410-416`); `the_gcm_iv_comes_from_the_rng` (each packet's wire IV is the next 8 bytes of the test `Rng`, and no two of 10,000 packets share one; a failing `Rng` drops the packet with its line) (`oc/esp.c:175-179`); the exhaustion marks, with a counter started near them: the rekey request at 2^32 - 2^20, and nothing sealed at 2^32 - 1 (§3.17, row 6) |
+| `esp::replay` | the 41 checks of `oc/tests/seqtest.c:45-85` in order; a forged packet does not move the window; wrap at `0xffffffff` (`oc/esp-seqno.c:55-58`). Equality with the C oracle runs in tunnel-compare (§8.7) |
+| `esp::keys`, `settings` | no packet under the old SPI after new keys (P0018); unknown SPI counted; key bits not a multiple of 8, or hex not matching them, rejected (`oc/gpst.c:437-450`); GCM keys carry 4 salt bytes; directions not mixed up; inbound counts restart with new keys; `a_first_config_without_esp_keys_keeps_esp_off_for_the_session` (`crates/openconnect/src/ffi/vpn.c:511-512`); an encryption key too long is cut and one too short zero-filled and logged at debug; each MAC key used at its own length (§3.5) |
+| `codec::xml`, `settings` | one test per getconfig element of §3.5, present, absent and malformed, against openconnect's reading (`oc/gpst.c:536-800`), `quarantine`, `connected-gw-ip`, the NLB-only elements, `ipsec-mode` and an unknown child of `<ipsec>` included, each with its line or none; rekey at timeout minus 60 (`oc/gpst.c:584-589`); `<timeout>` and `<lifetime>` read as `atoi` reads them; DPD 10 s unless forced, a forced 1 raised to 2, keepalive follows (`:788-792`, `oc/library.c:1303-1310`); a non-standard `ssl-tunnel-url` is used and logged, one with a space or a control character is `Invalid`, a missing one keeps the path; SPI `0x` prefix, sign and trailing text as `strtoul` reads them, and a value beyond 32 bits keeps its low 32 bits; a later configuration without `udp-port` keeps the UDP target; DNS servers de-duplicated, at most 3; suffixes joined with spaces; route order reversed; `gw-address` `0.0.0.0` valid; the IPv6 probe address wins with an IPv6 client; incomplete ESP config means TLS only; MTU computed when 0, and from the TLS calculation with `no_dtls`; "errors getting SSL/VPN config" is `Refused`; each NLB element gives `NotSupported`; the recovery pass (BOM, bare `&`) and nothing more |
+| gateway errors | `an_html_or_javascript_answer_is_parsed_as_openconnect_does` and its siblings, one per branch of §3.4 (`oc/gpst.c:214-356`): the four refused texts give `Refused`, the two missing-gateway texts `NoSuchGateway` and other texts `Invalid`, each in `<error>` and in a prelogin `<msg>`, with its log level; `<response status="error">` without `<error>` and a prelogin error without `<msg>` give `Invalid`; a prelogin `Success` goes to the request's parser, so getconfig gives `Invalid` and the logout succeeds; `<challenge>` gives `Invalid`; a JavaScript `Error`, bare or in `<html><body>`, logs its message at error and gives `Invalid` (§3.17, row 20); a JavaScript challenge and other non-XML give `Invalid`; escapes in the message decode as JSON; an empty body gives `Invalid`; 502 on the tunnel GET is `Refused` |
+| `form`, `cookie` | the getconfig body for Linux, Windows and macOS, with and without a previous address and host id (`oc/gpst.c:870-921`); `filter_opts` keeps or drops whole keys (`:82-105`); the HIP check body; the csd token; a HIP report over 1 MiB or with a NUL refused; the tunnel GET; `START_TUNNEL` is exactly 12 bytes, and bytes after it in the same read reach the frame decoder (§3.17, row 2); the HIP check answer forms; the logout waits 5 s |
+| `codec::http` | header order and X-Pad (`oc/http.c:865-890`); status mapping (`:961-996`); keep-alive and retry once (`:787-801`, `:907-957`); a `Location` on 401, 403, 512 or 302 gives `Invalid`, and on 200 is ignored (`:963-979`); each row of the redirect table of §3.4: another host switches the host and clears the jar; the same host and port, an empty or `#` value, a non-https scheme and an unparsable `https://` change nothing, the last two with their lines; an absolute or relative path changes nothing, the next request and the tunnel GET use the original path (`:646-728`, `oc/gpst.c:928-946`) |
+| `esp::probe` | openconnect's ICMP echo byte for byte, IPv4 and IPv6 (`oc/gpst.c:2735-2801`); payload sizes per suite; each check of the answer rule of §3.7 fails the answer on its own: version, protocol or next header, source, echo-reply type, length and payload, and an answer passes with any id, sequence number and checksum, and with bytes after the payload (`:3001-3034`); probe sequence numbers follow the counter |
+| `esp::mtu` | for every suite, IPv4 and IPv6, path MTU 1280 to 9000: an MTU packet fits the path and MTU + 1 does not (`oc/tests/gp-esp-mtu.c:46-55`, which checks 1500); a path below 1280, 576 included, gives the MTU of a 1280-byte path, as openconnect raises the base to 1280 (`oc/mtucalc.c:83-88`), so such a packet does not fit that path; a user MTU is a payload budget from which the overhead is subtracted; the TLS MTU is the MSS minus 5, or without an MSS the path less the TCP and IP headers and 5. Equality with the C oracle over 576 to 9000 runs in tunnel-compare (§8.7) |
+| `timers` | rekey due at last + interval; DPD at `last_rx + dpd`; repeated after `dpd/2` in whole seconds, 1 s for DPD 3 and DPD 2 (`oc/mainloop.c:498`); dead after `2*dpd`; keepalive after silence, not while data waits; HIP hourly unless forced; `poll_deadline` is the earliest due time; each rekey policy of §3.11 with `T` and `L` of 61, 120, 60, 30, 1, 0, -5, `abc` and absent: `T - 60` without the floor above 60, the floor with a warning from 1 to 60, no timed rekey with a warning at 0 and below and for text, no warning when absent; `max(L - 60, floor)`; `Interval` as given; a remaining-lifetime gateway (each `L` smaller by the time elapsed) gets one rekey 60 s before the end and then the floor, never a shrinking series; `Backoff`: waits of 10, 20, ... s up to 100 s and then 100 s, each taken from the budget after the wait, and the end once a try fails with the budget at 0 or below (`oc/ssl.c:1328-1357`) |
+| `core::data` (transport) | the burst of three on entering `Probing`; a repeat 1 s after `esp_last_tx` while the counter is at most 5, so up to sequence 6, with a data packet that left also setting `esp_last_tx`, and DPD and health probes raising the counter without setting it (`oc/esp.c:444-470`, `:595`); a new attempt every 60 s, counter 1; a probe answer goes to `Esp` and closes the main connection; the fallback at `attempt_started + 5 s`; a lossy verdict falls back at once; ESP dead at `last_rx + 2*dpd` goes to `Probing` with the same keys; a TLS start drops the SA; `transport_events_follow_openconnects_order`; `new_keys_restart_the_bring_up_probe_count` (P0020); `a_pause_keeps_the_probe_count_and_last_tx` (the counter at most 5 and nothing sent over ESP in the last 1 s: one probe and the fallback in the same `handle`; ESP data sent within the last 1 s, or the counter above 5: a new attempt with counter 1, and `Esp` again on an answer) (§3.13); `a_udp_receive_error_falls_back_without_counting_a_failure` (from `Esp` after 5 s: the line, `CloseUdp`, TLS in the same `handle`, no `failed()`; within 5 s: a new socket at the next probe); `deadline()` arms no window timer below 5 sends |
+| `core::reconnect` | `reconnects_wait_10_20_and_so_on_up_to_100_s_within_the_budget` (a 300 s budget and every try refused at TCP: tries at 0, 10, 30, 60, 100, 150, 210, 280 and 360 s, "sleep %ds, remaining timeout %ds" before each wait, then "Reconnect failed", a logout and `Exited(-EIO)`; a 1000 s budget reaches waits of 100 s and keeps them; the time a try takes is not taken from the budget) (`oc/ssl.c:1328-1357`); `a_refused_cookie_ends_the_reconnects` (each source of `Refused` at a reconnect try: 401, 403, the four texts in `<error>` and in a prelogin `<msg>`, "errors getting SSL/VPN config", a changed address, 502 on the tunnel GET: "Cookie is no longer valid, ending session", no further try, a logout, `Exited(-EPERM)`) (`oc/ssl.c:1340-1343`); `a_512_at_a_reconnect_is_tried_again` (512, then 200 after the 10 s wait: up again, `Event::Reconnected`); `a_pause_during_the_reconnect_loop_restarts_it` (a pause during a wait: "Resuming after a pause; reconnecting" and `Event::Reconnected` at once, with the tun up and with it not yet up, then a try at once with a fresh budget and a 10 s interval) (`oc/ssl.c:1351-1352`, `crates/openconnect/src/ffi/vpn.c:519-539`); `a_tls_dead_peer_reconnects` (in `Tls`, a silent gateway: the dead peer line at `last_rx + 2*dpd`, the tunnel connection closed, `attempt-reconnect`, a setup, `reconnect`, "Tunnel re-established" and `Event::Reconnected`); `a_closed_tunnel_connection_reconnects`; `out_of_reach_means_reconnect_not_the_end` (-EIO from the tunnel GET of a fallback); `a_cancel_during_the_reconnect_loop_quits_with_a_logout`; `nlb_elements_at_a_reconnect_end_the_attempt` (each NLB element in a reconnect try's getconfig: no further try, "Reconnect failed" then the NLB line as the last error line, a logout, `Exited(-EOPNOTSUPP)`, `unsupported` unset) (§3.12); `a_vanished_token_ends_the_reconnects_at_once` (`ConnectFailed { TokenGone }` at a try: no further try, `Exited(-ENODEV)`) |
+| `core::conn` | `each_address_gets_10_s_to_connect` (two addresses, the first silent: `Close` at 10 s, then the second under a new `ConnId`) (`oc/ssl.c:136-170`); `refused_moves_to_the_next_address_at_once`; `a_handshake_failure_tries_no_next_address` (`Tls` gives `OutOfReach`, the second address untouched) (`oc/gnutls.c:2274`); every address failed gives `OutOfReach`; the address that connected serves every later connection and the UDP target; the exchange's 30 s deadline includes the connect |
+| `core::setup`, `core::hip` | `no_dtls_sends_the_tunnel_get_in_the_first_setup` (no SA, the GET on the main connection, the TLS MTU) (§3.17, row 1); NLB elements at the first setup give `NotSupported` before the HIP check, with `unsupported` set, no logout, no tun and no script (§4.7); each row of the wrapper-failure table of §3.9 gives its failure, a spawn failure `Invalid` (§3.17, row 8), none `OutOfReach`; the 60 s wrapper timer sends `Abandon` |
+| `core::background` | `a_pause_or_cancel_stops_the_background_work_and_makes_it_due_again`, and the same on entering `Probing` and at a reconnect: the connection closed, the HIP task abandoned, a prepared connection freed except the one the rekey takes, the stopped check or rekey due at the next check (`oc/gpst.c:1993-2013`, `:2374-2377`); `a_rekey_due_during_a_hip_only_run_joins_it` (the run's `rekey` flag set, §3.10: one connection with [hipreportcheck, getconfig, hipreportcheck], then the reconnect on it); `out_of_reach_between_two_other_failures_resets_the_count` (other, out of reach, other: three retries 60 s apart and no quit; other, other: the quit with a logout) (`oc/gpst.c:2069-2081`); `Refused` and `BadCredentials` quit; `TokenGone` counts as out of reach; the check order in `Esp` and in `Tls` (§3.10); NLB elements in a rekey's getconfig end the attempt as at a reconnect (§3.12); `the_sequence_numbers_never_wrap` (a counter started near the end: a rekey at 2^32 - 2^20 under every policy, `off` included, logged with the reason "ESP sequence numbers used up"; at 2^32 - 1 the fallback to TLS) (§3.17, row 6) |
+| `esp::health` | the P0020 rules one by one: window of 2 s with at least 5 sent and ratio 2; five answers end probing for 10 s; six unanswered leave ESP only with `answers_probes`; a 5 s silence is left to DPD; one silence forgiven; a probe that did not leave does not count; lossy within 10 min of a rekey keeps TLS until the next login; a silent failure after a rekey counts only the second time; ESP that lived 10 min forgets failed rekeys; `answers_probes` survives a rekey; the failure report names what came in and what was dropped; a window that spans a suspend |
+| `verify` | each row of §3.16; the pin as gpapi computes it; `KnownKey` only on WebPKI failure; the `Acceptance` each verdict gives |
+| `script_env` | the environment for each getconfig document of the fixed corpus, against the environment PR 3 captured from openconnect for it (§8.7); the generated corpus runs against openconnect live in PR 9 |
+| `tunnel_types::configuration` | the budget, in tunnel-types' own tests; route normalisation equal to `vpn_split_route` on a generated corpus, in tunnel-compare through `openconnect::testing::split_route` (§2.9) |
+
+### 8.3 L2: the core in virtual time
+
+`SimGateway` is the sans-IO `GatewayModel` of gp-testgw, described below, in a virtual-time shell. The harness drives a `Core` and the model with one virtual clock and a `Device` that pings every 50 ms.
+
+- **Signer time.** The model can delay a handshake to stand in for a slow PKCS#11 signature.
+- **Rows.** Every row of the matrix of §8.5 runs at 100 seeds, in well under a second per seed, with the exact expectation of its "L2" column.
+- **Invariants.** After every step, `check_invariants()` holds and `End` is final.
+- **Limits.** The harness uses `Limits::OPENCONNECT` with the scenario's DPD, rekey and HIP intervals, which are compressed as the existing tests compress them.
+
+**gp-testgw** replaces `crates/openconnect/src/test_gateway.rs` and the Python gateway's knobs:
+
+- **`GatewayModel`.** Inputs: accept, bytes and close per connection, datagram, tick. Outputs: send, close, datagram, records.
+  - It parses HTTP and GPST frames as byte streams. A strict mode asserts openconnect's one message per record, for the openconnect runs.
+  - Keys and SPIs are random and distinct per direction and per configuration, for every suite.
+  - It echoes ICMP over ESP and over TLS.
+  - It records every request in full, and every arrival as `(time, transport, spi, seq, inner id and seq)`.
+- **Faults** on the scenario's timeline: first-answer delay, outage (which also freezes open connections), ESP loss keyed on the packet's content, bad SPI instead of loss, probes unanswered after a time, data answered one in k, data unanswered after a time, strays on the old SPI, ESP ignored after a time, HIP check dropped, redirected or refused on later connections, getconfig or tunnel GET refused on later connections (401, 403, an error text in either form, 502) or answered 512, HIP report needed, listener gone after the first connection, the listener refusing connections from one time to another, silence at the handshake, getconfig or HIP check, no listener, full backlog, unanswered logout, redirect to a second listener with its own certificate, NLB elements in the getconfig, the UDP socket closed after a time (an ICMP port unreachable at the client), the tunnel connection no longer read from a time on, and `RefuseRenegotiation`.
+- **`RefuseRenegotiation`** replaces `renegotiation_refusing_gateway` (`crates/openconnect/src/test_gateway.rs:281-314`), which serves only the openconnect crate's `a_refused_renegotiation_keeps_the_socket_until_the_connection_closes` (`crates/openconnect/src/vpn.rs:1521-1552`). The listener is TLS 1.2 only, allows client renegotiation (`SslOptions::ALLOW_CLIENT_RENEGOTIATION`), and has a client-hello callback that lets the first ClientHello of a connection through and answers a second one with a fatal `handshake_failure` alert, as the GnuTLS gateway did. It then reports whether the client closed the connection within 1 s. The test moves onto it unchanged in its assertions. rustls never renegotiates, so the engine has no such test.
+- **The real shell.** std threads, OpenSSL's `SslAcceptor`, one thread per connection, one for UDP and one for time, with the model behind a mutex.
+- **Certificates.** gpapi's certificate issuance, today `pub(crate) fn issue` in the `cfg(test)` module `crates/gpapi/src/test_support.rs:34`, moves in PR 2 into the `testing` module that the `test-support` feature exposes (`crates/gpapi/src/lib.rs:15-16`), which gpapi's own tests then use too. The module becomes `cfg(any(test, feature = "test-support"))`. gp-testgw issues with it a test CA and, under that CA, a valid, an expired, a not-yet-valid and a wrong-host certificate, plus a self-signed one for an unknown issuer. The engine trusts the test CA through `TestHooks::roots` (§3.16). openconnect takes no CA file (`crates/openconnect/src/vpn.rs:1419-1427`), so its runs accept the shell's certificate with `ignore_tls_errors`, as its tests do today; in L4 both engines run that way, and the certificate rules are tested in L3.
+- **Independent crypto.** Its ESP and framing are its own, on OpenSSL. That makes three implementations that must agree: the engine on RustCrypto, openconnect on GnuTLS, and gp-testgw on OpenSSL.
+- **Shared loss.** Loss is keyed on content (`hash(seed, direction, inner id, seq)`), so two clients that send the same pings lose the same pings, whatever their probe counts and timing.
+
+### 8.4 L3: the driver on loopback
+
+| Test | Asserts |
+|---|---|
+| `link_contract` | against `gpst::Tunnel` directly: `on_connected` once with the session info; the first transport event as the loop starts; `on_reconnected` per pause, before the gateway answers; `configuration()` keeps the setup's settings after a reconnect; `statistics()` is `None` outside an attempt and never waits; `disconnect()` before `connect()` gives `Cancelled` without contacting the gateway; the end codes |
+| certificates | each row of §3.16 against the shell's certificates, with its log line; `a_pin_never_overrides_a_bad_handshake_signature`; `the_background_connection_needs_the_sessions_key` (another self-signed key on the second connection is refused, then retried); `a_redirected_session_verifies_the_new_host`; `the_tunnel_trusts_the_system_store_alone` (a source check, as openconnect's counterpart is, `crates/openconnect/src/vpn.rs:1419-1427`: `Tunnel::new` takes its roots from `rustls-native-certs` alone; the only other root source is `TestHooks::roots`, which exists only under the `testing` feature; no CA file and no check turned off, so the distrust records of the system store apply; the CI guard of §8.10 keeps the feature out of gpservice's normal build) |
+| TLS classification | `tls_failures_are_classified_as_section_4_7_says`, against the shell: a TLS 1.2 listener with CBC suites only, and one that refuses the ClientHello with `handshake_failure`, give `Unsupported` at the first setup, and `OutOfReach` when the shell switches to them after a handshake of the attempt succeeded; a listener that demands a client certificate and refuses the one sent gives `OutOfReach`; an `Unsupported` handshake tries no second address. The key check of §4.7 on its own: it passes the SPKI of an RSA and a P-256 certificate, and refuses P-384, Ed25519 and DSA for a PKCS#11 identity only |
+| statistics | `statistics_count_tun_packets_and_bytes`: over ESP and over TLS, a packet read from the tun counts as sent, also when it is dropped later, and a packet written to the tun counts as received; probes, keepalives, DPD frames and HTTP exchanges do not count (`oc/mainloop.c:72-73`, `:98-99`) |
+| `a_handshake_that_blocks_in_the_signer_does_not_stop_esp` | a test signer (`TestHooks::client_cert`) that sleeps 3 s while ESP pings flow: the longest gap stays under 100 ms |
+| `a_cancel_during_a_blocking_signature_ends_within_1_s` | |
+| `a_slow_signer_during_a_dead_peer_delays_only_the_reconnect` | TLS dead peer while the test signer takes 3 s: recovery is later by the signing time only |
+| `a_vanished_token_ends_the_attempt_at_once` | a test signer that fails and a `token_present` hook that says false (§2.8): `Exited(-ENODEV)` at the first setup and at a reconnect, without a second try; with the hook saying true, the same failure is `OutOfReach` and retried (§3.12) |
+| `a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel` | TLS only; gp-testgw sets a small `SO_RCVBUF` on the tunnel connection and stops reading it 1 s before the rekey falls due, while the device sends bulk traffic until the driver holds unwritten bytes for that connection, which the test asserts at the moment the rekey falls due: the rekey still opens the background connection, runs [hipreportcheck, getconfig, hipreportcheck] there and reconnects on it (§3.17, row 18) |
+| HIP wrapper, as the test user | arguments; no secret cookie field; `APP_VERSION`; an empty signal mask, read by a test script from `/proc/self/status`; only stdout open; its own process group; killed with its group at the limit, shrunk through `TestHooks::limits`; the 1 MiB limit; a wrapper that cannot be spawned gives `Invalid` (§3.17, row 8); no hang while another thread holds the log lock. The uid and gid change runs only as root, `#[ignore]` |
+| vpnc-script | the recorder's environment equals openconnect's for each document of the corpus (§8.7); scripts run in order and never overlap; a cancel during `connect` runs `disconnect` after it; the tun comes up only once a transport carries |
+| UDP | `udp_binds_to_the_tls_connections_local_address` (P0009, on 127.0.0.2); `an_icmp_port_unreachable_moves_the_tunnel_to_tls` (the gateway's UDP socket closes after ESP carried for 10 s: "ESP receive error", the socket closed, the fallback in the same step, no "ESP carried the tunnel" line, ESP back only after the next rekey); `the_first_address_that_connects_is_kept` (`TestHooks::resolve` gives gp-testgw on 127.0.0.2 first and, second, a listener on 127.0.0.1 that records any contact: every connection and the UDP socket go to 127.0.0.2, and the second listener sees nothing; with nothing on the first, every connection goes to the second) |
+| tun | a socketpair tun whose peer closed ends the attempt; `the_tunnel_never_opens_dev_net_tun_in_tests` |
+| logging | `secrets_never_reach_the_log`: a full scenario at trace with no key hex, no `authcookie` value and no PIN in any line; `the_retired_keys_line_names_every_drop_class`; the lines of §6.3 appear at their levels; `the_last_error_line_is_the_cause_not_the_logout` (a refused certificate, a dead peer that ends in "Reconnect failed", and a quit whose logout fails each leave the cause as the last error line, never "Connecting the tunnel failed" or "Logout failed", as `crates/openconnect/src/vpn.rs:780-792` and `:961-1010` assert for openconnect); "Tunnel re-established" after each reconnect with the tun up, and not after one before it |
+
+### 8.5 The scenario matrix
+
+Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three seeds for the loss rows). The openconnect column is the baseline from runs on 2026-12-21, which PR 3 records again with the build id. DPD is 2 to 3 s, the rekey 15 to 20 s and HIP 12 to 15 s, compressed as the existing tests are (`crates/openconnect/src/vpn.rs:1160`). With whole-second halves, DPD 2 and DPD 3 both repeat after 1 s (§3.6).
+
+| Scenario | Setup | openconnect | The engine must also | L2 expectation | Green from |
+|---|---|---|---|---|---|
+| `hip_check_beside_esp` | ESP, HIP 15 s, 7 s first answer | gap 0.05 s | gap at most 0.1 s; background connection = [hipreportcheck] | no gap above 2 ping intervals | 6c |
+| `hip_check_beside_tls` | TLS only, HIP 15 s, 7 s | gap 0.05 s | the same | the same | 6c |
+| `rekey_beside_tls` | TLS only, rekey 15 s, 7 s | gap 0.05 s | the same; rekey connection = [hipreportcheck, getconfig, hipreportcheck, GET] | gap at most one round of those requests | 6c |
+| `rekey_beside_esp_with_a_slow_gateway` | ESP, rekey about 1 s, 3 s first answer | gap under 1 s | connection 0 = [getconfig, hipreportcheck]; connection 1 = [hipreportcheck, getconfig, hipreportcheck] (`vpn.rs:1205-1230`) | exact request order | 6c |
+| `total_silence` | all ESP lost 3 s after the configuration | 6.84 s to TLS | TLS within `2*dpd` + 1 s, plus 5 s for a configuration over 60 s old | tunnel GET at `last_rx + 2*dpd` (+ 5 s when over 60 s) | 6b |
+| `outage_18_s` | outage from 10 to 28 s | gap 18.78 s | no session end; gap at most the outage plus openconnect's recovery | recovery at the first try after the outage, per the backoff | 6b |
+| `outage_right_after_a_rekey` | rekey 18 s, outage from 20 to 32 s | gap 13.88 s | the same | the same | 6c |
+| `loss_25_percent` | 25 % from config 1 + 3 s | stayed on ESP, gap 0.30 s | stay on ESP | no verdict | 6b |
+| `loss_60_percent` (3 seeds) | from config 1 + 8 s; and from config 2 + 6 s | lossy verdict, gaps 0.40 to 0.65 s | verdict no later; TLS until the next login within 10 min of a rekey | verdict after exactly the probes §3.8 prescribes | 6c |
+| `loss_90_percent` | from config 2 + 6 s | verdict 15 s after the rekey, gap 3.05 s | the same or sooner | as above | 6c |
+| `loss_95_percent` (3 seeds) | from config 1 + 8 s | gaps 2.60 to 4.40 s | the same or better | as above | 6b |
+| `loss_answered_with_an_unknown_spi` | 90 % answered on SPI `0xbad` | no switch in 30 s, gap 3.20 s | reproduce openconnect, count unknown SPIs | stays on ESP while `answers_probes` is unset, as openconnect | 6b |
+| `one_way_traffic` | data unanswered 9 s after the configuration, probes answered | 5 of 5 probes answered, stayed on ESP | stay on ESP, no flapping | no verdict | 6b |
+| `stray_packets_on_old_spis` | every 5th answer on the previous SPI after a rekey | gap 0.10 s | gap at most 0.15 s; window undamaged | dropped as `unknown_spi` | 6c |
+| `upload_with_few_answers` | probes unanswered after 3 s, 1 in 4 data answered | stayed on ESP, gap 0.20 s | stay on ESP | no verdict | 6b |
+| `probes_answered_only_while_esp_comes_up` | lossy ESP after each rekey | TLS after the first rekey, never back | the same request order on 4 connections (`vpn.rs:1232-1258`) | exact | 6c |
+| `hip_check_dropped`, `_redirected`, `_refused` | on later connections | recorded anew in PR 3 | retry after 60 s; quit with a logout when refused | exact | 6c |
+| `hip_report_needed` | | | report submitted, tunnel up | | 6a |
+| `gateway_gone_after_the_first_connection` | | | the tunnel stays while it works; the background retries every 60 s | | 6c |
+| `silent_at_handshake`, `_getconfig`, `_hip_check` | | gives up after 30 to 32 s | the same or sooner; a cancel within 1 s | ends at 30 s exactly | 6a |
+| `no_listener` | nothing listens on the port | a negative `Exited` at once (`vpn.rs:926-951`) | `Exited(-EIO)` at once | `Exited(-EIO)` at once: `Refused` from every address | 6a |
+| `full_backlog` | the listener's backlog is full, so the SYN goes unanswered | `-EIO` after 10 to 12 s (`vpn.rs:1391-1417`) | the same | `-EIO` at 10 s per address | 6a |
+| `udp_port_unreachable` | the gateway's UDP socket closes 10 s after ESP came up | recorded in PR 3 | the same `time_to_tls` and `switches`; ESP back at the next rekey | "ESP receive error", TLS in the same step, no health failure (§3.6) | 6b |
+| `unanswered_logout` | | ends after 5 to 7 s | the same | 5 s plus the disconnect script | 6a |
+| `pause_and_disconnect_at_each_stage` | | the end codes of `vpn.rs:1329-1336` | the same class (§3.13) | `Cancelled`, or `Exited(-EINTR)` | 6a |
+| `pause_on_esp`, `pause_on_esp_quiet` | ESP carries the tunnel; a pause at 20 s. `_quiet`: no pings from 18 to 21 s | recorded in PR 3 | `on_reconnected` at once; ESP back no later | `pause_on_esp`: a new attempt at once, one probe from a new socket, `Esp` on its answer, no tunnel GET; `_quiet`: one probe and the tunnel GET in the same step (§3.13) | 6b |
+| `getconfig_redirected_to_another_host` | second listener with its own certificate | recorded in PR 3 | the same requests per host | the first try fails, the next succeeds there | 6a |
+| `outage_on_tls` | TLS only, outage from 10 to 28 s | recorded in PR 3 | no session end; recovery no later | the TLS dead peer line at `last_rx + 2*dpd`, tries per the backoff, recovery at the first try after the outage, "Tunnel re-established" | 6a |
+| `reconnect_budget_spent` | TLS only, `reconnect_timeout` 60 s; the gateway closes the tunnel connection at 10 s and refuses every connection from then on | recorded in PR 3 | the same tries and the same end | tries at 10, 20, 40 and 70 s, after logged waits of 10, 20 and 30 s; then "Reconnect failed", a logout that fails, `Exited(-EIO)` | 6a |
+| `refused_at_a_reconnect` | TLS only; the gateway closes the tunnel connection at 10 s and answers the next getconfig with `<error>Invalid authentication cookie</error>` | recorded in PR 3 | the same end; one logout | "Cookie is no longer valid, ending session" after the first try, no second try, `Exited(-EPERM)` | 6a |
+| `bad_credentials_at_a_reconnect` | as `refused_at_a_reconnect`, but HTTP 512 for the first reconnect getconfig and 200 after it | recorded in PR 3 | the same | up again at the second try, 10 s after the first, with `Event::Reconnected` | 6a |
+| `pause_during_the_reconnect_loop` | TLS only; the gateway closes the tunnel connection at 10 s and refuses connections from 10 to 14 s; a pause at 15 s | recorded in PR 3 | `on_reconnected` and the tunnel up no later | "Resuming after a pause; reconnecting" and `Event::Reconnected` at 15 s, then a try at once with a fresh budget, which succeeds, instead of the try at 20 s | 6a |
+| `rekey_policy_*` | 55 s run, `<timeout>` 75, `<lifetime>` 85 in every configuration, HIP 20 s, the floor shrunk to 10 s (`TestHooks::limits` in L4), `Interval` 12 s; times from the first configuration | `rekey_policy_openconnect` only, as openconnect has no other policy: recorded in PR 3 | rekeys, and the first one: `openconnect` 3, at 15 s; `lifetime` 2, at 25 s; `interval` 4, at 12 s; `off` none. HIP checks beside the tunnel: `off` at 20 and 40 s, `lifetime` at 20 and 45 s, none under the others, since each rekey's setup restarts the HIP clock (§3.9). No session end | those times exactly | 6c |
+
+`loss_answered_with_an_unknown_spi` reproduces openconnect first. `answers_probes` is set only by a probe answered more than 5 s after ESP came up (§3.8). With steady pings, no probe goes out before the loss starts, so the first probing episodes end without a verdict. That is the likely reason why openconnect stayed on ESP in its run. Whether the engine should leave ESP sooner there is decided after L2 has reproduced it.
+
+### 8.6 Comparison rules ("at least as good")
+
+The measures, per scenario and seed:
+
+| Measure | Definition |
+|---|---|
+| `longest_gap_rtt` | the longest time between two answers at the device, after the first answer |
+| `longest_gap_up` | the longest time between two pings arriving at the gateway |
+| `first_answer` | from the start to the first answer |
+| `time_to_tls` | from the start of the fault to the first ping over TLS at the gateway |
+| `time_back_to_esp` | from the end of the fault to the first ping over ESP |
+| `lost` | pings sent minus answered, in total and outside fault windows |
+| `answers` | total answers |
+| `rtt_p50`, `rtt_p99` | round trips |
+| `switches` | transport changes reported |
+| `end` | the `ConnectEnd` and when, or still running |
+| `gateway_load` | TLS connections, getconfig requests, HIP checks and reports, logouts |
+| `requests_per_connection` | the request sequence per connection |
+| `esp_drops` | unknown SPI, not authentic, old or repeated, malformed |
+
+The engine passes a scenario and seed when:
+
+- it did not end a session that openconnect kept, and ends with the same `ConnectEnd` (or class, §3.13) where both end;
+- `longest_gap_rtt` and `longest_gap_up` are at most openconnect's × 1.10 + 0.25 s;
+- `answers` is at least openconnect's × 0.95, and `lost` outside fault windows is 0;
+- `time_to_tls` and `time_back_to_esp` are at most openconnect's + 1 s;
+- `switches` is at most openconnect's + 1;
+- `gateway_load` is at most openconnect's per minute;
+- `requests_per_connection` is equal, unless the scenario lists the difference as intended.
+
+Loss scenarios run three seeds, and both the worst and the median must pass. openconnect and the engine run back to back for each seed, never at the same time.
+
+### 8.7 Byte compatibility
+
+- **Golden vectors,** captured once from openconnect through `vpn_run_mainloop` (`CAPTURE_VECTORS=1`, PR 3) into `crates/gpst-core/tests/vectors/`:
+  - ESP per suite;
+  - GPST frames;
+  - requests, with the cookie and the host normalised;
+  - for each getconfig document of a fixed corpus in the repository, the `Configuration` and the script environment openconnect gives, through `Vpn::connect` with `script_tun` and the recorder as the tun program (`crates/gpst-core/tests/vectors/env/`). L1 compares `settings` and `script_env` with these from PR 4 on. No captured value depends on the loopback connection's `TCP_INFO`: every corpus document, fixed or generated (PR 9), carries a non-zero `<mtu>`, or is captured with a user MTU, for which `calculate_mtu` reads no socket (`oc/mtucalc.c:50`, `:72`). The MTU computed from a `PathInfo` is checked against the MTU oracle below instead.
+
+  Default `cargo test` then checks three things. Every vector decrypts to its plaintext. `seal_with_iv(plaintext, spi, seq, iv)` gives the captured bytes. And consecutive CBC packets follow openconnect's IV chaining from the same starting IV.
+- **Interop both ways, per suite,** through gp-testgw, whose ESP sealer and opener are pluggable:
+  - `openconnect_accepts_esp_built_by_the_engine`. openconnect logs none of "invalid HMAC", "Invalid padding", "unrecognised payload type" or "invalid ICV", and ESP comes up within 2 s.
+  - `the_engine_decodes_esp_built_by_openconnect`, with zero failures.
+  - `the_engine_works_with_an_independent_gateway`, which is gp-testgw on OpenSSL.
+  - The same pair for GPST frames.
+- **Requests** are compared byte for byte with the captures.
+- **Settings and the script environment** are compared field by field: in L1 against the captures of the fixed corpus, and from PR 9 against openconnect's recorder live, over a generated corpus. Each difference is either fixed or listed in §3.17.
+- **Known-answer tests** per primitive, checked against the RFC texts.
+- **C oracles,** in tunnel-compare, which depends on gpst-core. They need openconnect's patched tree and its generated `config.h`, which only the openconnect crate's build has:
+  - **The tree reaches tunnel-compare through Cargo's `links` metadata.** The openconnect crate already declares `links = "openconnect"` (`crates/openconnect/Cargo.toml:6`) and emits `cargo:include=` (`crates/openconnect/build.rs:167`). Its build script adds `cargo:src=<OUT_DIR>/openconnect_build`, the patched sources it builds from (`build.rs:98`), and `cargo:build=<dst>/build`, where `config.h` lies. tunnel-compare's build script reads them as `DEP_OPENCONNECT_SRC` and `DEP_OPENCONNECT_BUILD`, since tunnel-compare depends on the openconnect crate. The two lines change nothing for gpservice.
+  - **The sequence oracle.** tunnel-compare's build script compiles `esp-seqno.c` with `cc`, together with a small C file that carries the stub `openconnect_info` and `vpn_progress` of `oc/tests/seqtest.c`, as seqtest compiles it, and exposes one function: check a sequence number against a window, return the verdict and the new window.
+  - **The MTU oracle.** A second C file does what `oc/tests/gp-esp-mtu.c` does: a zeroed `openconnect_info` with `ssl_fd = -1`, `basemtu` set to the path MTU, and a `peer_addr` of the family, then `openconnect_setup_esp_keys` and `esp_calculate_mtu`, linked against the static library the openconnect crate builds. With `ssl_fd = -1`, `calculate_mtu` reads no socket (`oc/mtucalc.c:42-80`), so `basemtu` alone decides. The TLS calculation is checked the same way, through `calculate_mtu` with `TLS_OVERHEAD`.
+  - **The tests** `the_replay_window_equals_openconnects` (random sequences, including wraps and replays) and `the_esp_mtu_equals_openconnects` (every suite, IPv4 and IPv6, path MTU 576 to 9000, so the raise to 1280 is covered, and a set of user MTUs) run in default `cargo test`, on gpst-core's `esp::replay` and `esp::mtu`. Only the L4 matrix and the capture are `#[ignore]`.
+  - `cc` is already a build dependency of the openconnect crate, so it adds nothing to the graph.
+
+### 8.8 Property and fuzz tests
+
+**Fuzz targets** live in `fuzz/fuzz_targets/`. Each calls one function in `gpst_core::fuzzing`, so `fuzz/` depends on gpst-core alone; the `configuration` entry reaches tunnel-types through it. Each target arrives with its code (§9):
+
+| Target | Input | Properties |
+|---|---|---|
+| `http_response` | arbitrary bytes, in arbitrary read splits | no panic; `Content-Length` and chunked bodies give the same body over any split; bounds hold |
+| `gpst_stream` | the same | no panic; encode then decode is the identity over any split; no frame claims more than its 16-bit length |
+| `tunnel_get_answer` | arbitrary bytes | only the exact forms openconnect accepts are accepted |
+| `gateway_xml` | error forms, hipreportcheck answers, getconfig | no panic; parsing does not depend on where unknown tags sit |
+| `esp_open` | per suite, fixed keys, arbitrary datagrams and valid packets with one byte flipped | no panic; reads stay in bounds; allocation at most the input plus a constant; a flipped byte fails authentication and changes only `forged`; a replayed packet is refused |
+| `replay_window` | sequences | equal to a plain reference model of the same window (a set of the numbers seen, judged against the highest) |
+| `probe_answer` | arbitrary inner packets | no panic |
+| `cookie` | arbitrary cookies | `filter_opts` and the md5 never panic |
+| `script_env` | arbitrary settings strings | no panic; no NUL reaches the environment |
+| `configuration` | arbitrary settings with arbitrary route, DNS and domain strings, through `tunnel_types::configuration::build` | no panic; the `Configuration` budget of §7.1 holds |
+| `core_inputs` | a hand-written decoder turns bytes into inputs and time steps | `check_invariants()` after each step, no panic, `End` final |
+
+- **Fuzz-lite in default `cargo test`:** every target over its committed corpus, plus 20,000 seeded random and mutated inputs from an in-tree splitmix64 generator, with debug assertions on. No new dependency.
+- **Corpus.** A crash found by cargo-fuzz goes into the corpus as a regression input. The corpus holds synthetic inputs only.
+- **When.** cargo-fuzz runs on nightly in the build container, by hand, for each pull request that changes a parser.
+
+### 8.9 L5: gpservice
+
+The existing `FakeLink` tests stay as they are. New tests:
+
+| Test | Asserts |
+|---|---|
+| `link_contract_openconnect`, `link_contract_native` | the contract of §8.4, once per engine, through `Link`, against gp-testgw on loopback with a socketpair tun and the recorder; the native one built by the test constructor of `native::Builder` (§4.1, item 5) |
+| `the_spec_reaches_the_chosen_engine` | `vpn_builder` and the native mapping get the expected inputs (§4.3) |
+| `the_engine_follows_the_file` | table: file absent or present; `engine` and `gateways`; bad values; unknown keys |
+| `a_tunnel_conf_not_owned_by_root_or_writable_by_others_is_ignored` | a temporary anchor with a fake owner, as `guard.rs` tests its anchor |
+| `a_reconnect_keeps_the_engine_of_its_attempt` | the file changes between the attempt's start and a `Worker::reconnect`: the same engine is built |
+| `an_unsupported_gateway_falls_back_to_openconnect_once` | a fake native link ends with `-EOPNOTSUPP` and a reason; the openconnect fake gets the same `on_connected`; a gpservice-level reconnect of the same attempt and the next attempt both build openconnect without running the native fake; with `fallback = off`, the attempt fails with the engine's line |
+| `the_native_engine_logs_out_only_after_its_main_loop` | gp-testgw counts `logout.esp`: a cancel during setup gives none from the engine; a cancel after `Up` gives one within 5 s |
+| `a_removed_smart_card_ends_the_native_reconnects_at_once` | a failing test signer and a `token_present` hook that says false (§2.8), with the `Host` fake's `token_present` false too: `SmartCardRemoved` without waiting for `reconnect_timeout` |
+| `an_nlb_gateway_ends_on_openconnect` | the real engine behind `FallbackLink`, built by the test constructor, against gp-testgw with NLB elements in the getconfig; the openconnect side is a fake `Link`, since gp-testgw answers no NLB control exchange: the engine ends before its main loop, gp-testgw counts no tunnel GET and no `logout.esp`, the recorder ran no script, the fake gets the cookie and the `on_connected`, and the next build for that host is openconnect |
+| `a_failure_of_either_engine_maps_to_the_same_failure` | `ended_failure` gives the same `Failure` for the same scenario end on both engines |
+| `callbacks_may_call_back_into_the_native_link` | `disconnect`, `configuration`, `statistics` and `transport` called from inside each callback, without a deadlock |
+| `statistics_of_the_native_engine_answer_at_once` | under 10 ms, with a fresh `sampled_at` |
+| `no_test_opens_dev_net_tun` | gpservice tests build the engine only through the test constructor of `native::Builder`, so always with `Network::Injected` |
+
+### 8.10 CI, packaging and build cost
+
+Added to `.github/workflows/build.yaml`, beside `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` (`build.yaml:91-97`):
+
+- `cargo tree -e normal,build,features -p gpservice` must show neither `openconnect/testing` nor `gpst/testing`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
+- `cargo tree -e normal -p gpst-core` must show neither `tokio` nor `rustls`, and `cargo build -p gpst-core` must succeed on its own. `-e normal` leaves out dev-dependencies: gpst-core's tests use gp-testgw, which pulls in gpapi and with it tokio and rustls, and a plain `cargo tree` would show them.
+- `readelf -d target/release/gpservice | grep NEEDED` must equal a committed list in `packaging/tests/`.
+- The existing Alpine, arm64 and Nix builds and `packaging/tests/gpservice.sh` must pass.
+
+**Build cost.** PR 5 and PR 10 record the compile time and peak memory of `gpservice`'s release build in the build container, before and after, together with the size of the stripped binary. A rise that the container cannot take blocks the pull request.
+
+**Throughput.** PR 5 adds an ignored test that seals and opens 100 MiB per suite and prints the rate. PR 9 measures the TLS-mode path the same way. If AES-128-CBC with HMAC-SHA1 stays below 1 Gbit/s on the workstation even at `opt-level = 3`, the CBC suites get an `openssl` backend behind a feature; the `openssl` crate is already a dependency of gpapi.
+
+### 8.11 What needs a real gateway, and #85
+
+**What a simulation cannot show:**
+
+| Area | Why |
+|---|---|
+| the gateway's TLS | its versions, suites, chain, and the client certificate on a real token. SoftHSM covers the mechanics locally, through an ignored test in PR 7 that also checks the token mutex across gpapi's sign-in and the engine's handshake |
+| ESP across NAT and the real path | UDP 4501 through home and office NAT; fragmentation and the real MTU; the source address with two uplinks (P0009) |
+| the gateway's habits | when it answers probes, its first-answer time, its `<timeout>` and `<lifetime>`, its XML, NLB or not, IPv6 |
+| HIP | that the gateway accepts the engine's check and report, and the hourly re-check |
+| long runs | the ESP failure hours into a login that P0020 addresses, and #85 |
+| the host | routes, DNS, sleep and resume through logind, Wi-Fi and Ethernet switches; these need gpservice as root |
+
+**The stage,** run only by the maintainer, one step at a time, with the VPN off at install and nothing done by automation:
+
+1. **Gate.** L1 to L5 are green, the L4 matrix passes every row, and the golden vectors and interop tests pass for every suite.
+2. **Documents first.** An ignored test parses a real getconfig from a local file named by `GP_REAL_CONFIG`, outside the repository. It checks the engine's settings against openconnect's for the same document and prints only the names of the fields that differ, never their values.
+3. **TLS offer.** When the sign-in uses a PKCS#11 certificate, gpapi already speaks rustls with ring to the same gateway (`crates/gpapi/src/gp_params.rs:444-453`), which settles the TLS question for that gateway. Otherwise the first run shows it, and the automatic fallback covers a failure.
+4. **Install.** A test build, with `engine = native` in `/etc/gpservice/tunnel.conf`.
+5. **Day runs.** One working day on openconnect as the baseline, then three working days on the engine under the default `rekey = openconnect`. All four run with `scripts/tunnel-watch.py` and a 50 ms pinger to an internal host. The #85 runs below come after these three days. The exit criteria, over the three engine days:
+   - no problem line that openconnect does not also show;
+   - no gap above openconnect's worst on its baseline day;
+   - at least one rekey and the hourly HIP checks seen on each of the three days;
+   - five or more sleep and resume cycles in total, and at least one Wi-Fi and Ethernet switch, without a lost session;
+   - DNS and routes identical to openconnect's.
+
+**#85 through the setting.** Before the runs, record the gateway's `<timeout>` and `<lifetime>`. Both appear in the journal at each configuration (§3.11). Each run then uses one policy for at least one working day of 12 hours or more, logged in at a known time, with the watch log reviewed around 6 hours of login age:
+
+| Run | Setting | Distinguishes |
+|---|---|---|
+| A | `rekey = openconnect` | the baseline: openconnect's timing in the engine. It should reproduce the loss and P0020's exit to TLS |
+| B | `rekey = lifetime` | whether rekeying at all matters. Skip it when `<lifetime>` is at least the session length, since it then equals C |
+| C | `rekey = off` | whether ESP dies at a fixed login age without any rekey (a gateway-side limit), or only after rekeys |
+| D | `rekey = 1800` | whether failures follow the number of rekeys or the age of the login |
+
+Read for each run:
+
+- whether ESP still carries after about 6 hours: the "ESP keys ... retired" lines, the P0020 lines, and the tun counters;
+- whether the gateway ends the session or the keys at `<timeout>` without a rekey: `-EPERM` with "Cookie is no longer valid, ending session", or an ESP death at that age;
+- whether a fallback to TLS then lasts for the rest of the day;
+- whether `<lifetime>` is the session's total or what remains of it: the same value in every configuration, or one smaller by the time since the previous configuration (§3.11).
+
+Known limits of B to D:
+
+- Without timed rekeys, ESP that fell back to TLS returns only with the next reconnect (§3.11).
+- P0020's "until the next login" never triggers, but a lossy ESP still goes to TLS.
+- If the gateway expires the keys at `<timeout>`, the tunnel recovers through dead peer detection and a reconnect, with a gap of up to `2*dpd` plus the reconnect.
+
+A make-before-break login, where gpservice signs in again before the session ends, is a separate experiment and belongs to gpservice, later.
+
+---
+
+## 9. Implementation plan
+
+**Every pull request:**
+
+- stands on its own, with its tests, and is useful and verifiable without the ones after it;
+- adds an entry to `CHANGES.md` for code it adds or moves (GPLv3 §5(a)), and to `changelog.md` under `[Unreleased]` for anything a user sees;
+- passes `fmt`, `clippy -D warnings` and the tests of the crates it touches, one gate at a time, then `cargo test --workspace` once before the push;
+- states which L2 rows it turns green, and from PR 9 on, which L4 rows it must keep passing;
+- uses a branch named `<type>/86/<name>`.
+
+| # | Branch | Scope | Tests | Done when |
+|---|---|---|---|---|
+| 1 | `refactor/86/tunnel-types` | `crates/tunnel-types` with the moved types (§2.9) and the `Transport` doc fix; the openconnect crate re-exports them | the existing suite | `cargo test --workspace` green, with no diff in gpservice or gpclient |
+| 2 | `test/86/gp-testgw` | `crates/gp-testgw` (§8.3): model, real shell on OpenSSL, scenarios, device, measures. The openconnect crate's tests move onto it, the renegotiation test onto `RefuseRenegotiation`, and `test_gateway.rs` (`#[cfg(test)] mod test_gateway`, `crates/openconnect/src/lib.rs`) goes. The openconnect crate gets a `testing` feature that exposes `run_mainloop`, a HIP interval option and `testing::split_route` (§2.9); the CI guard on it. In gpapi, certificate issuance moves from the `cfg(test)` module `test_support.rs` into the `testing` module of the `test-support` feature, and gpapi's tests use it from there (§8.3) | every existing openconnect test, now on gp-testgw, strict mode on; gpapi's own tests | all pass |
+| 3 | `test/86/openconnect-baseline` | `crates/tunnel-compare` with the two openconnect clients (`vpn_run_mainloop` and the full `Vpn::connect` with `script_tun`) and the scenario matrix; a fresh baseline with its build id; golden vectors captured, including the `Configuration` and script environment of each document of the fixed getconfig corpus (§8.7); the `cargo:src` and `cargo:build` lines in the openconnect crate's build script, and the C oracles built in tunnel-compare's build script, each with a smoke test against openconnect's own test values (§8.7) | the L4 matrix for openconnect alone (`#[ignore]`); the oracle smoke tests in default `cargo test` | a baseline per row; vectors committed (test keys only); the oracles reproduce `oc/tests/seqtest.c` and `oc/tests/gp-esp-mtu.c`; the Python scenario scripts are no longer needed |
+| 4 | `feat/86/gpst-core-codecs` | `crates/gpst-core`: time, ids, config, packet, cookie, form, `codec::*`, `esp::suite`, `esp::keys` and `esp::mtu` (which `settings` needs for the known algorithms, the usable keys and the MTU), `settings`, `script_env`, `verify::decide`; `tunnel_types::configuration`; lints; `fuzz/` with the targets `http_response`, `gpst_stream`, `tunnel_get_answer`, `gateway_xml`, `cookie`, `script_env` and `configuration`; fuzz-lite | L1 for these modules (§8.2), `settings` and `script_env` against the captured environments; in tunnel-compare, the differential route test and `the_esp_mtu_equals_openconnects` against PR 3's oracle | requests equal the captures byte for byte; settings and environments equal the captures, or differ only as §3.17 lists; the MTU oracle test green in default `cargo test` |
+| 5 | `feat/86/gpst-core-esp` | `rng`; `esp::sa`, `esp::replay`, `esp::probe` and `esp::health` on RustCrypto; the fuzz targets `esp_open`, `replay_window` and `probe_answer`; the release profile overrides; the build-cost record | L1 for these modules at component level, and the `esp::keys` rows that need `esp::sa`; known-answer tests; vectors from PR 3; in tunnel-compare, `the_replay_window_equals_openconnects` against PR 3's oracle; ignored throughput test | every vector decrypts and re-encrypts identically; the replay oracle test green in default `cargo test`; throughput and build cost recorded |
+| 6a | `feat/86/core-session-tls` | the `Core` with ESP disabled: setup, exchanges with deadlines, keep-alive and retry, redirects, tunnel GET, TLS mode, DPD and keepalive, the reconnect loop, pause, cancel, quit and logout, tun and script steps, events, the `End` mapping; the L2 harness; the fuzz target `core_inputs` | the `core::reconnect`, `core::conn`, `core::setup` and `core::hip` tests and the `Backoff` timer tests (§8.2); L2: the rows marked 6a | those rows green at 100 seeds |
+| 6b | `feat/86/core-esp` | ESP in the core: `Probing`, `Esp`, the fallback on the main connection, ESP DPD, the UDP receive error, health wiring, `replaced` and `new_keys`, the first-configuration rule, a pause with an SA, the per-SA counters line; the `core::data` transport tests (§8.2) | L2: the rows marked 6b | those rows green at 100 seeds |
+| 6c | `feat/86/core-background-rekey` | the HIP schedule; the background HIP check and rekey preparation on ESP and TLS; the prepared connection; `RekeyPolicy` with its guards; the exhaustion rekey | the `core::background` tests (§8.2); L2: the rows marked 6c | every row of §8.5 green in L2 |
+| 7 | `feat/86/gpapi-tls-identity` | gpapi: `pkcs11::client_cert_resolver`, `request::rustls_client_cert` (§2.8) | unit tests for both; ignored SoftHSM handshake and token-mutex test | the SoftHSM test passes in the build container |
+| 8 | `feat/86/gpst-driver` | `crates/gpst`: the loop, connection tasks with the handshake offload, the verifier, UDP, tun, scripts, the HIP wrapper, `Shared`, the `Tunnel` API; the `testing` feature with `TestHooks` and `Network::Injected` (§2.8), and its CI guard; the CI guard that gpst-core has no tokio | L3 (§8.4) | L3 green |
+| 9 | `test/86/compare-engines` | the engine as a client in tunnel-compare; interop both ways per suite; request, settings and environment parity; TLS-mode throughput; the log-line parity test for the watch patterns | the L4 matrix for both engines (`#[ignore]`) | every row of §8.5 passes the rules of §8.6 against openconnect; the rows openconnect cannot run, `rekey_policy_*` other than `rekey_policy_openconnect`, pass on their own column of §8.5 |
+| 10 | `feat/86/gpservice-native-engine` | `TunnelSpec` fields; `Host::engine_settings`; `engine_choice.rs` with the trust checks; resolution and log line in `launch`; `Engines`; `native.rs` with `impl Link for gpst::Tunnel`; neutral wording; `scripts/tunnel-watch.py`; the `NEEDED` guard; the README section; the build-cost record | L5 (§8.9) | the default is unchanged; the engine runs when the file asks for it; the L4 rows that passed in PR 9 still pass |
+| 11 | `feat/86/engine-fallback` | `FallbackLink`; the set of handed-over hosts in `Engines`, checked at every build (§4.6); the `fallback` key | the L5 fallback tests, `an_nlb_gateway_ends_on_openconnect` included (§8.9) | an NLB gateway ends on openconnect with no logout from the engine, and its reconnects and later attempts build openconnect at once; the L4 rows that passed in PR 9 still pass |
+| | maintainer | the real-gateway stage and the #85 runs (§8.11) | | the exit criteria of §8.11 |
+| 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository); both pins to `=1.8.0`; precedence with the kill switch; `ConnectedInfo.engine`; the GUI option in gp-client | protocol round trips both ways between 1.7 and 1.8; precedence tests | released together with the GUI |
+
+**Later, each on its own:**
+
+- NLB;
+- `gpclient connect --engine native`, which also allows rootless container tests with `/dev/net/tun`;
+- overlapping the old transport with the new getconfig at a rekey;
+- counting the 5 s ESP wait from the burst instead of from the configuration;
+- after a UDP receive error, retrying ESP with the same keys instead of staying on TLS until the next configuration (§3.6);
+- a Windows driver (Wintun, routes and DNS without the vpnc-script; the core unchanged).
+
+---
+
+## 10. Decisions on the open questions
+
+**Architecture:**
+
+| Question | Decision | Reason |
+|---|---|---|
+| Where the core runs | a `current_thread` runtime on gpservice's existing tunnel thread, with handshake steps in that runtime's blocking pool | No locks around the core, and a PKCS#11 signature never stalls packets. A shared multi-thread runtime would mix tunnel work with D-Bus work |
+| HTTP client | the core's own HTTP/1.1 client | the tunnel GET and the rekey need the connection the requests used, and every deadline must run in virtual time |
+| Timeouts in the driver | none; every limit is a core timer | limits stay exact and testable in virtual time |
+| `now` in the driver | read inside each `select!` arm, after the wait | a clock read before the wait is stale by the length of the wait |
+| Test gateway crypto | OpenSSL in gp-testgw | a third implementation, independent of RustCrypto and GnuTLS |
+| tun | libc `TUNSETIFF` and `AsyncFd` | 60 lines, no new crates |
+| Route normalisation | ported to Rust in tunnel-types; the C stays for openconnect | no change to openconnect's behaviour; a differential test proves equality |
+| `vpn_utils.rs` items | stay where they are | `flake.nix:84-86` substitutes paths in that file |
+| The builder trait's name | kept as `Openconnect` for now | a smaller diff in PR 10; a rename is mechanical and separate |
+
+**Protocol behaviour:**
+
+| Question | Decision | Reason |
+|---|---|---|
+| `no_dtls` ordering | ESP off before the first getconfig; the tunnel GET in the first setup | no detour through the fallback (§3.17, row 1) |
+| First configuration without ESP keys | ESP off for the attempt | openconnect does exactly that (`ffi/vpn.c:511-512`) |
+| Tunnel GET after the setup | on the main connection while it is open | openconnect reuses it (`oc/gpst.c:1039`, `oc/gnutls.c:2261-2262`); a new connection would add a handshake to every fallback |
+| HTTP 512 | retried in the reconnect loop, final in the background check | as openconnect; revisit only with evidence from a real gateway |
+| Failed `pipe` or `fork` for HIP | `Invalid` | a local failure is not the gateway's verdict |
+| Redirect on `.esp` | any answer other than 200 with a `Location` fails as `Invalid`, whatever its status; only an `https://` URL to another host or port changes the session, and only for later requests, verified under the main policy; a path never outlives its request | as openconnect (`oc/http.c:646-728`, `:963-979`, `oc/gpst.c:928-946`), which then recovers in its reconnect loop |
+| Bytes after `START_TUNNEL` | kept and decoded | nothing is lost if a gateway sends a frame in the same record |
+| HIP at every reconnect, twice at a rekey | kept | as openconnect; the request order is part of the matrix |
+| `localname` | unused | openconnect's GlobalProtect requests do not use it |
+| Pin for publicly trusted certificates | a fallback only, as today | enforcing it is a separate decision with its own risk (a certificate renewed in a session) |
+| XML leniency | strict xmltree plus one recovery pass | libxml2's recovery cannot be matched in full; the corpus check of §8.11 shows what real documents need |
+| TLS framing | stream decoder; one frame per record when sending | rustls has no record boundaries |
+| GCM salt when `<bits>` stops short of it | zeros, as openconnect's zeroed buffer gives, logged once at debug | a stricter rule could lose ESP where openconnect has it |
+| GCM IV | 8 random bytes per packet from the core's `Rng` | as openconnect (`oc/esp.c:175-179`, §3.7) |
+| CBC IV | GnuTLS's chaining, random first IV per SA | byte parity with the build in use; unpredictable without the key |
+| LZO | dropped and counted, logged once | GlobalProtect does not send it |
+| Idle timeout and lifetime | not enforced; reported as today | as openconnect |
+| Blackout during a rekey | openconnect's order with the 32-packet queue | how a gateway treats two tunnels of one cookie is unknown |
+| Pause semantics | openconnect's: the old keys, no burst, the probe counter and `esp_last_tx` kept, then the rules of §3.6 as §3.13 applies them. Never a new configuration | a full reconnect on resume costs a HIP round; real data decides later (§3.13) |
+| UDP receive error | openconnect's: the socket closes, no health failure is recorded, and from `Esp` the tunnel falls back to TLS at once, until the next configuration | `switches` and `time_to_tls` stay openconnect's; a retry with the same keys is a later experiment (§9) |
+| `<timeout>` of 60 s or less, `<lifetime>` | `0 < T <= 60` rekeys every 60 s, `T <= 0` not at all; `<lifetime>` counts from its configuration, never below the 60 s floor | no rekey storm whatever the gateway sends, and a bounded result under either reading of `<lifetime>` (§3.11) |
+| TLS failures handed to openconnect | only `PeerIncompatible`, a version, handshake or security alert before the ServerHello, and a client key without a usable scheme, in the first setup only | a gateway that is down or refuses the session must never be retried on another engine (§4.7) |
+| The 5 s ESP wait | from the configuration, as openconnect | a later experiment may count it from the burst |
+| Pause before the first up | -EINTR at every stage; the scenario compares by class | §3.13 |
+| TLS session resumption | none | openconnect does not resume |
+| NLB | out of v1; handed to openconnect at the first setup; in a later getconfig the attempt ends without further tries | §3.12, §4.7 |
+
+**Selection and settings:**
+
+| Question | Decision | Reason |
+|---|---|---|
+| What "rekey on lifetime" means | the session `<lifetime>`, as the policy `Lifetime`; `<timeout>` itself is reachable through `Interval` | the experiment needs a policy with no rekey before the session's own end, and one with a fixed interval |
+| A rekey policy in the protocol | no; the backend file only | a diagnostic, not a user option |
+| When `tunnel.conf` is read | once per attempt, in `launch` | rebuilds reuse the stored spec (`vpn_task.rs:991`), and `tunnel_spec` runs only at the start (`:520`) |
+| The v5 path | included | both paths reach `launch`, and the engine needs nothing the v5 spec lacks |
+| Precedence | kill switch, then the request, then the file, then openconnect | the administrator's off overrides everything; an explicit choice beats a machine default |
+| Automatic fallback | on by default, logged loudly, remembered per host for the service's lifetime | a gateway the engine cannot serve keeps working, and nobody mistakes which engine ran |
+
+---
+
+## 11. Risks
+
+| # | Risk | Effect | Mitigation |
+|---|---|---|---|
+| 1 | A gateway offers only TLS suites that rustls lacks (CBC, RSA key exchange) | the engine cannot connect there | the automatic fallback, through the classification of §4.7: rustls reports such an offer as `PeerIncompatible`, or the gateway refuses the ClientHello with an alert before any ServerHello. A gateway that fails in another way, after the ServerHello, gets no fallback and ends as `OutOfReach`; the first real-gateway run shows which it is, and its log line names the rustls error |
+| 2 | The gpapi signer supports RSA and P-256 only (`pkcs11.rs:353-388`), while GnuTLS may support more | a P-384 card fails on the engine | the sign-in already uses that signer, so such a card fails there first; the key check of §4.7 hands the tunnel to openconnect before any connection; extend the signer if it ever matters |
+| 3 | `panic = 'abort'`: an engine panic kills gpservice | every client loses the service and the tunnel | no-panic lints as a merge condition, fuzz-lite in every test run, fuzzing, bounded allocation, checked arithmetic (§7.1) |
+| 4 | RustCrypto is slower than GnuTLS, above all CBC with SHA-1 | lower throughput | `opt-level = 3` overrides; the throughput tests; an `openssl` backend for the CBC suites (§8.10) |
+| 5 | Unknown gateway habits: one frame per record, header order, keep-alive timing | breakage only on real gateways | byte parity with openconnect's requests and records (§8.7); strict mode in gp-testgw |
+| 6 | xmltree is stricter than libxml2 with `XML_PARSE_RECOVER` | a slightly malformed getconfig works on openconnect but not on the engine | the recovery pass; the corpus check against a real document before the first run; gpapi already parses the same gateway's XML with xmltree |
+| 7 | Timing differs by up to 1 s from openconnect's whole seconds | L4 rows on the edge | the tolerances of §8.6; exact values in L2 |
+| 8 | tokio timers stop during suspend | a late wake after resume | the core judges by the boot clock on every wake; gpservice pauses the tunnel on resume |
+| 9 | Two tokio runtimes with children in one process (SIGCHLD) | a child is not reaped | tokio's process-wide reaping; an L3 test that runs the wrapper and scripts while gpservice's runtime runs its own children |
+| 10 | Two engines to maintain | fixes needed twice | one scenario set and one gateway for both; the openconnect patches stay frozen unless a scenario fails |
+| 11 | The engine translates openconnect's logic | licence | GPL-3.0-only for every new crate, as LGPL-2.1 §3 permits; gpapi additions are new code under MIT |
+| 12 | A second session for the same user during real-gateway tests | the live session ends | only the maintainer runs them, with the VPN off; automation never connects to a real gateway |
+| 13 | The script environment differs in an untested corner | routes or DNS differ | parity against openconnect's recorder over a generated corpus (§8.7) |
+| 14 | The token's mutex serialises two handshakes | a reconnect waits behind a background handshake for one signature | bounded by one signature; measured in L3 with a slow test signer |
+| 15 | Under `lifetime` or `off`, the gateway may end an idle session or expire the keys at `<timeout>` | a gap until dead peer detection and a reconnect, or a session end, during #85 runs | the runbook names it (§8.11); the default stays `openconnect` |
+| 16 | A redirect moves the session to a host that gpservice's route pinning did not capture | after a reconnect, traffic to the new gateway may take the tunnel route | the same as openconnect today; logged with the new host; covered by the redirect scenario |
+| 17 | The new crates raise compile time or memory beyond the build container's cap | builds fail or crowd out other work | build cost recorded in PR 5 and PR 10; no tun-rs, no reqwest, no tokio-rustls, no proptest |
+| 18 | The size of the work | a long road to the first useful build | PRs 2 and 3 replace the Python harness and record openconnect's baseline before any engine code exists; each later PR is useful on its own |
