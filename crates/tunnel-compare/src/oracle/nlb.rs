@@ -368,7 +368,17 @@ mod tests {
     let mut short = [0; 32];
     short[..8].copy_from_slice(&[123, 0, 0, 0x80, 0xff, 1, 0, 0]);
     short[12..14].copy_from_slice(&[0, 1]);
-    for given in [IPV4, IPV6, DUAL, Given { ip: None, ..IPV4 }] {
+    // Two with the addresses of gp-testgw's test of the client info's length.
+    let another = Given {
+      ip: Some("192.168.1.10"),
+      ..IPV4
+    };
+    let another_dual = Given {
+      ipv6: Some("fd00::1234"),
+      ..another
+    };
+    let no_address = Given { ip: None, ..IPV4 };
+    for given in [IPV4, IPV6, DUAL, no_address, another, another_dual] {
       for random in [RANDOM, counting, [0xff; 32], short] {
         let mut client = NlbClient::new(given);
         client.prepare().unwrap();

@@ -411,8 +411,8 @@ pub(crate) mod tests {
     }
   }
 
-  /// The lengths of `docs/native-tunnel.md` §3.18, from openconnect's own
-  /// request.
+  /// openconnect's requests for these addresses, which the NLB oracle of
+  /// tunnel-compare builds, have fields of these lengths.
   #[test]
   fn the_client_info_has_the_length_openconnect_gives_it() {
     assert_eq!(client_info_len(None, None), 125);
