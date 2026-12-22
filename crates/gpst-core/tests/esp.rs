@@ -2,7 +2,6 @@
 //! §8.7): every packet opens to its inner packet and seals back to the same
 //! bytes, and the probes among them are the engine's own.
 
-#[allow(dead_code)]
 mod common;
 
 use std::{
@@ -10,17 +9,11 @@ use std::{
   net::{IpAddr, Ipv4Addr},
 };
 
+use common::{field, hex};
 use gpst_core::{
   Packet, Rng, RngError,
   esp::{Inbound, Outbound, Probe, Suite, keys::DirectionKeys},
 };
-
-fn hex(text: &str) -> Vec<u8> {
-  (0..text.len())
-    .step_by(2)
-    .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-    .collect()
-}
 
 /// Gives the bytes it holds, then fails.
 struct Queue(VecDeque<u8>);
@@ -47,13 +40,6 @@ struct Vectors {
   spi: u32,
   keys: DirectionKeys,
   packets: Vec<EspPacket>,
-}
-
-fn field<'a>(block: &[&'a str], name: &str) -> &'a str {
-  block
-    .iter()
-    .find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix(' ')))
-    .unwrap_or_else(|| panic!("no {name} in {block:?}"))
 }
 
 fn vectors(text: &str) -> Vectors {
