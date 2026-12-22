@@ -354,18 +354,22 @@ fn the_addresses_a_request_gives_are_the_clients() {
   }
 }
 
-/// The whole query counts, with NLB and without it, and no violation repeats
-/// the cookie.
+/// The violation of a client that asks for `target` in its tunnel GET.
+fn refused(setup: Setup, target: &str) -> Option<String> {
+  let mut model = configured(setup);
+  open(&mut model, SECOND, 1);
+  let get = format!("GET {target} HTTP/1.1\r\n\r\n");
+  violation(&mut model, |model| {
+    bytes(model, SECOND, 1, get.as_bytes());
+  })
+}
+
+const TUNNEL_PATH: &str = "/ssl-tunnel-connect.sslvpn";
+
+/// The whole query counts, with NLB and without it.
 #[test]
 fn the_query_of_a_tunnel_get_is_what_the_configuration_implies() {
-  let refused = |setup: Setup, query: &str| {
-    let mut model = configured(setup);
-    open(&mut model, SECOND, 1);
-    let get = format!("GET /ssl-tunnel-connect.sslvpn?{query} HTTP/1.1\r\n\r\n");
-    violation(&mut model, |model| {
-      bytes(model, SECOND, 1, get.as_bytes());
-    })
-  };
+  let refused = |setup, query: &str| refused(setup, &format!("{TUNNEL_PATH}?{query}"));
   let (plain, with_nlb) = (Setup::tls_only, || Setup::tls_only().nlb(Nlb::default()));
   let dual = || with_nlb().config(ConfigTemplate::dual_stack);
   let no_elements = || {
@@ -387,6 +391,7 @@ fn the_query_of_a_tunnel_get_is_what_the_configuration_implies() {
   for (setup, query) in [
     (plain(), format!("{cookie}{ip}")),
     (plain(), format!("{cookie}&portal=p")),
+    (plain(), format!("{cookie}&")),
     (plain(), "user=u".to_owned()),
     (plain(), "authcookie=c&user=u".to_owned()),
     (no_elements(), format!("{cookie}&install=yes")),
@@ -396,12 +401,46 @@ fn the_query_of_a_tunnel_get_is_what_the_configuration_implies() {
     (dual(), format!("{cookie}{ip}&preferred-ipv6=fd00%3A%3A2")),
     (dual(), format!("{cookie}{ip}")),
   ] {
-    let violation = refused(setup, &query).unwrap_or_else(|| panic!("{query} passes"));
-    assert!(!violation.contains("=c") && !violation.contains("=u"), "{violation}");
+    assert!(refused(setup, &query).is_some(), "{query} passes");
   }
-  assert!(
-    !refused(plain(), &format!("{cookie}&authcookie=secret"))
-      .unwrap()
-      .contains("secret")
-  );
+}
+
+/// Wherever the cookie, or more of it, stands in a request that is wrong.
+#[test]
+fn no_violation_repeats_the_cookie() {
+  let cookie = "user=u&authcookie=c";
+  let ip = "&install=yes&preferred-ip=10.0.0.2";
+  for query in [
+    format!("{cookie}SECRET"),
+    format!("{cookie}SECRET{ip}"),
+    "user=u&authcookie=SECRET".to_owned(),
+    format!("{cookie}&SECRET"),
+    format!("{cookie}&SECRET=x"),
+    format!("{cookie}&authcookie=SECRET{ip}"),
+    format!("{cookie}{ip}&authcookie=SECRET"),
+    format!("{cookie}{ip}authcookie=SECRET"),
+    format!("{cookie}&install=yes&preferred-ip=SECRET"),
+  ] {
+    for target in [
+      format!("{TUNNEL_PATH}?{query}"),
+      format!("{TUNNEL_PATH}&{query}"),
+      format!("{TUNNEL_PATH}{query}"),
+      format!("{TUNNEL_PATH}%3F{}", query.replace('&', "%26").replace('=', "%3D")),
+      format!("/other?{query}"),
+      query.clone(),
+    ] {
+      let violation = refused(Setup::tls_only().nlb(Nlb::default()), &target);
+      let violation = violation.unwrap_or_else(|| panic!("{target} passes"));
+      assert!(!violation.contains("SECRET"), "{target}: {violation}");
+    }
+  }
+  for (path, name) in [(GETCONFIG, "preferred-ip"), (HIP_CHECK, "client-ip")] {
+    let mut model = behind_nlb(Nlb::default());
+    let request = form(path, &format!("{cookie}&{name}={FIRST_IP}authcookie=SECRET"));
+    let violation = violation(&mut model, |model| {
+      bytes(model, SECOND, 0, &request);
+    });
+    let violation = violation.unwrap();
+    assert!(violation.contains(name) && !violation.contains("SECRET"), "{violation}");
+  }
 }

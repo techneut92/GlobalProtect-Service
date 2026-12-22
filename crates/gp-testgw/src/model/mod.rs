@@ -579,7 +579,8 @@ impl GatewayModel {
   }
 
   /// What is wrong with the target of a tunnel GET, or with the addresses a
-  /// request gives as the client's own. Neither error repeats the cookie.
+  /// request gives as the client's own. The cookie can stand anywhere in a
+  /// request that is wrong, so no error repeats a value from one.
   fn check_request(&self, kind: RequestKind, request: &HttpRequest) -> Result<(), String> {
     let fields = match kind {
       RequestKind::TunnelGet => return self.check_tunnel_target(&request.target),
@@ -594,7 +595,7 @@ impl GatewayModel {
       let value = http::form_value(&request.body, name).unwrap_or_default();
       let address = address.as_deref().unwrap_or_default();
       if value != address {
-        return Err(format!("{kind:?} with {name} {value:?} instead of {address:?}"));
+        return Err(format!("{kind:?} with another {name} than {address:?}"));
       }
     }
     Ok(())
@@ -608,10 +609,11 @@ impl GatewayModel {
       .and_then(|path| target.strip_prefix(path))
       .and_then(|rest| rest.strip_prefix('?'))
     else {
-      let asked = target.split_once('?').map_or(target, |(asked, _)| asked);
+      let asked = target.split(['?', '&', '=', '%']).next().unwrap_or_default();
       return Err(format!("a tunnel GET for {asked:?}, while the tunnel path is {path:?}"));
     };
-    let Some(rest) = query.strip_prefix(&self.cookie_fields) else {
+    let behind_cookie = query.strip_prefix(&self.cookie_fields);
+    let Some(rest) = behind_cookie.filter(|rest| rest.is_empty() || rest.starts_with('&')) else {
       return Err("a tunnel GET without the user and authcookie of the getconfig".into());
     };
     let mut expected = String::new();
@@ -624,19 +626,10 @@ impl GatewayModel {
       }
     }
     if rest != expected {
-      let shown = |field: &str| {
-        let ours = ["", "install", "preferred-ip", "preferred-ipv6"];
-        let name = field.split('=').next().unwrap_or_default();
-        if ours.contains(&name) {
-          field.to_owned()
-        } else {
-          format!("{name}=...")
-        }
-      };
-      let rest: Vec<String> = rest.split('&').map(shown).collect();
+      let same = rest.bytes().zip(expected.bytes()).take_while(|(a, b)| a == b).count();
       return Err(format!(
-        "a tunnel GET with {:?} behind the cookie, instead of {expected:?}",
-        rest.join("&")
+        "a tunnel GET with {} bytes behind the cookie, which leave {expected:?} at byte {same}",
+        rest.len()
       ));
     }
     Ok(())
