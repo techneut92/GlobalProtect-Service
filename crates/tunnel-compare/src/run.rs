@@ -138,6 +138,8 @@ pub struct Run {
   /// openconnect's lines, from the gateway's start.
   pub log: Vec<String>,
   pub last_error_line: Option<String>,
+  /// Whether the gateway sat behind a load balancer.
+  pub nlb: bool,
 }
 
 /// Runs `scenario` with `seed` against gp-testgw in strict mode.
@@ -299,6 +301,7 @@ pub fn run_on(
     environment,
     log,
     last_error_line: vpn.last_error_line(),
+    nlb: scenario.gateway.nlb.is_some(),
   }
 }
 
@@ -371,6 +374,62 @@ impl Run {
     )
   }
 
+  /// The value of the tun program's variable `name`.
+  pub fn variable(&self, name: &str) -> Option<&str> {
+    let mut variables = self.environment.iter().flatten();
+    let (_, value) = variables.find(|(key, _)| key == name)?;
+    value.to_str()
+  }
+
+  /// The access routes the tun program got, those of IPv4 first.
+  pub fn split_routes(&self) -> Vec<String> {
+    let routes = |prefix: &'static str| {
+      let count = self.variable(prefix).and_then(|count| count.parse().ok()).unwrap_or(0);
+      (0..count).map(move |index: usize| {
+        let of = |what| self.variable(&format!("{prefix}_{index}_{what}")).unwrap_or("-");
+        format!("{}/{}", of("ADDR"), of("MASKLEN"))
+      })
+    };
+    routes("CISCO_SPLIT_INC")
+      .chain(routes("CISCO_IPV6_SPLIT_INC"))
+      .collect()
+  }
+
+  /// When each tunnel GET was answered with the `110 ` line.
+  pub fn nlb_lines(&self) -> Vec<Duration> {
+    let connections = self.records.connections.iter();
+    let with_line = connections.filter(|connection| connection.nlb_line);
+    with_line.filter_map(|connection| connection.tunnel).collect()
+  }
+
+  /// The exchange with a load balancer and what the client set up, on one
+  /// line, as the baseline keeps them.
+  pub fn nlb_summary(&self) -> String {
+    let list = |items: Vec<String>| {
+      if items.is_empty() {
+        "-".to_owned()
+      } else {
+        items.join(", ")
+      }
+    };
+    let requests = self.records.control_requests.iter().map(|request| {
+      let answered = if request.answered { "answered" } else { "unanswered" };
+      let at = secs(Some(request.at));
+      format!("{at} for configuration {} {answered}", request.config)
+    });
+    let lines = self.nlb_lines().into_iter().map(|at| secs(Some(at)));
+    let variable = |name| self.variable(name).unwrap_or("-");
+    format!(
+      "control requests {}; 110 lines {}; address {}, IPv6 address {}, DNS {}, routes {}",
+      list(requests.collect()),
+      list(lines.collect()),
+      variable("INTERNAL_IP4_ADDRESS"),
+      variable("INTERNAL_IP6_ADDRESS"),
+      variable("INTERNAL_IP4_DNS"),
+      list(self.split_routes())
+    )
+  }
+
   /// Everything about the run, for a reader who wants to know why.
   pub fn report(&self, build: &str) -> String {
     let mut text = String::new();
@@ -382,6 +441,9 @@ impl Run {
     let _ = writeln!(text, "end after the run: {:?}", self.end_after_run);
     let _ = writeln!(text, "last error line: {:?}", self.last_error_line);
     let _ = writeln!(text, "configurations: {:?}", self.configs());
+    if self.nlb {
+      let _ = writeln!(text, "NLB: {}", self.nlb_summary());
+    }
     let _ = writeln!(text, "requests per connection:");
     for (conn, connection) in self.records.connections.iter().enumerate() {
       let requests: Vec<String> = connection

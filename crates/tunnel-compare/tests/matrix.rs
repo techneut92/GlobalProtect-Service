@@ -21,7 +21,10 @@ use std::{
   time::Duration,
 };
 
-use gp_testgw::{Carrier, RequestKind};
+use gp_testgw::{
+  Carrier, RequestKind,
+  nlb::{VIP, VIP6},
+};
 use openconnect::Transport;
 use tunnel_compare::{
   build_id::{self, build_id},
@@ -67,6 +70,9 @@ impl Row {
     for run in &self.runs {
       text.push_str(&run.summary());
       text.push('\n');
+      if run.nlb {
+        text.push_str(&format!("  {}\n", run.nlb_summary()));
+      }
     }
     let path = dir.join(format!("{}.txt", self.name));
     fs::write(&path, text).unwrap();
@@ -863,6 +869,270 @@ fn lzo_from_the_gateway() {
       "{}",
       run.summary()
     );
+  }
+  runs.passed();
+}
+
+/// The addresses, the DNS servers and the access routes the client set up.
+fn assert_set_up_with(run: &Run, ip: &str, ipv6: Option<&str>, dns: Option<&str>, routes: &[&str]) {
+  assert_eq!(run.variable("INTERNAL_IP4_ADDRESS"), Some(ip), "{}", run.summary());
+  assert_eq!(run.variable("INTERNAL_IP6_ADDRESS"), ipv6, "{}", run.summary());
+  assert_eq!(run.variable("INTERNAL_IP4_DNS"), dns, "{}", run.summary());
+  assert_eq!(run.split_routes(), routes, "{}", run.summary());
+}
+
+/// The control requests of configuration `config` came `expected` seconds
+/// after it, and only the last was answered, or none.
+fn assert_control_requests(run: &Run, config: u32, expected: &[f64], last_answered: bool) {
+  let start = run.configs()[config as usize - 1];
+  let requests = run.records.control_requests.iter();
+  let (times, answered): (Vec<f64>, Vec<bool>) = requests
+    .filter(|request| request.config == config)
+    .map(|request| ((request.at - start).as_secs_f64(), request.answered))
+    .unzip();
+  assert_times(run, &times, expected, 0.5);
+  let unanswered = expected.len() - usize::from(last_answered);
+  assert!(
+    answered[..unanswered].iter().all(|answered| !answered),
+    "{}",
+    run.summary()
+  );
+  assert!(
+    answered[unanswered..].iter().all(|answered| *answered),
+    "{}",
+    run.summary()
+  );
+}
+
+/// When the gateway handed out each configuration from `from` on, in
+/// seconds.
+fn configs_from(run: &Run, from: f64) -> Vec<f64> {
+  let configs = run.configs().into_iter().map(|at| at.as_secs_f64());
+  configs.filter(|at| *at >= from).collect()
+}
+
+/// openconnect fell back to TLS 5 s after the configuration, for want of an
+/// answer to its three control requests; the tun came up a second later.
+fn assert_tls_after_an_unanswered_exchange(run: &Run) {
+  assert_control_requests(run, 1, &[0.0, 1.0, 2.0], false);
+  let failed = "NLB tunnel-control failed: no valid response after 3 requests";
+  assert_times(run, &logged_at(run, failed), &[3.0], 0.5);
+  for line in [
+    "NLB tunnel control did not complete after 3 request(s)",
+    "Failed to connect ESP tunnel; using HTTPS instead",
+  ] {
+    assert_times(run, &logged_at(run, line), &[5.0], 0.5);
+  }
+  assert_eq!(
+    run.transports.last().map(|(_, transport)| *transport),
+    Some(Transport::Tls)
+  );
+  assert!(
+    within(run.measures.first_answer.unwrap(), 5.0, 6.5),
+    "{}",
+    run.summary()
+  );
+}
+
+const PRIVATE_ROUTE: &str = "10.107.0.1/32";
+const PRIVATE_ROUTE6: &str = "fd00:107::1/128";
+const CONTROL_DNS: Option<&str> = Some("10.107.0.53 10.107.0.54");
+const HS_KEY_NEEDED: &str = "NLB requires a 256-bit hs-key for the tunnel-control exchange";
+const ESTABLISHED: &str = "NLB tunnel-control established: vip=10.107.0.108 inner_gw=10.107.0.1";
+
+#[test]
+#[ignore = "L4, 2 x 15 s"]
+fn nlb_on_esp() {
+  let runs = row("nlb_on_esp");
+  assert_no_gap(&runs);
+  assert_stays_on_esp(&runs);
+  for run in runs.iter() {
+    assert_control_requests(run, 1, &[0.0], true);
+    let routes: &[&str] = if run.scenario == "nlb_on_esp" {
+      &[PRIVATE_ROUTE, "10.1.0.0/16", "10.107.0.0/24"]
+    } else {
+      &[PRIVATE_ROUTE]
+    };
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, routes);
+    assert!(logged(run, ESTABLISHED), "{}", run.summary());
+    assert!(run.measures.first_answer.unwrap() < secs(1.0), "{}", run.summary());
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 15 s"]
+fn nlb_answer_lost_twice() {
+  let runs = row("nlb_answer_lost_twice");
+  assert_no_gap(&runs);
+  assert_stays_on_esp(&runs);
+  for run in runs.iter() {
+    assert_control_requests(run, 1, &[0.0, 1.0, 2.0], true);
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, &[PRIVATE_ROUTE]);
+    let first_answer = run.measures.first_answer.unwrap();
+    assert!(within(first_answer, 2.0, 2.5), "{}", run.summary());
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 20 s"]
+fn nlb_without_an_answer() {
+  let runs = row("nlb_without_an_answer");
+  assert_no_gap(&runs);
+  assert_running(&runs);
+  for run in runs.iter() {
+    assert_tls_after_an_unanswered_exchange(run);
+    assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
+    assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 2 x 10 s"]
+fn nlb_on_tls() {
+  let runs = row("nlb_on_tls");
+  assert_no_gap(&runs);
+  assert_running(&runs);
+  for run in runs.iter() {
+    assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+    assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
+    assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 10 s"]
+fn nlb_on_tls_ipv6() {
+  let runs = row("nlb_on_tls_ipv6");
+  assert_no_gap(&runs);
+  assert_running(&runs);
+  for run in runs.iter() {
+    assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
+    assert_set_up_with(run, VIP, Some(VIP6), None, &[PRIVATE_ROUTE, PRIVATE_ROUTE6]);
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 40 s"]
+fn nlb_rekey() {
+  let runs = row("nlb_rekey");
+  assert_no_gap(&runs);
+  assert_stays_on_esp(&runs);
+  for run in runs.iter() {
+    assert_eq!(run.configs().len(), 3, "{}", run.summary());
+    for config in 1..=3 {
+      assert_control_requests(run, config, &[0.0], true);
+    }
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, &[PRIVATE_ROUTE]);
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 40 s"]
+fn nlb_outage_18_s() {
+  let runs = row("nlb_outage_18_s");
+  assert_running(&runs);
+  assert_gap_within(&runs, 18.0, 25.0);
+  for run in runs.iter() {
+    let back = run.measures.time_back_to_esp.expect("ESP not back");
+    assert!(back < secs(1.5), "{}", run.summary());
+    let restoration = "NLB tunnel restoration did not receive a valid ESP response";
+    assert!(logged(run, restoration), "{}", run.summary());
+    for config in 1..=run.configs().len() as u32 {
+      assert_control_requests(run, config, &[0.0], true);
+    }
+    assert_eq!(run.configs().len(), 2, "{}", run.summary());
+  }
+  runs.passed();
+}
+
+#[test]
+#[ignore = "L4, 35 s"]
+fn nlb_pause() {
+  let runs = row("nlb_pause");
+  assert_no_gap(&runs);
+  assert_stays_on_esp(&runs);
+  for run in runs.iter() {
+    let reconnect = *run.reconnects.first().expect("no reconnect");
+    assert!(within(reconnect, 20.0, 20.5), "reconnected at once: {}", run.summary());
+    assert_control_requests(run, 1, &[0.0], true);
+    assert_eq!(run.configs().len(), 1, "{}", run.summary());
+    let restored = "NLB tunnel restored by ESP keepalive; tunnel-control exchange not required";
+    assert_times(run, &logged_at(run, restored), &[20.0], 0.5);
+  }
+  runs.passed();
+}
+
+/// N2 of design §3.18.
+#[test]
+#[ignore = "L4, 40 s"]
+fn nlb_110_line_without_elements() {
+  let runs = row("nlb_110_line_without_elements");
+  for run in runs.iter() {
+    let lines = run.nlb_lines();
+    assert_eq!(lines.len(), 1, "{}", run.summary());
+    assert!(lines[0] < secs(10.0), "{}", run.summary());
+    assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
+    assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+    let tries = [10.0, 20.0, 40.0];
+    assert_times(run, &configs_from(run, 9.5), &tries, 0.5);
+    assert_times(run, &logged_at(run, HS_KEY_NEEDED), &tries, 0.5);
+    assert_end(run, &exited(libc::EINVAL), 39.5, 42.0);
+  }
+  runs.passed();
+}
+
+/// N4 of design §3.18: the address is the getconfig's `gw-address`.
+#[test]
+#[ignore = "L4, 15 s"]
+fn nlb_plain_start_tunnel() {
+  let runs = row("nlb_plain_start_tunnel");
+  assert_no_gap(&runs);
+  assert_running(&runs);
+  for run in runs.iter() {
+    assert_tls_after_an_unanswered_exchange(run);
+    assert!(run.nlb_lines().is_empty(), "{}", run.summary());
+    assert_eq!(run.records.count(TUNNEL_GET), 1, "{}", run.summary());
+    assert_set_up_with(run, "10.99.0.1", None, None, &[]);
+  }
+  runs.passed();
+}
+
+/// N3 of design §3.18.
+#[test]
+#[ignore = "L4, 1 s"]
+fn nlb_incomplete() {
+  let runs = row("nlb_incomplete");
+  for run in runs.iter() {
+    assert!(logged(run, HS_KEY_NEEDED), "{}", run.summary());
+    assert_eq!(requests(run, 0), [GETCONFIG], "{}", run.summary());
+    assert_eq!(run.measures.gateway_load.getconfigs, 1, "{}", run.summary());
+    assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
+  }
+  runs.passed();
+}
+
+/// N5 of design §3.18.
+#[test]
+#[ignore = "L4, 11 s and 16 s"]
+fn nlb_first_address_repeated() {
+  let runs = row("nlb_first_address_repeated");
+  for run in runs.iter() {
+    let (dns, from) = if run.scenario == "nlb_first_address_repeated" {
+      (None, 9.5)
+    } else {
+      (CONTROL_DNS, 14.0)
+    };
+    assert_set_up_with(run, VIP, None, dns, &[PRIVATE_ROUTE]);
+    let different = "Reconnect gave different Legacy IP address (10.0.0.2 != 10.107.0.108)";
+    assert!(logged(run, different), "{}", run.summary());
+    assert_eq!(configs_from(run, from).len(), 1, "one try: {}", run.summary());
+    assert_end(run, &exited(libc::EPERM), from, from + 1.5);
   }
   runs.passed();
 }
