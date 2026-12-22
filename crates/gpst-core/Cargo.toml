@@ -20,6 +20,7 @@ xml = "1"
 zeroize = "1"
 
 [dev-dependencies]
+gp-testgw = { path = "../gp-testgw" }
 libc = "0.2"
 
 [lints.rust]
