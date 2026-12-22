@@ -1336,6 +1336,9 @@ The third step of `docs/native-tunnel.md`, for tests only:
   socket's receive buffer holds the packets a client sends at once after an
   outage. A ping cut off on its way by a fault, a reconnect or the gateway's
   close of the tunnel does not count as lost outside the fault window.
+- **gpservice:** the control of `tests/shipped_features.rs` checks that a
+  build of the whole workspace shows every test feature the guard looks for,
+  now that tunnel-compare turns the openconnect crate's `testing` on.
 
 ### Third-party components
 
