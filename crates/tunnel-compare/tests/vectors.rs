@@ -30,7 +30,7 @@ fn stale(recordings: Vec<PathBuf>) -> Vec<PathBuf> {
 #[test]
 fn every_vector_is_from_the_openconnect_of_this_tree() {
   let mut recordings = ["frames.txt", "lzo.txt"].map(|file| vectors::dir().join(file)).to_vec();
-  for kind in ["esp", "requests", "env"] {
+  for kind in ["esp", "requests", "env", "nlb"] {
     recordings.extend(vectors::files(&vectors::dir().join(kind), "txt"));
   }
   let stale = stale(recordings);
@@ -126,12 +126,43 @@ fn the_lzo_vectors_are_openconnects() {
   assert_eq!(blocks(&text), blocks(&vectors::lzo_blocks()));
 }
 
+/// The committed NLB vectors are what openconnect's code gives now.
+#[test]
+fn the_nlb_vectors_are_openconnects() {
+  for (file, current) in [
+    ("requests", vectors::nlb::request_blocks()),
+    ("responses", vectors::nlb::response_blocks()),
+    ("answers", vectors::nlb::answer_blocks()),
+  ] {
+    let text = fs::read_to_string(vectors::dir().join(format!("nlb/{file}.txt"))).unwrap();
+    assert_eq!(blocks(&text), blocks(&current), "{file}");
+  }
+}
+
+/// openconnect puts `install=yes` and the client's addresses behind the
+/// cookie of each tunnel GET, encoded: first those of the getconfig, and
+/// after a `110 ` line its VIPs.
+#[test]
+fn the_nlb_client_asks_for_its_addresses() {
+  let text = fs::read_to_string(vectors::dir().join("nlb/client.txt")).unwrap();
+  let gets: Vec<&str> = text.lines().filter(|line| line.starts_with("GET ")).collect();
+  let get = |ip: &str, ipv6: &str| {
+    let cookie = "authcookie=0123456789abcdef0123456789abcdef&user=jdoe";
+    let query = format!("{cookie}&install=yes&preferred-ip={ip}&preferred-ipv6={ipv6}");
+    format!("GET /ssl-tunnel-connect.sslvpn?{query} HTTP/1.1\\r\\n")
+  };
+  let first = get("10.0.0.2", "fd00%3a%3a2");
+  let later = get("10.107.0.108", "fd00%3a107%3a%3a108");
+  assert_eq!(gets[..2], [first, later]);
+}
+
 /// Every committed request file names its cookie, and every request in it
 /// reads back as one HTTP request; the logout carries the cookie as it is.
 #[test]
 fn the_request_vectors_are_whole_requests() {
-  let files = vectors::files(&vectors::dir().join("requests"), "txt");
+  let mut files = vectors::files(&vectors::dir().join("requests"), "txt");
   assert_eq!(files.len(), 4, "{files:?}");
+  files.push(vectors::dir().join("nlb/client.txt"));
   for path in files {
     let text = fs::read_to_string(&path).unwrap();
     let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();

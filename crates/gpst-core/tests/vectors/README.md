@@ -8,5 +8,9 @@ Captured from openconnect by `crates/tunnel-compare/tests/capture.rs` (design §
 - `getconfig/*.xml`: the fixed corpus of getconfig documents. The gateway serves each as it is, but for `<udp-port>`, which names a socket of the test.
 - `env/<document>.txt`: for each document, the user MTU it was captured with, the `Configuration` openconnect gave, and the tun program's environment, escaped, less the variables it inherits unchanged and those `/bin/sh` sets (`PWD`, `SHLVL`, `_`); `VPNPID` and `VPNFD` read `{pid}` and `{fd}`.
 - `lzo.txt`: LZO streams of every kind of instruction and with every error, each with the bytes that stand behind it and the output's limit; then what openconnect's decoder made of it: its errors, or-ed, the bytes it left unread and the output, or the length and the 64-bit FNV-1a hash of one over 512 bytes.
+- `nlb/requests.txt`: control requests to a gateway behind a load balancer: the getconfig's elements, the client's addresses, the random bytes and the time each was built from; then the request, or the negative errno openconnect gave instead.
+- `nlb/responses.txt`: datagrams to a client that sent such a request, sealed under the `hs-key` at the top, with the client's addresses and access routes; then whether openconnect accepted, refused or passed on the datagram, its error and info lines, and the settings the client had after one it accepted.
+- `nlb/answers.txt`: the same for answers to the tunnel GET, escaped, each as one read. A case with a `difference` line, in any of the three, falls under the points of design §3.18 it names, where the engine does otherwise.
+- `nlb/client.txt`: a client of such a gateway in the format of `requests/`: tunnel GETs with `install=yes` and the client's addresses, those of the getconfig and those of the `110 ` line.
 
 The format: `#` comments, blocks separated by blank lines, and lines of a name, a space and a value.

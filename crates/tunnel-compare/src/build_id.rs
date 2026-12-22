@@ -14,13 +14,14 @@ unsafe extern "C" {
 /// What the baseline and the capture write. A change there leaves the tree
 /// they were recorded from as it was, so recording one row after another
 /// keeps the same build id.
-const OUTPUTS: [&str; 6] = [
+const OUTPUTS: [&str; 7] = [
   "crates/tunnel-compare/baseline",
   "crates/gpst-core/tests/vectors/esp",
   "crates/gpst-core/tests/vectors/frames.txt",
   "crates/gpst-core/tests/vectors/requests",
   "crates/gpst-core/tests/vectors/env",
   "crates/gpst-core/tests/vectors/lzo.txt",
+  "crates/gpst-core/tests/vectors/nlb",
 ];
 
 /// The repository's commit, with `-dirty` for changes on top of it but in
