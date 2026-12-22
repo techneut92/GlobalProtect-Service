@@ -37,6 +37,10 @@ const POLL: Duration = Duration::from_millis(5);
 /// The receive buffer of the gateway's connections when it stops reading a
 /// tunnel, so that the client's writes stall soon.
 const SMALL_RCVBUF: libc::c_int = 4096;
+/// The receive buffer of the gateway's UDP socket, as far as the kernel
+/// allows it. After an outage a client sends some 250 packets at once, more
+/// than the default holds.
+const UDP_RCVBUF: libc::c_int = 1024 * 1024;
 /// More than the plaintext of one TLS record.
 const READ_BUFFER: usize = 17 * 1024;
 /// How long the connection that fills a full listener's queue may take. It
@@ -134,21 +138,15 @@ fn reuseport_socket(port: u16, rcvbuf: Option<libc::c_int>) -> OwnedFd {
     },
     sin_zero: [0; 8],
   };
-  let one: libc::c_int = 1;
-  // SAFETY: a new socket this function owns, options and an address that
-  // live across the calls.
+  // SAFETY: a new socket this function owns, and an address that lives
+  // across the call.
   unsafe {
     let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
     assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
     let socket = OwnedFd::from_raw_fd(fd);
-    let option = |name, value: &libc::c_int| {
-      let size = size_of::<libc::c_int>() as libc::socklen_t;
-      let set = libc::setsockopt(fd, libc::SOL_SOCKET, name, (value as *const libc::c_int).cast(), size);
-      assert_eq!(set, 0, "setsockopt: {}", io::Error::last_os_error());
-    };
-    option(libc::SO_REUSEPORT, &one);
-    if let Some(rcvbuf) = &rcvbuf {
-      option(libc::SO_RCVBUF, rcvbuf);
+    set_option(&socket, libc::SO_REUSEPORT, 1);
+    if let Some(rcvbuf) = rcvbuf {
+      set_option(&socket, libc::SO_RCVBUF, rcvbuf);
     }
     let bound = libc::bind(
       fd,
@@ -158,6 +156,21 @@ fn reuseport_socket(port: u16, rcvbuf: Option<libc::c_int>) -> OwnedFd {
     assert_eq!(bound, 0, "bind to port {port}: {}", io::Error::last_os_error());
     socket
   }
+}
+
+fn set_option(socket: &impl AsRawFd, name: libc::c_int, value: libc::c_int) {
+  let size = size_of::<libc::c_int>() as libc::socklen_t;
+  // SAFETY: a socket the caller owns, and a value that lives across the call.
+  let set = unsafe {
+    libc::setsockopt(
+      socket.as_raw_fd(),
+      libc::SOL_SOCKET,
+      name,
+      (&raw const value).cast(),
+      size,
+    )
+  };
+  assert_eq!(set, 0, "setsockopt: {}", io::Error::last_os_error());
 }
 
 fn listen(socket: &OwnedFd, backlog: libc::c_int) {
@@ -279,6 +292,7 @@ impl Gateway {
       listeners.push(Listener::new(acceptor(&certificates.second, None), None));
     }
     let udp = UdpSocket::bind(loopback(0)).unwrap();
+    set_option(&udp, libc::SO_RCVBUF, UDP_RCVBUF);
     udp.set_read_timeout(Some(POLL)).unwrap();
     let addresses = Addresses {
       port: listeners[0].port,

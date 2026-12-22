@@ -1331,9 +1331,10 @@ The third step of `docs/native-tunnel.md`, for tests only:
   the tunnel path in `<ssl-tunnel-url>`, as gateways do; without it,
   openconnect's tunnel GET read `GET (null)?...`. A tunnel GET for another
   path than the latest configuration named is recorded as a violation.
-  `ClientKnobs::cookie` gives a scenario's client its own cookie. A ping cut
-  off on its way by a fault, a reconnect or the gateway's close of the tunnel
-  does not count as lost outside the fault window.
+  `ClientKnobs::cookie` gives a scenario's client its own cookie. The UDP
+  socket's receive buffer holds the packets a client sends at once after an
+  outage. A ping cut off on its way by a fault, a reconnect or the gateway's
+  close of the tunnel does not count as lost outside the fault window.
 
 ### Third-party components
 

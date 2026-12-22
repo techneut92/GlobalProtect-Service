@@ -242,6 +242,25 @@ fn a_held_handshake_and_a_closed_udp_socket() {
   assert!(refused.is_some(), "no ICMP port unreachable");
 }
 
+/// After an outage a client sends what the device pinged meanwhile, some 250
+/// packets at once, faster than the gateway opens them.
+#[test]
+fn a_burst_waits_in_the_udp_socket_while_the_gateway_is_busy() {
+  const BURST: u64 = 300;
+  let gateway = Gateway::start(Setup::default());
+  let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+  udp.connect(("127.0.0.1", gateway.udp_port())).unwrap();
+  // The gateway takes no datagram while `wait` looks at its records.
+  gateway.wait(Duration::ZERO, |_| {
+    (0..BURST).try_for_each(|_| udp.send(&[0; 132]).map(drop)).ok()
+  });
+  let taken = gateway.wait(Duration::from_secs(5), |records| {
+    (records.esp.unknown_spi == BURST).then_some(())
+  });
+  let records = gateway.stop();
+  assert!(taken.is_some(), "took {} of {BURST}", records.esp.unknown_spi);
+}
+
 #[test]
 fn a_redirect_points_at_the_second_listener_with_its_own_certificate() {
   let gateway = Gateway::start(Setup::default().second_listener().fault(Fault::on_later_connections(
