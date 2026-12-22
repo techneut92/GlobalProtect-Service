@@ -827,3 +827,28 @@ fn rekey_policy_openconnect() {
   }
   runs.passed();
 }
+
+#[test]
+#[ignore = "L4, 20 s"]
+fn lzo_from_the_gateway() {
+  let runs = row("lzo_from_the_gateway");
+  assert_stays_on_esp(&runs);
+  assert_no_gap(&runs);
+  for run in runs.iter() {
+    assert_eq!(run.measures.lost, 0, "{}", run.summary());
+    let answers = &run.records.departures;
+    let compressed = answers.iter().filter(|answer| answer.compressed).count();
+    assert!(compressed > 300, "{compressed} compressed: {}", run.summary());
+    assert!(
+      answers.iter().all(|answer| answer.compressed != answer.probe),
+      "every answer but a probe's: {}",
+      run.summary()
+    );
+    assert!(
+      !logged(run, "LZO decompression of ESP packet failed"),
+      "{}",
+      run.summary()
+    );
+  }
+  runs.passed();
+}

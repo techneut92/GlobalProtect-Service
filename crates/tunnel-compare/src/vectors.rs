@@ -8,7 +8,9 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use gp_testgw::{Suite, device, icmp::Echo};
+use gp_testgw::{Suite, device, icmp::Echo, lzo};
+
+use crate::{build_id::fnv1a, oracle::lzo_decode};
 
 /// The ESP packets kept per suite, from sequence number 1 on.
 pub const ESP_PACKETS: usize = 8;
@@ -51,6 +53,123 @@ pub fn frame_packets() -> Vec<Vec<u8>> {
   };
   packets.push(echo.packet());
   packets
+}
+
+/// The longest output an LZO vector holds in full; a longer one is there as
+/// its length and its hash.
+const LZO_IN_FULL: usize = 512;
+
+/// An LZO stream with the bytes that stand behind it, and the output's
+/// limit.
+struct Lzo {
+  name: &'static str,
+  stream: Vec<u8>,
+  after: &'static [u8],
+  limit: usize,
+}
+
+const LZO_TEXT: &[u8] = b"A packet that repeats itself compresses well: a packet that repeats itself, repeats \
+                          itself, repeats itself.";
+
+/// The streams of the LZO vectors: each kind of instruction, each error, and
+/// two packets as gp-testgw compresses them.
+fn lzo_streams() -> Vec<Lzo> {
+  let stream = |name, parts: &[&[u8]]| Lzo {
+    name,
+    stream: parts.concat(),
+    after: &[],
+    limit: 2048,
+  };
+  let long_stream = |name, parts: &[&[u8]]| Lzo {
+    limit: 65_535,
+    ..stream(name, parts)
+  };
+  let end: &[u8] = &[17, 0, 0];
+  let run: &[u8] = b"\x01abcd";
+  let letters: Vec<u8> = (b'a'..=b'z').cycle().take(240).collect();
+  // 240 literals, then 16144 bytes that repeat them: 16384 in all.
+  let start: &[u8] = &[&[0, 222], &letters[..], &[32], &[0; 63], &[46, 239 << 2, 3]].concat();
+  let ping = device::ping(1).reply().packet();
+  vec![
+    stream("the-end-marker-alone", &[end]),
+    stream("a-first-run", &[b"\x15wxyz", end]),
+    stream("a-run", &[run, end]),
+    stream("a-run-with-its-length-in-a-byte", &[&[0, 1], &letters[..19], end]),
+    stream(
+      "a-run-with-its-length-in-two-bytes",
+      &[&[0, 0, 1], &letters, &letters[..34], end],
+    ),
+    stream("a-near-reference-that-overlaps", &[run, &[7 << 5, 0], end]),
+    stream(
+      "a-near-reference-and-literals",
+      &[run, &[2 << 5 | 3 << 2 | 3, 0], b"xyz", end],
+    ),
+    stream("a-middle-reference", &[run, &[33, 3 << 2, 0], end]),
+    stream(
+      "a-middle-reference-with-a-long-length",
+      &[run, &[32, 0, 9, 2 << 2, 0], end],
+    ),
+    stream(
+      "a-short-reference-after-literals",
+      &[run, &[2 << 5 | 1, 0], b"x", &[2 << 2, 1], end],
+    ),
+    long_stream("a-short-reference-after-a-run", &[start, run, &[1 << 2, 0], end]),
+    long_stream("a-far-reference", &[start, b"\x01wxyz", &[23, 3 << 2, 0], end]),
+    long_stream(
+      "a-far-reference-of-the-farther-half",
+      &[start, &[32], &[0; 70], &[1, 100 << 2, 1], &[24, 1, 5 << 2, 0], end],
+    ),
+    stream("bytes-after-the-end-marker", &[run, end, b"more"]),
+    stream("a-stream-without-its-end-marker", &[run]),
+    stream("a-middle-reference-cut-short", &[run, &[33, 0]]),
+    Lzo {
+      after: &[0, 5, 0xee],
+      ..stream("an-end-marker-the-pad-length-completes", &[run, &end[..2]])
+    },
+    Lzo {
+      after: &[1, 1, 5],
+      ..stream("an-end-marker-the-padding-does-not-complete", &[run, &end[..2]])
+    },
+    Lzo {
+      limit: 4,
+      ..stream("an-output-of-the-limit", &[run, end])
+    },
+    Lzo {
+      limit: 3,
+      ..stream("an-output-beyond-the-limit", &[run, end])
+    },
+    stream("a-reference-before-the-start", &[run, &[2 << 5 | 4 << 2, 0], end]),
+    stream("a-run-after-the-first-run", &[b"\x15wxyz", &[15], end]),
+    stream("an-end-marker-of-another-length", &[run, &[18, 0, 0]]),
+    stream("a-ping", &[&lzo::compress(&ping)]),
+    stream("a-text", &[&lzo::compress(LZO_TEXT)]),
+  ]
+}
+
+/// The blocks of the LZO vectors: each stream, and what openconnect's
+/// decoder makes of it.
+pub fn lzo_blocks() -> String {
+  lzo_streams().iter().fold(String::new(), |mut text, case| {
+    let decoded = lzo_decode(&case.stream, case.after, case.limit);
+    let output = if decoded.output.len() <= LZO_IN_FULL {
+      format!("output {}", hex(&decoded.output))
+    } else {
+      let hash = fnv1a(decoded.output.iter().copied());
+      format!("output-length {}\noutput-fnv1a {hash:016x}", decoded.output.len())
+    };
+    let _ = write!(
+      text,
+      "\ncase {}\nstream {}\n{}\nlimit {}\nerrors {}\nunread {}\n{}\n",
+      case.name,
+      hex(&case.stream),
+      format!("after {}", hex(case.after)).trim_end(),
+      case.limit,
+      decoded.errors,
+      decoded.unread,
+      output.trim_end()
+    );
+    text
+  })
 }
 
 /// The getconfig documents of the fixed corpus.

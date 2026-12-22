@@ -1,7 +1,7 @@
 //! The capture of the golden vectors of design §8.7 from openconnect into
 //! `crates/gpst-core/tests/vectors/`: `CAPTURE_VECTORS=1 cargo test -p
-//! tunnel-compare --test capture -- --ignored --exact capture_vectors`.
-//! Without `CAPTURE_VECTORS=1` the capture runs and writes nothing.
+//! tunnel-compare --test capture -- --ignored`. Without `CAPTURE_VECTORS=1`
+//! the capture runs and writes nothing.
 
 use std::{
   collections::BTreeMap,
@@ -51,15 +51,30 @@ fn capture_vectors() {
   files.push(capture_frames(&tools, &build));
   files.extend(capture_requests(&tools, &build));
   files.extend(capture_environments(&tools, &build));
+  write_files(&files);
+}
+
+/// On its own, as it needs no gateway: openconnect's decoder over fixed
+/// streams.
+#[test]
+#[ignore = "captures the LZO vectors from openconnect; CAPTURE_VECTORS=1 writes them"]
+fn capture_lzo_vectors() {
+  let what = "LZO 1x streams, and what openconnect's decoder makes of them: its errors, or-ed, the bytes it left \
+              unread, and its output.";
+  let text = header(what, &build_id()) + &vectors::lzo_blocks();
+  write_files(&[(PathBuf::from("lzo.txt"), text)]);
+}
+
+fn write_files(files: &[(PathBuf, String)]) {
   if std::env::var_os("CAPTURE_VECTORS").is_some_and(|value| value == "1") {
-    for (path, text) in &files {
+    for (path, text) in files {
       let path = vectors::dir().join(path);
       fs::create_dir_all(path.parent().unwrap()).unwrap();
       fs::write(&path, text).unwrap();
       println!("wrote {}", path.display());
     }
   } else {
-    for (path, _) in &files {
+    for (path, _) in files {
       println!("would write {}", path.display());
     }
   }

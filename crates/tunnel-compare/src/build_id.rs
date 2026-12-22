@@ -91,14 +91,18 @@ fn patch_digest(dir: &Path) -> u64 {
     .unwrap_or_default();
   patches.retain(|path| path.extension().is_some_and(|extension| extension == "patch"));
   patches.sort();
-  let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-  for patch in patches {
+  fnv1a(patches.iter().flat_map(|patch| {
     let name = patch.file_name().map(|name| name.as_encoded_bytes().to_vec());
-    for byte in name.into_iter().flatten().chain(fs::read(&patch).unwrap_or_default()) {
-      hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-  }
-  hash
+    let contents = fs::read(patch).unwrap_or_default();
+    name.into_iter().flatten().chain(contents)
+  }))
+}
+
+/// The 64-bit FNV-1a hash of `bytes`.
+pub fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+  bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+  })
 }
 
 fn gnutls_version() -> String {

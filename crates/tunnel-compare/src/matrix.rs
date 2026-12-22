@@ -47,6 +47,7 @@ pub const ROWS: &[&str] = &[
   "bad_credentials_at_a_reconnect",
   "pause_during_the_reconnect_loop",
   "rekey_policy_openconnect",
+  "lzo_from_the_gateway",
 ];
 
 /// The seeds of the loss rows.
@@ -402,6 +403,7 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
       });
       vec![with_hip(scenario(row, 55, setup), 20)]
     }
+    "lzo_from_the_gateway" => vec![scenario(row, 20, esp().fault(Fault::EspCompressed))],
     _ => panic!("no row {row}"),
   }
 }
