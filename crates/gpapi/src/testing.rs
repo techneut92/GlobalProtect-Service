@@ -1,10 +1,82 @@
-//! For the tests of other crates.
+//! For the tests of this crate and of other crates.
 
-use std::net::TcpStream;
+use std::{
+  net::TcpStream,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
-use openssl::pkey::PKey;
-use openssl::ssl::{SslAcceptor, SslMethod, SslStream};
-use openssl::x509::X509;
+use openssl::{
+  asn1::Asn1Time,
+  bn::BigNum,
+  ec::{EcGroup, EcKey},
+  hash::MessageDigest,
+  nid::Nid,
+  pkey::{PKey, Private},
+  ssl::{SslAcceptor, SslMethod, SslStream},
+  x509::{
+    X509, X509NameBuilder,
+    extension::{BasicConstraints, SubjectAlternativeName},
+  },
+};
+
+const DAY: i64 = 86_400;
+
+/// A certificate and its key.
+pub struct Issued {
+  pub key: PKey<Private>,
+  pub cert: X509,
+}
+
+/// A certificate for `name` on a P-256 key, valid from `from` to `to` days
+/// from now, issued by `issuer`, or self-signed. A CA certificate when `ca`,
+/// else one with `name` as its DNS name.
+pub fn issue(name: &str, (from, to): (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
+  let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+  let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+  let mut subject = X509NameBuilder::new().unwrap();
+  subject.append_entry_by_text("CN", name).unwrap();
+  let subject = subject.build();
+  let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+  let mut cert = X509::builder().unwrap();
+  cert.set_version(2).unwrap();
+  let serial = BigNum::from_u32(rand_serial()).unwrap().to_asn1_integer().unwrap();
+  cert.set_serial_number(&serial).unwrap();
+  cert.set_subject_name(&subject).unwrap();
+  cert
+    .set_issuer_name(issuer.map_or(&subject, |issuer| issuer.cert.subject_name()))
+    .unwrap();
+  cert.set_pubkey(&key).unwrap();
+  cert
+    .set_not_before(&Asn1Time::from_unix(now + from * DAY).unwrap())
+    .unwrap();
+  cert
+    .set_not_after(&Asn1Time::from_unix(now + to * DAY).unwrap())
+    .unwrap();
+  if ca {
+    cert
+      .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+      .unwrap();
+  } else {
+    let san = SubjectAlternativeName::new()
+      .dns(name)
+      .build(&cert.x509v3_context(issuer.map(|issuer| issuer.cert.as_ref()), None))
+      .unwrap();
+    cert.append_extension(san).unwrap();
+  }
+  cert
+    .sign(issuer.map_or(&key, |issuer| &issuer.key), MessageDigest::sha256())
+    .unwrap();
+  Issued {
+    key,
+    cert: cert.build(),
+  }
+}
+
+fn rand_serial() -> u32 {
+  let mut bytes = [0; 4];
+  openssl::rand::rand_bytes(&mut bytes).unwrap();
+  u32::from_be_bytes(bytes) >> 1
+}
 
 /// The TLS side of a local test server.
 pub struct TlsServer {

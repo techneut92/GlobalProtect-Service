@@ -272,7 +272,8 @@ mod tests {
 
   use super::*;
   use crate::{
-    test_support::{Issued, http_response, issue, serve_tls},
+    test_support::{http_response, serve_tls},
+    testing::{Issued, issue},
     utils::pkcs11::TokenErrorKind,
   };
 

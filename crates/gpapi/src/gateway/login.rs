@@ -470,7 +470,8 @@ mod tests {
   use super::*;
   use crate::{
     credential::{AuthCookieCredential, PasswordCredential},
-    test_support::{http_response, issue, serve_http, serve_http_held, serve_tls},
+    test_support::{http_response, serve_http, serve_http_held, serve_tls},
+    testing::issue,
   };
 
   fn args(res: &str) -> Vec<String> {

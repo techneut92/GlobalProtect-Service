@@ -478,7 +478,8 @@ mod tests {
 
   use super::*;
   use crate::{
-    test_support::{http_response, issue, serve_tls},
+    test_support::{http_response, serve_tls},
+    testing::issue,
     utils::pkcs11::build_client_config,
   };
 

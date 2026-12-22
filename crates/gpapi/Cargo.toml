@@ -56,5 +56,5 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 [features]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]
 logger = ["dep:env_logger", "dep:log-reload"]
-# A TLS test server for the tests of other crates.
+# Test certificates and a TLS test server for the tests of other crates.
 test-support = []

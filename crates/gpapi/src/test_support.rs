@@ -1,83 +1,16 @@
-//! Certificates and local servers for the tests.
+//! Local servers for the tests.
 
 use std::{
   io::{Read, Write},
   net::{SocketAddr, TcpListener},
   sync::mpsc,
   thread,
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::Duration,
 };
 
-use openssl::{
-  asn1::Asn1Time,
-  bn::BigNum,
-  ec::{EcGroup, EcKey},
-  hash::MessageDigest,
-  nid::Nid,
-  pkey::{PKey, Private},
-  ssl::{HandshakeError, SslAcceptor, SslAcceptorBuilder, SslMethod},
-  x509::{
-    X509, X509NameBuilder,
-    extension::{BasicConstraints, SubjectAlternativeName},
-  },
-};
+use openssl::ssl::{HandshakeError, SslAcceptor, SslAcceptorBuilder, SslMethod};
 
-const DAY: i64 = 86_400;
-
-pub(crate) struct Issued {
-  pub(crate) key: PKey<Private>,
-  pub(crate) cert: X509,
-}
-
-/// A certificate for `name`, valid from `from` to `to` days from now,
-/// issued by `issuer`, or self-signed.
-pub(crate) fn issue(name: &str, (from, to): (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
-  let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-  let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-  let mut subject = X509NameBuilder::new().unwrap();
-  subject.append_entry_by_text("CN", name).unwrap();
-  let subject = subject.build();
-  let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-  let mut cert = X509::builder().unwrap();
-  cert.set_version(2).unwrap();
-  let serial = BigNum::from_u32(rand_serial()).unwrap().to_asn1_integer().unwrap();
-  cert.set_serial_number(&serial).unwrap();
-  cert.set_subject_name(&subject).unwrap();
-  cert
-    .set_issuer_name(issuer.map_or(&subject, |issuer| issuer.cert.subject_name()))
-    .unwrap();
-  cert.set_pubkey(&key).unwrap();
-  cert
-    .set_not_before(&Asn1Time::from_unix(now + from * DAY).unwrap())
-    .unwrap();
-  cert
-    .set_not_after(&Asn1Time::from_unix(now + to * DAY).unwrap())
-    .unwrap();
-  if ca {
-    cert
-      .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-      .unwrap();
-  } else {
-    let san = SubjectAlternativeName::new()
-      .dns(name)
-      .build(&cert.x509v3_context(issuer.map(|issuer| issuer.cert.as_ref()), None))
-      .unwrap();
-    cert.append_extension(san).unwrap();
-  }
-  cert
-    .sign(issuer.map_or(&key, |issuer| &issuer.key), MessageDigest::sha256())
-    .unwrap();
-  Issued {
-    key,
-    cert: cert.build(),
-  }
-}
-
-fn rand_serial() -> u32 {
-  let mut bytes = [0; 4];
-  openssl::rand::rand_bytes(&mut bytes).unwrap();
-  u32::from_be_bytes(bytes) >> 1
-}
+use crate::testing::Issued;
 
 /// A whole HTTP/1.1 answer with `status` and `body`, closing the connection.
 pub(crate) fn http_response(status: &str, body: &str) -> String {
