@@ -8,7 +8,7 @@
 //! times as long for the first. It counts the thread's own CPU time, so that
 //! a slow machine slows both alike and other work on it counts for neither.
 
-use std::{hint::black_box, iter::once, time::Duration};
+use std::{hint::black_box, iter::once, net::SocketAddr, time::Duration};
 
 use gpst_core::{
   Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Packet, Rng, RngError, TaskId, Time,
@@ -421,26 +421,31 @@ fn asking_with(rng: impl Rng + Send + 'static) -> (Core, ConnId) {
         let addrs = vec!["192.0.2.10:443".parse().unwrap()];
         core.handle(Time::ZERO, Input::Resolved { task, addrs });
       }
-      Action::Connect { conn, addr, .. } => core.handle(
-        Time::ZERO,
-        Input::Connected {
-          conn,
-          local: "192.0.2.7:50000".parse().unwrap(),
-          peer: addr,
-          spki: [0; 32],
-          path: PathInfo::default(),
-          accepted: Acceptance::WebPki,
-        },
-      ),
+      Action::Connect { conn, addr, .. } => core.handle(Time::ZERO, connected(conn, addr)),
       Action::SendTls { conn, .. } => return (core, conn),
       _ => {}
     }
   }
 }
 
+fn connected(conn: ConnId, peer: SocketAddr) -> Input {
+  Input::Connected {
+    conn,
+    local: "192.0.2.7:50000".parse().unwrap(),
+    peer,
+    spki: [0; 32],
+    path: PathInfo::default(),
+    accepted: Acceptance::WebPki,
+  }
+}
+
 fn feed(core: &mut Core, conn: ConnId, data: &[u8]) {
+  feed_at(Time::ZERO, core, conn, data);
+}
+
+fn feed_at(now: Time, core: &mut Core, conn: ConnId, data: &[u8]) {
   let data = Bytes(data.to_vec());
-  core.handle(Time::ZERO, Input::TlsData { conn, data });
+  core.handle(now, Input::TlsData { conn, data });
 }
 
 fn script_done(core: &mut Core, task: TaskId) {
@@ -633,18 +638,51 @@ fn a_long_frame_in_reads_of_a_few_bytes() {
   );
 }
 
+/// An answer of `len` bytes without its last one.
+fn unfinished_answer(len: usize) -> Vec<u8> {
+  let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
+  answer.resize(answer.len() + len - 1, b'x');
+  answer
+}
+
 #[test]
 fn an_answer_in_reads_of_a_few_bytes() {
-  let make = |len: usize| {
-    let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
-    answer.resize(answer.len() + len - 1, b'x');
-    answer
-  };
-  assert_linear(make, |answer| {
+  assert_linear(unfinished_answer, |answer| {
     let (mut core, conn) = asking();
     for read in answer.chunks(5) {
       feed(&mut core, conn, read);
     }
     assert!(core.poll_deadline().is_some(), "it waits for the last byte");
+  });
+}
+
+/// The same for the HIP check beside the tunnel, whose packets come between
+/// the reads.
+#[test]
+fn an_answer_beside_the_tunnel_in_reads_of_a_few_bytes() {
+  let hour = Time::from_secs(3600);
+  let packet = frames(100, 116);
+  assert_linear(unfinished_answer, |answer| {
+    let (mut core, main) = tunnelling();
+    feed_at(hour, &mut core, main, &packet);
+    let actions: Vec<Action> = std::iter::from_fn(|| core.poll_action()).collect();
+    let beside = actions.iter().find_map(|action| match action {
+      Action::Connect { conn, addr, .. } => Some((*conn, *addr)),
+      _ => None,
+    });
+    let (conn, addr) = beside.expect("a HIP check beside the tunnel");
+    core.handle(hour, connected(conn, addr));
+    assert_eq!(written(&mut core), 0);
+    for read in answer.chunks(50) {
+      feed_at(hour, &mut core, conn, read);
+      feed_at(hour, &mut core, main, &packet);
+      assert_eq!(written(&mut core), 1);
+    }
+    let failed = |action| matches!(action, Action::Log(line) if line.text.contains("failed"));
+    feed_at(hour, &mut core, conn, b"x");
+    assert!(
+      std::iter::from_fn(|| core.poll_action()).any(failed),
+      "the answer ended"
+    );
   });
 }

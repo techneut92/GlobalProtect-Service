@@ -790,7 +790,7 @@ mod tests {
   /// The corpus gets the core to each end and through what lies between.
   #[test]
   fn the_core_corpus_reaches_every_phase() {
-    let mut reached = [0; 11];
+    let mut reached = [0; 14];
     for input in corpus("core_inputs") {
       let run = core_inputs::run(&input);
       let flags = [
@@ -805,6 +805,9 @@ mod tests {
         run.esp_data,
         run.fallback,
         run.receive_error,
+        run.checked,
+        run.check_failed,
+        run.rekeyed,
       ];
       for (count, flag) in reached.iter_mut().zip(flags) {
         *count += usize::from(flag);

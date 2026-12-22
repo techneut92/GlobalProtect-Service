@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
-use tunnel_types::Transport;
+use tunnel_types::{RekeyPolicy, Transport};
 
 use super::{CountingRng, test_keys};
 use crate::{
@@ -66,6 +66,10 @@ pub(super) struct Reached {
   pub esp_data: bool,
   pub fallback: bool,
   pub receive_error: bool,
+  /// A HIP check beside the tunnel.
+  pub checked: bool,
+  pub check_failed: bool,
+  pub rekeyed: bool,
 }
 
 /// The gateway's associations of the last configuration.
@@ -279,6 +283,9 @@ impl Run<'_> {
         self.reached.hip_report |= line.text == "HIP report submitted successfully.";
         self.reached.fallback |= line.text == "Failed to connect ESP tunnel; using HTTPS instead.";
         self.reached.receive_error |= line.text.starts_with("ESP receive error");
+        self.reached.checked |= line.text == "GlobalProtect HIP check done";
+        self.reached.check_failed |= line.text.starts_with("GlobalProtect HIP check failed");
+        self.reached.rekeyed |= line.text == "GlobalProtect rekey due";
       }
       Action::Event(Event::TunnelUp(_)) => self.reached.tunnel_up = true,
       Action::Event(Event::Reconnected) => self.reached.reconnected = true,
@@ -505,7 +512,14 @@ pub(super) fn run(data: &[u8]) -> Reached {
     return Reached::default();
   };
   let config = CoreConfig {
-    hip: (flags & 1 == 0).then(HipConfig::default),
+    hip: (flags & 1 == 0).then(|| HipConfig {
+      interval: Duration::from_secs(if flags & 64 == 0 { 3600 } else { 30 }),
+    }),
+    rekey: if flags & 32 == 0 {
+      RekeyPolicy::Openconnect
+    } else {
+      RekeyPolicy::Interval(Duration::from_secs(60))
+    },
     reconnect_timeout: Duration::from_secs(if flags & 2 == 0 { 300 } else { 0 }),
     dpd: (flags & 4 == 0).then_some(3),
     ..CoreConfig::new(
