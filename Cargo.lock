@@ -3097,6 +3097,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tunnel-compare"
+version = "1.7.1"
+dependencies = [
+ "cc",
+ "gp-testgw",
+ "libc",
+ "log",
+ "openconnect",
+ "tempfile",
+ "tunnel-types",
+]
+
+[[package]]
 name = "tunnel-types"
 version = "1.7.1"
 dependencies = [

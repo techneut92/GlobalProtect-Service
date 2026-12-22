@@ -1,0 +1,426 @@
+//! The scenario matrix of design §8.5 on gp-testgw: each row as the
+//! scenarios it runs. The times are compressed as the openconnect crate's
+//! tests compress them: DPD 2 to 3 s, rekeys of 12 to 18 s, HIP 15 s.
+
+use std::time::Duration;
+
+use gp_testgw::{
+  Answer, At, ConfigTemplate, Conns, Fault, Location, RequestKind, Scenario, Setup, scenario::ClientAction,
+};
+
+/// The rows, in the order of §8.5.
+pub const ROWS: &[&str] = &[
+  "hip_check_beside_esp",
+  "hip_check_beside_tls",
+  "rekey_beside_tls",
+  "rekey_beside_esp_with_a_slow_gateway",
+  "total_silence",
+  "outage_18_s",
+  "outage_right_after_a_rekey",
+  "loss_25_percent",
+  "loss_60_percent",
+  "loss_90_percent",
+  "loss_95_percent",
+  "loss_answered_with_an_unknown_spi",
+  "one_way_traffic",
+  "stray_packets_on_old_spis",
+  "upload_with_few_answers",
+  "probes_answered_only_while_esp_comes_up",
+  "hip_check_dropped",
+  "hip_check_redirected",
+  "hip_check_refused",
+  "hip_report_needed",
+  "gateway_gone_after_the_first_connection",
+  "silent_at_handshake",
+  "silent_at_getconfig",
+  "silent_at_hip_check",
+  "no_listener",
+  "full_backlog",
+  "udp_port_unreachable",
+  "unanswered_logout",
+  "pause_and_disconnect_at_each_stage",
+  "pause_on_esp",
+  "getconfig_redirected_to_another_host",
+  "outage_on_tls",
+  "reconnect_budget_spent",
+  "refused_at_a_reconnect",
+  "bad_credentials_at_a_reconnect",
+  "pause_during_the_reconnect_loop",
+  "rekey_policy_openconnect",
+];
+
+/// The seeds of the loss rows.
+const LOSS_SEEDS: [u64; 3] = [1, 2, 3];
+
+fn secs(seconds: u64) -> Duration {
+  Duration::from_secs(seconds)
+}
+
+fn scenario(name: &str, seconds: u64, gateway: Setup) -> Scenario {
+  Scenario::new(name, secs(seconds), gateway)
+}
+
+fn rekey(seconds: u64) -> impl FnOnce(ConfigTemplate) -> ConfigTemplate {
+  move |config| config.rekey_every(secs(seconds))
+}
+
+fn delay(seconds: u64) -> Fault {
+  Fault::FirstAnswerDelay {
+    from_connection: 1,
+    delay: secs(seconds),
+  }
+}
+
+fn each_config(from: u32, seconds: u64) -> At {
+  At::EachConfig {
+    from,
+    after: secs(seconds),
+  }
+}
+
+fn loss(from: At, rate: f64) -> Fault {
+  Fault::EspLoss {
+    from,
+    rate,
+    bad_spi: None,
+  }
+}
+
+fn with_hip(mut scenario: Scenario, seconds: u32) -> Scenario {
+  scenario.client.hip_interval = Some(seconds);
+  scenario
+}
+
+fn with_window(mut scenario: Scenario, from: At, until: Option<At>) -> Scenario {
+  scenario.window = Some((from, until));
+  scenario
+}
+
+fn with_seeds(mut scenario: Scenario, seeds: &[u64]) -> Scenario {
+  scenario.seeds = seeds.to_vec();
+  scenario
+}
+
+fn with_actions(mut scenario: Scenario, actions: &[(u64, ClientAction)]) -> Scenario {
+  scenario.actions = actions.iter().map(|(at, action)| (secs(*at), *action)).collect();
+  scenario
+}
+
+/// The gateway closes the tunnel connection at 10 s.
+fn tunnel_closed_at_10_s() -> Fault {
+  Fault::CloseTunnel { at: At::secs(10) }
+}
+
+/// The scenarios of `row`.
+pub fn scenarios(row: &str) -> Vec<Scenario> {
+  let esp = Setup::default;
+  let tls = Setup::tls_only;
+  match row {
+    "hip_check_beside_esp" => vec![with_hip(scenario(row, 40, esp().fault(delay(7))), 15)],
+    "hip_check_beside_tls" => vec![with_hip(scenario(row, 30, tls().fault(delay(7))), 15)],
+    "rekey_beside_tls" => vec![scenario(row, 30, tls().config(rekey(15)).fault(delay(7)))],
+    "rekey_beside_esp_with_a_slow_gateway" => vec![scenario(row, 15, esp().config(rekey(1)).fault(delay(3)))],
+    "total_silence" => {
+      let from = each_config(1, 3);
+      vec![with_window(
+        scenario(row, 30, esp().fault(loss(from, 1.0))),
+        At::Config(1, secs(3)),
+        None,
+      )]
+    }
+    "outage_18_s" => {
+      let outage = Fault::Outage {
+        from: At::secs(10),
+        until: At::secs(28),
+      };
+      vec![with_window(
+        scenario(row, 40, esp().fault(outage)),
+        At::secs(10),
+        Some(At::secs(28)),
+      )]
+    }
+    "outage_right_after_a_rekey" => {
+      let outage = Fault::Outage {
+        from: At::secs(20),
+        until: At::secs(32),
+      };
+      vec![with_window(
+        scenario(row, 50, esp().config(rekey(18)).fault(outage)),
+        At::secs(20),
+        Some(At::secs(32)),
+      )]
+    }
+    "loss_25_percent" => vec![with_seeds(
+      with_window(
+        scenario(row, 45, esp().fault(loss(each_config(1, 3), 0.25))),
+        At::Config(1, secs(3)),
+        None,
+      ),
+      &LOSS_SEEDS,
+    )],
+    "loss_60_percent" => vec![
+      with_seeds(
+        with_window(
+          scenario(row, 32, esp().fault(loss(each_config(1, 8), 0.6))),
+          At::Config(1, secs(8)),
+          None,
+        ),
+        &LOSS_SEEDS,
+      ),
+      with_seeds(
+        with_window(
+          scenario(
+            "loss_60_percent_after_a_rekey",
+            55,
+            esp().config(rekey(18)).fault(loss(each_config(2, 6), 0.6)),
+          ),
+          At::Config(2, secs(6)),
+          None,
+        ),
+        &LOSS_SEEDS,
+      ),
+    ],
+    "loss_90_percent" => vec![with_seeds(
+      with_window(
+        scenario(row, 55, esp().config(rekey(18)).fault(loss(each_config(2, 6), 0.9))),
+        At::Config(2, secs(6)),
+        None,
+      ),
+      &LOSS_SEEDS,
+    )],
+    "loss_95_percent" => vec![with_seeds(
+      with_window(
+        scenario(row, 38, esp().fault(loss(each_config(1, 8), 0.95))),
+        At::Config(1, secs(8)),
+        None,
+      ),
+      &LOSS_SEEDS,
+    )],
+    "loss_answered_with_an_unknown_spi" => {
+      let fault = Fault::EspLoss {
+        from: each_config(1, 8),
+        rate: 0.9,
+        bad_spi: Some(0xbad),
+      };
+      vec![with_seeds(
+        with_window(scenario(row, 30, esp().fault(fault)), At::Config(1, secs(8)), None),
+        &LOSS_SEEDS,
+      )]
+    }
+    "one_way_traffic" => {
+      let fault = Fault::DataUnanswered {
+        from: At::Config(1, secs(9)),
+      };
+      vec![with_window(
+        scenario(row, 40, esp().fault(fault)),
+        At::Config(1, secs(9)),
+        None,
+      )]
+    }
+    "stray_packets_on_old_spis" => vec![scenario(
+      row,
+      30,
+      esp().config(rekey(12)).fault(Fault::StraysOnOldSpi { every: 5 }),
+    )],
+    "upload_with_few_answers" => {
+      let setup = esp()
+        .fault(Fault::ProbesUnanswered {
+          from: each_config(1, 3),
+          first_answered: false,
+        })
+        .fault(Fault::DataAnsweredOneIn {
+          from: each_config(1, 3),
+          k: 4,
+        });
+      vec![with_window(scenario(row, 45, setup), At::Config(1, secs(3)), None)]
+    }
+    "probes_answered_only_while_esp_comes_up" => {
+      let setup = esp()
+        .config(rekey(12))
+        .fault(Fault::ProbesUnanswered {
+          from: At::Config(2, Duration::ZERO),
+          first_answered: true,
+        })
+        .fault(Fault::DataAnsweredOneIn { from: At::START, k: 50 });
+      vec![scenario(row, 40, setup)]
+    }
+    "hip_check_dropped" => vec![hip_check_on_later_connections(row, Answer::Drop)],
+    "hip_check_redirected" => vec![hip_check_on_later_connections(
+      row,
+      Answer::Redirect(Location::ThisPort {
+        host: "localhost".to_owned(),
+        path: "/elsewhere".to_owned(),
+      }),
+    )],
+    "hip_check_refused" => vec![hip_check_on_later_connections(row, Answer::Status(403))],
+    "hip_report_needed" => vec![scenario(row, 20, esp().fault(Fault::HipReportNeeded))],
+    "gateway_gone_after_the_first_connection" => vec![with_hip(
+      scenario(row, 80, esp().fault(Fault::ListenerGoneAfterFirstConnection)),
+      15,
+    )],
+    "silent_at_handshake" => vec![scenario(
+      row,
+      40,
+      tls().fault(Fault::SilentHandshake {
+        connections: Conns::All,
+      }),
+    )],
+    "silent_at_getconfig" => vec![scenario(row, 40, tls().fault(Fault::silent_at(RequestKind::Getconfig)))],
+    "silent_at_hip_check" => vec![scenario(row, 40, tls().fault(Fault::silent_at(RequestKind::HipCheck)))],
+    "no_listener" => vec![scenario(row, 10, esp().fault(Fault::NoListener))],
+    "full_backlog" => vec![scenario(row, 20, esp().fault(Fault::BacklogFull))],
+    "udp_port_unreachable" => {
+      let at = At::EspUp(secs(10));
+      vec![with_window(
+        scenario(row, 40, esp().fault(Fault::UdpClosed { at })),
+        at,
+        None,
+      )]
+    }
+    "unanswered_logout" => vec![with_actions(
+      scenario(row, 25, esp().fault(Fault::silent_at(RequestKind::Logout))),
+      &[(10, ClientAction::Disconnect)],
+    )],
+    "pause_and_disconnect_at_each_stage" => {
+      let stages = [
+        (
+          "handshake",
+          Fault::SilentHandshake {
+            connections: Conns::All,
+          },
+        ),
+        ("getconfig", Fault::silent_at(RequestKind::Getconfig)),
+        ("hip_check", Fault::silent_at(RequestKind::HipCheck)),
+      ];
+      let mut scenarios = Vec::new();
+      for (stage, fault) in stages {
+        for (verb, action) in [("pause", ClientAction::Pause), ("disconnect", ClientAction::Disconnect)] {
+          scenarios.push(with_actions(
+            scenario(&format!("{verb}_at_{stage}"), 10, tls().fault(fault.clone())),
+            &[(2, action)],
+          ));
+        }
+      }
+      for (verb, action) in [("pause", ClientAction::Pause), ("disconnect", ClientAction::Disconnect)] {
+        scenarios.push(with_actions(
+          scenario(&format!("{verb}_on_a_running_tunnel"), 15, esp()),
+          &[(5, action)],
+        ));
+      }
+      scenarios
+    }
+    "pause_on_esp" => {
+      let mut quiet = with_actions(scenario("pause_on_esp_quiet", 35, esp()), &[(20, ClientAction::Pause)]);
+      quiet.device.quiet = vec![(secs(18), secs(21))];
+      vec![
+        with_actions(scenario(row, 35, esp()), &[(20, ClientAction::Pause)]),
+        quiet,
+      ]
+    }
+    "getconfig_redirected_to_another_host" => {
+      let redirect = Fault::Answer {
+        request: RequestKind::Getconfig,
+        connections: Conns::All,
+        opening_only: false,
+        times: Some(1),
+        answer: Answer::Redirect(Location::SecondListener {
+          path: "/ssl-vpn/getconfig.esp".to_owned(),
+        }),
+      };
+      vec![scenario(row, 20, esp().second_listener().fault(redirect))]
+    }
+    "outage_on_tls" => {
+      let outage = Fault::Outage {
+        from: At::secs(10),
+        until: At::secs(28),
+      };
+      vec![with_window(
+        scenario(row, 45, tls().fault(outage)),
+        At::secs(10),
+        Some(At::secs(28)),
+      )]
+    }
+    "reconnect_budget_spent" => {
+      let setup = tls().fault(tunnel_closed_at_10_s()).fault(Fault::ListenerRefuses {
+        from: At::secs(10),
+        until: None,
+      });
+      let mut scenario = scenario(row, 100, setup);
+      scenario.client.reconnect_timeout = 60;
+      vec![scenario]
+    }
+    "refused_at_a_reconnect" => vec![scenario(
+      row,
+      30,
+      tls().fault(tunnel_closed_at_10_s()).fault(Fault::on_later_connections(
+        RequestKind::Getconfig,
+        Answer::Error("Invalid authentication cookie".to_owned()),
+        None,
+      )),
+    )],
+    "bad_credentials_at_a_reconnect" => vec![scenario(
+      row,
+      40,
+      tls().fault(tunnel_closed_at_10_s()).fault(Fault::on_later_connections(
+        RequestKind::Getconfig,
+        Answer::Status(512),
+        Some(1),
+      )),
+    )],
+    "pause_during_the_reconnect_loop" => {
+      let setup = tls().fault(tunnel_closed_at_10_s()).fault(Fault::ListenerRefuses {
+        from: At::secs(10),
+        until: Some(At::secs(14)),
+      });
+      vec![with_actions(scenario(row, 30, setup), &[(15, ClientAction::Pause)])]
+    }
+    "rekey_policy_openconnect" => {
+      let setup = esp().config(|config| ConfigTemplate {
+        timeout: Some("75".to_owned()),
+        lifetime: Some("85".to_owned()),
+        ..config
+      });
+      vec![with_hip(scenario(row, 55, setup), 20)]
+    }
+    _ => panic!("no row {row}"),
+  }
+}
+
+/// The HIP check opens connections after the first, which `answer` meets;
+/// long enough to see the retry 60 s after a failed check.
+fn hip_check_on_later_connections(row: &str, answer: Answer) -> Scenario {
+  with_hip(
+    scenario(
+      row,
+      90,
+      Setup::default().fault(Fault::hip_check_on_later_connections(answer)),
+    ),
+    15,
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn every_row_has_scenarios_with_seeds() {
+    for row in ROWS {
+      let scenarios = scenarios(row);
+      assert!(!scenarios.is_empty(), "{row}");
+      for scenario in scenarios {
+        assert!(!scenario.seeds.is_empty(), "{}", scenario.name);
+        assert!(scenario.duration >= secs(10), "{}", scenario.name);
+      }
+    }
+  }
+
+  #[test]
+  fn scenario_names_are_unique() {
+    let mut names: Vec<String> = ROWS.iter().flat_map(|row| scenarios(row)).map(|s| s.name).collect();
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), count);
+  }
+}

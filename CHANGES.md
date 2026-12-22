@@ -1297,6 +1297,33 @@ The second step of `docs/native-tunnel.md`, for tests only:
   (new) checks with `cargo tree` that their normal build has neither the
   openconnect crate's `testing` feature nor gpapi's `test-support`.
 
+## 2026-12-22 - openconnect baseline (#86)
+
+The third step of `docs/native-tunnel.md`, for tests only:
+
+- **`crates/tunnel-compare` (new):** runs openconnect against gp-testgw in
+  the scenario matrix of the design, through `vpn_run_mainloop` and through
+  `Vpn::connect` with `script_tun`, whose tun program is a recorder
+  (`src/bin/tun-recorder.rs`) that writes its environment to a file and hands
+  the tunnel's socket to the test. Each run writes a report; the matrix rows
+  are `#[ignore]` and record a baseline per row under `baseline/openconnect/`.
+  Its build script compiles two C oracles against openconnect's patched tree:
+  `esp-seqno.c` with the stubs of openconnect's `tests/seqtest.c`, and the MTU
+  calculations reached as `tests/gp-esp-mtu.c` reaches them, linked against
+  libopenconnect. Their smoke tests reproduce both test programs.
+- **Golden vectors:** a capture writes ESP per suite, GPST frames, requests,
+  and the `Configuration` and tun environment for each document of a fixed
+  getconfig corpus to `crates/gpst-core/tests/vectors/`, which the workspace
+  excludes until gpst-core is a crate.
+- **openconnect crate:** its build script also emits `cargo:src` and
+  `cargo:build`, the patched sources and the build directory with
+  `config.h`, which dependents read as `DEP_OPENCONNECT_SRC` and
+  `DEP_OPENCONNECT_BUILD`.
+- **gp-testgw:** `Setup::capture_tunnel` keeps the bytes a client sends on a
+  tunnel connection, in `Connection::tunnel_bytes`. Every configuration names
+  the tunnel path in `<ssl-tunnel-url>`, as gateways do; without it,
+  openconnect's tunnel GET read `GET (null)?...`.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
