@@ -25,6 +25,7 @@ use openssl::{
 
 use crate::{
   certs::Certificates,
+  esp::{EspCodec, OpensslEsp},
   model::{Addresses, GatewayModel, Input, ListenerState, Output},
   records::Records,
   scenario::{Fault, Setup},
@@ -38,6 +39,9 @@ const POLL: Duration = Duration::from_millis(5);
 const SMALL_RCVBUF: libc::c_int = 4096;
 /// More than the plaintext of one TLS record.
 const READ_BUFFER: usize = 17 * 1024;
+/// How long the connection that fills a full listener's queue may take. It
+/// takes longer only when a client's connection filled the queue first.
+const FILLER_TIMEOUT: Duration = Duration::from_millis(200);
 
 enum Command {
   StartTls,
@@ -107,7 +111,7 @@ impl Listener {
         let socket = reuseport_socket(self.port, self.rcvbuf);
         listen(&socket, 0);
         self.socket = Some(TcpListener::from(socket));
-        self.filler = Some(TcpStream::connect(loopback(self.port)).unwrap());
+        self.filler = TcpStream::connect_timeout(&loopback(self.port), FILLER_TIMEOUT).ok();
       }
       ListenerState::Refusing => self.placeholder = Some(placeholder),
     }
@@ -255,6 +259,11 @@ impl Gateway {
   /// A gateway that presents certificates issued before, so that several
   /// gateways share one test CA.
   pub fn with_certificates(setup: Setup, certificates: Arc<Certificates>) -> Gateway {
+    Gateway::with_codec(setup, certificates, Box::new(OpensslEsp))
+  }
+
+  /// A gateway that seals and opens ESP with `codec` instead of its own.
+  pub fn with_codec(setup: Setup, certificates: Arc<Certificates>, codec: Box<dyn EspCodec>) -> Gateway {
     let refuse_renegotiation = setup.faults.contains(&Fault::RefuseRenegotiation);
     let hellos = refuse_renegotiation.then(|| Ssl::new_ex_index::<u32>().unwrap());
     let rcvbuf = setup
@@ -280,7 +289,7 @@ impl Gateway {
     let udp = Arc::new(udp);
     let shared = Arc::new(Shared {
       state: Mutex::new(State {
-        model: GatewayModel::new(setup, addresses),
+        model: GatewayModel::with_codec(setup, addresses, codec),
         conns: Vec::new(),
         udp: Some(Arc::clone(&udp)),
         listeners,

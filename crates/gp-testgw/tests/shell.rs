@@ -3,12 +3,16 @@
 use std::{
   io::{ErrorKind, Read, Write},
   net::{SocketAddr, TcpStream, UdpSocket},
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
   time::{Duration, Instant},
 };
 
 use gp_testgw::{
-  At, Conns, Fault, Gateway, RequestKind, Setup,
-  esp::{EspCodec, OpensslEsp},
+  At, Certificates, Conns, Fault, Gateway, RequestKind, Setup,
+  esp::{EspCodec, OpenError, Opened, OpensslEsp, Sa},
   frame,
   icmp::Echo,
 };
@@ -50,14 +54,9 @@ fn post(path: &str) -> Vec<u8> {
   format!("POST {path} HTTP/1.1\r\nHost: gw\r\nContent-Length: 3\r\n\r\na=b").into_bytes()
 }
 
-#[test]
-fn a_tunnel_over_esp_and_tls_on_loopback() {
-  let gateway = Gateway::start(Setup::default().strict());
-  let mut tls = connect(&gateway);
-  let config = exchange(&mut tls, &post("/ssl-vpn/getconfig.esp"));
-  assert!(config.contains(&format!("<udp-port>{}</udp-port>", gateway.udp_port())));
-  assert!(exchange(&mut tls, &post("/ssl-vpn/hipreportcheck.esp")).contains("<hip-report-needed>no"));
-
+/// Sends a probe over ESP under the first configuration's keys, and checks
+/// the answer.
+fn probe_over_esp(gateway: &Gateway) {
   let records = gateway.records();
   let (c2s, s2c) = (
     records.configs[0].c2s.clone().unwrap(),
@@ -81,7 +80,18 @@ fn a_tunnel_over_esp_and_tls_on_loopback() {
   let len = udp.recv(&mut buffer).unwrap();
   let opened = OpensslEsp.open(&s2c, &buffer[..len]).unwrap();
   assert_eq!(Echo::parse(&opened.inner).unwrap(), probe.reply());
+}
 
+#[test]
+fn a_tunnel_over_esp_and_tls_on_loopback() {
+  let gateway = Gateway::start(Setup::default().strict());
+  let mut tls = connect(&gateway);
+  let config = exchange(&mut tls, &post("/ssl-vpn/getconfig.esp"));
+  assert!(config.contains(&format!("<udp-port>{}</udp-port>", gateway.udp_port())));
+  assert!(exchange(&mut tls, &post("/ssl-vpn/hipreportcheck.esp")).contains("<hip-report-needed>no"));
+  probe_over_esp(&gateway);
+
+  let mut buffer = [0; 2048];
   let mut tunnel = connect(&gateway);
   tunnel
     .write_all(b"GET /ssl-tunnel-connect.sslvpn?user=u&authcookie=c HTTP/1.1\r\n\r\n")
@@ -102,6 +112,32 @@ fn a_tunnel_over_esp_and_tls_on_loopback() {
   );
   assert!(records.esp_up.is_some());
   assert!(records.violations.is_empty());
+}
+
+/// OpenSSL's ESP, counting the datagrams it seals and opens.
+struct Counting(Arc<AtomicUsize>);
+
+impl EspCodec for Counting {
+  fn seal(&mut self, sa: &Sa, seq: u32, iv: &[u8], inner: &[u8], next_header: u8) -> Vec<u8> {
+    self.0.fetch_add(1, Ordering::Relaxed);
+    OpensslEsp.seal(sa, seq, iv, inner, next_header)
+  }
+
+  fn open(&mut self, sa: &Sa, datagram: &[u8]) -> Result<Opened, OpenError> {
+    self.0.fetch_add(1, Ordering::Relaxed);
+    OpensslEsp.open(sa, datagram)
+  }
+}
+
+#[test]
+fn a_plugged_codec_seals_and_opens_the_gateways_esp() {
+  let calls = Arc::new(AtomicUsize::new(0));
+  let codec = Box::new(Counting(Arc::clone(&calls)));
+  let gateway = Gateway::with_codec(Setup::default(), Arc::new(Certificates::issue()), codec);
+  let mut tls = connect(&gateway);
+  exchange(&mut tls, &post("/ssl-vpn/getconfig.esp"));
+  probe_over_esp(&gateway);
+  assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
