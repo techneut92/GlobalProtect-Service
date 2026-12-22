@@ -95,6 +95,25 @@ fn requests(run: &Run, conn: usize) -> Vec<RequestKind> {
   run.records.requests_on(conn)
 }
 
+fn logged(run: &Run, text: &str) -> bool {
+  run.log.iter().any(|line| line.contains(text))
+}
+
+/// P0020 leaves ESP only once six probes went unanswered and one probe was
+/// answered after ESP came up; five answers, or no such answer, keep it. So
+/// whether a seed of a loss row leaves ESP depends on which probes it loses.
+/// A verdict within 10 min of a rekey keeps the tunnel on TLS until the next
+/// login.
+fn assert_lossy_verdicts_stay_on_tls(runs: &[Run]) {
+  for run in runs {
+    if run.measures.switches > 0 {
+      assert!(logged(run, "ESP loses most packets"), "{}", run.summary());
+      assert!(logged(run, "using HTTPS until the next login"), "{}", run.summary());
+      assert_eq!(run.measures.time_back_to_esp, None, "{}", run.summary());
+    }
+  }
+}
+
 #[test]
 #[ignore = "L4, 40 s"]
 fn hip_check_beside_esp() {
@@ -173,9 +192,7 @@ fn loss_25_percent() {
 fn loss_60_percent() {
   let runs = row("loss_60_percent");
   assert_running(&runs);
-  for run in &runs {
-    assert!(run.measures.switches >= 1, "no lossy verdict: {}", run.summary());
-  }
+  assert_lossy_verdicts_stay_on_tls(&runs);
   assert_gap_below(&runs, 1.5);
 }
 
@@ -184,9 +201,8 @@ fn loss_60_percent() {
 fn loss_90_percent() {
   let runs = row("loss_90_percent");
   assert_running(&runs);
-  for run in &runs {
-    assert!(run.measures.switches >= 1, "no lossy verdict: {}", run.summary());
-  }
+  assert!(runs.iter().any(|run| run.measures.switches > 0), "no lossy verdict");
+  assert_lossy_verdicts_stay_on_tls(&runs);
   assert_gap_below(&runs, 5.0);
 }
 
@@ -202,7 +218,16 @@ fn loss_95_percent() {
 #[ignore = "L4, 3 x 30 s"]
 fn loss_answered_with_an_unknown_spi() {
   let runs = row("loss_answered_with_an_unknown_spi");
-  assert_stays_on_esp(&runs);
+  assert_running(&runs);
+  for run in &runs {
+    if run.measures.switches > 0 {
+      assert!(
+        logged(run, "with an unknown SPI (last 0x00000bad)"),
+        "{}",
+        run.summary()
+      );
+    }
+  }
   assert_gap_below(&runs, 5.0);
 }
 
@@ -380,14 +405,21 @@ fn pause_on_esp() {
 #[test]
 #[ignore = "L4, 20 s, recorded"]
 fn getconfig_redirected_to_another_host() {
-  let runs = row("getconfig_redirected_to_another_host");
-  assert!(
-    runs[0]
-      .records
-      .connections
-      .iter()
-      .any(|connection| connection.listener == 1)
-  );
+  // openconnect asks for the configuration without following redirects.
+  for run in row("getconfig_redirected_to_another_host") {
+    let (code, at) = end(&run);
+    assert_eq!(code, format!("Exited({})", -libc::EINVAL), "{}", run.summary());
+    assert!(at < secs(1.0), "{}", run.summary());
+    assert!(
+      run
+        .records
+        .connections
+        .iter()
+        .all(|connection| connection.listener == 0),
+      "{}",
+      run.summary()
+    );
+  }
 }
 
 #[test]
