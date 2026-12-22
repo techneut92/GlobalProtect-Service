@@ -1,33 +1,35 @@
-# Requests from openconnect to the gateway: macOS, ESP; the run ends with a disconnect. The gateway's address reads {gateway}, the cookie is tunnel_compare::run::COOKIE.
+# Requests from openconnect to the gateway: macOS, ESP; the run ends with a disconnect. The gateway's address reads {gateway}.
 # Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# build: tree v1.5.0-36-g9f1e554a2160, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+cookie authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
 
 connection 0 request 0 Getconfig
 POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
 Host: {gateway}\r\n
 User-Agent: PAN GlobalProtect\r\n
-X-Pad: 0000000000000000000000000000000000000000000\r\n
+X-Pad: 0000000\r\n
 Content-Type: application/x-www-form-urlencoded\r\n
-Content-Length: 341\r\n
+Content-Length: 441\r\n
 \r\n
-client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Mac&os-version=Apple%20Mac%20OS%20X%2014.5.0&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Mac&os-version=Apple%20Mac%20OS%20X%2014.5.0&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
 
 connection 0 request 1 HipCheck
 POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
 Host: {gateway}\r\n
 User-Agent: PAN GlobalProtect\r\n
-X-Pad: 000000000000000000000000000000000000000000000000000000000000\r\n
+X-Pad: 000000000000000000000000\r\n
 Content-Type: application/x-www-form-urlencoded\r\n
-Content-Length: 196\r\n
+Content-Length: 296\r\n
 \r\n
-client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host&client-ip=10.0.0.2&md5=8fef4a177dda1c7966df8f95aca3e66f
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
 
 connection 1 request 0 Logout
 POST /ssl-vpn/logout.esp HTTP/1.1\r\n
 Host: {gateway}\r\n
 User-Agent: PAN GlobalProtect\r\n
-X-Pad: 00000000000000000000\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
 Content-Type: application/x-www-form-urlencoded\r\n
-Content-Length: 108\r\n
+Content-Length: 208\r\n
 \r\n
-authcookie=0123456789abcdef0123456789abcdef&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

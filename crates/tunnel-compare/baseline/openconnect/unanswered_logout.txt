@@ -1,3 +1,3 @@
 # Design §8.5, row unanswered_logout: openconnect through Vpn::connect with script_tun.
-# build: tree v1.5.0-32-g551bfb6a1338, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
-unanswered_logout seed 7: gap_rtt 5.04 s, gap_up 5.04 s, first_answer 0.13 s, time_to_tls -, time_back_to_esp -, lost 80 (80 outside the window), answers 198, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end Cancelled at 15.02 s, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+# build: tree v1.5.0-36-g9f1e554a2160, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+unanswered_logout seed 7: gap_rtt 5.02 s, gap_up 5.02 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 80 (0 outside the window), answers 199, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end Cancelled at 15.02 s, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts

@@ -1306,15 +1306,22 @@ The third step of `docs/native-tunnel.md`, for tests only:
   `Vpn::connect` with `script_tun`, whose tun program is a recorder
   (`src/bin/tun-recorder.rs`) that writes its environment to a file and hands
   the tunnel's socket to the test. Each run writes a report; the matrix rows
-  are `#[ignore]` and record a baseline per row under `baseline/openconnect/`.
-  Its build script compiles two C oracles against openconnect's patched tree:
-  `esp-seqno.c` with the stubs of openconnect's `tests/seqtest.c`, and the MTU
-  calculations reached as `tests/gp-esp-mtu.c` reaches them, linked against
-  libopenconnect. Their smoke tests reproduce both test programs.
-- **Golden vectors:** a capture writes ESP per suite, GPST frames, requests,
-  and the `Configuration` and tun environment for each document of a fixed
-  getconfig corpus to `crates/gpst-core/tests/vectors/`, which the workspace
-  excludes until gpst-core is a crate.
+  are `#[ignore]`, assert what openconnect does in each row of the design's
+  matrix, run one at a time, and record a baseline per row under
+  `baseline/openconnect/` once their assertions held. Every scenario that
+  loses pings by design has a fault window. The build id of a baseline or a
+  vector counts the tree as dirty only for changes outside the recorded
+  output. Its build script compiles two C oracles against openconnect's
+  patched tree: `esp-seqno.c` with the stubs of openconnect's
+  `tests/seqtest.c`, and the MTU calculations reached as `tests/gp-esp-mtu.c`
+  reaches them, linked against libopenconnect. Their smoke tests reproduce
+  both test programs.
+- **Golden vectors:** a capture writes ESP per suite, GPST frames, requests
+  from test cookies shaped as gpapi builds them (one also with `serialno`,
+  `clientgpversion` and `host-id`), and the `Configuration` and tun
+  environment for each document of a fixed getconfig corpus to
+  `crates/gpst-core/tests/vectors/`, which the workspace excludes until
+  gpst-core is a crate.
 - **openconnect crate:** its build script also emits `cargo:src` and
   `cargo:build`, the patched sources and the build directory with
   `config.h`, which dependents read as `DEP_OPENCONNECT_SRC` and
@@ -1322,7 +1329,9 @@ The third step of `docs/native-tunnel.md`, for tests only:
 - **gp-testgw:** `Setup::capture_tunnel` keeps the bytes a client sends on a
   tunnel connection, in `Connection::tunnel_bytes`. Every configuration names
   the tunnel path in `<ssl-tunnel-url>`, as gateways do; without it,
-  openconnect's tunnel GET read `GET (null)?...`.
+  openconnect's tunnel GET read `GET (null)?...`. A tunnel GET for another
+  path than the latest configuration named is recorded as a violation.
+  `ClientKnobs::cookie` gives a scenario's client its own cookie.
 
 ### Third-party components
 

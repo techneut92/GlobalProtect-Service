@@ -73,18 +73,23 @@ fn the_frame_vectors_carry_the_packets_written() {
   );
 }
 
-/// Every committed request reads back as one HTTP request.
+/// Every committed request file names its cookie, and every request in it
+/// reads back as one HTTP request; the logout carries the cookie as it is.
 #[test]
 fn the_request_vectors_are_whole_requests() {
   let files = vectors::files(&vectors::dir().join("requests"), "txt");
-  assert_eq!(files.len(), 3, "{files:?}");
+  assert_eq!(files.len(), 4, "{files:?}");
   for path in files {
     let text = fs::read_to_string(&path).unwrap();
     let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
-    let requests: Vec<&[&str]> = body
-      .split(|line| line.is_empty())
-      .filter(|block| !block.is_empty())
-      .collect();
+    let mut blocks = body.split(|line| line.is_empty()).filter(|block| !block.is_empty());
+    let cookie = match blocks.next() {
+      Some([line]) => line
+        .strip_prefix("cookie ")
+        .unwrap_or_else(|| panic!("{}: {line}", path.display())),
+      other => panic!("{}: no cookie block but {other:?}", path.display()),
+    };
+    let requests: Vec<&[&str]> = blocks.collect();
     assert!(!requests.is_empty(), "{}", path.display());
     for block in requests {
       let escaped = block[1..].join("\n");
@@ -94,10 +99,11 @@ fn the_request_vectors_are_whole_requests() {
       if request.method == "POST" {
         assert_eq!(request.header("Host"), Some("{gateway}"), "{}", block[0]);
       }
-      assert_eq!(
-        format!("{:?}", RequestKind::of(&request)),
-        block[0].rsplit(' ').next().unwrap()
-      );
+      let kind = RequestKind::of(&request);
+      assert_eq!(format!("{kind:?}"), block[0].rsplit(' ').next().unwrap());
+      if kind == RequestKind::Logout {
+        assert_eq!(request.body, cookie.as_bytes(), "{}", path.display());
+      }
     }
   }
 }
