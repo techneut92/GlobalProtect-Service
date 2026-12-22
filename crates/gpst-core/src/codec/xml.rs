@@ -27,10 +27,12 @@ const MAX_DEPTH: usize = 256;
 /// does not count what is written as references.
 const MAX_ATTRIBUTES: usize = 256;
 const MAX_ATTRIBUTE: usize = 4 * 1024;
-/// The most xml-rs may copy of a document's namespaces. It copies every
-/// declaration in scope for each element, and the URI for each attribute with
-/// a prefix, so without a bound the time is their number times the elements'.
-const MAX_NAMESPACE_COPIES: usize = 4 * MAX_BODY;
+/// The most xml-rs may copy of a document's namespaces. For each element it
+/// copies the declarations of every open one, also those of the same prefix,
+/// and for each attribute with a prefix the URI, so without a bound the time
+/// is their number times the elements'. The longest body still fits with a
+/// declaration on each element of three levels.
+const MAX_NAMESPACE_COPIES: usize = 8 * MAX_BODY;
 /// What the map entry of a copied declaration counts for.
 const NAMESPACE_ENTRY: usize = 64;
 /// The path of the tunnel GET that needs no line.
@@ -85,19 +87,30 @@ impl Element {
   }
 }
 
-/// What xml-rs copied for one element of the namespaces the document
-/// declares, which leaves out the three that every document has.
-fn namespace_copies(attributes: &[OwnedAttribute], scope: &Namespace) -> usize {
-  let declared = scope
+/// The most that one copy of the namespaces an element declares takes.
+/// `source` is the document from the event before the element to the end of its
+/// tag. They are counted there and not in `scope`, which holds each of them but
+/// does not tell which are the element's.
+fn declared(source: &[u8], scope: &Namespace) -> usize {
+  let count = source.windows(5).filter(|part| *part == b"xmlns").count();
+  if count == 0 {
+    return 0;
+  }
+  let largest = scope
     .iter()
-    .filter(|(prefix, uri)| !matches!((*prefix, *uri), ("xml" | "xmlns", _) | ("", "")))
-    .flat_map(|(prefix, uri)| [NAMESPACE_ENTRY, prefix.len(), uri.len()]);
-  let of_attributes = attributes
+    .map(|(prefix, uri)| NAMESPACE_ENTRY.saturating_add(prefix.len()).saturating_add(uri.len()))
+    .max();
+  count.saturating_mul(largest.unwrap_or(0))
+}
+
+/// The namespace URIs that xml-rs copied into an element's attributes.
+fn attribute_namespaces(attributes: &[OwnedAttribute]) -> usize {
+  attributes
     .iter()
     .filter(|attribute| attribute.name.prefix.as_deref() != Some("xml"))
     .filter_map(|attribute| attribute.name.namespace.as_ref())
-    .map(String::len);
-  declared.chain(of_attributes).sum()
+    .map(String::len)
+    .sum()
 }
 
 /// The first root element of `body`, parsed strictly, with an explicit stack
@@ -113,17 +126,25 @@ pub(crate) fn parse_strict(body: &[u8]) -> Option<Element> {
     .max_attributes(MAX_ATTRIBUTES)
     .max_attribute_length(MAX_ATTRIBUTE)
     .max_entity_expansion_length(1024);
-  let reader = EventReader::new_with_config(body, config);
-  let mut stack: Vec<Element> = Vec::new();
+  let mut events = EventReader::new_with_config(body, config).into_iter();
+  // Each open element, and what one copy of all declarations up to it takes.
+  let mut stack: Vec<(Element, usize)> = Vec::new();
   let mut copied = 0usize;
-  for event in reader {
+  let mut unread = body;
+  while let Some(event) = events.next() {
+    let before = std::mem::replace(&mut unread, events.source());
+    let source = before.get(..before.len().saturating_sub(unread.len()));
     match event.ok()? {
       XmlEvent::StartElement {
         name,
         attributes: given,
         namespace,
       } => {
-        copied = copied.saturating_add(namespace_copies(&given, &namespace));
+        let outer = stack.last().map_or(0, |(_, declarations)| *declarations);
+        let declarations = outer.saturating_add(declared(source?, &namespace));
+        copied = copied
+          .saturating_add(declarations)
+          .saturating_add(attribute_namespaces(&given));
         if stack.len() >= MAX_DEPTH || copied > MAX_NAMESPACE_COPIES {
           return None;
         }
@@ -135,21 +156,22 @@ pub(crate) fn parse_strict(body: &[u8]) -> Option<Element> {
             .into_iter()
             .map(|attribute| (attribute.name.local_name, attribute.value)),
         );
-        stack.push(Element {
+        let element = Element {
           name: name.local_name,
           attributes,
           children: Vec::new(),
-        });
+        };
+        stack.push((element, declarations));
       }
       XmlEvent::EndElement { .. } => {
-        let done = stack.pop()?;
+        let (done, _) = stack.pop()?;
         match stack.last_mut() {
-          Some(parent) => parent.children.push(Node::Element(done)),
+          Some((parent, _)) => parent.children.push(Node::Element(done)),
           None => return Some(done),
         }
       }
       XmlEvent::Characters(text) | XmlEvent::CData(text) | XmlEvent::Whitespace(text) => {
-        if let Some(parent) = stack.last_mut() {
+        if let Some((parent, _)) = stack.last_mut() {
           match parent.children.last_mut() {
             Some(Node::Text(before)) => before.push_str(&text),
             _ => parent.children.push(Node::Text(text)),
@@ -1816,6 +1838,34 @@ mod tests {
     );
     assert!(document(with(500, 50).as_bytes()).is_some());
     assert!(document(with(500, 500).as_bytes()).is_none());
+
+    let mut body = String::from("<response xmlns='urn:example'><access-routes xmlns='urn:example'>");
+    while body.len() < MAX_BODY - 100 {
+      body += "<member xmlns='urn:example'>10.0.0.0/8</member>";
+    }
+    body += "</access-routes></response>";
+    assert!(
+      document(body.as_bytes()).is_some(),
+      "one on each element of three levels"
+    );
+  }
+
+  #[test]
+  fn a_namespace_counts_each_time_it_is_declared() {
+    let long = format!("<a xmlns:p='{}'>", "u".repeat(4000));
+    for (open, innermost) in [
+      ("<a xmlns:xml='http://www.w3.org/XML/1998/namespace'>", "<a>"),
+      ("<a xmlns=''>", "<a>"),
+      ("<a xmlns:p='u'>", "<a>"),
+      (&long, "<a xmlns:p='u'>"),
+    ] {
+      let with = |elements: usize| {
+        let (open, close) = (open.repeat(50), "</a>".repeat(51));
+        format!("{open}{innermost}{}{close}", "<a/>".repeat(elements))
+      };
+      assert!(document(with(10).as_bytes()).is_some(), "{:.60}", open);
+      assert!(document(with(4_000).as_bytes()).is_none(), "{:.60}", open);
+    }
   }
 
   #[test]
