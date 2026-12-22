@@ -249,7 +249,8 @@ pub fn apply(
     udp_port
       .map(|port| SocketAddr::new(inputs.peer, port))
       .or(if first { None } else { attempt.udp_target });
-  let esp = if attempt.esp(inputs) {
+  let enabled = attempt.esp(inputs);
+  let esp = if enabled {
     match (keys, target, probe_target) {
       (Some(keys), Some(target), Some(probe_target)) => Some(Esp {
         keys,
@@ -277,7 +278,7 @@ pub fn apply(
         "ESP tunnel".to_owned(),
       ),
       None => {
-        let reason = if inputs.esp {
+        let reason = if enabled {
           "No ESP keys received"
         } else {
           "ESP disabled"
@@ -480,13 +481,19 @@ mod tests {
     );
 
     let off = Inputs { esp: false, ..inputs() };
-    let (applied, lines) = apply_to(&mut Attempt::default(), &format!("{ADDRESS}{ESP}"), &off);
-    assert_eq!(applied.unwrap().settings.mtu, 1455, "no_dtls takes the TLS calculation");
-    assert_eq!(
-      lines.last().unwrap().text,
-      "No MTU received. Calculated 1455 for SSL tunnel. ESP disabled"
-    );
-    assert_eq!(lines.last().unwrap().level, Level::Error);
+    let gave_up = Attempt {
+      esp_off: true,
+      ..Attempt::default()
+    };
+    for (mut attempt, inputs) in [(Attempt::default(), off), (gave_up, inputs())] {
+      let (applied, lines) = apply_to(&mut attempt, &format!("{ADDRESS}{ESP}"), &inputs);
+      assert_eq!(applied.unwrap().settings.mtu, 1455, "without ESP, the TLS calculation");
+      assert_eq!(
+        lines.last().unwrap().text,
+        "No MTU received. Calculated 1455 for SSL tunnel. ESP disabled"
+      );
+      assert_eq!(lines.last().unwrap().level, Level::Error);
+    }
 
     let user = Inputs {
       user_mtu: Some(1300),
