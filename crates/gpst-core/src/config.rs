@@ -166,6 +166,9 @@ pub struct CoreConfig {
   pub hip: Option<HipConfig>,
   /// `GP_DNS_DOMAINS` for the vpnc-script.
   pub dns_domains: Option<String>,
+  /// `VPNPID` for the vpnc-script: the pid of the process that holds the
+  /// tunnel.
+  pub pid: u32,
   pub rekey: RekeyPolicy,
   pub verify: VerifyPolicy,
   pub limits: Limits,
@@ -191,6 +194,7 @@ impl CoreConfig {
       ip_family: IpFamily::System,
       hip: None,
       dns_domains: None,
+      pid: 0,
       rekey: RekeyPolicy::default(),
       verify: VerifyPolicy::default(),
       limits: Limits::OPENCONNECT,

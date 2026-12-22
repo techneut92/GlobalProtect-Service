@@ -1,0 +1,382 @@
+//! The state machine of one attempt: the first setup, the tunnel, its
+//! reconnects and its end (design §3).
+//!
+//! The driver tells it what happened with [`Core::handle`], then carries out
+//! what [`Core::poll_action`] asks, in order, and comes back at the latest at
+//! [`Core::poll_deadline`]. A result nobody waits for any more is dropped by
+//! its identifier.
+
+#![deny(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::indexing_slicing,
+  clippy::arithmetic_side_effects
+)]
+
+mod conn;
+mod data;
+mod end;
+mod hip;
+mod io;
+mod out;
+mod reconnect;
+mod setup;
+#[cfg(test)]
+mod tests;
+mod tun;
+
+use std::{collections::VecDeque, fmt};
+
+pub use data::Counters;
+pub use io::{Action, ConnError, End, Event, HipError, Input, NetError, ScriptReason, ScriptStatus};
+use tunnel_types::Transport;
+
+use self::{
+  conn::{Cx, Gateway, Link, Outcome, Site},
+  data::Plane,
+  end::Quit,
+  out::{Out, Work},
+  reconnect::Reconnect,
+  tun::Scripts,
+};
+use crate::{
+  ConnId, CoreConfig, Packet, Rng, TaskId, Time,
+  settings::{Attempt, Settings},
+};
+
+/// A broken rule of design §2.7, for the tests and the fuzzer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation(pub String);
+
+impl fmt::Display for Violation {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+enum Phase {
+  Idle,
+  FirstSetup,
+  Running,
+  Reconnecting(Reconnect),
+  Quitting(Quit),
+  Ended,
+}
+
+/// The configuration the device comes up with. It and its scripts keep that
+/// one: a later one may differ in routes and DNS, which nothing applies again.
+struct TunConfiguration {
+  settings: Settings,
+  /// The gateway's address, for the script's `VPNGATEWAY`.
+  gateway: String,
+  at: Time,
+}
+
+/// One attempt, from its start to its end.
+pub struct Core {
+  config: CoreConfig,
+  /// For ESP and its probes.
+  _rng: Box<dyn Rng + Send>,
+  csd_token: String,
+  now: Time,
+  started: Time,
+  /// The wall clock at `started`.
+  unix: u64,
+  phase: Phase,
+  /// A setup succeeded.
+  set_up: bool,
+  cancelled: bool,
+  site: Site,
+  main: Link,
+  logout: Link,
+  setup: Option<setup::Step>,
+  attempt: Attempt,
+  for_tun: Option<TunConfiguration>,
+  plane: Plane,
+  /// Packets from the tun that nothing carries yet.
+  queue: VecDeque<Packet>,
+  reported: Option<Transport>,
+  scripts: Scripts,
+  counters: Counters,
+  out: Out,
+}
+
+impl fmt::Debug for Core {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Core")
+      .field("config", &self.config)
+      .field("now", &self.now)
+      .finish_non_exhaustive()
+  }
+}
+
+impl Core {
+  pub fn new(config: CoreConfig, rng: Box<dyn Rng + Send>) -> Core {
+    Core {
+      csd_token: config.cookie.csd_token(),
+      site: Site::new(&config.host, config.port),
+      config,
+      _rng: rng,
+      now: Time::ZERO,
+      started: Time::ZERO,
+      unix: 0,
+      phase: Phase::Idle,
+      set_up: false,
+      cancelled: false,
+      main: Link::default(),
+      logout: Link::default(),
+      setup: None,
+      attempt: Attempt::default(),
+      for_tun: None,
+      plane: Plane::Off,
+      queue: VecDeque::new(),
+      reported: None,
+      scripts: Scripts::default(),
+      counters: Counters::default(),
+      out: Out::default(),
+    }
+  }
+
+  /// Takes one input and does what is due by `now`, which never goes back.
+  pub fn handle(&mut self, now: Time, input: Input) {
+    self.now = self.now.max(now);
+    if matches!(self.phase, Phase::Ended) {
+      return;
+    }
+    self.on_input(input);
+    // Each round does what the earliest timer asked for, or moves it.
+    while self.poll_deadline().is_some_and(|deadline| deadline <= self.now) {
+      self.on_time();
+      self.flush();
+    }
+    self.flush();
+    self.report_transport();
+    self.bring_up();
+  }
+
+  /// What to do next, to be done in order until None.
+  pub fn poll_action(&mut self) -> Option<Action> {
+    self.out.pop()
+  }
+
+  /// When [`Core::handle`] is due at the latest, with [`Input::Tick`] if
+  /// nothing else came.
+  pub fn poll_deadline(&self) -> Option<Time> {
+    let tunnel = match &self.plane {
+      Plane::Off => None,
+      Plane::Tls(tunnel) => tunnel.timers.deadline(),
+    };
+    [
+      self.main.deadline(),
+      self.logout.deadline(),
+      self.hip_deadline(),
+      self.try_deadline(),
+      tunnel,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+  }
+
+  /// The connection that carries the tunnel.
+  pub fn tunnel_conn(&self) -> Option<ConnId> {
+    self.main.conn().filter(|_| self.tunnelling())
+  }
+
+  /// What carries the tunnel, or is to; None until a setup succeeded.
+  pub fn transport(&self) -> Option<Transport> {
+    self.current_transport()
+  }
+
+  pub fn counters(&self) -> Counters {
+    self.counters
+  }
+
+  fn on_input(&mut self, input: Input) {
+    match input {
+      Input::Start { unix } => {
+        if matches!(self.phase, Phase::Idle) {
+          self.started = self.now;
+          self.unix = unix;
+          self.phase = Phase::FirstSetup;
+          self.start_setup();
+        }
+      }
+      Input::Cancel => self.cancel(),
+      Input::Pause => self.pause(),
+      Input::Tick => {}
+      Input::Resolved { task, addrs } => self.looked_up(task, addrs),
+      Input::ResolveFailed { task } => self.looked_up(task, Vec::new()),
+      Input::TcpConnected { conn } => self.on_conn(conn, |link, cx| {
+        link.tcp_connected(cx);
+        None
+      }),
+      Input::Connected {
+        conn,
+        // The address ESP binds to, and the key a background connection must
+        // show: the core has neither yet.
+        local: _,
+        spki: _,
+        peer,
+        path,
+        accepted,
+      } => self.on_conn(conn, |link, cx| {
+        let addr = peer.ip();
+        link.connected(cx, Gateway { addr, path }, &accepted);
+        None
+      }),
+      Input::ConnectFailed { conn, error } => {
+        if self.tunnel_conn() == Some(conn) {
+          self.tunnel_lost(&error.to_string());
+        } else {
+          self.on_conn(conn, |link, cx| link.connect_failed(cx, error));
+        }
+      }
+      Input::TlsData { conn, data } => {
+        if self.tunnel_conn() == Some(conn) {
+          self.tunnel_data(&data.0);
+        } else {
+          self.on_conn(conn, |link, cx| link.data(cx, &data.0));
+        }
+      }
+      Input::TlsClosed { conn, error } => {
+        if self.tunnel_conn() == Some(conn) {
+          let why = error.map_or_else(|| "the gateway closed the connection".to_owned(), |error| error.0);
+          self.tunnel_lost(&why);
+        } else {
+          self.on_conn(conn, |link, cx| link.closed(cx, error));
+        }
+      }
+      Input::Tun(packet) => self.tun_packet(packet),
+      Input::TunUp { name } => self.tun_up(name),
+      Input::TunFailed { error } => self.tun_failed(&error),
+      Input::ScriptDone { task, status } => {
+        if self.out.finished(task, Work::Script) {
+          self.script_done(task, &status);
+        }
+      }
+      Input::HipDone { task, result } => {
+        if self.out.finished(task, Work::Hip) {
+          self.hip_done(task, result);
+        }
+      }
+    }
+  }
+
+  fn looked_up(&mut self, task: TaskId, addrs: Vec<std::net::SocketAddr>) {
+    if !self.out.finished(task, Work::Lookup) {
+      return;
+    }
+    if self.main.lookup() == Some(task) {
+      self.on_main(|link, cx| link.resolved(cx, addrs));
+    } else if self.logout.lookup() == Some(task) {
+      self.on_logout(|link, cx| link.resolved(cx, addrs));
+    }
+  }
+
+  fn on_conn(&mut self, conn: ConnId, act: impl FnOnce(&mut Link, &mut Cx<'_>) -> Option<Outcome>) {
+    if self.main.has(conn) {
+      self.on_main(act);
+    } else if self.logout.has(conn) {
+      self.on_logout(act);
+    }
+  }
+
+  fn on_main(&mut self, act: impl FnOnce(&mut Link, &mut Cx<'_>) -> Option<Outcome>) {
+    let (main, mut cx) = self.main();
+    if let Some(outcome) = act(main, &mut cx) {
+      self.setup_answered(outcome);
+    }
+  }
+
+  fn on_logout(&mut self, act: impl FnOnce(&mut Link, &mut Cx<'_>) -> Option<Outcome>) {
+    let (logout, mut cx) = self.logout();
+    if let Some(outcome) = act(logout, &mut cx) {
+      self.logged_out(outcome);
+    }
+  }
+
+  fn main(&mut self) -> (&mut Link, Cx<'_>) {
+    let cx = Cx {
+      now: self.now,
+      config: &self.config,
+      site: &mut self.site,
+      out: &mut self.out,
+    };
+    (&mut self.main, cx)
+  }
+
+  fn logout(&mut self) -> (&mut Link, Cx<'_>) {
+    let cx = Cx {
+      now: self.now,
+      config: &self.config,
+      site: &mut self.site,
+      out: &mut self.out,
+    };
+    (&mut self.logout, cx)
+  }
+
+  fn on_time(&mut self) {
+    self.on_main(|link, cx| link.on_time(cx));
+    self.on_logout(|link, cx| link.on_time(cx));
+    self.hip_on_time();
+    self.try_on_time();
+    self.tunnel_on_time();
+  }
+
+  /// The rules of design §2.7 that a caller cannot see in the actions alone.
+  pub fn check_invariants(&self) -> Result<(), Violation> {
+    let rule = |holds: bool, what: &str| {
+      if holds { Ok(()) } else { Err(Violation(what.to_owned())) }
+    };
+    rule(
+      self.poll_deadline().is_none_or(|deadline| deadline > self.now),
+      "a deadline that is not later than now",
+    )?;
+    let conns: Vec<ConnId> = [self.main.conn(), self.logout.conn()].into_iter().flatten().collect();
+    let tasks: Vec<TaskId> = [
+      self.main.lookup(),
+      self.logout.lookup(),
+      self.hip_task(),
+      self.scripts.running(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    self.out.check(&conns, &tasks)?;
+    self.check_setup()?;
+    let tunnelling = self.tunnelling();
+    rule(
+      !tunnelling || (self.main.is_open() && !self.main.exchanging()),
+      "a tunnel without a connection of its own",
+    )?;
+    rule(
+      tunnelling == matches!(self.phase, Phase::Running),
+      "a tunnel that nothing carries, or one beside a setup or the end",
+    )?;
+    rule(
+      self.setup.is_none() || matches!(self.phase, Phase::FirstSetup | Phase::Reconnecting(_)),
+      "a setup outside a connect",
+    )?;
+    rule(
+      self.logout.exchanging() == matches!(&self.phase, Phase::Quitting(quit) if quit.logging_out()),
+      "a logout outside the end, or an end that waits for none",
+    )?;
+    rule(
+      self.queue.is_empty() || (matches!(self.phase, Phase::Reconnecting(_)) && !tunnelling),
+      "packets that wait while something carries them, or for nothing",
+    )?;
+    rule(
+      self.queue.len() <= self.config.limits.queue,
+      "more packets than the queue holds",
+    )?;
+    if matches!(self.phase, Phase::Ended) {
+      rule(
+        conns.is_empty() && tasks.is_empty() && self.poll_deadline().is_none(),
+        "something is left after the end",
+      )?;
+    }
+    Ok(())
+  }
+}

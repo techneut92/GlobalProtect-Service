@@ -1,3 +1,5 @@
+use std::fmt;
+
 /// Why an exchange, a setup or the attempt failed, as openconnect's errno
 /// tells it (design §3.15).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,24 @@ impl Failure {
   }
 }
 
+impl fmt::Display for Failure {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Failure::Refused => "the gateway refused the session",
+      Failure::BadCredentials => "the gateway refused the credentials",
+      Failure::NoSuchGateway => "there is no such GlobalProtect gateway",
+      Failure::NotSupported(what) => return write!(f, "not supported: {what}"),
+      Failure::Invalid => "the gateway's answer or the HIP report is not valid",
+      Failure::OutOfReach => "the gateway is out of reach",
+      Failure::GatewayClosed => "the gateway closed the connection",
+      Failure::Interrupted => "interrupted",
+      Failure::HipTooBig => "the HIP report is too large",
+      Failure::TokenGone => "the smart card is gone",
+      Failure::Local => "a failure on this machine",
+    })
+  }
+}
+
 /// Linux's values, which openconnect's codes carry.
 mod libc_errno {
   pub const EPERM: i32 = 1;
@@ -74,5 +94,12 @@ mod tests {
     assert_eq!(Failure::HipTooBig.errno(), -7);
     assert_eq!(Failure::TokenGone.errno(), -19);
     assert_eq!(Failure::Local.errno(), 1);
+  }
+
+  #[test]
+  fn a_failure_says_what_is_not_supported() {
+    let failure = Failure::NotSupported("NLB gateway".into());
+    assert_eq!(failure.to_string(), "not supported: NLB gateway");
+    assert_eq!(Failure::OutOfReach.to_string(), "the gateway is out of reach");
   }
 }

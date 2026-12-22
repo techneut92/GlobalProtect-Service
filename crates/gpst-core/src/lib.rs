@@ -1,12 +1,13 @@
 //! The GlobalProtect tunnel as a sans-IO state machine: no sockets, no clock
-//! and no random source of its own. This part holds its codecs and the pure
-//! functions the machine is built from.
+//! and no random source of its own. [`Core`] is the machine; the other
+//! modules hold its codecs and the pure functions it is built from.
 
 #![forbid(unsafe_code)]
 
 pub mod codec;
 pub mod config;
 pub mod cookie;
+pub mod core;
 pub mod esp;
 pub mod failure;
 pub mod form;
@@ -24,6 +25,7 @@ pub mod verify;
 
 pub use config::{ClientOs, CoreConfig, HipConfig, IpFamily, Limits, VerifyPolicy};
 pub use cookie::Cookie;
+pub use core::{Action, Core, End, Event, Input};
 pub use failure::Failure;
 pub use ids::{ConnId, TaskId, UdpGen};
 pub use line::{Level, Line};
