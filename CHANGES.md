@@ -1379,6 +1379,8 @@ The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   cookie, the script environment and the configuration, with a synthetic
   corpus. Each target also runs in gpst-core's default `cargo test` over the
   corpus and 20,000 seeded inputs.
+- **Log lines:** `Line` replaces every control character of its text other
+  than a tab with a space, so no text of the gateway starts a line of its own.
 - **Linear time:** a test per shape of a gateway document, up to the 1 MiB a
   body may have, measures how the CPU time to read and apply it grows. The
   same goes for the HTTP answer it comes in, in many small chunks or reads.

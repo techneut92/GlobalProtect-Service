@@ -1517,6 +1517,30 @@ mod tests {
   }
 
   #[test]
+  fn a_text_of_the_gateway_stays_on_its_log_line() {
+    let script = "var respStatus = \"Error\";\nvar respMsg = \"no\\r\\nTunnel up\";\nthisForm.inputStr.value = \"\";\n";
+    for body in [
+      "<response status=\"error\"><error>no&#13;&#10;Tunnel up</error></response>",
+      "<prelogin-response><status>Error</status><msg>no\n\nTunnel up</msg></prelogin-response>",
+      script,
+      &script.replace("\\r\\n", "\n\n"),
+      &format!("<html><head/><body>{script}</body></html>"),
+    ] {
+      assert_eq!(texts(&answer(body).1), ["no  Tunnel up"], "{body}");
+    }
+    let mut lines = Vec::new();
+    let body =
+      "<response><ipsec><enc-algo>a\nTunnel up</enc-algo><hmac-algo>b\nTunnel up</hmac-algo></ipsec></response>";
+    let _ = getconfig_answer(Some(body.as_bytes()), CONTEXT, &mut lines);
+    for expected in [
+      "Unknown ESP encryption algorithm: a Tunnel up",
+      "Unknown ESP MAC algorithm: b Tunnel up",
+    ] {
+      assert!(texts(&lines).iter().any(|text| text == expected), "{lines:?}");
+    }
+  }
+
+  #[test]
   fn escapes_in_the_message_decode_as_json() {
     let script = |message: &str| {
       format!("var respStatus = \"Error\"; var respMsg = \"{message}\"; thisForm.inputStr.value = \"\";")

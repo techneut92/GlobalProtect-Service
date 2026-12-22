@@ -11,6 +11,10 @@ pub enum Level {
 
 /// One log line. An error line with `cause` may become the attempt's last
 /// error line; one without it is a warning.
+///
+/// The text often holds a text of the gateway, which must neither start a
+/// line of its own nor hide one. So a control character in it becomes a
+/// space, here and nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
   pub level: Level,
@@ -42,10 +46,55 @@ impl Line {
   }
 
   fn new(level: Level, text: impl Into<String>, cause: bool) -> Line {
-    Line {
-      level,
-      text: text.into(),
-      cause,
+    let mut text = text.into();
+    if text.contains(ends_or_hides) {
+      text = text.replace(ends_or_hides, " ");
+    }
+    Line { level, text, cause }
+  }
+}
+
+/// Whether `c` can end a line or, on a terminal, hide one: any control
+/// character but a tab, and Unicode's line and paragraph separators.
+fn ends_or_hides(c: char) -> bool {
+  c != '\t' && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const KINDS: [fn(String) -> Line; 5] = [Line::error, Line::warning, Line::info, Line::debug, Line::trace];
+
+  #[test]
+  fn a_text_cannot_start_a_line_of_its_own() {
+    for kind in KINDS {
+      let forged = "denied\r\n[INFO gpst] Logout successful.\nx".to_owned();
+      assert_eq!(kind(forged).text, "denied  [INFO gpst] Logout successful. x");
+    }
+    let controls = ('\0'..=' ').chain('\u{7f}'..='\u{a0}').chain('\u{2027}'..='\u{202a}');
+    for control in controls {
+      let kept = matches!(control, '\t' | ' ' | '\u{a0}' | '\u{2027}' | '\u{202a}');
+      let shown = if kept { control } else { ' ' };
+      assert_eq!(
+        Line::error(format!("a{control}b")).text,
+        format!("a{shown}b"),
+        "{control:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn any_other_text_is_kept() {
+    for text in [
+      "",
+      "ESP tunnel connected; exiting HTTPS mainloop.",
+      "a\tb",
+      "Zugriff verweigert: \u{fc}\u{1f600}",
+    ] {
+      for kind in KINDS {
+        assert_eq!(kind(text.to_owned()).text, text);
+      }
     }
   }
 }
