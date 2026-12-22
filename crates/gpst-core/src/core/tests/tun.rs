@@ -117,6 +117,35 @@ fn a_script_that_cannot_start_ends_the_attempt_with_a_logout() {
 }
 
 #[test]
+fn a_script_that_cannot_start_later_does_not_end_the_session() {
+  let (mut rig, conn) = Rig::up(config());
+  rig.closed_by_gateway(conn);
+  rig.closes(conn);
+  let not_started = |rig: &mut Rig, reason| {
+    let task = rig.script(reason);
+    rig.input(Input::ScriptDone {
+      task,
+      status: ScriptStatus::NotStarted("Too many open files".into()),
+    });
+  };
+  not_started(&mut rig, ScriptReason::AttemptReconnect);
+  let conn = rig.open(FIRST);
+  rig.serve_setup(conn);
+  not_started(&mut rig, ScriptReason::Reconnect);
+  assert!(rig.is_running());
+  assert_eq!(rig.reconnected(), 1);
+
+  rig.input(Input::Cancel);
+  rig.closes(conn);
+  let logout = rig.open(FIRST);
+  rig.request(logout, "/ssl-vpn/logout.esp");
+  rig.answer(logout, DONE);
+  rig.closes(logout);
+  not_started(&mut rig, ScriptReason::Disconnect);
+  assert_eq!(rig.ended().connect_end(), ConnectEnd::Cancelled);
+}
+
+#[test]
 fn a_device_that_cannot_be_created_ends_the_attempt_with_a_logout() {
   let (mut rig, conn) = at_the_first_script();
   rig.runs(ScriptReason::PreInit);

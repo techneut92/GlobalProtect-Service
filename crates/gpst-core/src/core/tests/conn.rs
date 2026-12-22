@@ -41,6 +41,7 @@ fn refused_moves_to_the_next_address_at_once() {
   assert_eq!(rig.elapsed(), 0.0);
   assert!(rig.logged("Failed to connect to 192.0.2.10:443: Connection refused"));
   assert!(rig.logged("Connected to 192.0.2.11:443"));
+  assert_eq!(rig.count("SSL negotiation with gw.example.com"), 1);
 }
 
 #[test]

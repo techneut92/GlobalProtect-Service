@@ -385,6 +385,8 @@ impl Link {
         cx.site.peer = Some(conn.addr);
         cx.out.line(Line::info(format!("Connected to {}", conn.addr)));
       }
+      cx.out
+        .line(Line::info(format!("SSL negotiation with {}", cx.site.host)));
       if let Some(exchange) = &mut self.exchange {
         exchange.addrs.clear();
       }
