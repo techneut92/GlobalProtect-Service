@@ -1,0 +1,979 @@
+//! The gateway as a sans-IO state machine. A shell feeds it what came in on
+//! its connections and its UDP socket, with the time, and carries out what it
+//! asks for. The real shell runs it on loopback sockets; a virtual-time shell
+//! can run it against a core without any I/O.
+
+use std::{
+  collections::VecDeque,
+  mem,
+  net::{IpAddr, SocketAddr},
+  time::Duration,
+};
+
+use crate::{
+  esp::{EspCodec, OpenError, OpensslEsp, Sa, Suite},
+  frame::{self, Frame, FrameDecoder},
+  http::{self, HttpRequest},
+  icmp::Echo,
+  records::{Arrival, Carrier, ConfigRecord, Connection, Departure, Records, Request, RequestKind},
+  rng::{Rng, keyed},
+  scenario::{Answer, At, Fault, Location, NlbElement, Setup},
+};
+
+/// The most plaintext a TLS record carries: a request longer than that comes
+/// in several, even in strict mode.
+const MAX_RECORD: usize = 16 * 1024;
+
+/// What a listener does with a SYN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerState {
+  /// It takes connections.
+  Open,
+  /// Its backlog is full, so a SYN goes unanswered.
+  Full,
+  /// Nothing listens, so a SYN gets a reset.
+  Refusing,
+}
+
+/// What a shell tells the model. Connections are numbered from 0 in the
+/// order the shell accepted them, over both listeners.
+#[derive(Debug)]
+pub enum Input<'a> {
+  Accepted {
+    conn: usize,
+    listener: usize,
+  },
+  /// The header of the ClientHello came on a connection that was told to
+  /// hold its handshake.
+  ClientHello {
+    conn: usize,
+  },
+  /// The TLS handshake is done.
+  Handshake {
+    conn: usize,
+  },
+  /// What one read of the connection gave: one TLS record in the real shell.
+  Bytes {
+    conn: usize,
+    data: &'a [u8],
+  },
+  /// The client closed the connection, or it failed.
+  Closed {
+    conn: usize,
+  },
+  /// The gateway refused a renegotiation; whether the client then closed
+  /// the connection within 1 s.
+  Renegotiation {
+    conn: usize,
+    client_closed: bool,
+  },
+  Datagram {
+    from: SocketAddr,
+    data: &'a [u8],
+  },
+  /// Time passed.
+  Tick,
+}
+
+/// What the model asks a shell to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+  /// Run the TLS handshake of a new connection.
+  StartTls {
+    conn: usize,
+  },
+  /// Read the header of the ClientHello, report it, and answer nothing.
+  HoldHandshake {
+    conn: usize,
+  },
+  /// Write `data` in one TLS record.
+  Send {
+    conn: usize,
+    data: Vec<u8>,
+  },
+  Close {
+    conn: usize,
+  },
+  /// Read nothing more from the connection.
+  StopReading {
+    conn: usize,
+  },
+  Datagram {
+    to: SocketAddr,
+    data: Vec<u8>,
+  },
+  /// Close the UDP socket.
+  CloseUdp,
+  Listener {
+    listener: usize,
+    state: ListenerState,
+  },
+}
+
+/// The ports the configurations and the redirects name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addresses {
+  pub port: u16,
+  pub udp_port: u16,
+  pub second_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+  Handshake,
+  Http,
+  Tunnel,
+  Closed,
+}
+
+#[derive(Debug)]
+struct Conn {
+  phase: Phase,
+  buffer: Vec<u8>,
+  /// Whether the bytes in `buffer` came in whole records, as a request
+  /// longer than one record does.
+  split_ok: bool,
+  decoder: FrameDecoder,
+  /// Outputs that wait for their time: behind a first-answer delay, or an
+  /// outage.
+  held: VecDeque<(Duration, Output)>,
+  awaiting_first_answer: bool,
+  not_read: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Keys {
+  c2s: Sa,
+  s2c: Sa,
+  s2c_seq: u32,
+  answered_probes: u32,
+}
+
+/// An input that came during an outage and waits for its end.
+#[derive(Debug)]
+enum Frozen {
+  Bytes(usize, Vec<u8>),
+  Closed(usize),
+}
+
+pub struct GatewayModel {
+  setup: Setup,
+  addresses: Addresses,
+  rng: Rng,
+  codec: Box<dyn EspCodec>,
+  now: Duration,
+  conns: Vec<Conn>,
+  keys: Option<Keys>,
+  previous: Option<Keys>,
+  out: VecDeque<Output>,
+  records: Records,
+  listeners: [ListenerState; 2],
+  udp_open: bool,
+  /// How often each fault applied, by its index.
+  used: Vec<u32>,
+  frozen: Vec<Frozen>,
+  in_outage: bool,
+}
+
+impl GatewayModel {
+  pub fn new(setup: Setup, addresses: Addresses) -> GatewayModel {
+    GatewayModel::with_codec(setup, addresses, Box::new(OpensslEsp))
+  }
+
+  /// A model that seals and opens ESP with `codec` instead of its own.
+  pub fn with_codec(setup: Setup, addresses: Addresses, codec: Box<dyn EspCodec>) -> GatewayModel {
+    let mut model = GatewayModel {
+      rng: Rng::new(setup.seed),
+      used: vec![0; setup.faults.len()],
+      setup,
+      addresses,
+      codec,
+      now: Duration::ZERO,
+      conns: Vec::new(),
+      keys: None,
+      previous: None,
+      out: VecDeque::new(),
+      records: Records::default(),
+      listeners: [ListenerState::Open; 2],
+      udp_open: true,
+      frozen: Vec::new(),
+      in_outage: false,
+    };
+    model.on_time();
+    model
+  }
+
+  pub fn setup(&self) -> &Setup {
+    &self.setup
+  }
+
+  pub fn records(&self) -> &Records {
+    &self.records
+  }
+
+  /// The latest time the model was given.
+  pub fn now(&self) -> Duration {
+    self.now
+  }
+
+  /// The client's outbound and inbound SA of the latest configuration.
+  pub fn keys(&self) -> Option<(&Sa, &Sa)> {
+    self.keys.as_ref().map(|keys| (&keys.c2s, &keys.s2c))
+  }
+
+  pub fn listener(&self, listener: usize) -> ListenerState {
+    self.listeners[listener]
+  }
+
+  pub fn handle(&mut self, now: Duration, input: Input<'_>) {
+    self.now = self.now.max(now);
+    self.on_time();
+    match input {
+      Input::Accepted { conn, listener } => self.on_accepted(conn, listener),
+      Input::ClientHello { conn } => {
+        let connection = &mut self.records.connections[conn];
+        connection.client_hello = Some(self.now);
+        connection.silent = Some(self.now);
+      }
+      Input::Handshake { conn } => {
+        self.records.connections[conn].handshake = Some(self.now);
+        if self.conns[conn].phase == Phase::Handshake {
+          self.conns[conn].phase = Phase::Http;
+        }
+      }
+      Input::Bytes { conn, data } => self.on_bytes(conn, data),
+      Input::Closed { conn } => self.on_closed(conn),
+      Input::Renegotiation { conn, client_closed } => {
+        self.records.connections[conn].renegotiation = Some(client_closed);
+      }
+      Input::Datagram { from, data } => self.on_datagram(from, data),
+      Input::Tick => {}
+    }
+    self.on_time();
+  }
+
+  pub fn poll_output(&mut self) -> Option<Output> {
+    self.out.pop_front()
+  }
+
+  /// When the model next needs a tick: a held answer, or the start or end of
+  /// a fault.
+  pub fn deadline(&self) -> Option<Duration> {
+    let held = self
+      .conns
+      .iter()
+      .filter_map(|conn| conn.held.front().map(|(due, _)| *due));
+    let points = self
+      .setup
+      .faults
+      .iter()
+      .flat_map(points)
+      .filter_map(|at| at.time(&self.records));
+    held.chain(points).filter(|time| *time > self.now).min()
+  }
+
+  fn reached(&self, at: At) -> bool {
+    at.time(&self.records).is_some_and(|time| self.now >= time)
+  }
+
+  fn active(&self, from: At, until: Option<At>) -> bool {
+    self.reached(from) && !until.is_some_and(|until| self.reached(until))
+  }
+
+  fn has(&self, wanted: impl Fn(&Fault) -> bool) -> bool {
+    self.setup.faults.iter().any(wanted)
+  }
+
+  fn outage(&self) -> bool {
+    self.setup.faults.iter().any(|fault| match fault {
+      Fault::Outage { from, until } => self.active(*from, Some(*until)),
+      _ => false,
+    })
+  }
+
+  /// Bring the time-driven state up to `now`.
+  fn on_time(&mut self) {
+    let outage = self.outage();
+    if self.in_outage && !outage {
+      self.in_outage = false;
+      for frozen in mem::take(&mut self.frozen) {
+        match frozen {
+          Frozen::Bytes(conn, data) => self.on_bytes(conn, &data),
+          Frozen::Closed(conn) => self.on_closed(conn),
+        }
+      }
+    }
+    self.in_outage = outage;
+    self.update_listeners();
+
+    let udp_closed = self.has(|fault| matches!(fault, Fault::UdpClosed { at } if self.reached(*at)));
+    if self.udp_open && udp_closed {
+      self.udp_open = false;
+      self.out.push_back(Output::CloseUdp);
+    }
+    if self.has(|fault| matches!(fault, Fault::TunnelNotRead { at } if self.reached(*at))) {
+      for conn in 0..self.conns.len() {
+        self.stop_reading_tunnel(conn);
+      }
+    }
+    for index in 0..self.setup.faults.len() {
+      if let Fault::CloseTunnel { at } = self.setup.faults[index]
+        && self.used[index] == 0
+        && self.reached(at)
+      {
+        self.used[index] = 1;
+        for conn in 0..self.conns.len() {
+          if self.conns[conn].phase == Phase::Tunnel {
+            self.emit(Output::Close { conn });
+          }
+        }
+      }
+    }
+    self.release();
+  }
+
+  fn update_listeners(&mut self) {
+    let gone = self.has(|fault| matches!(fault, Fault::ListenerGoneAfterFirstConnection))
+      && !self.records.connections.is_empty();
+    let refusing = gone
+      || self.has(|fault| match fault {
+        Fault::NoListener => true,
+        Fault::ListenerRefuses { from, until } => self.active(*from, *until),
+        _ => false,
+      });
+    let full = self.in_outage || self.has(|fault| matches!(fault, Fault::BacklogFull));
+    let main = match (refusing, full) {
+      (true, _) => ListenerState::Refusing,
+      (false, true) => ListenerState::Full,
+      (false, false) => ListenerState::Open,
+    };
+    let second = if self.in_outage {
+      ListenerState::Full
+    } else {
+      ListenerState::Open
+    };
+    for (listener, state) in [(0, main), (1, second)] {
+      if self.listeners[listener] != state {
+        self.listeners[listener] = state;
+        self.out.push_back(Output::Listener { listener, state });
+      }
+    }
+  }
+
+  /// Send the held outputs whose time has come.
+  fn release(&mut self) {
+    if self.in_outage {
+      return;
+    }
+    for conn in 0..self.conns.len() {
+      while self.conns[conn].held.front().is_some_and(|(due, _)| *due <= self.now) {
+        let (_, output) = self.conns[conn].held.pop_front().unwrap();
+        self.emit(output);
+      }
+    }
+  }
+
+  fn emit(&mut self, output: Output) {
+    if let Output::Close { conn } = output {
+      if self.conns[conn].phase == Phase::Closed {
+        return;
+      }
+      self.conns[conn].phase = Phase::Closed;
+      self.conns[conn].held.clear();
+      self.records.connections[conn].closed_by_gateway = Some(self.now);
+    }
+    self.out.push_back(output);
+  }
+
+  /// Send `output` on its connection, behind what waits there. The first
+  /// answer on a connection waits for the first-answer delay.
+  fn queue(&mut self, conn: usize, output: Output) {
+    let delay = self.setup.faults.iter().find_map(|fault| match fault {
+      Fault::FirstAnswerDelay { from_connection, delay } if conn >= *from_connection => Some(*delay),
+      _ => None,
+    });
+    let now = self.now;
+    let in_outage = self.in_outage;
+    let state = &mut self.conns[conn];
+    if state.phase == Phase::Closed {
+      return;
+    }
+    let mut due = now;
+    if mem::take(&mut state.awaiting_first_answer) {
+      due += delay.unwrap_or_default();
+    }
+    if let Some((last, _)) = state.held.back() {
+      due = due.max(*last);
+    }
+    if due > now || in_outage || !state.held.is_empty() {
+      state.held.push_back((due, output));
+    } else {
+      self.emit(output);
+    }
+  }
+
+  fn send(&mut self, conn: usize, data: Vec<u8>) {
+    self.queue(conn, Output::Send { conn, data });
+  }
+
+  fn violation(&mut self, violation: String) {
+    self.records.violations.push(violation);
+  }
+
+  fn on_accepted(&mut self, conn: usize, listener: usize) {
+    assert_eq!(
+      conn,
+      self.conns.len(),
+      "connections are numbered in the order they came"
+    );
+    self.records.connections.push(Connection {
+      listener,
+      accepted: self.now,
+      ..Connection::default()
+    });
+    let delayed =
+      self.has(|fault| matches!(fault, Fault::FirstAnswerDelay { from_connection, .. } if conn >= *from_connection));
+    self.conns.push(Conn {
+      phase: Phase::Handshake,
+      buffer: Vec::new(),
+      split_ok: true,
+      decoder: FrameDecoder::default(),
+      held: VecDeque::new(),
+      awaiting_first_answer: delayed,
+      not_read: false,
+    });
+    if self.has(|fault| matches!(fault, Fault::ClosedAtAccept { connections } if connections.contains(conn))) {
+      self.emit(Output::Close { conn });
+    } else if self.has(|fault| matches!(fault, Fault::SilentHandshake { connections } if connections.contains(conn))) {
+      self.out.push_back(Output::HoldHandshake { conn });
+    } else {
+      self.out.push_back(Output::StartTls { conn });
+    }
+  }
+
+  fn on_closed(&mut self, conn: usize) {
+    if self.in_outage {
+      self.frozen.push(Frozen::Closed(conn));
+      return;
+    }
+    let connection = &mut self.records.connections[conn];
+    if connection.closed_by_client.is_none() && connection.closed_by_gateway.is_none() {
+      connection.closed_by_client = Some(self.now);
+    }
+    self.conns[conn].phase = Phase::Closed;
+    self.conns[conn].held.clear();
+  }
+
+  fn on_bytes(&mut self, conn: usize, data: &[u8]) {
+    if self.in_outage {
+      self.frozen.push(Frozen::Bytes(conn, data.to_vec()));
+      return;
+    }
+    match self.conns[conn].phase {
+      Phase::Http => self.on_http(conn, data),
+      Phase::Tunnel => self.on_tunnel(conn, data),
+      Phase::Handshake | Phase::Closed => {}
+    }
+  }
+
+  fn on_http(&mut self, conn: usize, data: &[u8]) {
+    let state = &mut self.conns[conn];
+    let continued_ok = state.buffer.is_empty() || state.split_ok;
+    state.buffer.extend_from_slice(data);
+    let mut index = 0;
+    loop {
+      let state = &mut self.conns[conn];
+      match http::parse(&state.buffer) {
+        Err(error) => {
+          self.violation(format!("connection {conn}: {}", error.0));
+          self.emit(Output::Close { conn });
+          return;
+        }
+        Ok(None) => {
+          state.split_ok = continued_ok && data.len() == MAX_RECORD;
+          return;
+        }
+        Ok(Some((request, used))) => {
+          let whole = index == 0 && continued_ok && used == state.buffer.len();
+          state.buffer.drain(..used);
+          state.split_ok = true;
+          if self.setup.strict && !whole {
+            let kind = RequestKind::of(&request);
+            self.violation(format!(
+              "connection {conn}: {kind:?} did not come in a TLS record of its own"
+            ));
+          }
+          index += 1;
+          self.on_request(conn, request);
+          match self.conns[conn].phase {
+            Phase::Http => {}
+            Phase::Tunnel => {
+              let rest = mem::take(&mut self.conns[conn].buffer);
+              if !rest.is_empty() {
+                self.on_tunnel(conn, &rest);
+              }
+              return;
+            }
+            Phase::Handshake | Phase::Closed => return,
+          }
+        }
+      }
+    }
+  }
+
+  fn on_request(&mut self, conn: usize, request: HttpRequest) {
+    let kind = RequestKind::of(&request);
+    let opening = self.records.connections[conn].requests.is_empty();
+    self.records.connections[conn].requests.push(Request {
+      at: self.now,
+      kind,
+      http: request,
+    });
+    match self.answer_fault(kind, conn, opening) {
+      Some(answer) => self.answer_with(conn, answer),
+      None => self.answer(conn, kind),
+    }
+  }
+
+  fn answer_fault(&mut self, kind: RequestKind, conn: usize, opening: bool) -> Option<Answer> {
+    for (index, fault) in self.setup.faults.iter().enumerate() {
+      if let Fault::Answer {
+        request,
+        connections,
+        opening_only,
+        times,
+        answer,
+      } = fault
+        && *request == kind
+        && connections.contains(conn)
+        && (opening || !opening_only)
+        && times.is_none_or(|times| self.used[index] < times)
+      {
+        self.used[index] += 1;
+        return Some(answer.clone());
+      }
+    }
+    None
+  }
+
+  fn answer_with(&mut self, conn: usize, answer: Answer) {
+    match answer {
+      Answer::Drop => self.queue(conn, Output::Close { conn }),
+      Answer::Silent => self.records.connections[conn].silent = Some(self.now),
+      Answer::Status(status) => self.send(conn, http::response(status, &[], b"")),
+      Answer::Redirect(location) => {
+        let location = self.location(&location);
+        self.send(conn, http::response(302, &[("Location", &location)], b""));
+      }
+      Answer::Error(text) => {
+        let body = format!("<response status=\"error\"><error>{}</error></response>", escape(&text));
+        self.send(conn, http::response(200, &[], body.as_bytes()));
+      }
+      Answer::PreloginError(text) => {
+        let body = format!(
+          "<prelogin-response><status>Error</status><msg>{}</msg></prelogin-response>",
+          escape(&text)
+        );
+        self.send(conn, http::response(200, &[], body.as_bytes()));
+      }
+      Answer::Body(body) => self.send(conn, http::response(200, &[], body.as_bytes())),
+    }
+  }
+
+  fn answer(&mut self, conn: usize, kind: RequestKind) {
+    let ok = |body: &str| http::response(200, &[], body.as_bytes());
+    match kind {
+      RequestKind::Getconfig => {
+        let config = self.new_config(conn);
+        self.send(conn, ok(&config));
+      }
+      RequestKind::HipCheck => {
+        let needed = if self.has(|fault| matches!(fault, Fault::HipReportNeeded)) {
+          "yes"
+        } else {
+          "no"
+        };
+        let body = format!("<response><hip-report-needed>{needed}</hip-report-needed></response>");
+        self.send(conn, ok(&body));
+      }
+      RequestKind::HipReport | RequestKind::Logout => self.send(conn, ok("<response status=\"success\"/>")),
+      RequestKind::TunnelGet => {
+        self.conns[conn].phase = Phase::Tunnel;
+        self.records.connections[conn].tunnel = Some(self.now);
+        self.send(conn, b"START_TUNNEL".to_vec());
+        if self.has(|fault| matches!(fault, Fault::TunnelNotRead { at } if self.reached(*at))) {
+          self.stop_reading_tunnel(conn);
+        }
+      }
+      RequestKind::Other => self.send(conn, http::response(404, &[], b"")),
+    }
+  }
+
+  fn stop_reading_tunnel(&mut self, conn: usize) {
+    let state = &mut self.conns[conn];
+    if state.phase == Phase::Tunnel && !state.not_read {
+      state.not_read = true;
+      self.out.push_back(Output::StopReading { conn });
+    }
+  }
+
+  fn location(&self, location: &Location) -> String {
+    match location {
+      Location::Verbatim(value) => value.clone(),
+      Location::ThisPort { host, path } => format!("https://{host}:{}{path}", self.addresses.port),
+      Location::SecondListener { path } => {
+        let port = self
+          .addresses
+          .second_port
+          .expect("a redirect to a second listener that is not there");
+        format!("https://127.0.0.1:{port}{path}")
+      }
+    }
+  }
+
+  /// A new configuration: new keys for both directions, which replace the
+  /// previous ones at once. Returns its XML.
+  fn new_config(&mut self, conn: usize) -> String {
+    let n = self.records.configs.len() as u32 + 1;
+    let keys = self.setup.esp.map(|suite| self.new_keys(suite));
+    self.previous = mem::replace(&mut self.keys, keys);
+    self.records.configs.push(ConfigRecord {
+      n,
+      at: self.now,
+      conn,
+      c2s: self.keys.as_ref().map(|keys| keys.c2s.clone()),
+      s2c: self.keys.as_ref().map(|keys| keys.s2c.clone()),
+    });
+    self.config_xml(n)
+  }
+
+  fn new_keys(&mut self, suite: Suite) -> Keys {
+    let mut taken: Vec<u32> = self
+      .records
+      .configs
+      .iter()
+      .flat_map(|config| [&config.c2s, &config.s2c])
+      .flatten()
+      .map(|sa| sa.spi)
+      .collect();
+    let mut sa = |rng: &mut Rng| {
+      let spi = loop {
+        let spi = (rng.next_u64() >> 32) as u32;
+        if spi != 0 && !taken.contains(&spi) {
+          taken.push(spi);
+          break spi;
+        }
+      };
+      Sa {
+        spi,
+        suite,
+        enc_key: rng.bytes(suite.enc_key_len()),
+        mac_key: rng.bytes(suite.mac_key_len()),
+      }
+    };
+    let c2s = sa(&mut self.rng);
+    let s2c = sa(&mut self.rng);
+    Keys {
+      c2s,
+      s2c,
+      s2c_seq: 0,
+      answered_probes: 0,
+    }
+  }
+
+  fn config_xml(&mut self, n: u32) -> String {
+    let template = &self.setup.config;
+    let mut xml = String::from("<response status=\"success\">");
+    let mut element = |name: &str, value: &Option<String>| {
+      if let Some(value) = value {
+        xml.push_str(&format!("<{name}>{}</{name}>", escape(value)));
+      }
+    };
+    element("ip-address", &template.ip_address);
+    element("netmask", &template.netmask);
+    element("ip-address-v6", &template.ip_address_v6);
+    element("gw-address", &template.gw_address);
+    element("gw-address-v6", &template.gw_address_v6);
+    element("timeout", &template.timeout);
+    element("lifetime", &template.lifetime);
+    element("mtu", &template.mtu);
+    for (list, members) in [("dns", &template.dns), ("access-routes", &template.access_routes)] {
+      if !members.is_empty() {
+        xml.push_str(&format!("<{list}>"));
+        for member in members {
+          xml.push_str(&format!("<member>{}</member>", escape(member)));
+        }
+        xml.push_str(&format!("</{list}>"));
+      }
+    }
+    xml.push_str(&template.extra);
+    if let Some(keys) = &self.keys {
+      let key = |name: &str, bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("<{name}><bits>{}</bits><val>{hex}</val></{name}>", bytes.len() * 8)
+      };
+      let suite = keys.c2s.suite;
+      xml.push_str(&format!(
+        "<ipsec><udp-port>{}</udp-port><ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>{}</enc-algo>",
+        self.addresses.udp_port,
+        suite.enc_algo()
+      ));
+      if let Some(hmac) = suite.hmac_algo() {
+        xml.push_str(&format!("<hmac-algo>{hmac}</hmac-algo>"));
+      }
+      xml.push_str(&format!(
+        "<c2s-spi>0x{:08x}</c2s-spi><s2c-spi>0x{:08x}</s2c-spi>",
+        keys.c2s.spi, keys.s2c.spi
+      ));
+      if !suite.is_gcm() {
+        xml.push_str(&key("akey-s2c", &keys.s2c.mac_key));
+      }
+      xml.push_str(&key("ekey-s2c", &keys.s2c.enc_key));
+      if !suite.is_gcm() {
+        xml.push_str(&key("akey-c2s", &keys.c2s.mac_key));
+      }
+      xml.push_str(&key("ekey-c2s", &keys.c2s.enc_key));
+      xml.push_str("</ipsec>");
+    }
+    let nlb = self.setup.faults.iter().find_map(|fault| match fault {
+      Fault::Nlb { element, from_config } if n >= *from_config => Some(*element),
+      _ => None,
+    });
+    match nlb {
+      Some(NlbElement::HsKey) => {
+        let hex: String = self.rng.bytes(32).iter().map(|byte| format!("{byte:02x}")).collect();
+        xml.push_str(&format!("<hs-key><bits>256</bits><val>{hex}</val></hs-key>"));
+      }
+      Some(NlbElement::EncHsKey) => xml.push_str("<enc-hs-key>Z3AtdGVzdGd3IGhzLWtleQ==</enc-hs-key>"),
+      Some(NlbElement::TunnelOpaque) => xml.push_str("<tunnel-opaque>Z3AtdGVzdGd3IG9wYXF1ZQ==</tunnel-opaque>"),
+      None => {}
+    }
+    xml.push_str("</response>");
+    xml
+  }
+
+  fn on_tunnel(&mut self, conn: usize, data: &[u8]) {
+    let state = &mut self.conns[conn];
+    let continued = !state.decoder.is_empty();
+    state.decoder.push(data);
+    let mut frames = 0;
+    loop {
+      match self.conns[conn].decoder.next_frame() {
+        Ok(Some(frame)) => {
+          frames += 1;
+          self.on_frame(conn, frame);
+        }
+        Ok(None) => break,
+        Err(error) => {
+          self.violation(format!("connection {conn}: {error:?}"));
+          self.emit(Output::Close { conn });
+          return;
+        }
+      }
+    }
+    if self.setup.strict && (continued || frames != 1 || !self.conns[conn].decoder.is_empty()) {
+      self.violation(format!(
+        "connection {conn}: a TLS record of {} bytes with {frames} frames, continued: {continued}",
+        data.len()
+      ));
+    }
+  }
+
+  fn on_frame(&mut self, conn: usize, frame: Frame) {
+    match frame {
+      Frame::Keepalive(header) => {
+        self.records.connections[conn].keepalives += 1;
+        self.send(conn, header.to_vec());
+      }
+      Frame::Data { packet, .. } => {
+        let echo = Echo::parse(&packet).filter(|echo| echo.request);
+        self.records.arrivals.push(Arrival {
+          at: self.now,
+          carrier: Carrier::Tls,
+          conn: Some(conn),
+          spi: None,
+          seq: None,
+          probe: false,
+          echo: echo.as_ref().map(|echo| (echo.id, echo.seq)),
+          len: packet.len(),
+        });
+        if let Some(echo) = echo {
+          self.records.departures.push(Departure {
+            at: self.now,
+            carrier: Carrier::Tls,
+            spi: None,
+            seq: None,
+            probe: false,
+            echo: Some((echo.id, echo.seq)),
+          });
+          self.send(conn, frame::data(&echo.reply().packet()));
+        }
+      }
+    }
+  }
+
+  fn is_probe(&self, echo: &Echo) -> bool {
+    let probe_address = match echo.destination {
+      IpAddr::V4(_) => &self.setup.config.gw_address,
+      IpAddr::V6(_) => &self.setup.config.gw_address_v6,
+    };
+    echo.request
+      && probe_address
+        .as_deref()
+        .and_then(|address| address.parse::<IpAddr>().ok())
+        == Some(echo.destination)
+  }
+
+  fn on_datagram(&mut self, from: SocketAddr, data: &[u8]) {
+    let ignored = self.has(|fault| matches!(fault, Fault::EspIgnored { from } if self.reached(*from)));
+    if self.in_outage || ignored || !self.udp_open {
+      self.records.esp.ignored += 1;
+      return;
+    }
+    let Some(keys) = &self.keys else {
+      self.records.esp.unknown_spi += 1;
+      return;
+    };
+    let spi = data.get(..4).map(|spi| u32::from_be_bytes(spi.try_into().unwrap()));
+    if spi != Some(keys.c2s.spi) {
+      self.records.esp.unknown_spi += 1;
+      self.records.esp.last_unknown_spi = spi;
+      return;
+    }
+    let opened = match self.codec.open(&keys.c2s, data) {
+      Ok(opened) => opened,
+      Err(OpenError::Forged) => {
+        self.records.esp.forged += 1;
+        return;
+      }
+      Err(OpenError::Short | OpenError::Malformed) => {
+        self.records.esp.malformed += 1;
+        return;
+      }
+    };
+    let echo = Echo::parse(&opened.inner).filter(|echo| echo.request);
+    let probe = echo.as_ref().is_some_and(|echo| self.is_probe(echo));
+    let (id, seq) = echo.as_ref().map_or_else(
+      || (fnv(&opened.inner), 0),
+      |echo| (u64::from(echo.id), u64::from(echo.seq)),
+    );
+    let mut bad_spi = None;
+    for fault in &self.setup.faults {
+      if let Fault::EspLoss {
+        from,
+        rate,
+        bad_spi: instead,
+      } = fault
+        && self.reached(*from)
+        && keyed(self.setup.seed, 0, id, seq) < *rate
+      {
+        match instead {
+          Some(instead) => bad_spi = Some(*instead),
+          None => {
+            self.records.esp.lost += 1;
+            return;
+          }
+        }
+      }
+    }
+    self.records.arrivals.push(Arrival {
+      at: self.now,
+      carrier: Carrier::Esp,
+      conn: None,
+      spi: Some(opened.spi),
+      seq: Some(opened.seq),
+      probe,
+      echo: echo.as_ref().map(|echo| (echo.id, echo.seq)),
+      len: opened.inner.len(),
+    });
+    let Some(echo) = echo else {
+      return;
+    };
+    if !self.answers(&echo, probe) {
+      return;
+    }
+    if probe {
+      if let Some(keys) = &mut self.keys {
+        keys.answered_probes += 1;
+      }
+      self.records.esp_up.get_or_insert(self.now);
+    }
+    self.send_esp(from, &echo, probe, bad_spi);
+  }
+
+  /// Whether the gateway answers this echo over ESP now.
+  fn answers(&self, echo: &Echo, probe: bool) -> bool {
+    let answered_probes = self.keys.as_ref().map_or(0, |keys| keys.answered_probes);
+    !self.setup.faults.iter().any(|fault| match fault {
+      Fault::ProbesUnanswered { from, first_answered } => {
+        probe && self.reached(*from) && !(*first_answered && answered_probes == 0)
+      }
+      Fault::DataUnanswered { from } => !probe && self.reached(*from),
+      Fault::DataAnsweredOneIn { from, k } => !probe && self.reached(*from) && !echo.seq.is_multiple_of((*k).max(1)),
+      _ => false,
+    })
+  }
+
+  fn send_esp(&mut self, to: SocketAddr, echo: &Echo, probe: bool, bad_spi: Option<u32>) {
+    let stray_every = self.setup.faults.iter().find_map(|fault| match fault {
+      Fault::StraysOnOldSpi { every } => Some((*every).max(1)),
+      _ => None,
+    });
+    let Some(keys) = &mut self.keys else {
+      return;
+    };
+    keys.s2c_seq = keys.s2c_seq.wrapping_add(1);
+    let seq = keys.s2c_seq;
+    let stray = stray_every.is_some_and(|every| seq.is_multiple_of(every)) && self.previous.is_some();
+    let sa = if stray {
+      self.previous.as_ref().unwrap().s2c.clone()
+    } else {
+      keys.s2c.clone()
+    };
+    let iv = self.rng.bytes(sa.suite.iv_len());
+    let reply = echo.reply().packet();
+    let next_header = if reply[0] >> 4 == 6 { 41 } else { 4 };
+    let mut datagram = self.codec.seal(&sa, seq, &iv, &reply, next_header);
+    if let Some(bad_spi) = bad_spi {
+      datagram[..4].copy_from_slice(&bad_spi.to_be_bytes());
+    }
+    self.records.departures.push(Departure {
+      at: self.now,
+      carrier: Carrier::Esp,
+      spi: Some(bad_spi.unwrap_or(sa.spi)),
+      seq: Some(seq),
+      probe,
+      echo: Some((echo.id, echo.seq)),
+    });
+    self.out.push_back(Output::Datagram { to, data: datagram });
+  }
+}
+
+/// The points of a fault on the timeline.
+fn points(fault: &Fault) -> Vec<At> {
+  match fault {
+    Fault::Outage { from, until } => vec![*from, *until],
+    Fault::ListenerRefuses { from, until } => [Some(*from), *until].into_iter().flatten().collect(),
+    Fault::EspLoss { from, .. }
+    | Fault::ProbesUnanswered { from, .. }
+    | Fault::DataAnsweredOneIn { from, .. }
+    | Fault::DataUnanswered { from }
+    | Fault::EspIgnored { from } => vec![*from],
+    Fault::UdpClosed { at } | Fault::TunnelNotRead { at } | Fault::CloseTunnel { at } => vec![*at],
+    _ => Vec::new(),
+  }
+}
+
+fn escape(text: &str) -> String {
+  text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// A key for the loss of a packet that is no echo.
+fn fnv(bytes: &[u8]) -> u64 {
+  bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+    (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+  })
+}
+
+#[cfg(test)]
+mod tests;

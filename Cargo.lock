@@ -914,6 +914,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gp-testgw"
+version = "1.7.1"
+dependencies = [
+ "gpapi",
+ "libc",
+ "openssl",
+]
+
+[[package]]
 name = "gpapi"
 version = "1.7.1"
 dependencies = [
