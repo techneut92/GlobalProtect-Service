@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: globalprotect-openconnect-dw
 Upstream-Contact: Dylan Westra <dylanwestra@gmail.com>
-Source: https://github.com/techneut92/GlobalProtect-openconnect-dw
+Source: https://github.com/techneut92/GlobalProtect-Service
 
 Files: *
 Copyright: Kevin Yue and the GlobalProtect-openconnect contributors

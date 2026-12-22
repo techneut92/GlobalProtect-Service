@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **The repository is now `techneut92/GlobalProtect-Service`.** The packages'
+  homepage, the download links and the build instructions use the new name.
+  GitHub redirects the old one, and the package is still called
+  `globalprotect-openconnect-dw`.
+
 ## [1.7.1] - 2026-12-22
 
 ### Fixed

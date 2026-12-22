@@ -1,9 +1,9 @@
 # GlobalProtect openconnect (dw)
 
-[![Release](https://img.shields.io/github/v/release/techneut92/GlobalProtect-openconnect-dw?label=release&color=brightgreen)](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/latest)
+[![Release](https://img.shields.io/github/v/release/techneut92/GlobalProtect-Service?label=release&color=brightgreen)](https://github.com/techneut92/GlobalProtect-Service/releases/latest)
 [![Copr build status](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](./LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/techneut92/GlobalProtect-openconnect-dw/total?label=downloads&color=blue)](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases)
+[![Downloads](https://img.shields.io/github/downloads/techneut92/GlobalProtect-Service/total?label=downloads&color=blue)](https://github.com/techneut92/GlobalProtect-Service/releases)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/techneut92)
 
 A GlobalProtect-compatible VPN client for Linux with **smart-card / PKCS#11
@@ -83,7 +83,7 @@ drives this backend over D-Bus.
 
 ## Install
 
-The backend is distributed via **[GitHub Releases](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases)**
+The backend is distributed via **[GitHub Releases](https://github.com/techneut92/GlobalProtect-Service/releases)**
 and distro repos as a **host package** — the privileged, **webkit-free** helper
 that brings up the tunnel (`gpservice` + `gpclient` + `gpauth`). It needs root +
 the TUN device, so it must be a host package (`.rpm`/`.deb`/`.pkg.tar.zst`/`.apk`).
@@ -113,7 +113,7 @@ systemctl reboot
 ```
 
 Or grab the `.rpm` from the
-[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases),
+[release](https://github.com/techneut92/GlobalProtect-Service/releases),
 built on Fedora 44 (it needs glibc 2.42 or newer):
 
 ```bash
@@ -156,7 +156,7 @@ sudo apt update && sudo apt install globalprotect-openconnect-dw
 ```
 
 **Any other Debian/Ubuntu** — download the `.deb` from the
-[release](https://github.com/techneut92/GlobalProtect-openconnect-dw/releases) and
+[release](https://github.com/techneut92/GlobalProtect-Service/releases) and
 install it directly. The prebuilt package runs on **Debian 12+ and Ubuntu 22.04+**
 (glibc ≥ 2.34):
 
@@ -325,8 +325,8 @@ OpenConnect build deps (`autoconf`, `automake`, `libtool`, `pkg-config`,
 plus `pkexec`.
 
 ```bash
-git clone https://github.com/techneut92/GlobalProtect-openconnect-dw.git
-cd GlobalProtect-openconnect-dw
+git clone https://github.com/techneut92/GlobalProtect-Service.git
+cd GlobalProtect-Service
 git submodule update --init --recursive
 make build           # or: cargo build --release -p gpclient -p gpservice -p gpauth
 sudo make install
@@ -370,7 +370,7 @@ take final releases. The channels:
 - **NixOS flake:** `flake.nix` builds the whole workspace from source and is
   checked in CI (`.github/workflows/nix.yaml`). Use the git fetcher so the
   submodules come along (the `github:` shorthand omits them):
-  `nix build 'git+https://github.com/techneut92/GlobalProtect-openconnect-dw?submodules=1#default'`.
+  `nix build 'git+https://github.com/techneut92/GlobalProtect-Service?submodules=1#default'`.
 - **Docker image:** CLI only (`gpclient`, `gpauth`); the CI job exists,
   publishing is switched off.
 

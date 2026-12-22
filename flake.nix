@@ -42,7 +42,7 @@
         # crates/openconnect/build.rs, so the flake source must include them.
         # The `github:` shorthand fetches a submodule-less tarball and fails the
         # patch step, so use the git fetcher with submodules enabled:
-        #   nix build 'git+https://github.com/techneut92/GlobalProtect-openconnect-dw?submodules=1#default'
+        #   nix build 'git+https://github.com/techneut92/GlobalProtect-Service?submodules=1#default'
         #   nix build 'git+file://'"$PWD"'?submodules=1#default'   # local checkout
         packages.default = naersk'.buildPackage {
           inherit pname version;

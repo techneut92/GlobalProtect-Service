@@ -20,7 +20,7 @@ Build-Depends: debhelper (>= 9),
   nettle-dev,
   libgmp-dev,
   rust-@RUST_VERSION@-all | rust-all
-Homepage: https://github.com/techneut92/GlobalProtect-openconnect-dw
+Homepage: https://github.com/techneut92/GlobalProtect-Service
 
 Package: globalprotect-openconnect-dw
 Architecture: any
