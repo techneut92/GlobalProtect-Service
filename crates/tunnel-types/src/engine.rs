@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 /// The tunnel engine an attempt runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,4 +20,34 @@ pub enum RekeyPolicy {
   Interval(Duration),
   /// Never; only a reconnect fetches new keys.
   Off,
+}
+
+/// As `tunnel.conf` writes it.
+impl fmt::Display for RekeyPolicy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      RekeyPolicy::Openconnect => f.write_str("openconnect"),
+      RekeyPolicy::Lifetime => f.write_str("lifetime"),
+      RekeyPolicy::Interval(every) => write!(f, "{}", every.as_secs()),
+      RekeyPolicy::Off => f.write_str("off"),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_policy_reads_as_in_tunnel_conf() {
+    let policies = [
+      (RekeyPolicy::default(), "openconnect"),
+      (RekeyPolicy::Lifetime, "lifetime"),
+      (RekeyPolicy::Interval(Duration::from_secs(7200)), "7200"),
+      (RekeyPolicy::Off, "off"),
+    ];
+    for (policy, text) in policies {
+      assert_eq!(policy.to_string(), text);
+    }
+  }
 }
