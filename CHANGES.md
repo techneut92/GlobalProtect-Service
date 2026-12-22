@@ -1254,10 +1254,8 @@ ESP.
 
 ### Third-party components
 
-This program is GPL-3.0-only, a fork of
-[yuezk/GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect)
-(GPL-3.0). The Flatpak additionally bundles, built from upstream source by the
-manifest (both GPL-compatible):
+This program is GPL-3.0-only. The Flatpak additionally bundles, built from
+upstream source by the manifest (both GPL-compatible):
 
 - **pcsc-lite** — BSD-3-Clause — <https://pcsclite.apdu.fr/>
 - **OpenSC** — LGPL-2.1-or-later — <https://github.com/OpenSC/OpenSC>

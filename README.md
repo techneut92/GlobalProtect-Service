@@ -1,4 +1,4 @@
-# GlobalProtect openconnect (dw)
+# GlobalProtect Service
 
 [![Release](https://img.shields.io/github/v/release/techneut92/GlobalProtect-Service?label=release&color=brightgreen)](https://github.com/techneut92/GlobalProtect-Service/releases/latest)
 [![Copr build status](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/techneut92/globalprotect-openconnect-dw/package/globalprotect-openconnect-dw/)
@@ -12,8 +12,7 @@ username/password. Built on [OpenConnect](https://www.infradead.org/openconnect/
 this repository is the **command-line client** (`gpclient`), the **privileged
 backend service** (`gpservice`, a D-Bus daemon), and the `gpauth` SAML helper.
 
-A fork of [yuezk/GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect),
-**fully open source under the GPL-3.0**.
+**Fully open source under the GPL-3.0.**
 
 > **This repository is CLI + service only** — the command-line client
 > (`gpclient`), the privileged D-Bus service (`gpservice`), and the `gpauth`
@@ -387,10 +386,9 @@ If this project saves you some time, you can support its development:
 
 ## License
 
-**GPL-3.0-only.** © 2026 Dylan Westra (techneut92). A fork of
-[yuezk/GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect)
-(GPL-3.0). See [LICENSE](./LICENSE) and [CHANGES.md](./CHANGES.md) (GPLv3 §5a
-change notices).
+**GPL-3.0-only.** © 2026 Dylan Westra (techneut92), © Kevin Yue and the
+GlobalProtect-openconnect contributors. See [LICENSE](./LICENSE) and
+[CHANGES.md](./CHANGES.md) (GPLv3 §5a change notices).
 
 | Component | License |
 |-----------|---------|
