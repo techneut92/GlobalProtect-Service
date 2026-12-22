@@ -766,7 +766,21 @@ fn refused_at_a_reconnect() {
 #[test]
 #[ignore = "L4, 40 s"]
 fn bad_credentials_at_a_reconnect() {
-  let runs = row("bad_credentials_at_a_reconnect");
+  tried_again("bad_credentials_at_a_reconnect");
+}
+
+/// openconnect has nothing to authenticate with, and -EINVAL does not end its
+/// reconnect loop.
+#[test]
+#[ignore = "L4, 40 s"]
+fn unauthorized_at_a_reconnect() {
+  tried_again("unauthorized_at_a_reconnect");
+}
+
+/// The first getconfig of the reconnect is refused, the second one, 10 s
+/// later, brings the tunnel back.
+fn tried_again(name: &'static str) {
+  let runs = row(name);
   assert_running(&runs);
   assert_gap_within(&runs, 9.5, 11.0);
   for run in runs.iter() {

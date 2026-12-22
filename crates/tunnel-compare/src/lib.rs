@@ -5,8 +5,9 @@
 
 pub mod build_id;
 pub mod logs;
-pub mod matrix;
 pub mod oracle;
 pub mod run;
 pub mod tun;
 pub mod vectors;
+
+pub use gp_testgw::matrix;

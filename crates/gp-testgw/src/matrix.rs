@@ -1,12 +1,12 @@
 //! The scenario matrix of design §8.5 on gp-testgw: each row as the
 //! scenarios it runs. The times are compressed as the openconnect crate's
-//! tests compress them: DPD 2 to 3 s, rekeys of 12 to 18 s, HIP 15 s.
+//! tests compress them: DPD 2 to 3 s, rekeys of 12 to 18 s, HIP 15 s. The
+//! core runs them in virtual time and the engines on loopback, so all of them
+//! meet the same gateway.
 
 use std::time::Duration;
 
-use gp_testgw::{
-  Answer, At, ConfigTemplate, Conns, Fault, Location, RequestKind, Scenario, Setup, scenario::ClientAction,
-};
+use crate::{Answer, At, ConfigTemplate, Conns, Fault, Location, RequestKind, Scenario, Setup, scenario::ClientAction};
 
 /// The rows, in the order of §8.5.
 pub const ROWS: &[&str] = &[
@@ -45,6 +45,7 @@ pub const ROWS: &[&str] = &[
   "reconnect_budget_spent",
   "refused_at_a_reconnect",
   "bad_credentials_at_a_reconnect",
+  "unauthorized_at_a_reconnect",
   "pause_during_the_reconnect_loop",
   "rekey_policy_openconnect",
   "lzo_from_the_gateway",
@@ -379,15 +380,8 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
         None,
       )),
     )],
-    "bad_credentials_at_a_reconnect" => vec![scenario(
-      row,
-      40,
-      tls().fault(tunnel_closed_at_10_s()).fault(Fault::on_later_connections(
-        RequestKind::Getconfig,
-        Answer::Status(512),
-        Some(1),
-      )),
-    )],
+    "bad_credentials_at_a_reconnect" => vec![one_try_answered(row, 512)],
+    "unauthorized_at_a_reconnect" => vec![one_try_answered(row, 401)],
     "pause_during_the_reconnect_loop" => {
       let setup = tls().fault(tunnel_closed_at_10_s()).fault(Fault::ListenerRefuses {
         from: At::secs(10),
@@ -406,6 +400,14 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
     "lzo_from_the_gateway" => vec![scenario(row, 20, esp().fault(Fault::EspCompressed))],
     _ => panic!("no row {row}"),
   }
+}
+
+/// The tunnel closes at 10 s, and the first getconfig after that gets
+/// `status`.
+fn one_try_answered(row: &str, status: u16) -> Scenario {
+  let refusal = Fault::on_later_connections(RequestKind::Getconfig, Answer::Status(status), Some(1));
+  let setup = Setup::tls_only().fault(tunnel_closed_at_10_s()).fault(refusal);
+  scenario(row, 40, setup)
 }
 
 /// The HIP check opens connections after the first, which `answer` meets;
