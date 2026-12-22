@@ -11,6 +11,7 @@
 
 pub mod health;
 pub mod keys;
+pub mod lzo;
 pub mod mtu;
 pub mod probe;
 pub mod replay;

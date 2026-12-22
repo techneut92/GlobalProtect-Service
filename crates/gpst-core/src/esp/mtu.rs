@@ -1,5 +1,5 @@
 //! The tunnel MTU, as openconnect's `calculate_mtu` computes it
-//! (`oc/mtucalc.c:42-120`, `oc/esp.c:36-44`).
+//! (`oc/mtucalc.c:42-120`, `oc/esp.c:36-44`), and the packets taken beyond it.
 
 use super::suite::Suite;
 
@@ -72,6 +72,12 @@ pub fn tls_mtu(peer_v6: bool, user_mtu: Option<u32>, path: PathInfo) -> i32 {
     block: 1,
   };
   calculate(overhead, peer_v6, user_mtu, path)
+}
+
+/// The largest inner packet to take from the gateway, which may send more
+/// than the tunnel's `mtu` (`oc/esp.c:234`).
+pub fn receive_mtu(mtu: i32) -> usize {
+  usize::try_from(mtu.saturating_add(256)).unwrap_or_default().max(2048)
 }
 
 #[cfg(test)]
@@ -152,5 +158,20 @@ mod tests {
       1430,
       "ESP never takes the MSS"
     );
+  }
+  #[test]
+  fn packets_beyond_the_mtu_are_taken() {
+    for (mtu, taken) in [
+      (1400, 2048),
+      (1792, 2048),
+      (1793, 2049),
+      (9000, 9256),
+      (0, 2048),
+      (-5, 2048),
+    ] {
+      assert_eq!(receive_mtu(mtu), taken, "{mtu}");
+    }
+    assert_eq!(receive_mtu(i32::MIN), 2048);
+    assert_eq!(receive_mtu(i32::MAX), i32::MAX as usize);
   }
 }

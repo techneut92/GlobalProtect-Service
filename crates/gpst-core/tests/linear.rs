@@ -1,5 +1,6 @@
-//! A gateway's document, and the HTTP answer it comes in, is read in time
-//! linear in its size, whatever shape the body's 1 MiB takes (design §7.1).
+//! A gateway's document, the HTTP answer it comes in and an LZO stream are
+//! read in time linear in their size, whatever shape a body's 1 MiB takes
+//! (design §7.1).
 //!
 //! The clock only compares: one body against eight runs of a body an eighth
 //! as long. A linear reader takes as long for both, a quadratic one eight
@@ -13,7 +14,7 @@ use gpst_core::{
     http::{MAX_BODY, MAX_HEAD, ResponseParser},
     xml::{Context, Element, document, getconfig, getconfig_answer},
   },
-  esp::PathInfo,
+  esp::{PathInfo, lzo},
   script_env,
   settings::{self, Attempt, Inputs},
 };
@@ -245,6 +246,28 @@ fn long_chunk_lines() {
     |len| [&filled(b"1;", b"e", b"\r\nx\r\n", len).repeat(8)[..], b"0\r\n\r\n"].concat(),
     |body| drop(black_box(receive(once(CHUNKED.as_bytes()).chain(body.chunks(1))))),
   );
+}
+
+/// LZO streams that decode, or fail only at the limit of four times their
+/// length.
+macro_rules! decompressed_in_linear_time {
+  ($($name:ident: $open:expr, $unit:expr, $close:expr;)*) => {$(
+    #[test]
+    fn $name() {
+      let make = |len| filled($open.as_ref(), $unit.as_ref(), $close.as_ref(), len);
+      let read = |stream: &[u8]| lzo::decode(stream, &[], stream.len() * 4);
+      assert_eq!(read(&make(SIZES[1])).errors & !lzo::OUTPUT_FULL, 0);
+      assert_linear(make, |stream| drop(black_box(read(stream))));
+    }
+  )*};
+}
+
+decompressed_in_linear_time! {
+  runs_of_literals: b"\x12x", b"\x40\x00\x01abcd", b"\x11\x00\x00";
+  references_a_byte_back: b"\x15abcd", b"\x40\x00", b"\x11\x00\x00";
+  references_before_a_literal: b"\x15abcd", b"\x41\x00x", b"\x11\x00\x00";
+  references_of_two_kinds: b"\x15abcd", b"\x4c\x00\x21\x00\x00", b"\x11\x00\x00";
+  a_length_of_zeros: b"\x15abcd\x20", b"\x00", b"\x01\x00\x00\x11\x00\x00";
 }
 
 /// Half of the body declares namespaces, the other half has elements in

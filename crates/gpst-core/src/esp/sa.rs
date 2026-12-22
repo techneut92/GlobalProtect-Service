@@ -2,6 +2,7 @@
 //! `construct_esp_packet` (`oc/esp.c:153-205`) and `Inbound::open` the
 //! receive path in P0018's order (`oc/esp.c:207-221`, `:296-398`), with the
 //! cryptography of GnuTLS's build (`oc/gnutls-esp.c`) on RustCrypto.
+//! `Inbound::unpack` takes a data packet out of LZO (`:412-430`).
 
 use std::fmt;
 
@@ -21,6 +22,7 @@ use zeroize::Zeroizing;
 
 use super::{
   keys::{DirectionKeys, EspKeys},
+  lzo,
   replay::ReplayWindow,
   suite::{Mac, Suite},
 };
@@ -39,6 +41,9 @@ const BLOCK: usize = 16;
 const PAD: [u8; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 /// Blocks decrypted together, which the AES backends do in parallel.
 const PARALLEL: usize = 8;
+
+/// The next header of a packet compressed with LZO.
+pub const NEXT_HEADER_LZO: u8 = 5;
 
 /// The next header of a tunnelled packet: 41 for IPv6, else 4.
 pub fn next_header_of(packet: &[u8]) -> u8 {
@@ -106,16 +111,19 @@ pub enum Dropped {
   Forged,
   /// Authentic, but old or repeated.
   Stale(u32),
-  /// Authentic and new, but its trailer is not one the engine takes.
+  /// Authentic and new, but its trailer or its contents are not what the
+  /// engine takes.
   Malformed(Malformed),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Malformed {
-  /// Not IPv4 (4) or IPv6 (41); LZO-compressed IPv4 (5) included.
+  /// Not IPv4 (4), IPv6 (41) or a packet compressed with LZO (5).
   NextHeader(u8),
   /// A pad length beyond the payload, or CBC pad bytes other than `1, 2, ...`.
   Padding,
+  /// Not one whole LZO stream of a packet within the limit.
+  Lzo,
 }
 
 /// The datagrams an inbound security association took and dropped.
@@ -134,7 +142,11 @@ pub struct InboundCounts {
 pub struct Opened {
   pub seq: u32,
   pub next_header: u8,
+  /// The inner packet as it came: compressed, if the next header is
+  /// [`NEXT_HEADER_LZO`].
   pub packet: Packet,
+  /// What followed the inner packet: see [`lzo::decode`].
+  after: [u8; lzo::AFTER],
 }
 
 enum Aes {
@@ -524,6 +536,7 @@ pub struct Inbound {
   window: ReplayWindow,
   cipher: Cipher,
   counts: InboundCounts,
+  lzo_failed: bool,
 }
 
 impl fmt::Debug for Inbound {
@@ -544,6 +557,7 @@ impl Inbound {
       window: ReplayWindow::new(),
       cipher: Cipher::new(suite, keys)?,
       counts: InboundCounts::default(),
+      lzo_failed: false,
     })
   }
 
@@ -581,6 +595,31 @@ impl Inbound {
       Err(Dropped::Malformed(_)) => counts.malformed = counts.malformed.saturating_add(1),
     }
     result
+  }
+
+  /// The data packet in what [`Inbound::open`] gave, of at most `limit`
+  /// bytes (see [`receive_mtu`](super::mtu::receive_mtu)) if it is
+  /// compressed. Probe answers and the health come before this: openconnect
+  /// looks for them in the packet as it came.
+  ///
+  /// A packet that does not decompress counts as malformed instead of taken,
+  /// with an error line for the first one. So does one that decompresses to
+  /// nothing.
+  pub fn unpack(&mut self, opened: Opened, limit: usize, lines: &mut Vec<Line>) -> Result<Packet, Dropped> {
+    if opened.next_header != NEXT_HEADER_LZO {
+      return Ok(opened.packet);
+    }
+    let decoded = lzo::decode(opened.packet.data(), &opened.after, limit);
+    if decoded.errors == 0 && decoded.unread == 0 && !decoded.output.is_empty() {
+      return Ok(Packet::new(&decoded.output));
+    }
+    self.counts.packets = self.counts.packets.saturating_sub(1);
+    self.counts.malformed = self.counts.malformed.saturating_add(1);
+    if !self.lzo_failed {
+      self.lzo_failed = true;
+      lines.push(Line::error("LZO decompression of ESP packet failed"));
+    }
+    Err(Dropped::Malformed(Malformed::Lzo))
   }
 
   fn open_counted(&mut self, mut datagram: Packet) -> Result<Opened, Dropped> {
@@ -628,11 +667,13 @@ impl Inbound {
     let payload = datagram.data().get(header..payload_end).unwrap_or_default();
     let (inner_len, next_header) = self.trailer(payload)?;
     datagram.pull_front(header);
+    let after = array(datagram.data(), inner_len).unwrap_or_default();
     datagram.truncate(inner_len);
     Ok(Opened {
       seq,
       next_header,
       packet: datagram,
+      after,
     })
   }
 
@@ -641,7 +682,7 @@ impl Inbound {
   fn trailer(&self, payload: &[u8]) -> Result<(usize, u8), Dropped> {
     let padding = Dropped::Malformed(Malformed::Padding);
     let next_header = *payload.last().ok_or(padding)?;
-    if next_header != 4 && next_header != 41 {
+    if ![4, 41, NEXT_HEADER_LZO].contains(&next_header) {
       return Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
     }
     let [.., padlen, _] = *payload else {
@@ -686,13 +727,17 @@ pub fn install(keys: &EspKeys, rng: &mut dyn Rng) -> Result<(Outbound, Inbound),
   clippy::arithmetic_side_effects
 )]
 mod tests {
-  use std::collections::{HashSet, VecDeque};
+  use std::{
+    collections::{HashSet, VecDeque},
+    net::{IpAddr, Ipv4Addr},
+  };
 
   use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
   use zeroize::ZeroizeOnDrop;
 
   use super::*;
   use crate::{
+    esp::Probe,
     esp::keys::{Ipsec, Key},
     esp::suite::Cipher as SuiteCipher,
     fuzzing::{CountingRng, test_keys},
@@ -1147,7 +1192,8 @@ mod tests {
       let cases: Vec<(Vec<u8>, Result<usize, Dropped>)> = vec![
         (payload(len, good, 3, 4), Ok(len)),
         (payload(len, good, 3, 41), Ok(len)),
-        (payload(len, good, 3, 5), malformed(5)),
+        (payload(len, good, 3, 5), Ok(len)),
+        (payload(len, good, 3, 6), malformed(6)),
         (payload(len, good, 3, 0), malformed(0)),
         (payload(len, good, 3, 17), malformed(17)),
         (payload(len, &[1, 2, 9], 3, 4), if gcm { Ok(len) } else { padding }),
@@ -1179,6 +1225,161 @@ mod tests {
       }
       let counts = sa.counts();
       assert_eq!(counts.malformed + counts.packets, count);
+    }
+  }
+
+  /// `packet`, of at most 238 bytes, as an LZO stream: a run of literals and
+  /// the end marker.
+  fn compressed(packet: &[u8]) -> Vec<u8> {
+    let mut stream = vec![17 + packet.len() as u8];
+    stream.extend_from_slice(packet);
+    stream.extend([17, 0, 0]);
+    stream
+  }
+
+  fn sealed_lzo(out: &mut Outbound, stream: &[u8]) -> Packet {
+    let packet = Packet::new(stream);
+    out
+      .seal(packet, Some(NEXT_HEADER_LZO), &mut CountingRng(7), &mut Vec::new())
+      .unwrap()
+  }
+
+  const LIMIT: usize = 2048;
+  const LZO_FAILED: &str = "LZO decompression of ESP packet failed";
+
+  #[test]
+  fn an_lzo_packet_opens_as_it_came_and_unpacks() {
+    for suite in Suite::ALL {
+      let (mut out, mut sa) = (outbound(suite), inbound(suite));
+      let mut lines = Vec::new();
+      for len in 1..=70 {
+        let stream = compressed(&inner(len));
+        let opened = sa.open(sealed_lzo(&mut out, &stream)).unwrap();
+        assert_eq!(
+          (opened.next_header, opened.packet.data()),
+          (NEXT_HEADER_LZO, &stream[..])
+        );
+        let packet = sa.unpack(opened, LIMIT, &mut lines).unwrap();
+        assert_eq!(packet.data(), inner(len), "{suite:?}");
+      }
+      let expected = InboundCounts {
+        packets: 70,
+        ..InboundCounts::default()
+      };
+      assert_eq!((sa.counts(), &lines[..]), (expected, &[][..]));
+    }
+  }
+
+  #[test]
+  fn a_packet_that_is_not_compressed_unpacks_to_itself() {
+    let suite = Suite::Aes128Gcm16;
+    let (mut out, mut sa) = (outbound(suite), inbound(suite));
+    let mut lines = Vec::new();
+    for (packet, next_header) in [(inner(40), 4), (compressed(&inner(40)), 4), (vec![0x60; 40], 41)] {
+      let opened = sa.open(Packet::new(&seal(&mut out, &packet))).unwrap();
+      assert_eq!(opened.next_header, next_header);
+      assert_eq!(sa.unpack(opened, 1, &mut lines).unwrap().data(), packet);
+    }
+    assert_eq!((sa.counts().packets, sa.counts().malformed, lines.len()), (3, 0, 0));
+  }
+
+  #[test]
+  fn an_lzo_packet_that_does_not_unpack_is_malformed_with_one_line_per_association() {
+    let good = compressed(&inner(30));
+    let with_more = [&good[..], &[0]].concat();
+    let too_long = compressed(&inner(41));
+    let streams: [(&str, &[u8]); 6] = [
+      ("a packet as it is", &inner(30)),
+      ("a stream cut short", &good[..good.len() - 2]),
+      ("a byte after the end marker", &with_more),
+      ("a byte beyond the limit", &too_long),
+      ("nothing in it", &[17, 0, 0]),
+      ("a back reference before the start", &[18, 0x45, 64 | 4, 0, 17, 0, 0]),
+    ];
+    for suite in Suite::ALL {
+      let (mut out, mut sa) = (outbound(suite), inbound(suite));
+      let mut lines = Vec::new();
+      let opened = sa.open(sealed_lzo(&mut out, &compressed(&inner(40)))).unwrap();
+      assert_eq!(
+        sa.unpack(opened, 40, &mut lines).unwrap().data(),
+        inner(40),
+        "at the limit"
+      );
+      assert_eq!(lines, []);
+      for (number, (name, stream)) in (1..).zip(streams) {
+        let opened = sa.open(sealed_lzo(&mut out, stream)).unwrap();
+        let dropped = sa.unpack(opened, 40, &mut lines).unwrap_err();
+        assert_eq!(dropped, Dropped::Malformed(Malformed::Lzo), "{suite:?}: {name}");
+        let expected = InboundCounts {
+          packets: 1,
+          malformed: number,
+          ..InboundCounts::default()
+        };
+        assert_eq!(sa.counts(), expected, "{suite:?}: {name}");
+        assert_eq!(lines, [Line::error(LZO_FAILED)], "{suite:?}: {name}");
+      }
+      let opened = sa.open(sealed_lzo(&mut out, &good)).unwrap();
+      assert!(
+        sa.unpack(opened, 40, &mut lines).is_ok(),
+        "{suite:?}: the next good one"
+      );
+      assert_eq!((sa.counts().packets, lines.len()), (2, 1));
+
+      let mut next = inbound(suite);
+      let opened = next.open(sealed_lzo(&mut out, &with_more)).unwrap();
+      assert!(next.unpack(opened, 40, &mut lines).is_err());
+      assert_eq!(lines.len(), 2, "the next association has a line of its own");
+    }
+  }
+
+  /// openconnect's decoder reads on into the trailer, whose pad length of 0
+  /// can stand for the last byte of the end marker.
+  #[test]
+  fn the_trailer_can_complete_the_end_marker() {
+    for suite in Suite::ALL {
+      let gcm = suite.is_gcm();
+      let whole_blocks = if gcm { 3 } else { 11 };
+      for len in 1..=16 {
+        let mut stream = compressed(&inner(len));
+        stream.pop();
+        let mut sa = inbound(suite);
+        let opened = sa.open(sealed_lzo(&mut outbound(suite), &stream)).unwrap();
+        let packet = sa.unpack(opened, LIMIT, &mut Vec::new());
+        if len == whole_blocks {
+          assert_eq!(packet.unwrap().data(), inner(len), "{suite:?}");
+        } else {
+          assert!(packet.is_err(), "{suite:?}, {len} bytes");
+        }
+      }
+      if gcm {
+        // The whole marker as pad bytes, which GCM does not check, after a
+        // run of 9 literals that is not the first instruction's own form.
+        let payload = [&[6][..], &inner(9), &[17, 0, 0], &[3, NEXT_HEADER_LZO]].concat();
+        let mut sa = inbound(suite);
+        let opened = sa.open(Packet::new(&authentic(suite, 1, &payload))).unwrap();
+        assert_eq!(opened.packet.len(), 10);
+        let packet = sa.unpack(opened, LIMIT, &mut Vec::new()).unwrap();
+        assert_eq!(packet.data(), inner(9), "{suite:?}");
+      }
+    }
+  }
+
+  /// `oc/esp.c:394-412`: the probe check comes before the decompression.
+  #[test]
+  fn a_probe_answer_is_looked_for_in_the_packet_as_it_came() {
+    let [device, target] = [[10, 0, 0, 2], [10, 99, 0, 1]].map(|address| IpAddr::V4(Ipv4Addr::from(address)));
+    for suite in Suite::ALL {
+      let probe = Probe::new(suite, device, target).unwrap();
+      let mut answer = probe.packet(1, &mut CountingRng(1)).to_vec();
+      answer[12..20].rotate_left(4);
+      answer[20] = 0;
+      let (mut out, mut sa) = (outbound(suite), inbound(suite));
+      let opened = sa.open(sealed_lzo(&mut out, &answer)).unwrap();
+      assert!(probe.is_answer(opened.packet.data()), "{suite:?}: labelled as LZO only");
+      let opened = sa.open(sealed_lzo(&mut out, &compressed(&answer))).unwrap();
+      assert!(!probe.is_answer(opened.packet.data()), "{suite:?}: compressed");
+      let packet = sa.unpack(opened, LIMIT, &mut Vec::new()).unwrap();
+      assert_eq!(packet.data(), answer);
     }
   }
 

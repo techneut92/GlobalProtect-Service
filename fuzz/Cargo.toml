@@ -85,3 +85,10 @@ path = "fuzz_targets/probe_answer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "lzo"
+path = "fuzz_targets/lzo.rs"
+test = false
+doc = false
+bench = false

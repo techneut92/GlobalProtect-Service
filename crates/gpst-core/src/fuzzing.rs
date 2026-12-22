@@ -21,7 +21,8 @@ use crate::{
   esp::{
     Inbound, Outbound, PathInfo, Probe, ReplayWindow, Suite,
     keys::DirectionKeys,
-    sa::{Dropped, InboundCounts, Malformed, next_header_of},
+    lzo,
+    sa::{Dropped, InboundCounts, Malformed, NEXT_HEADER_LZO, next_header_of},
   },
   rng::{Rng, RngError},
   script_env,
@@ -400,17 +401,37 @@ pub fn test_keys(suite: Suite) -> DirectionKeys {
 
 const FUZZ_SPI: u32 = 0x6400_0001;
 
-/// Opens `wire`: the sequence number, the next header and the inner packet,
-/// which holds no more memory than the datagram and a packet's room.
+/// The largest packet LZO may decompress to here.
+const FUZZ_LIMIT: usize = 2048;
+
+/// Opens `wire`: the sequence number, the next header and the inner packet
+/// as it came. The packet holds no more memory than the datagram and a
+/// packet's room, or than the limit and that room once it is unpacked.
 fn open(inbound: &mut Inbound, wire: &[u8]) -> Result<(u32, u8, Vec<u8>), Dropped> {
+  const ROOM: usize = Packet::HEADROOM + Packet::TAILROOM;
   let opened = inbound.open(Packet::new(wire))?;
-  assert!(opened.packet.capacity() <= wire.len() + Packet::HEADROOM + Packet::TAILROOM);
-  Ok((opened.seq, opened.next_header, opened.packet.to_vec()))
+  assert!(opened.packet.capacity() <= wire.len() + ROOM);
+  let result = (opened.seq, opened.next_header, opened.packet.to_vec());
+  let compressed = opened.next_header == NEXT_HEADER_LZO;
+  let mut counts = inbound.counts();
+  match inbound.unpack(opened, FUZZ_LIMIT, &mut Vec::new()) {
+    Ok(packet) if compressed => {
+      assert!((1..=FUZZ_LIMIT).contains(&packet.len()) && packet.capacity() <= FUZZ_LIMIT + ROOM);
+    }
+    Ok(packet) => assert_eq!(packet.data(), result.2),
+    Err(dropped) => {
+      assert!(compressed);
+      assert_eq!(dropped, Dropped::Malformed(Malformed::Lzo));
+      counts.packets -= 1;
+      counts.malformed += 1;
+    }
+  }
+  assert_eq!(inbound.counts(), counts);
+  Ok(result)
 }
 
-/// What `oc/esp.c:296-398` makes of an authentic datagram with `payload`,
-/// except that the engine takes no LZO (next header 5): the length of the
-/// inner packet and its next header.
+/// What `oc/esp.c:296-398` makes of an authentic datagram with `payload`: the
+/// length of the inner packet and its next header.
 fn openconnects_trailer(suite: Suite, payload: &[u8]) -> Result<(usize, u8), Dropped> {
   let len = payload.len();
   if len == 0 {
@@ -420,7 +441,7 @@ fn openconnects_trailer(suite: Suite, payload: &[u8]) -> Result<(usize, u8), Dro
     return Err(Dropped::Forged);
   }
   let next_header = payload[len - 1];
-  if next_header != 4 && next_header != 41 {
+  if ![4, 5, 41].contains(&next_header) {
     return Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
   }
   let padding = Err(Dropped::Malformed(Malformed::Padding));
@@ -504,6 +525,30 @@ pub fn esp_open(data: &[u8]) {
   assert_eq!(open(&mut inbound, &wire), Err(Dropped::Stale(1)));
   let InboundCounts { stale, .. } = inbound.counts();
   assert_eq!(stale, 1);
+}
+
+/// `lzo`: two bytes of output limit, one that says how many of the last
+/// bytes stand after the stream, and the stream. The output stays within the
+/// limit. A stream that decodes does so with a limit of its output's length
+/// and with none below it, and the bytes after a stream play no part in one
+/// that is not read to its end.
+pub fn lzo(data: &[u8]) {
+  let [high, low, behind, data @ ..] = data else {
+    return;
+  };
+  let limit = usize::from(u16::from_be_bytes([*high, *low]));
+  let end = data.len().saturating_sub(usize::from(*behind) % (lzo::AFTER + 2));
+  let (stream, after) = data.split_at(end);
+  let decoded = lzo::decode(stream, after, limit);
+  assert!(decoded.output.len() <= limit && decoded.unread <= stream.len());
+  if decoded.unread > 0 {
+    assert_eq!(lzo::decode(stream, &[0xff; lzo::AFTER], limit), decoded);
+  }
+  let len = decoded.output.len();
+  if decoded.errors == 0 && len > 0 {
+    assert_eq!(lzo::decode(stream, after, len), decoded);
+    assert_ne!(lzo::decode(stream, after, len - 1).errors & lzo::OUTPUT_FULL, 0);
+  }
 }
 
 /// The replay window's meaning without its bitmap: a set of the numbers
@@ -723,6 +768,11 @@ mod tests {
   #[test]
   fn probe_answer_lite() {
     fuzz_lite("probe_answer", 11, probe_answer);
+  }
+
+  #[test]
+  fn lzo_lite() {
+    fuzz_lite("lzo", 12, lzo);
   }
 
   /// Known getconfig elements, each with a value openconnect reads.
