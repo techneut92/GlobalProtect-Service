@@ -1,16 +1,18 @@
-//! The tunnel's packets: the TLS tunnel with its timers, the short queue
-//! while nothing carries them, and what waits for the device (design §3.6).
+//! The tunnel's packets: what carries them, the TLS tunnel with its timers,
+//! the short queue while nothing does, and what waits for the device (design
+//! §3.6). ESP is in `esp`.
 
 use std::collections::VecDeque;
 
 use super::{
   Core, Phase,
+  esp::{Association, EspCounts},
   io::{Action, Event},
 };
 use crate::{
   Failure, Line, Packet, Time,
   codec::gpst::{self, Frame, FrameDecoder},
-  settings::Applied,
+  settings::Settings,
   timers::{Due, Keepalive},
 };
 use tunnel_types::Transport;
@@ -19,6 +21,10 @@ use tunnel_types::Transport;
 pub(super) enum Plane {
   /// Nothing: a setup or a reconnect is under way.
   Off,
+  /// ESP, once a probe is answered.
+  Esp(Box<Association>),
+  /// Nothing: ESP makes way for TLS, whose tunnel GET is under way.
+  Fallback(Box<Settings>),
   /// The main connection, after its `START_TUNNEL`.
   Tls(Tunnel),
 }
@@ -62,6 +68,8 @@ pub struct Counters {
   pub tx_bytes: u64,
   pub rx_packets: u64,
   pub rx_bytes: u64,
+  /// Of every security association of the attempt.
+  pub esp: EspCounts,
 }
 
 fn count(packets: &mut u64, bytes: &mut u64, packet: &Packet) {
@@ -70,34 +78,28 @@ fn count(packets: &mut u64, bytes: &mut u64, packet: &Packet) {
 }
 
 impl Core {
-  /// `START_TUNNEL` came; `first` is what came after it.
-  pub(super) fn tunnel_started(&mut self, applied: &Applied, first: &[u8]) {
-    let settings = &applied.settings;
+  /// `START_TUNNEL` came: the main connection is the tunnel.
+  pub(super) fn start_tls(&mut self, settings: &Settings) {
     self.plane = Plane::Tls(Tunnel {
       decoder: FrameDecoder::new(),
       timers: Keepalive::new(settings.dpd, settings.keepalive, self.now),
     });
-    self.setup_succeeded();
-    self.tunnel_data(first);
   }
 
-  /// What the reported transport is, by openconnect's UDP state: without an
-  /// association it is TLS, also while nothing carries a packet.
-  pub(super) fn current_transport(&self) -> Option<Transport> {
-    let transport = match self.plane {
-      Plane::Off | Plane::Tls(_) => Transport::Tls,
-    };
-    self.set_up.then_some(transport)
-  }
-
-  /// Reports the transport if it changed.
+  /// Reports the transport if it changed, by openconnect's UDP state: without
+  /// an association it is TLS, also while nothing carries a packet. Its main
+  /// loop runs from the first setup to the end of the session.
   pub(super) fn report_transport(&mut self) {
-    let transport = self.current_transport();
-    if transport != self.reported
-      && let Some(changed) = transport
-    {
-      self.reported = transport;
-      self.out.push(Action::Event(Event::Transport(changed)));
+    if !matches!(self.phase, Phase::Running | Phase::Reconnecting(_)) {
+      return;
+    }
+    let transport = match &self.plane {
+      Plane::Esp(esp) if esp.is_up() => Transport::Esp,
+      Plane::Esp(_) => Transport::Negotiating,
+      Plane::Off | Plane::Fallback(_) | Plane::Tls(_) => Transport::Tls,
+    };
+    if self.reported.replace(transport) != Some(transport) {
+      self.out.push(Action::Event(Event::Transport(transport)));
     }
   }
 
@@ -132,7 +134,7 @@ impl Core {
     self.start_reconnect();
   }
 
-  fn deliver(&mut self, packet: Packet) {
+  pub(super) fn deliver(&mut self, packet: Packet) {
     if packet.is_empty() {
       return;
     }
@@ -146,30 +148,32 @@ impl Core {
 
   /// The device is up now: it gets what waited for it.
   pub(super) fn release(&mut self) {
-    if !self.accepts_data()
-      && let Plane::Tls(tunnel) = &mut self.plane
-    {
+    if !self.accepts_data() {
       // Nobody read what the gateway sent, so its silence says nothing.
-      tunnel.timers.received(self.now);
+      match &mut self.plane {
+        Plane::Esp(esp) => esp.heard(self.now),
+        Plane::Tls(tunnel) => tunnel.timers.received(self.now),
+        Plane::Off | Plane::Fallback(_) => {}
+      }
     }
     for packet in std::mem::take(&mut self.held).packets {
       self.deliver(packet);
     }
   }
 
-  /// Whether the driver may read [`Core::tunnel_conn`]. What it leaves there
-  /// waits in the socket until the device is up; the other connections are
-  /// always read.
+  /// Whether the driver may read [`Core::tunnel_conn`] and the UDP socket.
+  /// What it leaves there waits until the device is up; the other connections
+  /// are always read.
   pub fn accepts_data(&self) -> bool {
     self.held.size < MAX_HELD
   }
 
-  /// When the tunnel's timers are due. They stand still while nobody reads
-  /// the gateway's answers.
+  /// When the TLS tunnel's timers are due. They stand still while nobody
+  /// reads the gateway's answers.
   pub(super) fn tunnel_deadline(&self) -> Option<Time> {
     match &self.plane {
       Plane::Tls(tunnel) if self.accepts_data() => tunnel.timers.deadline(),
-      Plane::Off | Plane::Tls(_) => None,
+      _ => None,
     }
   }
 
@@ -187,12 +191,13 @@ impl Core {
 
   /// Whether the driver may read the tun: the queue has room.
   pub fn accepts_tun(&self) -> bool {
-    let carries = matches!(self.phase, Phase::Running | Phase::Reconnecting(_));
-    carries && self.scripts.device().is_some() && self.queue.len() < self.config.limits.queue
+    let goes_on = matches!(self.phase, Phase::Running | Phase::Reconnecting(_));
+    goes_on && self.scripts.device().is_some() && self.queue.len() < self.config.limits.queue
   }
 
   /// Sends what waits, if anything carries it now.
   pub(super) fn flush(&mut self) {
+    self.flush_esp();
     let (Plane::Tls(tunnel), Some(conn)) = (&mut self.plane, self.main.conn()) else {
       return;
     };
@@ -233,7 +238,16 @@ impl Core {
   }
 
   /// Whether the main connection is the tunnel.
-  pub(super) fn tunnelling(&self) -> bool {
+  pub(super) fn over_tls(&self) -> bool {
     matches!(self.plane, Plane::Tls(_))
+  }
+
+  /// Whether anything carries packets.
+  pub(super) fn carries(&self) -> bool {
+    match &self.plane {
+      Plane::Esp(esp) => esp.is_up(),
+      Plane::Tls(_) => true,
+      Plane::Off | Plane::Fallback(_) => false,
+    }
   }
 }

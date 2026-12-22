@@ -17,6 +17,7 @@
 mod conn;
 mod data;
 mod end;
+mod esp;
 mod hip;
 mod io;
 mod out;
@@ -29,6 +30,7 @@ mod tun;
 use std::{collections::VecDeque, fmt};
 
 pub use data::Counters;
+pub use esp::EspCounts;
 pub use io::{Action, ConnError, End, Event, HipError, Input, NetError, ScriptReason, ScriptStatus};
 use tunnel_types::Transport;
 
@@ -42,6 +44,7 @@ use self::{
 };
 use crate::{
   ConnId, CoreConfig, Packet, Rng, TaskId, Time,
+  esp::EspHealth,
   settings::{Attempt, Settings},
 };
 
@@ -77,7 +80,7 @@ struct TunConfiguration {
 pub struct Core {
   config: CoreConfig,
   /// For ESP and its probes.
-  _rng: Box<dyn Rng + Send>,
+  rng: Box<dyn Rng + Send>,
   csd_token: String,
   now: Time,
   started: Time,
@@ -92,8 +95,11 @@ pub struct Core {
   logout: Link,
   setup: Option<setup::Step>,
   attempt: Attempt,
+  /// When the last configuration came.
+  configured: Time,
   for_tun: Option<TunConfiguration>,
   plane: Plane,
+  health: EspHealth,
   /// Packets from the tun that nothing carries yet.
   queue: VecDeque<Packet>,
   /// Packets for the device, which is not up yet.
@@ -118,8 +124,9 @@ impl Core {
     Core {
       csd_token: config.cookie.csd_token(),
       site: Site::new(&config.host, config.port),
+      health: EspHealth::new(config.limits.health),
       config,
-      _rng: rng,
+      rng,
       now: Time::ZERO,
       started: Time::ZERO,
       unix: 0,
@@ -130,6 +137,7 @@ impl Core {
       logout: Link::default(),
       setup: None,
       attempt: Attempt::default(),
+      configured: Time::ZERO,
       for_tun: None,
       plane: Plane::Off,
       queue: VecDeque::new(),
@@ -143,11 +151,18 @@ impl Core {
 
   /// Takes one input and does what is due by `now`, which never goes back.
   pub fn handle(&mut self, now: Time, input: Input) {
+    if !matches!(input, Input::UdpSendFailed { .. }) {
+      self.datagram_left();
+    }
     self.now = self.now.max(now);
     if matches!(self.phase, Phase::Ended) {
       return;
     }
+    self.end_rest();
     self.on_input(input);
+    // In every step, as openconnect's main loop does: the health judges by
+    // the packets of this one.
+    self.esp_on_time();
     // Each round does what the earliest timer asked for, or moves it.
     while self.poll_deadline().is_some_and(|deadline| deadline <= self.now) {
       self.on_time();
@@ -160,6 +175,7 @@ impl Core {
 
   /// What to do next, to be done in order until None.
   pub fn poll_action(&mut self) -> Option<Action> {
+    self.datagram_left();
     self.out.pop()
   }
 
@@ -172,24 +188,29 @@ impl Core {
       self.hip_deadline(),
       self.try_deadline(),
       self.tunnel_deadline(),
+      self.esp_deadline(),
     ]
     .into_iter()
     .flatten()
     .min()
   }
 
-  /// The connection that carries the tunnel.
+  /// The connection that carries the tunnel, if TLS does.
   pub fn tunnel_conn(&self) -> Option<ConnId> {
-    self.main.conn().filter(|_| self.tunnelling())
+    self.main.conn().filter(|_| self.over_tls())
   }
 
-  /// What carries the tunnel, or is to; None until a setup succeeded.
+  /// What carries the tunnel, or is to, as it was reported last; None until a
+  /// setup succeeded.
   pub fn transport(&self) -> Option<Transport> {
-    self.current_transport()
+    self.reported
   }
 
   pub fn counters(&self) -> Counters {
-    self.counters
+    Counters {
+      esp: self.esp_totals(),
+      ..self.counters
+    }
   }
 
   fn on_input(&mut self, input: Input) {
@@ -213,16 +234,19 @@ impl Core {
       }),
       Input::Connected {
         conn,
-        // The address ESP binds to, and the key a background connection must
-        // show: the core has neither yet.
-        local: _,
+        // The key a background connection must show: the core has none yet.
         spki: _,
+        local,
         peer,
         path,
         accepted,
       } => self.on_conn(conn, |link, cx| {
-        let addr = peer.ip();
-        link.connected(cx, Gateway { addr, path }, &accepted);
+        let gateway = Gateway {
+          addr: peer.ip(),
+          local: local.ip(),
+          path,
+        };
+        link.connected(cx, gateway, &accepted);
         None
       }),
       Input::ConnectFailed { conn, error } => {
@@ -247,6 +271,11 @@ impl Core {
           self.on_conn(conn, |link, cx| link.closed(cx, error));
         }
       }
+      Input::UdpOpened { socket: _ } => {}
+      Input::UdpOpenFailed { socket, error } => self.udp_not_opened(socket, &error),
+      Input::Udp { socket, datagram } => self.datagram(socket, datagram),
+      Input::UdpError { socket, error } => self.udp_failed(socket, &error),
+      Input::UdpSendFailed { socket, error } => self.send_failed(socket, &error),
       Input::Tun(packet) => self.tun_packet(packet),
       Input::TunUp { name } => self.tun_up(name),
       Input::TunFailed { error } => self.tun_failed(&error),
@@ -322,6 +351,7 @@ impl Core {
     self.hip_on_time();
     self.try_on_time();
     self.tunnel_on_time();
+    self.esp_on_time();
   }
 
   /// The rules of design §2.7 that a caller cannot see in the actions alone.
@@ -343,16 +373,20 @@ impl Core {
     .into_iter()
     .flatten()
     .collect();
-    self.out.check(&conns, &tasks)?;
+    let socket = match &self.plane {
+      Plane::Esp(esp) => esp.socket(),
+      _ => None,
+    };
+    self.out.check(&conns, &tasks, socket)?;
     self.check_setup()?;
-    let tunnelling = self.tunnelling();
+    self.check_esp()?;
     rule(
-      !tunnelling || (self.main.is_open() && !self.main.exchanging()),
+      !self.over_tls() || (self.main.is_open() && !self.main.exchanging()),
       "a tunnel without a connection of its own",
     )?;
     rule(
-      tunnelling == matches!(self.phase, Phase::Running),
-      "a tunnel that nothing carries, or one beside a setup or the end",
+      matches!(self.plane, Plane::Off) != matches!(self.phase, Phase::Running),
+      "a tunnel that nothing is to carry, or one beside a setup or the end",
     )?;
     rule(
       self.setup.is_none() || matches!(self.phase, Phase::FirstSetup | Phase::Reconnecting(_)),
@@ -363,7 +397,7 @@ impl Core {
       "a logout outside the end, or an end that waits for none",
     )?;
     rule(
-      self.queue.is_empty() || (matches!(self.phase, Phase::Reconnecting(_)) && !tunnelling),
+      self.queue.is_empty() || (matches!(self.phase, Phase::Running | Phase::Reconnecting(_)) && !self.carries()),
       "packets that wait while something carries them, or for nothing",
     )?;
     rule(

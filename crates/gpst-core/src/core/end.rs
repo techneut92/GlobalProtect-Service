@@ -4,7 +4,7 @@
 use super::{
   Core, Phase,
   conn::{Outcome, Request},
-  data::{Held, Plane},
+  data::Held,
   io::{Action, End},
 };
 use crate::{Failure, Line, codec::xml, form};
@@ -52,7 +52,7 @@ impl Core {
     self.out.line(Line::debug(format!("Ending the session: {reason}")));
     self.stop_setup();
     self.main.abort(&mut self.out);
-    self.plane = Plane::Off;
+    self.leave_plane("the end of the session");
     self.queue.clear();
     self.held = Held::default();
     self.scripts.drop_waiting();

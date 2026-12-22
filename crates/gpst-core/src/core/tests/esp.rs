@@ -1,0 +1,1386 @@
+use std::ops::{Deref, DerefMut};
+
+use super::*;
+use crate::{
+  Limits, UdpGen,
+  esp::{
+    Inbound, Outbound, Suite,
+    keys::{DirectionKeys, EspKeys},
+    sa,
+  },
+  fuzzing::{CountingRng, test_keys},
+};
+use tunnel_types::ConnectEnd;
+
+const TUNNEL: &str = "/ssl-tunnel-connect.sslvpn";
+const UP: &str = "ESP session established with server";
+const DEAD: &str = "ESP detected dead peer";
+const LOSSY: &str = "ESP loses most packets";
+const FALLBACK: &str = "Failed to connect ESP tunnel; using HTTPS instead.";
+const CBC: Suite = Suite::Aes128CbcSha1;
+const GCM: Suite = Suite::Aes256Gcm16;
+
+/// The client's outbound and inbound SPI of configuration `n`.
+fn spis(n: u32) -> (u32, u32) {
+  (0x1000 + n, 0x2000 + n)
+}
+
+fn with_ipsec(configuration: &str, suite: Suite, n: u32) -> String {
+  let DirectionKeys { enc, salt, mac } = &test_keys(suite);
+  let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+  let key = |name: &str, bytes: &[u8]| {
+    let bits = bytes.len() * 8;
+    format!("<{name}><bits>{bits}</bits><val>{}</val></{name}>", hex(bytes))
+  };
+  let keys = if suite.is_gcm() {
+    let enc = [&enc[..], salt].concat();
+    format!(
+      "<enc-algo>aes-256-gcm</enc-algo>{}{}",
+      key("ekey-c2s", &enc),
+      key("ekey-s2c", &enc)
+    )
+  } else {
+    format!(
+      "<enc-algo>aes-128-cbc</enc-algo><hmac-algo>sha1</hmac-algo>{}{}{}{}",
+      key("ekey-c2s", enc),
+      key("ekey-s2c", enc),
+      key("akey-c2s", mac),
+      key("akey-s2c", mac)
+    )
+  };
+  let (out, back) = spis(n);
+  configuration.replace(
+    "</response>",
+    &format!(
+      "<ipsec><udp-port>4501</udp-port><c2s-spi>0x{out:08x}</c2s-spi><s2c-spi>0x{back:08x}</s2c-spi>{keys}</ipsec>\
+       </response>"
+    ),
+  )
+}
+
+/// Configuration `n`, each with keys of its own.
+pub(super) fn getconfig_with_keys(n: u32) -> String {
+  with_ipsec(&getconfig("10.0.0.2"), CBC, n)
+}
+
+fn packet(n: u8) -> [u8; 4] {
+  [0x45, n, 0, 0]
+}
+
+/// An attempt with ESP, and the gateway's side of it.
+struct Esp {
+  rig: Rig,
+  outbound: Outbound,
+  inbound: Inbound,
+  socket: UdpGen,
+  /// The last probe that came.
+  probe: Vec<u8>,
+}
+
+impl Deref for Esp {
+  type Target = Rig;
+
+  fn deref(&self) -> &Rig {
+    &self.rig
+  }
+}
+
+impl DerefMut for Esp {
+  fn deref_mut(&mut self) -> &mut Rig {
+    &mut self.rig
+  }
+}
+
+fn gateway_side(suite: Suite, n: u32) -> (Outbound, Inbound) {
+  let (spi_in, spi_out) = spis(n);
+  let keys = EspKeys {
+    suite,
+    spi_out,
+    spi_in,
+    outbound: test_keys(suite),
+    inbound: test_keys(suite),
+  };
+  sa::install(&keys, &mut CountingRng(2)).unwrap()
+}
+
+impl Esp {
+  fn new(rig: Rig, suite: Suite) -> Esp {
+    let (outbound, inbound) = gateway_side(suite, 1);
+    Esp {
+      rig,
+      outbound,
+      inbound,
+      socket: UdpGen(0),
+      probe: Vec::new(),
+    }
+  }
+
+  /// The first setup gave keys, so the first three probes are out; the main
+  /// connection.
+  fn probing(config: CoreConfig) -> (Esp, ConnId) {
+    let mut rig = Rig::with_rng(config, CountingRng(1));
+    rig.start(&[FIRST]);
+    let conn = rig.open(FIRST);
+    rig.configure(conn, &getconfig_with_keys(1));
+    let mut esp = Esp::new(rig, CBC);
+    esp.opens();
+    assert_eq!(esp.probes(), [0, 1, 2]);
+    esp.quiet();
+    (esp, conn)
+  }
+
+  /// ESP and the device are up.
+  fn up(config: CoreConfig) -> Esp {
+    let (mut esp, conn) = Esp::probing(config);
+    esp.answer();
+    esp.closes(conn);
+    esp.bring_up_device();
+    esp.quiet();
+    esp
+  }
+
+  fn opens(&mut self) {
+    match self.next() {
+      Action::OpenUdp { socket, remote, .. } => {
+        assert_eq!(remote, "192.0.2.10:4501".parse().unwrap());
+        assert_ne!(socket, self.socket, "an old generation");
+        self.socket = socket;
+      }
+      other => panic!("{other:?}"),
+    }
+  }
+
+  fn closes_udp(&mut self) {
+    let socket = self.socket;
+    assert_eq!(self.next(), Action::CloseUdp { socket });
+  }
+
+  /// What the next datagrams carry.
+  fn sent(&mut self) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    while let Some(Action::SendUdp { .. }) = self.actions.front() {
+      let Action::SendUdp { socket, datagram } = self.next() else {
+        unreachable!();
+      };
+      assert_eq!(socket, self.socket);
+      packets.push(self.inbound.open(datagram).unwrap().packet.to_vec());
+    }
+    packets
+  }
+
+  /// The sequence numbers of the next probes, with no other datagram.
+  fn probes(&mut self) -> Vec<u16> {
+    let probes = self.sent().into_iter().map(|packet| {
+      assert_eq!(packet[12..21], [10, 0, 0, 2, 192, 0, 2, 10, 8], "no probe");
+      let seq = u16::from_be_bytes([packet[26], packet[27]]);
+      self.probe = packet;
+      seq
+    });
+    probes.collect()
+  }
+
+  fn seal(&mut self, packet: &[u8], next_header: u8) -> Packet {
+    let packet = Packet::new(packet);
+    let sealed = self
+      .outbound
+      .seal(packet, Some(next_header), &mut CountingRng(3), &mut Vec::new());
+    sealed.unwrap()
+  }
+
+  fn datagram(&mut self, datagram: Packet) {
+    let socket = self.socket;
+    self.input(Input::Udp { socket, datagram });
+  }
+
+  /// A packet of `len` bytes comes from the gateway.
+  fn receives(&mut self, len: usize) {
+    let mut packet = vec![0; len];
+    packet[0] = 0x45;
+    let datagram = self.seal(&packet, 4);
+    self.datagram(datagram);
+  }
+
+  fn answer_datagram(&mut self) -> Packet {
+    let mut reply = self.probe.clone();
+    reply[12..20].rotate_left(4);
+    reply[20] = 0;
+    self.seal(&reply, 4)
+  }
+
+  /// The gateway answers the last probe.
+  fn answer(&mut self) {
+    let datagram = self.answer_datagram();
+    self.datagram(datagram);
+  }
+
+  fn error(&mut self) {
+    let socket = self.socket;
+    self.input(Input::UdpError {
+      socket,
+      error: NetError("Connection refused".into()),
+    });
+  }
+
+  /// The tunnel goes over TLS, on a new connection: ESP closed the last one.
+  fn falls_back(&mut self) -> ConnId {
+    assert!(self.logged(FALLBACK));
+    let conn = self.open(FIRST);
+    self.request(conn, TUNNEL);
+    conn
+  }
+
+  /// The gateway answers each probe of dead peer detection, for `rounds` of
+  /// 10 s.
+  fn stays_up(&mut self, rounds: u32) {
+    for _ in 0..rounds {
+      self.secs(10);
+      assert_eq!(self.probes().len(), 1);
+      self.answer();
+    }
+    self.quiet();
+  }
+
+  fn tun(&mut self, packet: [u8; 4]) {
+    self.input(Input::Tun(Packet::new(&packet)));
+  }
+
+  fn is_up(&self) -> bool {
+    self.end.is_none() && self.core.transport() == Some(Transport::Esp)
+  }
+
+  /// The line of the keys that went last.
+  fn retired(&self) -> &str {
+    let texts = self.texts();
+    let line = texts.iter().rfind(|text| text.starts_with("ESP keys "));
+    line.expect("no keys were retired")
+  }
+
+  /// What was asked of the driver from the last `first` on.
+  fn since(&self, first: &str) -> Vec<&str> {
+    let start = self.order.iter().rposition(|action| action == first).expect(first);
+    self.order[start..].iter().map(String::as_str).collect()
+  }
+}
+
+/// ESP and the device were up, and the tunnel GET waits for its answer.
+pub(super) fn falling_back() -> (Rig, ConnId) {
+  let mut esp = Esp::up(config());
+  esp.secs(6);
+  esp.error();
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  (esp.rig, conn)
+}
+
+/// With `esp_wait` out of the way, to see what comes after it.
+fn patient() -> CoreConfig {
+  CoreConfig {
+    limits: Limits {
+      esp_wait: Duration::from_secs(1000),
+      ..Limits::OPENCONNECT
+    },
+    ..config()
+  }
+}
+
+fn dpd(secs: u32) -> CoreConfig {
+  CoreConfig {
+    dpd: Some(secs),
+    ..config()
+  }
+}
+
+#[test]
+fn keys_open_a_socket_and_send_three_probes() {
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  let configuration = getconfig_with_keys(1).replace("<ip-address>", "<mtu>1400</mtu><ip-address>");
+  rig.configure(conn, &configuration);
+  let mut esp = Esp::new(rig, CBC);
+  let Some(Action::OpenUdp { local, send_buffer, .. }) = esp.actions.front() else {
+    panic!("{:?}", esp.actions);
+  };
+  assert_eq!(*local, Some("192.0.2.77".parse().unwrap()), "as the main connection");
+  assert_eq!(*send_buffer, 32 * 1400);
+  esp.opens();
+  let probes = esp.actions.clone();
+  for (action, seq) in probes.iter().zip(1..) {
+    let Action::SendUdp { datagram, .. } = action else {
+      panic!("{action:?}");
+    };
+    let header = [spis(1).0.to_be_bytes(), u32::to_be_bytes(seq)].concat();
+    assert_eq!(datagram.data()[..8], header);
+  }
+  assert_eq!(esp.probes(), [0, 1, 2]);
+  esp.quiet();
+  assert_eq!(esp.transports(), [Transport::Negotiating]);
+  assert_eq!(esp.core.tunnel_conn(), None);
+}
+
+#[test]
+fn an_ipv6_probe_takes_the_v6_addresses() {
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  let configuration = getconfig("10.0.0.2").replace(
+    "<netmask>",
+    "<ip-address-v6>2001:db8::2</ip-address-v6><gw-address-v6>2001:db8::1</gw-address-v6><netmask>",
+  );
+  rig.configure(conn, &with_ipsec(&configuration, GCM, 1));
+  let mut esp = Esp::new(rig, GCM);
+  esp.opens();
+  let probes = esp.sent();
+  assert_eq!(probes.len(), 3);
+  let addresses = ["2001:db8::2", "2001:db8::1"].map(|addr| addr.parse::<std::net::Ipv6Addr>().unwrap().octets());
+  assert_eq!(probes[2][8..41], [&addresses.concat()[..], &[128]].concat());
+
+  let mut reply = probes[2].clone();
+  reply[8..40].rotate_left(16);
+  reply[40] = 129;
+  let datagram = esp.seal(&reply, 41);
+  esp.datagram(datagram);
+  esp.closes(conn);
+  assert!(esp.is_up());
+}
+
+#[test]
+fn probes_repeat_every_second_up_to_number_6() {
+  let (mut esp, _) = Esp::probing(patient());
+  for seq in 3..=6 {
+    esp.pass(Duration::from_millis(999));
+    esp.quiet();
+    esp.pass(Duration::from_millis(1));
+    assert_eq!(esp.probes(), [seq]);
+  }
+  esp.pass(Duration::from_millis(55_999));
+  esp.input(Input::Tick);
+  esp.quiet();
+  assert_eq!(esp.elapsed(), 59.999);
+  // A new attempt, 60 s after the last one.
+  esp.pass(Duration::from_millis(1));
+  esp.input(Input::Tick);
+  assert_eq!(esp.probes(), [1]);
+  esp.secs(5);
+  assert_eq!(esp.probes(), [2, 3, 4, 5, 6]);
+  esp.secs(54);
+  esp.input(Input::Tick);
+  esp.quiet();
+  esp.secs(1);
+  esp.input(Input::Tick);
+  assert_eq!(esp.probes(), [1]);
+}
+
+#[test]
+fn tls_takes_over_5_s_after_the_configuration() {
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  rig.request(conn, "/ssl-vpn/getconfig.esp");
+  rig.answer(conn, &getconfig_with_keys(1));
+  rig.request(conn, "/ssl-vpn/hipreportcheck.esp");
+  // The HIP check is part of the 5 s.
+  rig.secs(2);
+  rig.answer(conn, NO_HIP);
+  let mut esp = Esp::new(rig, CBC);
+  esp.opens();
+  assert_eq!(esp.probes(), [0, 1, 2]);
+  esp.pass(Duration::from_millis(2_999));
+  assert_eq!(esp.probes(), [3, 4]);
+  esp.quiet();
+  esp.pass(Duration::from_millis(1));
+  assert_eq!(esp.probes(), [5], "in the step of the fallback");
+  esp.closes_udp();
+  // The main connection is still there.
+  esp.request(conn, TUNNEL);
+  esp.quiet();
+  assert!(esp.logged(FALLBACK));
+
+  // The keys are gone, and the socket's last datagram goes nowhere.
+  esp.answer();
+  esp.secs(4);
+  esp.quiet();
+  esp.data(conn, "START_TUNNEL");
+  esp.bring_up_device();
+  assert!(esp.is_running());
+  assert_eq!(esp.transports(), [Transport::Negotiating, Transport::Tls]);
+  esp.answer();
+  esp.secs(9);
+  assert!(
+    esp
+      .actions
+      .iter()
+      .all(|action| matches!(action, Action::SendTls { .. }))
+  );
+  assert_eq!(
+    esp.retired(),
+    "ESP keys 0x00001001/0x00002001 retired after 5 s (no probe answered): in 0, out 6, probes 0/6 answered; \
+     dropped 0 with an unknown SPI (last 0x00000000), 0 not authentic, 0 old or repeated, 0 malformed; 0 send \
+     errors, 0 receive errors"
+  );
+}
+
+#[test]
+fn a_probe_answer_brings_esp_up_and_closes_the_main_connection() {
+  let (mut esp, conn) = Esp::probing(config());
+  // A packet that is no answer changes nothing, and has no device to go to.
+  esp.receives(40);
+  esp.quiet();
+  esp.answer();
+  esp.closes(conn);
+  assert!(esp.is_up());
+  esp.bring_up_device();
+  assert_eq!(esp.transports(), [Transport::Negotiating, Transport::Esp]);
+
+  esp.tun(packet(7));
+  assert_eq!(esp.sent(), [packet(7)]);
+  esp.receives(100);
+  assert_eq!(esp.written(), [100]);
+  assert_eq!(
+    esp.core.counters(),
+    Counters {
+      tx_packets: 1,
+      tx_bytes: 4,
+      rx_packets: 1,
+      rx_bytes: 100,
+      esp: EspCounts {
+        received: 3,
+        sent: 4,
+        probes: 3,
+        answers: 1,
+        ..EspCounts::default()
+      },
+    }
+  );
+  esp.secs(9);
+  esp.quiet();
+}
+
+#[test]
+fn transport_events_follow_openconnects_order() {
+  let mut esp = Esp::up(dpd(3));
+  let start = esp.order.iter().position(|line| line == "Transport(Negotiating)");
+  assert_eq!(
+    esp.order[start.unwrap()..][..12],
+    [
+      "Transport(Negotiating)",
+      "Send ESP probes",
+      "OpenUdp",
+      "SendUdp",
+      "SendUdp",
+      "SendUdp",
+      UP,
+      "Close",
+      "ESP tunnel connected; exiting HTTPS mainloop.",
+      "Transport(Esp)",
+      "RunScript",
+      "CreateTun",
+    ]
+  );
+
+  // Dead, with a configuration that is 6 s old.
+  esp.pass(Duration::from_millis(6_001));
+  assert_eq!(esp.probes(), [3, 4, 5, 6], "dead peer detection's");
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  let dead = esp.since(DEAD);
+  assert!(dead[1].starts_with("ESP carried the tunnel for 6 s and received 0 packets"));
+  assert!(dead[4].starts_with("ESP keys "));
+  assert_eq!(dead[2..4], ["CloseUdp", FALLBACK]);
+  assert_eq!(
+    dead[5..8],
+    ["Connecting to HTTPS tunnel endpoint ...", "Connect", "Transport(Tls)"]
+  );
+
+  // New keys: the transport, the script, and the probes.
+  esp.closed_by_gateway(conn);
+  esp.closes(conn);
+  esp.runs(ScriptReason::AttemptReconnect);
+  let conn = esp.open(FIRST);
+  esp.configure(conn, &getconfig_with_keys(2));
+  assert_eq!(
+    esp.since("Transport(Negotiating)"),
+    [
+      "Transport(Negotiating)",
+      "RunScript",
+      "Send ESP probes",
+      "OpenUdp",
+      "SendUdp",
+      "SendUdp",
+      "SendUdp"
+    ]
+  );
+}
+
+#[test]
+fn a_dead_peer_goes_back_to_the_probes_with_the_same_keys() {
+  // The configuration is over 60 s old, so this is a new attempt.
+  let mut esp = Esp::up(config());
+  esp.stays_up(5);
+  esp.secs(5);
+  esp.receives(100);
+  esp.actions.clear();
+  let heard = esp.now;
+  esp.secs(20);
+  assert_eq!(esp.probes().len(), 3, "at 10, 15 and 20 s of silence");
+  assert_eq!(esp.count(DEAD), 0);
+  esp.pass(Duration::from_millis(1));
+  assert_eq!(esp.count(DEAD), 1);
+  assert_eq!(esp.now.since(heard), Duration::from_millis(20_001));
+  esp.closes_udp();
+  esp.opens();
+  assert_eq!(esp.probes(), [1], "a new attempt");
+  esp.quiet();
+  assert_eq!(esp.core.transport(), Some(Transport::Negotiating));
+
+  // Packets wait, and what comes is delivered still.
+  esp.tun(packet(1));
+  esp.quiet();
+  esp.receives(200);
+  assert_eq!(esp.written(), [200]);
+  esp.secs(3);
+  assert_eq!(esp.probes(), [2, 3, 4]);
+  esp.answer();
+  assert_eq!(esp.sent(), [packet(1)]);
+  esp.quiet();
+  assert!(esp.is_up());
+
+  // Dead again, and for good.
+  esp.pass(Duration::from_millis(20_001));
+  let fallback = esp
+    .actions
+    .iter()
+    .position(|action| matches!(action, Action::Connect { .. }));
+  assert_eq!(esp.count(FALLBACK), 1);
+  esp.actions.drain(..fallback.unwrap());
+  let conn = esp.falls_back();
+  esp.tun(packet(2));
+  esp.quiet();
+  esp.data(conn, "START_TUNNEL");
+  assert!(matches!(esp.next(), Action::SendTls { .. }), "the packet that waited");
+  esp.quiet();
+  assert!(esp.is_running());
+  assert!(esp.retired().contains("(dead peer)"), "{}", esp.retired());
+}
+
+/// Six packets go out and few come back, while the gateway leaves its probes
+/// unanswered, which it answered before.
+fn loses_most_packets(esp: &mut Esp) {
+  esp.secs(10);
+  esp.probes();
+  esp.answer();
+  for n in 0..6 {
+    esp.tun(packet(n));
+  }
+  assert_eq!(esp.sent().len(), 6);
+  for _ in 0..9 {
+    esp.quiet();
+    esp.secs(1);
+    if esp.logged(LOSSY) {
+      return;
+    }
+    esp.probes();
+    esp.receives(100);
+    assert_eq!(esp.written(), [100]);
+  }
+  panic!("no verdict: {:?}", esp.texts());
+}
+
+#[test]
+fn a_lossy_verdict_falls_back_at_once() {
+  let mut esp = Esp::up(config());
+  esp.stays_up(6);
+  loses_most_packets(&mut esp);
+  esp.closes_udp();
+  esp.opens();
+  assert_eq!(esp.probes(), [1], "a new attempt, for which TLS does not wait");
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  assert!(esp.is_running());
+  assert!(esp.retired().contains("(most packets lost)"), "{}", esp.retired());
+  let lossy = esp.since(LOSSY);
+  assert!(lossy[1].starts_with("ESP carried the tunnel for"));
+  assert!(lossy[2].starts_with("Since few packets came in: 0 of 6 probes answered, 6 other packets"));
+}
+
+#[test]
+fn a_loss_before_a_reconnect_leaves_the_new_keys_their_time() {
+  let mut esp = Esp::up(config());
+  loses_most_packets(&mut esp);
+  let fallback = esp
+    .actions
+    .iter()
+    .position(|action| matches!(action, Action::Connect { .. }));
+  esp.actions.drain(..fallback.unwrap());
+  let conn = esp.falls_back();
+  esp.secs(30);
+  esp.closes(conn);
+  esp.runs(ScriptReason::AttemptReconnect);
+  let conn = esp.open(FIRST);
+  esp.configure(conn, &getconfig_with_keys(2));
+  esp.runs(ScriptReason::Reconnect);
+  (esp.outbound, esp.inbound) = gateway_side(CBC, 2);
+  esp.opens();
+  assert_eq!(esp.probes(), [0, 1, 2]);
+  esp.quiet();
+  esp.pass(Duration::from_millis(4_999));
+  assert_eq!(esp.probes(), [3, 4, 5, 6]);
+  esp.answer();
+  esp.closes(conn);
+  assert!(esp.is_up());
+  assert_eq!(esp.count(FALLBACK), 1);
+}
+
+#[test]
+fn a_loss_soon_after_a_rekey_keeps_esp_off_until_the_next_login() {
+  let mut esp = Esp::up(config());
+  // Until the rekey is part of the core, by hand.
+  let now = esp.now;
+  esp.core.health.new_keys(now, true);
+  esp.core.health.started(now);
+  loses_most_packets(&mut esp);
+  esp.closes_udp();
+  esp.actions.retain(|action| {
+    !matches!(
+      action,
+      Action::OpenUdp { .. } | Action::SendUdp { .. } | Action::CloseUdp { .. }
+    )
+  });
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  assert!(esp.logged("ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login"));
+
+  esp.closed_by_gateway(conn);
+  esp.closes(conn);
+  esp.runs(ScriptReason::AttemptReconnect);
+  let conn = esp.open(FIRST);
+  esp.configure(conn, &getconfig_with_keys(2));
+  esp.request(conn, TUNNEL);
+  esp.data(conn, "START_TUNNEL");
+  assert!(esp.is_running());
+}
+
+#[test]
+fn the_deadline_waits_for_no_window_below_5_packets() {
+  for (packets, wait) in [(4, 10), (5, 2)] {
+    let mut esp = Esp::up(config());
+    for n in 0..packets {
+      esp.tun(packet(n));
+    }
+    let due = esp.core.poll_deadline().unwrap();
+    assert_eq!(due.since(esp.now), Duration::from_secs(wait), "{packets} packets");
+  }
+}
+
+#[test]
+fn packets_that_did_not_leave_say_nothing_of_the_loss() {
+  let mut esp = Esp::up(config());
+  esp.no_sending = Some(NetError("Network is unreachable".into()));
+  for n in 0..6 {
+    esp.tun(packet(n));
+  }
+  esp.actions.clear();
+  esp.no_sending = None;
+  let due = esp.core.poll_deadline().unwrap();
+  assert_eq!(due.since(esp.now), Duration::from_secs(10));
+  assert_eq!(esp.count("Failed to send ESP packet: Network is unreachable"), 6);
+  let EspCounts {
+    sent,
+    probes,
+    send_errors,
+    ..
+  } = esp.core.counters().esp;
+  assert_eq!((sent, probes, send_errors), (3, 3, 6));
+
+  esp.secs(1);
+  esp.tun(packet(9));
+  esp.actions.clear();
+  esp.secs(9);
+  assert_eq!(esp.actions.len(), 1, "a probe");
+  assert!(esp.is_up());
+}
+
+#[test]
+fn a_probe_that_did_not_leave_is_repeated_and_not_counted() {
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.no_sending = Some(NetError("Network is unreachable".into()));
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  rig.configure(conn, &getconfig_with_keys(1));
+  assert_eq!(rig.count("Failed to send ESP probe"), 3);
+  assert_eq!(
+    rig.last_error(),
+    Some("No MTU received. Calculated 1326 for ESP tunnel")
+  );
+  let counts = rig.core.counters().esp;
+  assert_eq!((counts.sent, counts.probes, counts.send_errors), (0, 0, 3));
+  rig.no_sending = None;
+  let mut esp = Esp::new(rig, CBC);
+  esp.opens();
+  esp.actions.clear();
+  esp.pass(Duration::from_millis(999));
+  esp.quiet();
+  esp.pass(Duration::from_millis(1));
+  assert_eq!(esp.probes(), [3]);
+  esp.answer();
+  assert!(esp.is_up());
+}
+
+#[test]
+fn a_socket_that_does_not_open_is_tried_again_by_the_next_probe() {
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.no_socket = Some(NetError("Too many open files".into()));
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  rig.configure(conn, &getconfig_with_keys(1));
+  let mut esp = Esp::new(rig, CBC);
+  esp.opens();
+  esp.quiet();
+  assert_eq!(esp.count("Connect UDP socket: Too many open files"), 1);
+  esp.secs(1);
+  esp.opens();
+  esp.quiet();
+  assert_eq!(esp.core.counters().esp, EspCounts::default());
+  esp.no_socket = None;
+  esp.secs(1);
+  esp.opens();
+  assert_eq!(esp.probes(), [4]);
+  esp.answer();
+  esp.closes(conn);
+  assert!(esp.is_up());
+  assert_eq!(esp.count("Connect UDP socket: Too many open files"), 2);
+}
+
+/// The driver tells it at once; one that does not finds a core that goes on.
+#[test]
+fn a_late_word_that_the_socket_did_not_open_costs_a_socket() {
+  let mut esp = Esp::up(config());
+  esp.secs(2);
+  let socket = esp.socket;
+  let error = NetError("Too many open files".into());
+  esp.input(Input::UdpOpenFailed { socket, error });
+  esp.opens();
+  assert_eq!(esp.probes(), [3]);
+  esp.answer();
+  assert!(esp.is_up());
+}
+
+#[test]
+fn without_a_socket_the_tunnel_falls_back_to_tls_in_time() {
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.no_socket = Some(NetError("Too many open files".into()));
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  rig.configure(conn, &getconfig_with_keys(1));
+  rig.pass(Duration::from_millis(4_999));
+  assert!(!rig.logged(FALLBACK));
+  rig.pass(Duration::from_millis(1));
+  rig.actions.retain(|action| !matches!(action, Action::OpenUdp { .. }));
+  rig.request(conn, TUNNEL);
+  rig.data(conn, "START_TUNNEL");
+  assert!(rig.is_running());
+}
+
+/// ESP up, then a pause at `at` milliseconds, with what the gateway hears of
+/// it before.
+fn paused(config: CoreConfig, at: u64, before: impl FnOnce(&mut Esp)) -> Esp {
+  let mut esp = Esp::up(config);
+  before(&mut esp);
+  let left = Duration::from_millis(at).saturating_sub(esp.now.since(Time::from_secs(1000)));
+  esp.pass(left);
+  esp.actions.clear();
+  esp.input(Input::Pause);
+  assert_eq!(esp.reconnected(), 1);
+  assert_eq!(esp.since("CloseUdp").len().min(5), 5, "{:?}", esp.since("CloseUdp"));
+  esp
+}
+
+#[test]
+fn a_pause_keeps_the_probe_count_and_last_tx() {
+  // Quiet: a repeat, for which nobody waits.
+  let mut esp = paused(config(), 3_000, |_| {});
+  esp.closes_udp();
+  esp.opens();
+  assert_eq!(esp.probes(), [3]);
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  assert!(esp.is_running());
+  assert!(esp.retired().contains("(pause)"), "{}", esp.retired());
+
+  // ESP carried a packet in the last second: a new attempt.
+  let mut esp = paused(config(), 3_000, |esp| {
+    esp.pass(Duration::from_millis(2_001));
+    esp.tun(packet(1));
+  });
+  esp.closes_udp();
+  esp.opens();
+  assert_eq!(esp.probes(), [1]);
+  esp.quiet();
+  esp.pass(Duration::from_millis(50));
+  esp.answer();
+  assert!(esp.is_up());
+  esp.quiet();
+  assert_eq!(esp.reconnected(), 1, "ESP does not make it a second one");
+
+  // So it is after probes that used up the repeats.
+  let mut esp = paused(dpd(3), 6_000, |_| {});
+  esp.closes_udp();
+  esp.opens();
+  assert_eq!(esp.probes(), [1]);
+  esp.quiet();
+  // The attempt has its 5 s.
+  esp.pass(Duration::from_millis(4_999));
+  assert_eq!(esp.probes(), [2, 3, 4, 5]);
+  esp.quiet();
+  esp.pass(Duration::from_millis(1));
+  assert_eq!(esp.probes(), [6]);
+  esp.closes_udp();
+  esp.falls_back();
+}
+
+#[test]
+fn a_pause_is_told_before_what_follows_it() {
+  let esp = paused(config(), 3_000, |_| {});
+  let told = esp.since("CloseUdp");
+  // The second socket closes for the fallback.
+  let first = esp
+    .order
+    .iter()
+    .rposition(|action| action == "Caller paused the connection")
+    .unwrap();
+  assert_eq!(
+    esp.order[first - 2..first + 7],
+    [
+      "CloseUdp",
+      "Transport(Negotiating)",
+      "Caller paused the connection",
+      "Resuming after a pause; reconnecting",
+      "Reconnected",
+      "Send ESP probes",
+      "OpenUdp",
+      "SendUdp",
+      FALLBACK
+    ]
+  );
+  assert!(told[1].starts_with("ESP keys "));
+  assert_eq!(
+    told[2..],
+    ["Connecting to HTTPS tunnel endpoint ...", "Connect", "Transport(Tls)"]
+  );
+}
+
+#[test]
+fn a_packet_of_dead_peer_detection_or_one_that_did_not_leave_keeps_last_tx() {
+  // The second before the pause has a probe, or a packet that did not leave.
+  let probe = |esp: &mut Esp| esp.pass(Duration::from_millis(3_500));
+  let unsent = |esp: &mut Esp| {
+    esp.pass(Duration::from_millis(3_500));
+    esp.no_sending = Some(NetError("Network is unreachable".into()));
+    esp.tun(packet(1));
+    esp.no_sending = None;
+  };
+  for before in [&probe as &dyn Fn(&mut Esp), &unsent] {
+    let mut esp = paused(dpd(3), 3_500, before);
+    esp.closes_udp();
+    esp.opens();
+    esp.actions.pop_front();
+    esp.closes_udp();
+    esp.falls_back();
+  }
+}
+
+#[test]
+fn a_packet_left_when_the_driver_took_it() {
+  let mut esp = Esp::up(config());
+  esp.pass(Duration::from_millis(1_500));
+  esp.handle(Input::Tun(Packet::new(&packet(1))));
+  assert!(matches!(esp.core.poll_action(), Some(Action::SendUdp { .. })));
+  // The driver tells more before it asks for the next action.
+  esp.pass(Duration::from_millis(500));
+  esp.handle(Input::Pause);
+  esp.input(Input::Tick);
+  esp.closes_udp();
+  esp.opens();
+  esp.actions.truncate(1);
+  let Action::SendUdp { datagram, .. } = esp.next() else {
+    panic!("no probe");
+  };
+  let probe = esp.inbound.open(datagram).unwrap().packet;
+  assert_eq!(probe.data()[26..28], [0, 1], "a new attempt, as less than a second ago");
+}
+
+#[test]
+fn a_udp_receive_error_falls_back_without_counting_a_failure() {
+  let mut esp = Esp::up(config());
+  esp.secs(6);
+  esp.quiet();
+  esp.tun(packet(1));
+  esp.actions.clear();
+  esp.error();
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  esp.quiet();
+  assert!(esp.is_running());
+  assert_eq!(esp.count("ESP receive error: Connection refused"), 1);
+  assert!(
+    !esp
+      .texts()
+      .iter()
+      .any(|text| text.starts_with("ESP carried the tunnel"))
+  );
+  assert!(esp.retired().contains("(receive error)") && esp.retired().ends_with("1 receive errors"));
+  assert_eq!(esp.elapsed(), 6.0);
+}
+
+#[test]
+fn a_udp_receive_error_within_5_s_leaves_esp_its_time() {
+  // As the first probes are out, and as ESP is up.
+  for up in [false, true] {
+    let (mut esp, conn) = Esp::probing(config());
+    if up {
+      esp.answer();
+      esp.closes(conn);
+      esp.bring_up_device();
+    }
+    esp.secs(2);
+    esp.actions.clear();
+    esp.error();
+    esp.closes_udp();
+    esp.quiet();
+    assert_eq!(esp.core.transport(), Some(Transport::Negotiating));
+    esp.secs(1);
+    // openconnect sends no probe before its next step.
+    esp.quiet();
+    esp.input(Input::Tick);
+    esp.opens();
+    assert_eq!(esp.probes().len(), 1);
+    // One of the socket that is gone.
+    let datagram = esp.answer_datagram();
+    esp.input(Input::Udp {
+      socket: UdpGen(1),
+      datagram,
+    });
+    let socket = UdpGen(1);
+    let error = NetError("Connection refused".into());
+    esp.input(Input::UdpError { socket, error });
+    esp.quiet();
+    assert!(!esp.is_up());
+    esp.answer();
+    assert!(esp.is_up(), "up: {up}");
+    assert!(!esp.logged(FALLBACK));
+    esp.input(Input::Cancel);
+    let retired = esp.retired();
+    assert!(
+      retired.contains("(the end of the session)"),
+      "the error is over: {retired}"
+    );
+  }
+}
+
+#[test]
+fn a_probe_waits_a_second_after_a_packet() {
+  // Without it the next probe is due 1 s after the first ones.
+  for (with_packet, wait) in [(false, 0), (true, 400)] {
+    let mut esp = Esp::up(config());
+    esp.pass(Duration::from_millis(900));
+    if with_packet {
+      esp.tun(packet(1));
+      esp.actions.clear();
+    }
+    esp.pass(Duration::from_millis(600));
+    esp.error();
+    esp.closes_udp();
+    esp.input(Input::Tick);
+    if with_packet {
+      esp.quiet();
+      esp.pass(Duration::from_millis(wait - 1));
+      esp.quiet();
+      esp.pass(Duration::from_millis(1));
+    }
+    esp.opens();
+    assert_eq!(esp.probes(), [3]);
+  }
+}
+
+#[test]
+fn new_keys_restart_the_bring_up_probe_count() {
+  let mut esp = Esp::up(dpd(3));
+  esp.pass(Duration::from_millis(6_001));
+  assert_eq!(esp.probes(), [3, 4, 5, 6]);
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  esp.closed_by_gateway(conn);
+  esp.closes(conn);
+  esp.runs(ScriptReason::AttemptReconnect);
+  let conn = esp.open(FIRST);
+  esp.configure(conn, &getconfig_with_keys(2));
+  esp.runs(ScriptReason::Reconnect);
+  (esp.outbound, esp.inbound) = gateway_side(CBC, 2);
+  esp.opens();
+  assert_eq!(esp.probes(), [0, 1, 2]);
+  esp.secs(4);
+  assert_eq!(esp.probes(), [3, 4, 5, 6], "each repeat of the new keys");
+  // Nothing of the old keys counts.
+  let (mut old, _) = gateway_side(CBC, 1);
+  let stray = old
+    .seal(Packet::new(&[0x45; 40]), Some(4), &mut CountingRng(3), &mut Vec::new())
+    .unwrap();
+  esp.datagram(stray);
+  esp.quiet();
+  esp.answer();
+  esp.closes(conn);
+  assert!(esp.is_up());
+  assert_eq!(esp.reconnected(), 1);
+
+  let counts = esp.core.counters().esp;
+  assert_eq!(
+    counts,
+    EspCounts {
+      received: 2,
+      sent: 14,
+      probes: 14,
+      answers: 2,
+      unknown_spi: 1,
+      ..EspCounts::default()
+    },
+    "of both configurations"
+  );
+  assert!(esp.retired().contains("0x00001001/0x00002001"));
+  esp.input(Input::Cancel);
+  assert!(esp.retired().starts_with(
+    "ESP keys 0x00001002/0x00002002 retired after 4 s (the end of the session): in 1, out 7, probes 1/7 answered; \
+     dropped 1 with an unknown SPI (last 0x00002001)"
+  ));
+  assert_eq!(esp.core.counters().esp, counts);
+}
+
+#[test]
+fn what_the_client_drops_is_counted_and_changes_nothing() {
+  let (mut esp, conn) = Esp::probing(config());
+  let answer = esp.answer_datagram();
+  let mut forged = answer.to_vec();
+  forged[30] ^= 1;
+  let mut stranger = answer.to_vec();
+  stranger[0] ^= 1;
+  for datagram in [&forged[..], &stranger, &answer.data()[..20], &[]] {
+    esp.datagram(Packet::new(datagram));
+    esp.quiet();
+  }
+  assert_eq!(esp.core.transport(), Some(Transport::Negotiating));
+  esp.datagram(answer.clone());
+  esp.closes(conn);
+  esp.bring_up_device();
+  esp.datagram(answer);
+  let unknown = esp.seal(&[0x45; 40], 99);
+  esp.datagram(unknown);
+  esp.quiet();
+  let counts = esp.core.counters().esp;
+  assert_eq!(
+    (counts.received, counts.answers, counts.unknown_spi, counts.forged),
+    (1, 1, 1, 1)
+  );
+  assert_eq!((counts.stale, counts.malformed), (1, 1));
+  assert!(esp.is_up());
+}
+
+#[test]
+fn packets_over_esp_wait_until_the_connect_script_is_done() {
+  let (mut esp, conn) = Esp::probing(config());
+  // Without a device to come, openconnect clears its queue.
+  esp.receives(50);
+  esp.answer();
+  esp.closes(conn);
+  let script = esp.script(ScriptReason::PreInit);
+  esp.receives(100);
+  esp.script_done(script);
+  assert_eq!(esp.next(), Action::CreateTun);
+  esp.receives(200);
+  esp.input(Input::TunUp { name: DEVICE.into() });
+  let script = esp.script(ScriptReason::Connect);
+  esp.receives(300);
+  esp.quiet();
+  assert_eq!(esp.core.counters().rx_packets, 0);
+  esp.script_done(script);
+  assert_eq!(esp.written(), [100, 200, 300]);
+  esp.receives(400);
+  assert_eq!(esp.written(), [400]);
+}
+
+#[test]
+fn a_flood_over_esp_before_the_device_is_up_stays_in_the_socket() {
+  for len in [1400, 1] {
+    let (mut esp, conn) = Esp::probing(config());
+    esp.answer();
+    esp.closes(conn);
+    esp.runs(ScriptReason::PreInit);
+    assert_eq!(esp.next(), Action::CreateTun);
+    esp.input(Input::TunUp { name: DEVICE.into() });
+    let script = esp.script(ScriptReason::Connect);
+    let mut count = 0;
+    while esp.core.accepts_data() {
+      esp.receives(len);
+      count += 1;
+      assert!(count * (len + 105) < 80 * 1024, "{count} packets of {len} and no end");
+    }
+    // Nobody hears the gateway now, so it is neither asked nor dead.
+    esp.secs(100);
+    esp.quiet();
+    assert!(!esp.logged(DEAD));
+
+    esp.script_done(script);
+    assert!(esp.core.accepts_data());
+    assert_eq!(esp.written().len(), count, "of {len} bytes");
+    assert!(esp.is_up());
+    // The timers go on from here.
+    esp.secs(20);
+    assert_eq!(esp.probes().len(), 3);
+    esp.pass(Duration::from_millis(1));
+    assert!(esp.logged(DEAD));
+  }
+}
+
+#[test]
+fn a_pause_while_the_device_comes_up_keeps_what_waits_for_it() {
+  let (mut esp, conn) = Esp::probing(config());
+  esp.answer();
+  esp.closes(conn);
+  esp.runs(ScriptReason::PreInit);
+  assert_eq!(esp.next(), Action::CreateTun);
+  esp.input(Input::TunUp { name: DEVICE.into() });
+  let script = esp.script(ScriptReason::Connect);
+  let mut count = 0;
+  while esp.core.accepts_data() {
+    esp.receives(1400);
+    count += 1;
+  }
+  esp.input(Input::Pause);
+  esp.closes_udp();
+  esp.secs(100);
+  esp.quiet();
+  esp.script_done(script);
+  assert!(matches!(esp.next(), Action::WriteTun(_)));
+  esp.actions.drain(..count - 1);
+  esp.opens();
+  assert_eq!(esp.probes(), [3], "for which TLS does not wait");
+  esp.closes_udp();
+  esp.falls_back();
+}
+
+#[test]
+fn a_compressed_packet_is_unpacked() {
+  let mut esp = Esp::up(config());
+  let mut stream = vec![17 + 100, 0x45];
+  stream.extend([0; 99]);
+  stream.extend([17, 0, 0]);
+  let datagram = esp.seal(&stream, 5);
+  esp.datagram(datagram);
+  assert_eq!(esp.written(), [100]);
+
+  stream.truncate(50);
+  for _ in 0..2 {
+    let datagram = esp.seal(&stream, 5);
+    esp.datagram(datagram);
+    esp.quiet();
+  }
+  assert_eq!(esp.count("LZO decompression of ESP packet failed"), 1);
+  assert_eq!(esp.core.counters().esp.malformed, 2);
+  assert_eq!(esp.core.counters().rx_packets, 1);
+  esp.receives(60);
+  assert_eq!(esp.written(), [60]);
+  assert!(esp.is_up());
+}
+
+#[test]
+fn the_last_sequence_number_leads_to_tls() {
+  let mut esp = Esp::up(config());
+  let Plane::Esp(association) = &mut esp.core.plane else {
+    panic!("no ESP");
+  };
+  association.outbound().set_next_seq(sa::SEQ_END - 2);
+  esp.tun(packet(1));
+  assert_eq!(esp.actions.len(), 1);
+  esp.actions.clear();
+  esp.tun(packet(2));
+  let Action::SendUdp { datagram, .. } = esp.next() else {
+    panic!("the packet is lost");
+  };
+  assert_eq!(datagram.data()[4..8], [0xff, 0xff, 0xff, 0xfe]);
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.tun(packet(3));
+  esp.quiet();
+  esp.data(conn, "START_TUNNEL");
+  assert!(matches!(esp.next(), Action::SendTls { .. }));
+  assert!(esp.is_running());
+  assert!(esp.logged("ESP sequence numbers used up"));
+  assert!(
+    esp.retired().contains("(sequence numbers used up)"),
+    "{}",
+    esp.retired()
+  );
+}
+
+/// Gives the bytes of `left` calls, then fails.
+struct Failing {
+  left: u32,
+}
+
+impl Rng for Failing {
+  fn fill(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+    self.left = self.left.checked_sub(1).ok_or(RngError)?;
+    out.fill(7);
+    Ok(())
+  }
+}
+
+#[test]
+fn keys_without_an_iv_mean_tls_for_the_session() {
+  let mut rig = Rig::with_rng(config(), Failing { left: 0 });
+  rig.start(&[FIRST]);
+  let mut conn = rig.open(FIRST);
+  for n in 1..=2 {
+    rig.configure(conn, &getconfig_with_keys(n));
+    rig.request(conn, TUNNEL);
+    rig.data(conn, "START_TUNNEL");
+    if n == 1 {
+      rig.bring_up_device();
+      assert!(rig.is_running());
+      rig.closed_by_gateway(conn);
+      rig.closes(conn);
+      rig.runs(ScriptReason::AttemptReconnect);
+      conn = rig.open(FIRST);
+    }
+  }
+  assert!(rig.is_running());
+  assert_eq!(rig.count("Failed to generate initial IV for ESP"), 1);
+  assert_eq!(rig.count("Failed to setup ESP keys."), 1);
+  assert_eq!(rig.transports(), [Transport::Tls]);
+}
+
+#[test]
+fn a_packet_without_an_iv_is_dropped_and_not_counted() {
+  let mut rig = Rig::with_rng(config(), Failing { left: 3 });
+  rig.start(&[FIRST]);
+  let conn = rig.open(FIRST);
+  rig.configure(conn, &with_ipsec(&getconfig("10.0.0.2"), GCM, 1));
+  let mut esp = Esp::new(rig, GCM);
+  esp.opens();
+  assert_eq!(esp.probes(), [0, 1, 2]);
+  esp.answer();
+  esp.closes(conn);
+  esp.bring_up_device();
+  esp.tun(packet(1));
+  esp.quiet();
+  assert_eq!(esp.count("Failed to generate ESP GCM IV"), 1);
+  assert_eq!(esp.core.counters().esp.sent, 3);
+  assert!(esp.is_up());
+}
+
+#[test]
+fn a_main_connection_that_the_gateway_closes_is_replaced_for_the_fallback() {
+  let (mut esp, conn) = Esp::probing(config());
+  esp.secs(1);
+  esp.actions.clear();
+  esp.closed_by_gateway(conn);
+  esp.closes(conn);
+  esp.quiet();
+  esp.secs(4);
+  esp.probes();
+  esp.closes_udp();
+  let conn = esp.falls_back();
+  esp.data(conn, "START_TUNNEL");
+  esp.bring_up_device();
+  assert!(esp.is_running());
+}
+
+#[test]
+fn a_fallback_that_the_gateway_refuses_ends_the_session() {
+  let refusals: [(&str, i32); 2] = [
+    ("HTTP/1.1 502 Bad Gateway\r\n\r\n", -1),
+    ("HTTP/1.1 404 Not Found\r\n\r\n", -22),
+  ];
+  for (answer, code) in refusals {
+    let mut esp = Esp::up(config());
+    esp.secs(6);
+    esp.error();
+    esp.closes_udp();
+    let conn = esp.falls_back();
+    esp.data(conn, answer);
+    esp.closes(conn);
+    esp.serve_logout(true);
+    assert_eq!(esp.ended().connect_end(), ConnectEnd::Exited(code), "{answer}");
+    assert_eq!(esp.reconnected(), 0);
+    assert!(esp.logged("Ending the session: GPST connect failed"));
+  }
+}
+
+#[test]
+fn a_cancel_or_a_pause_finds_esp_in_any_state() {
+  let up: fn() -> Esp = || {
+    let mut esp = Esp::up(config());
+    esp.secs(2);
+    esp
+  };
+  let dead: fn() -> Esp = || {
+    let mut esp = Esp::up(config());
+    esp.secs(2);
+    esp.error();
+    esp.closes_udp();
+    esp
+  };
+  let falling: fn() -> Esp = || {
+    let mut esp = Esp::up(config());
+    esp.secs(6);
+    esp.error();
+    esp.closes_udp();
+    esp.falls_back();
+    esp
+  };
+  for (state, reach) in [("up", up), ("dead", dead), ("falling back", falling)] {
+    let mut esp = reach();
+    let transports = esp.transports();
+    esp.input(Input::Cancel);
+    let closed = esp.next();
+    match state {
+      "up" => assert!(matches!(closed, Action::CloseUdp { .. })),
+      "falling back" => assert!(matches!(closed, Action::Close { .. })),
+      _ => esp.actions.push_front(closed),
+    }
+    esp.serve_logout(true);
+    assert_eq!(esp.ended().connect_end(), ConnectEnd::Cancelled, "{state}");
+    assert_eq!(esp.transports(), transports, "{state}: no carrier is news at the end");
+    assert_eq!(
+      esp.texts().iter().filter(|text| text.starts_with("ESP keys")).count(),
+      1,
+      "{state}"
+    );
+
+    let mut esp = reach();
+    esp.input(Input::Pause);
+    assert_eq!(esp.reconnected(), 1, "{state}");
+    if state == "falling back" {
+      // No keys any more: a reconnect.
+      let closed = esp.next();
+      assert!(matches!(closed, Action::Close { .. }));
+      esp.runs(ScriptReason::AttemptReconnect);
+      let conn = esp.open(FIRST);
+      esp.configure(conn, &getconfig_with_keys(2));
+      esp.runs(ScriptReason::Reconnect);
+      (esp.outbound, esp.inbound) = gateway_side(CBC, 2);
+      esp.opens();
+      assert_eq!(esp.probes(), [0, 1, 2]);
+      esp.answer();
+      assert!(esp.is_up());
+    } else {
+      esp.actions.retain(|action| matches!(action, Action::Connect { .. }));
+      let conn = esp.falls_back();
+      esp.data(conn, "START_TUNNEL");
+      assert!(esp.is_running(), "{state}");
+    }
+  }
+}

@@ -405,6 +405,11 @@ impl Outbound {
     self.next_seq
   }
 
+  #[cfg(test)]
+  pub fn set_next_seq(&mut self, next_seq: u64) {
+    self.next_seq = next_seq;
+  }
+
   /// Whether the sequence numbers have reached the mark at which the core
   /// asks for a rekey.
   pub fn wants_rekey(&self) -> bool {

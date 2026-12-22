@@ -3,7 +3,6 @@
 
 use super::{
   Core, Phase,
-  data::Plane,
   io::{Action, Event, ScriptReason},
 };
 use crate::{Failure, Line, TaskId, Time, timers::Backoff};
@@ -30,7 +29,7 @@ impl Core {
   pub(super) fn start_reconnect(&mut self) {
     self.stop_setup();
     self.main.abort(&mut self.out);
-    self.plane = Plane::Off;
+    self.leave_plane("a reconnect");
     if let Phase::Reconnecting(Reconnect {
       step: Step::Script(task),
       ..
@@ -68,12 +67,14 @@ impl Core {
 
   /// A setup succeeded, the first or that of a reconnect.
   pub(super) fn setup_succeeded(&mut self) {
-    let reconnected = matches!(&self.phase, Phase::Reconnecting(reconnect) if reconnect.tun_up);
+    let before = std::mem::replace(&mut self.phase, Phase::Running);
     self.set_up = true;
-    self.phase = Phase::Running;
     self.report_transport();
-    if reconnected {
-      self.run_script(ScriptReason::Reconnect);
+    if let Phase::Reconnecting(reconnect) = before {
+      if reconnect.tun_up {
+        self.run_script(ScriptReason::Reconnect);
+      }
+      self.health.new_keys(self.now, false);
     }
   }
 
@@ -130,10 +131,15 @@ impl Core {
       Phase::Running | Phase::Reconnecting(_) => {
         self.stop_setup();
         self.main.abort(&mut self.out);
+        let esp = self.pause_esp();
+        self.report_transport();
         self.out.line(Line::info("Caller paused the connection"));
         self.out.line(Line::info("Resuming after a pause; reconnecting"));
         self.out.push(Action::Event(Event::Reconnected));
-        self.start_reconnect();
+        // With keys, the probes go on in this step.
+        if !esp {
+          self.start_reconnect();
+        }
       }
     }
   }

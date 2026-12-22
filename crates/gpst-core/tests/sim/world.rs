@@ -307,7 +307,7 @@ fn config(scenario: &Scenario) -> CoreConfig {
     os_version: "Linux".into(),
     app_version: "6.3.0-33".into(),
     dpd: Some(knobs.dpd),
-    esp: !knobs.no_esp,
+    esp: false,
     reconnect_timeout: secs(knobs.reconnect_timeout.into()),
     hip: Some(HipConfig {
       interval: secs(knobs.hip_interval.unwrap_or(3600).into()),
@@ -526,6 +526,9 @@ impl World {
         if wire.gateway.is_some() {
           self.carry(conn, What::Closed);
         }
+      }
+      Action::OpenUdp { .. } | Action::SendUdp { .. } | Action::CloseUdp { .. } => {
+        panic!("a UDP socket without ESP")
       }
       Action::CreateTun => {
         assert!(!self.tun_made, "a second device");

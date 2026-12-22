@@ -1,4 +1,5 @@
 use super::*;
+use crate::fuzzing::CountingRng;
 use tunnel_types::ConnectEnd;
 
 /// Up, then closed by the gateway; the first try has begun.
@@ -207,22 +208,55 @@ fn a_pause_during_the_reconnect_loop_restarts_it() {
   pause_restarts(lost(config()), true);
 }
 
-/// A first try after a setup that succeeded without the device coming up. Only
-/// a fallback from ESP that fails gets there; until ESP is part of the core,
-/// this puts it there by hand.
+/// The first try after a fallback from ESP that the gateway did not answer,
+/// before the device was up.
 fn lost_without_a_device() -> Rig {
-  let mut rig = Rig::started(config(), &[FIRST]);
+  let mut rig = Rig::with_rng(config(), CountingRng(1));
+  rig.start(&[FIRST]);
   let conn = rig.open(FIRST);
-  rig.serve_configuration(conn);
-  rig.core.set_up = true;
-  rig.core.start_reconnect();
-  while let Some(action) = rig.core.poll_action() {
-    if !matches!(action, Action::Log(_)) {
-      rig.actions.push_back(action);
-    }
-  }
-  rig.closes(conn);
+  rig.configure(conn, &esp::getconfig_with_keys(1));
+  rig.secs(5);
   rig
+    .actions
+    .retain(|action| matches!(action, Action::SendTls { .. } | Action::Close { .. }));
+  rig.request(conn, "/ssl-tunnel-connect.sslvpn");
+  rig.secs(30);
+  rig.closes(conn);
+  assert_eq!(rig.end, None);
+  rig
+}
+
+#[test]
+fn out_of_reach_means_reconnect_not_the_end() {
+  let silent: fn(&mut Rig, ConnId) = |rig, _| rig.secs(30);
+  let reset: fn(&mut Rig, ConnId) = |rig, conn| {
+    let error = Some(NetError("Connection reset by peer".into()));
+    rig.input(Input::TlsClosed { conn, error });
+  };
+  let cut_off: fn(&mut Rig, ConnId) = |rig, conn| {
+    rig.data(conn, "START_");
+    rig.closed_by_gateway(conn);
+  };
+  for lose in [silent, reset, cut_off] {
+    let (mut rig, conn) = esp::falling_back();
+    lose(&mut rig, conn);
+    rig.closes(conn);
+    rig.runs(ScriptReason::AttemptReconnect);
+    let conn = rig.open(FIRST);
+    rig.serve_setup(conn);
+    rig.runs(ScriptReason::Reconnect);
+    assert!(rig.is_running());
+    assert_eq!(rig.reconnected(), 1);
+    assert!(!rig.logged("Ending the session: GPST connect failed"));
+  }
+
+  // One that closed at once refused.
+  let (mut rig, conn) = esp::falling_back();
+  rig.closed_by_gateway(conn);
+  rig.closes(conn);
+  rig.serve_logout(true);
+  assert!(rig.logged("Ending the session: GPST connect failed"));
+  assert_eq!(rig.reconnected(), 0);
 }
 
 #[test]

@@ -17,7 +17,9 @@ fn no_dtls_sends_the_tunnel_get_in_the_first_setup() {
     },
     accepted: Acceptance::WebPki,
   });
-  rig.serve_setup(conn);
+  rig.configure(conn, &esp::getconfig_with_keys(1));
+  rig.request(conn, "/ssl-tunnel-connect.sslvpn");
+  rig.data(conn, "START_TUNNEL");
   assert_eq!(rig.events, [Event::Transport(Transport::Tls)]);
   assert_eq!(rig.core.tunnel_conn(), Some(conn), "the main connection is the tunnel");
   rig.bring_up_device();

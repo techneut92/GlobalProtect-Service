@@ -28,6 +28,8 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Gateway {
   pub addr: IpAddr,
+  /// This machine's address on the connection.
+  pub local: IpAddr,
   pub path: PathInfo,
 }
 

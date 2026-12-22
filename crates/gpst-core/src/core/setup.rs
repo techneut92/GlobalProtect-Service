@@ -6,6 +6,7 @@ use super::{
   Core, Phase, TunConfiguration, Violation,
   conn::{Gateway, Outcome, Request},
   data::Plane,
+  esp::Association,
   hip,
   io::{Action, End, HipError},
 };
@@ -32,7 +33,7 @@ impl Core {
   /// Starts a setup. The configuration it fetches ends the keys and the
   /// tunnel of the one before.
   pub(super) fn start_setup(&mut self) {
-    self.plane = Plane::Off;
+    self.leave_plane("a new configuration");
     self.setup = Some(Step::Getconfig);
     self.out.line(Line::debug(format!(
       "Using GlobalProtect app version: {}",
@@ -53,7 +54,7 @@ impl Core {
   /// The main connection's exchange ended.
   pub(super) fn setup_answered(&mut self, outcome: Outcome) {
     let Some(step) = self.setup.take() else {
-      return;
+      return self.fallback_answered(outcome);
     };
     let result = match (step, outcome) {
       (_, Outcome::Failed(failure)) => Err(failure),
@@ -61,7 +62,9 @@ impl Core {
       (Step::HipCheck(applied), Outcome::Body(body)) => self.hip_checked(applied, body.as_deref()),
       (Step::HipReport(applied), Outcome::Body(body)) => self.hip_submitted(applied, body.as_deref()),
       (Step::Tunnel(applied), Outcome::Tunnel(first)) => {
-        self.tunnel_started(&applied, &first);
+        self.start_tls(&applied.settings);
+        self.setup_succeeded();
+        self.tunnel_data(&first);
         Ok(())
       }
       // A step gets the answer of its own request.
@@ -75,13 +78,12 @@ impl Core {
   }
 
   fn configured(&mut self, body: Option<&[u8]>) -> Result<(), Failure> {
-    let Some(Gateway { addr, path }) = self.site.gateway else {
+    let Some(Gateway { addr, local: _, path }) = self.site.gateway else {
       return Err(Failure::Invalid);
     };
     let inputs = Inputs {
       peer: addr,
-      // Until ESP is part of the core, every tunnel runs over TLS.
-      esp: false,
+      esp: self.config.esp,
       user_mtu: self.config.mtu,
       path,
       dpd: self.config.dpd,
@@ -97,6 +99,7 @@ impl Core {
       .and_then(|config| settings::apply(&mut self.attempt, config, &inputs, &mut lines));
     self.out.lines(lines);
     let applied = applied?;
+    self.configured = self.now;
     if !self.scripts.brought_up() {
       self.for_tun = Some(TunConfiguration {
         settings: applied.settings.clone(),
@@ -197,8 +200,20 @@ impl Core {
     Ok(())
   }
 
-  /// The main connection becomes the tunnel.
+  /// ESP is to carry the tunnel if the configuration has keys; else the main
+  /// connection becomes the tunnel.
   fn ask_for_the_tunnel(&mut self, applied: Applied) {
+    if let Some(esp) = &applied.esp {
+      match Association::new(&applied, esp, self.configured, &mut *self.rng) {
+        Ok(association) => return self.start_esp(association),
+        Err(error) => {
+          self.out.line(Line::error(error.to_string()));
+          self.out.line(Line::error("Failed to setup ESP keys."));
+          // As a first configuration without keys.
+          self.attempt.esp_off |= !self.set_up;
+        }
+      }
+    }
     let path = applied.tunnel_path.clone();
     let limit = self.config.limits.exchange;
     self.setup = Some(Step::Tunnel(applied));
@@ -273,12 +288,15 @@ impl Core {
     }
   }
 
-  /// A setup waits either for the gateway or for the HIP wrapper.
+  /// A setup waits either for the gateway or for the HIP wrapper, and
+  /// without one only a fallback waits for the gateway.
   pub(super) fn check_setup(&self) -> Result<(), Violation> {
     let waits = matches!(self.setup, Some(Step::HipRun { .. }));
+    let falls_back = matches!(self.plane, Plane::Fallback(_));
     match (&self.setup, self.main.exchanging()) {
       (Some(_), exchanging) if exchanging == waits => Err(Violation("a setup waits for nothing or for two".into())),
-      (None, true) => Err(Violation("an exchange that no setup waits for".into())),
+      (None, true) if !falls_back => Err(Violation("an exchange that nobody waits for".into())),
+      (None, false) if falls_back => Err(Violation("a fallback that waits for nothing".into())),
       _ => Ok(()),
     }
   }

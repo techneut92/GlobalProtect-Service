@@ -2,12 +2,14 @@
 
 use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 
-use super::CountingRng;
+use tunnel_types::Transport;
+
+use super::{CountingRng, test_keys};
 use crate::{
-  Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, Failure, HipConfig, Input, Packet, TaskId, Time,
+  Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, Failure, HipConfig, Input, Packet, TaskId, Time, UdpGen,
   codec::gpst,
   core::{ConnError, HipError, NetError, ScriptReason, ScriptStatus},
-  esp::PathInfo,
+  esp::{Inbound, Outbound, PathInfo, Suite},
   verify::{Acceptance, Rejection},
 };
 
@@ -16,11 +18,22 @@ const SECRET: &str = "5ec3e7c00c1e";
 const CONFIG: &str = "<response status=\"success\"><ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>\
                       <ip-address>10.0.0.2</ip-address><netmask>255.255.255.255</netmask>\
                       <lifetime>86400</lifetime></response>";
+/// The same with the keys of [`test_keys`].
+const ESP_CONFIG: &str = "<response status=\"success\"><ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>\
+  <ip-address>10.0.0.2</ip-address><netmask>255.255.255.255</netmask><lifetime>86400</lifetime>\
+  <gw-address>10.0.0.1</gw-address><ipsec><udp-port>4501</udp-port><enc-algo>aes-128-cbc</enc-algo>\
+  <hmac-algo>sha1</hmac-algo><c2s-spi>0x11111111</c2s-spi><s2c-spi>0x22222222</s2c-spi>\
+  <ekey-c2s><bits>128</bits><val>000102030405060708090a0b0c0d0e0f</val></ekey-c2s>\
+  <ekey-s2c><bits>128</bits><val>000102030405060708090a0b0c0d0e0f</val></ekey-s2c>\
+  <akey-c2s><bits>160</bits><val>404142434445464748494a4b4c4d4e4f50515253</val></akey-c2s>\
+  <akey-s2c><bits>160</bits><val>404142434445464748494a4b4c4d4e4f50515253</val></akey-s2c></ipsec></response>";
+const SUITE: Suite = Suite::Aes128CbcSha1;
 const NO_HIP: &str = "<response><hip-report-needed>no</hip-report-needed></response>";
 const HIP: &str = "<response><hip-report-needed>yes</hip-report-needed></response>";
 const DONE: &str = "<response status=\"success\"/>";
 /// The packet of a gateway that sends one with its `START_TUNNEL`.
 const EARLY: [u8; 40] = [0x46; 40];
+const OVER_ESP: [u8; 40] = [0x47; 40];
 
 /// Answers that are not the one a request asks for.
 const OTHERS: [(&str, &str, &str); 9] = [
@@ -49,6 +62,34 @@ pub(super) struct Reached {
   pub refused: bool,
   pub failed_first: bool,
   pub early_packet: bool,
+  pub esp_up: bool,
+  pub esp_data: bool,
+  pub fallback: bool,
+  pub receive_error: bool,
+}
+
+/// The gateway's associations of the last configuration.
+struct Peer {
+  outbound: Outbound,
+  inbound: Inbound,
+}
+
+impl Peer {
+  fn new() -> Peer {
+    let keys = test_keys(SUITE);
+    Peer {
+      outbound: Outbound::new(SUITE, 0x2222_2222, &keys, &mut CountingRng(2)).unwrap(),
+      inbound: Inbound::new(SUITE, 0x1111_1111, &keys).unwrap(),
+    }
+  }
+
+  fn seal(&mut self, packet: &[u8], next_header: u8) -> Packet {
+    let packet = Packet::new(packet);
+    let sealed = self
+      .outbound
+      .seal(packet, Some(next_header), &mut CountingRng(3), &mut Vec::new());
+    sealed.unwrap()
+  }
 }
 
 /// What the driver owes the core.
@@ -58,6 +99,8 @@ enum Owed {
   Answer(ConnId, &'static str),
   Script(TaskId),
   Report(TaskId),
+  /// The answer to a probe.
+  Probe(Vec<u8>),
 }
 
 struct Run<'a> {
@@ -67,6 +110,13 @@ struct Run<'a> {
   owed: VecDeque<Owed>,
   last_conn: ConnId,
   last_task: TaskId,
+  /// The answer to each getconfig.
+  configuration: &'static str,
+  peer: Peer,
+  socket: Option<UdpGen>,
+  last_socket: UdpGen,
+  no_socket: bool,
+  no_sending: bool,
   no_device: bool,
   /// The connect script, and whether it is done.
   connect: Option<TaskId>,
@@ -82,11 +132,22 @@ fn response((status, headers, body): (&str, &str, &str)) -> Bytes {
   Bytes(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\n\r\n{body}").into_bytes())
 }
 
+/// The answer of the gateway to a probe; None for any other packet.
+fn probe_answer(packet: &[u8]) -> Option<Vec<u8>> {
+  let mut reply = packet.to_vec();
+  if reply.get(20) != Some(&8) {
+    return None;
+  }
+  reply[12..20].rotate_left(4);
+  reply[20] = 0;
+  Some(reply)
+}
+
 /// The right answer to a request, by its first line.
-fn answer_to(request: &[u8]) -> &'static str {
+fn answer_to(request: &[u8], configuration: &'static str) -> &'static str {
   let has = |needle: &str| request.starts_with(format!("POST /ssl-vpn/{needle}").as_bytes());
   if has("getconfig") {
-    CONFIG
+    configuration
   } else if has("hipreportcheck") {
     NO_HIP
   } else if request.starts_with(b"POST ") {
@@ -144,12 +205,42 @@ impl Run<'_> {
       }
       Action::SendTls { conn, data } => {
         if data.data().starts_with(b"POST ") || data.data().starts_with(b"GET ") {
-          self.owed.push_back(Owed::Answer(conn, answer_to(data.data())));
+          let answer = answer_to(data.data(), self.configuration);
+          self.owed.push_back(Owed::Answer(conn, answer));
         }
       }
       Action::Close { conn } => self
         .owed
         .retain(|owed| !matches!(owed, Owed::Connection(of) | Owed::Answer(of, _) if *of == conn)),
+      Action::OpenUdp { socket, .. } => {
+        assert_eq!(self.socket, None, "a second socket");
+        self.last_socket = socket;
+        let input = if std::mem::take(&mut self.no_socket) {
+          let error = NetError("no socket".into());
+          Input::UdpOpenFailed { socket, error }
+        } else {
+          self.socket = Some(socket);
+          Input::UdpOpened { socket }
+        };
+        self.core.handle(self.now, input);
+        self.check();
+      }
+      Action::SendUdp { socket, datagram } => {
+        assert_eq!(self.socket, Some(socket));
+        // The gateway takes each sequence number once.
+        let opened = self.peer.inbound.open(datagram).unwrap();
+        if self.no_sending {
+          let error = NetError("no route".into());
+          self.core.handle(self.now, Input::UdpSendFailed { socket, error });
+          self.check();
+        } else if let Some(reply) = probe_answer(opened.packet.data()) {
+          self.owed.push_back(Owed::Probe(reply));
+        }
+      }
+      Action::CloseUdp { socket } => {
+        assert_eq!(self.socket.take(), Some(socket));
+        self.owed.retain(|owed| !matches!(owed, Owed::Probe(_)));
+      }
       Action::CreateTun => {
         let input = if std::mem::take(&mut self.no_device) {
           Input::TunFailed {
@@ -165,6 +256,7 @@ impl Run<'_> {
         assert!(!packet.is_empty());
         assert!(self.device_up, "a packet for a device that is not up");
         self.reached.early_packet |= packet.data() == EARLY;
+        self.reached.esp_data |= packet.data() == OVER_ESP;
       }
       Action::RunScript { task, reason, .. } => {
         self.last_task = task;
@@ -185,10 +277,13 @@ impl Run<'_> {
         assert!(!line.text.contains(SECRET), "{line:?}");
         assert!(!line.text.contains(|c: char| c.is_control() && c != '\t'), "{line:?}");
         self.reached.hip_report |= line.text == "HIP report submitted successfully.";
+        self.reached.fallback |= line.text == "Failed to connect ESP tunnel; using HTTPS instead.";
+        self.reached.receive_error |= line.text.starts_with("ESP receive error");
       }
       Action::Event(Event::TunnelUp(_)) => self.reached.tunnel_up = true,
       Action::Event(Event::Reconnected) => self.reached.reconnected = true,
-      Action::Event(Event::Transport(_) | Event::Settings(_)) => {}
+      Action::Event(Event::Transport(transport)) => self.reached.esp_up |= transport == Transport::Esp,
+      Action::Event(Event::Settings(_)) => {}
       Action::End(end) => {
         self.reached.cancelled |= end.cancelled;
         self.reached.refused |= end.failure == Some(Failure::Refused);
@@ -231,6 +326,9 @@ impl Run<'_> {
         });
       }
       Some(Owed::Answer(conn, body)) => {
+        if body == ESP_CONFIG {
+          self.peer = Peer::new();
+        }
         let data = response(("200 OK", "", body));
         self.tell(Input::TlsData { conn, data });
       }
@@ -242,13 +340,26 @@ impl Run<'_> {
         task,
         result: Ok(Bytes(b"<hip-report/>".to_vec())),
       }),
+      Some(Owed::Probe(reply)) => {
+        let datagram = self.peer.seal(&reply, 4);
+        self.datagram(datagram);
+      }
       None => {
         if let Some(conn) = self.core.tunnel_conn() {
           let data = Bytes(gpst::encode(Packet::new(&[0x45; 40])).to_vec());
           self.tell(Input::TlsData { conn, data });
+        } else {
+          let datagram = self.peer.seal(&OVER_ESP, 4);
+          self.datagram(datagram);
         }
       }
     }
+  }
+
+  /// A datagram comes on the last socket, open or not.
+  fn datagram(&mut self, datagram: Packet) {
+    let socket = self.last_socket;
+    self.tell(Input::Udp { socket, datagram });
   }
 
   /// A connection or a task: the last one, or one before it.
@@ -264,7 +375,7 @@ impl Run<'_> {
 
   fn step(&mut self) {
     let step = self.byte();
-    match step % 20 {
+    match step % 24 {
       0..=6 => self.serve(),
       7 => {
         if let Some(deadline) = self.core.poll_deadline() {
@@ -348,9 +459,41 @@ impl Run<'_> {
           self.tell(Input::ResolveFailed { task });
         }
       },
-      _ => {
+      19 => {
         if self.byte() < 32 {
           self.tell(Input::Cancel);
+        }
+      }
+      20 => {
+        let back = u32::from(self.byte() % 3);
+        let socket = UdpGen(self.last_socket.0.wrapping_sub(back));
+        let error = NetError("refused".into());
+        self.tell(Input::UdpError { socket, error });
+      }
+      21 => {
+        // One that is not authentic, whole or known, or an authentic one with
+        // an arbitrary inner packet, once or twice.
+        let (kind, inner) = (self.byte(), self.some());
+        let next_header = [4, 41, 5, 99][usize::from(kind >> 6)];
+        let mut datagram = self.peer.seal(&inner, next_header).to_vec();
+        match kind % 5 {
+          0 => datagram[20] ^= 1,
+          1 => datagram.truncate(inner.len()),
+          2 => datagram[0] ^= 1,
+          3 => self.datagram(Packet::new(&datagram)),
+          _ => {}
+        }
+        self.datagram(Packet::new(&datagram));
+      }
+      22 => match self.byte() % 3 {
+        0 => self.no_socket = true,
+        1 => self.no_sending = true,
+        _ => self.no_sending = false,
+      },
+      _ => {
+        for _ in 0..=self.byte() % 40 {
+          let datagram = self.peer.seal(&OVER_ESP, 4);
+          self.datagram(datagram);
         }
       }
     }
@@ -377,6 +520,12 @@ pub(super) fn run(data: &[u8]) -> Reached {
     owed: VecDeque::new(),
     last_conn: ConnId(0),
     last_task: TaskId(0),
+    configuration: if flags & 16 == 0 { CONFIG } else { ESP_CONFIG },
+    peer: Peer::new(),
+    socket: None,
+    last_socket: UdpGen(0),
+    no_socket: false,
+    no_sending: false,
     no_device: false,
     connect: None,
     device_up: false,
@@ -400,7 +549,8 @@ pub(super) fn run(data: &[u8]) -> Reached {
 
 /// `core_inputs`: a decoder turns bytes into inputs, right and wrong ones, and
 /// time steps. The invariants hold after each step, `End` is the last action,
-/// no line carries the cookie, and a cancel ends every attempt.
+/// no line carries the cookie, the gateway takes every datagram, and a cancel
+/// ends every attempt.
 pub fn core_inputs(data: &[u8]) {
   run(data);
 }

@@ -92,7 +92,7 @@ impl Core {
   /// The first time something carries the tunnel, the device comes up
   /// (`oc/mainloop.c:107-140`), with the settings of the latest setup.
   pub(super) fn bring_up(&mut self) {
-    if self.scripts.brought_up() || !matches!(self.phase, Phase::Running) || !self.tunnelling() {
+    if self.scripts.brought_up() || !matches!(self.phase, Phase::Running) || !self.carries() {
       return;
     }
     let Some(configured) = &self.for_tun else {

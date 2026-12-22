@@ -25,9 +25,9 @@ fn packets_go_both_ways_one_record_each_and_are_counted() {
   let mut stream = [frame(100), frame(200), frame(300)].concat();
   let rest = stream.split_off(stream.len() - 150);
   rig.data(conn, stream);
-  assert_eq!(written(&mut rig), [100, 200]);
+  assert_eq!(rig.written(), [100, 200]);
   rig.data(conn, rest);
-  assert_eq!(written(&mut rig), [300]);
+  assert_eq!(rig.written(), [300]);
   assert_eq!(
     rig.core.counters(),
     Counters {
@@ -35,22 +35,13 @@ fn packets_go_both_ways_one_record_each_and_are_counted() {
       tx_bytes: 60,
       rx_packets: 3,
       rx_bytes: 600,
+      ..Counters::default()
     }
   );
 }
 
 fn frame_of(packet: &Packet) -> Vec<u8> {
   gpst::encode(packet.clone()).to_vec()
-}
-
-/// The lengths of the packets for the device, with nothing else asked for.
-fn written(rig: &mut Rig) -> Vec<usize> {
-  let actions = std::mem::take(&mut rig.actions);
-  let lengths = actions.into_iter().map(|action| match action {
-    Action::WriteTun(packet) => packet.len(),
-    other => panic!("{other:?}"),
-  });
-  lengths.collect()
 }
 
 fn with_start_tunnel(rest: &[u8]) -> Vec<u8> {
@@ -91,10 +82,10 @@ fn packets_wait_until_the_connect_script_is_done() {
   assert_eq!(rig.core.counters(), Counters::default());
 
   rig.script_done(script);
-  assert_eq!(written(&mut rig), [100, 200, 300, 400]);
+  assert_eq!(rig.written(), [100, 200, 300, 400]);
   assert_eq!(rig.core.counters().rx_packets, 4);
   rig.data(conn, frame(500));
-  assert_eq!(written(&mut rig), [500]);
+  assert_eq!(rig.written(), [500]);
   assert!(rig.is_running());
 }
 
@@ -109,7 +100,7 @@ fn a_frame_that_start_tunnel_cuts_goes_on_in_the_next_read() {
     let script = at_the_connect_script(&mut rig);
     rig.data(conn, rest);
     rig.script_done(script);
-    assert_eq!(written(&mut rig), [100, 200], "a first setup, cut at {cut}");
+    assert_eq!(rig.written(), [100, 200], "a first setup, cut at {cut}");
     assert!(rig.is_running());
 
     rig.closed_by_gateway(conn);
@@ -119,9 +110,9 @@ fn a_frame_that_start_tunnel_cuts_goes_on_in_the_next_read() {
     rig.serve_configuration(conn);
     rig.data(conn, with_start_tunnel(first));
     rig.runs(ScriptReason::Reconnect);
-    let mut lengths = written(&mut rig);
+    let mut lengths = rig.written();
     rig.data(conn, rest);
-    lengths.extend(written(&mut rig));
+    lengths.extend(rig.written());
     assert_eq!(lengths, [100, 200], "a reconnect, cut at {cut}");
     assert!(rig.is_running());
   }
@@ -198,7 +189,7 @@ fn answers_and_data_keep_the_tunnel_alive() {
       rig.quiet();
     } else {
       rig.data(conn, frame(100));
-      assert_eq!(written(&mut rig), [100]);
+      assert_eq!(rig.written(), [100]);
     }
   }
   assert!(rig.is_running());

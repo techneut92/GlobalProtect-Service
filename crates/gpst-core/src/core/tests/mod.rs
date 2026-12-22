@@ -13,6 +13,7 @@
 mod conn;
 mod data;
 mod end;
+mod esp;
 mod hip;
 mod reconnect;
 mod setup;
@@ -89,26 +90,43 @@ struct Rig {
   lines: Vec<Line>,
   events: Vec<Event>,
   end: Option<End>,
+  /// Every action, by its name or as its text.
+  order: Vec<String>,
+  /// The error with which each UDP socket fails to open, and each datagram to
+  /// leave.
+  no_socket: Option<NetError>,
+  no_sending: Option<NetError>,
 }
 
 impl Rig {
   fn new(config: CoreConfig) -> Rig {
+    Rig::with_rng(config, NoRng)
+  }
+
+  fn with_rng(config: CoreConfig, rng: impl Rng + Send + 'static) -> Rig {
     Rig {
-      core: Core::new(config, Box::new(NoRng)),
+      core: Core::new(config, Box::new(rng)),
       now: Time::from_secs(1000),
       actions: VecDeque::new(),
       lines: Vec::new(),
       events: Vec::new(),
       end: None,
+      order: Vec::new(),
+      no_socket: None,
+      no_sending: None,
     }
   }
 
   /// Started, with the gateway's addresses looked up.
   fn started(config: CoreConfig, list: &[&str]) -> Rig {
     let mut rig = Rig::new(config);
-    rig.input(Input::Start { unix: 1_800_000_000 });
-    rig.look_up(list);
+    rig.start(list);
     rig
+  }
+
+  fn start(&mut self, list: &[&str]) {
+    self.input(Input::Start { unix: 1_800_000_000 });
+    self.look_up(list);
   }
 
   /// The tunnel is up over TLS, and so is the device; its connection.
@@ -122,10 +140,26 @@ impl Rig {
   }
 
   fn input(&mut self, input: Input) {
-    self.core.handle(self.now, input);
-    self.core.check_invariants().unwrap();
+    self.handle(input);
     while let Some(action) = self.core.poll_action() {
       assert_eq!(self.end, None, "an action after the end: {action:?}");
+      self.order.push(match &action {
+        Action::Log(line) => line.text.clone(),
+        Action::Event(event) => format!("{event:?}"),
+        other => format!("{other:?}").split([' ', '(']).next().unwrap().to_owned(),
+      });
+      match &action {
+        Action::OpenUdp { socket, .. } => match self.no_socket.clone() {
+          Some(error) => self.handle(Input::UdpOpenFailed { socket: *socket, error }),
+          None => self.handle(Input::UdpOpened { socket: *socket }),
+        },
+        Action::SendUdp { socket, .. } => {
+          if let Some(error) = self.no_sending.clone() {
+            self.handle(Input::UdpSendFailed { socket: *socket, error });
+          }
+        }
+        _ => {}
+      }
       match action {
         Action::Log(line) => self.lines.push(line),
         Action::Event(event) => self.events.push(event),
@@ -135,10 +169,18 @@ impl Rig {
     }
   }
 
+  fn handle(&mut self, input: Input) {
+    self.core.handle(self.now, input);
+    self.core.check_invariants().unwrap();
+  }
+
   /// Lets `duration` pass, with a tick at each deadline on the way.
   fn pass(&mut self, duration: Duration) {
     let until = self.now.after(duration);
+    let mut ticks = 0;
     while let Some(deadline) = self.core.poll_deadline().filter(|deadline| *deadline <= until) {
+      ticks += 1;
+      assert!(ticks < 10_000, "a deadline that does not move: {deadline:?}");
       self.now = deadline;
       self.input(Input::Tick);
     }
@@ -255,12 +297,17 @@ impl Rig {
     self.input(Input::TlsClosed { conn, error: None });
   }
 
-  /// Answers a setup up to its tunnel GET, which is left unanswered.
-  fn serve_configuration(&mut self, conn: ConnId) {
+  /// Answers the requests of a setup but a tunnel GET.
+  fn configure(&mut self, conn: ConnId, configuration: &str) {
     self.request(conn, "/ssl-vpn/getconfig.esp");
-    self.answer(conn, &getconfig("10.0.0.2"));
+    self.answer(conn, configuration);
     self.request(conn, "/ssl-vpn/hipreportcheck.esp");
     self.answer(conn, NO_HIP);
+  }
+
+  /// Answers a setup up to its tunnel GET, which is left unanswered.
+  fn serve_configuration(&mut self, conn: ConnId) {
+    self.configure(conn, &getconfig("10.0.0.2"));
     self.request(conn, "/ssl-tunnel-connect.sslvpn");
   }
 
@@ -351,5 +398,23 @@ impl Rig {
 
   fn is_running(&self) -> bool {
     self.end.is_none() && self.core.tunnel_conn().is_some()
+  }
+
+  fn transports(&self) -> Vec<Transport> {
+    let reported = self.events.iter().filter_map(|event| match event {
+      Event::Transport(transport) => Some(*transport),
+      _ => None,
+    });
+    reported.collect()
+  }
+
+  /// The lengths of the packets for the device, with nothing else asked for.
+  fn written(&mut self) -> Vec<usize> {
+    let actions = std::mem::take(&mut self.actions);
+    let lengths = actions.into_iter().map(|action| match action {
+      Action::WriteTun(packet) => packet.len(),
+      other => panic!("{other:?}"),
+    });
+    lengths.collect()
   }
 }

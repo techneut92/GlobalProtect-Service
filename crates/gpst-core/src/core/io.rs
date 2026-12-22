@@ -1,12 +1,15 @@
 //! What the driver tells the core, and what the core asks of the driver
 //! (design §2.6).
 
-use std::{fmt, net::SocketAddr};
+use std::{
+  fmt,
+  net::{IpAddr, SocketAddr},
+};
 
 use tunnel_types::{Configuration, ConnectEnd, Transport, VpnSessionInfo};
 
 use crate::{
-  Bytes, ConnId, Failure, Line, Packet, TaskId, VerifyPolicy,
+  Bytes, ConnId, Failure, Line, Packet, TaskId, UdpGen, VerifyPolicy,
   esp::PathInfo,
   verify::{Acceptance, Rejection},
 };
@@ -55,6 +58,30 @@ pub enum Input {
   TlsClosed {
     conn: ConnId,
     error: Option<NetError>,
+  },
+  /// The socket is there, right after its [`Action::OpenUdp`].
+  UdpOpened {
+    socket: UdpGen,
+  },
+  /// It could not be opened, and gets no further action.
+  UdpOpenFailed {
+    socket: UdpGen,
+    error: NetError,
+  },
+  Udp {
+    socket: UdpGen,
+    datagram: Packet,
+  },
+  /// Reading the socket failed, also with the error of an ICMP message.
+  UdpError {
+    socket: UdpGen,
+    error: NetError,
+  },
+  /// The last [`Action::SendUdp`] did not leave this machine. It comes before
+  /// the driver takes the next action.
+  UdpSendFailed {
+    socket: UdpGen,
+    error: NetError,
   },
   /// A packet from the tun.
   Tun(Packet),
@@ -193,6 +220,22 @@ pub enum Action {
   Close {
     conn: ConnId,
   },
+  /// Open a socket to `remote`, bound to `local` if that works.
+  OpenUdp {
+    socket: UdpGen,
+    local: Option<IpAddr>,
+    remote: SocketAddr,
+    /// For `SO_SNDBUF`.
+    send_buffer: usize,
+  },
+  SendUdp {
+    socket: UdpGen,
+    datagram: Packet,
+  },
+  /// Each socket that opened gets one.
+  CloseUdp {
+    socket: UdpGen,
+  },
   CreateTun,
   WriteTun(Packet),
   RunScript {
@@ -319,6 +362,20 @@ mod tests {
         }
       ),
       format!("{:?}", Action::WriteTun(Packet::new(secret))),
+      format!(
+        "{:?}",
+        Input::Udp {
+          socket: UdpGen(1),
+          datagram: Packet::new(secret)
+        }
+      ),
+      format!(
+        "{:?}",
+        Action::SendUdp {
+          socket: UdpGen(1),
+          datagram: Packet::new(secret)
+        }
+      ),
     ];
     for text in shown {
       assert!(!text.contains("secret") && !text.contains("115, 101"), "{text}");
