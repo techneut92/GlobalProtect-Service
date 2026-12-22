@@ -2,7 +2,7 @@
 
 use std::{
   io::{ErrorKind, Read, Write},
-  net::{SocketAddr, TcpStream, UdpSocket},
+  net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
   sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -11,17 +11,21 @@ use std::{
 };
 
 use gp_testgw::{
-  At, Certificates, Conns, Fault, Gateway, RequestKind, Setup,
+  At, Certificates, Conns, Fault, Gateway, Parts, RequestKind, Setup,
   esp::{EspCodec, OpenError, Opened, OpensslEsp, Sa},
   frame,
   icmp::Echo,
 };
-use openssl::ssl::{SslConnector, SslMethod, SslStream, SslVerifyMode};
+use openssl::ssl::{SslAcceptor, SslConnector, SslMethod, SslStream, SslVerifyMode};
 
 fn connect(gateway: &Gateway) -> SslStream<TcpStream> {
+  connect_to(Ipv4Addr::LOCALHOST, gateway.port())
+}
+
+fn connect_to(address: Ipv4Addr, port: u16) -> SslStream<TcpStream> {
   let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
   connector.set_verify(SslVerifyMode::NONE);
-  let stream = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+  let stream = TcpStream::connect((address, port)).unwrap();
   stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
   connector.build().connect("localhost", stream).unwrap()
 }
@@ -138,6 +142,37 @@ fn a_plugged_codec_seals_and_opens_the_gateways_esp() {
   exchange(&mut tls, &post("/ssl-vpn/getconfig.esp"));
   probe_over_esp(&gateway);
   assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn another_address_and_a_certificate_for_each_connection() {
+  let certificates = Arc::new(Certificates::issue());
+  let presented = [&certificates.valid, &certificates.second].map(|issued| {
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    acceptor.set_private_key(&issued.key).unwrap();
+    acceptor.set_certificate(&issued.cert).unwrap();
+    acceptor.build()
+  });
+  let gateway = Gateway::with_parts(
+    Setup::default(),
+    Parts {
+      certificates: Some(Arc::clone(&certificates)),
+      address: Some(Ipv4Addr::new(127, 0, 0, 2)),
+      acceptor: Some(Arc::new(move |conn| presented[conn].clone())),
+      ..Parts::default()
+    },
+  );
+  assert_eq!(gateway.url(), format!("https://127.0.0.2:{}/", gateway.port()));
+  for issued in [&certificates.valid, &certificates.second] {
+    let mut tls = connect_to(Ipv4Addr::new(127, 0, 0, 2), gateway.port());
+    exchange(&mut tls, &post("/ssl-vpn/getconfig.esp"));
+    let shown = tls.ssl().peer_certificate().unwrap();
+    assert_eq!(shown.to_der().unwrap(), issued.cert.to_der().unwrap());
+  }
+  let udp = UdpSocket::bind("127.0.0.2:0").unwrap();
+  udp.send_to(&[0; 40], ("127.0.0.2", gateway.udp_port())).unwrap();
+  let arrived = |records: &gp_testgw::Records| (records.esp.unknown_spi == 1).then_some(());
+  assert!(gateway.wait(Duration::from_secs(5), arrived).is_some());
 }
 
 #[test]

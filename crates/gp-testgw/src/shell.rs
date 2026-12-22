@@ -5,7 +5,7 @@
 use std::{
   env,
   io::{self, Read, Write},
-  net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+  net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::fd::{AsRawFd, FromRawFd, OwnedFd},
   sync::{
     Arc, Condvar, Mutex, MutexGuard,
@@ -67,26 +67,46 @@ struct ConnSlot {
 /// gateway's in every state: sockets with `SO_REUSEPORT` share it, and a
 /// bound socket that does not listen holds it while nothing listens.
 struct Listener {
+  address: Ipv4Addr,
   port: u16,
   state: ListenerState,
   socket: Option<TcpListener>,
   placeholder: Option<OwnedFd>,
   filler: Option<TcpStream>,
   rcvbuf: Option<libc::c_int>,
-  acceptor: Arc<SslAcceptor>,
+  /// The TLS side of a connection, by its number.
+  acceptor: Acceptor,
+}
+
+/// Gives the TLS side of each connection, by its number.
+pub type Acceptor = Arc<dyn Fn(usize) -> SslAcceptor + Send + Sync>;
+
+/// What a test puts in the place of the shell's own parts.
+#[derive(Default)]
+pub struct Parts {
+  /// Certificates issued before, so that several gateways share one test CA.
+  pub certificates: Option<Arc<Certificates>>,
+  /// Seals and opens ESP instead of [`OpensslEsp`].
+  pub codec: Option<Box<dyn EspCodec>>,
+  /// The loopback address the gateway is on, instead of 127.0.0.1.
+  pub address: Option<Ipv4Addr>,
+  /// The TLS side of the first listener, instead of the one that presents the
+  /// setup's certificate.
+  pub acceptor: Option<Acceptor>,
 }
 
 impl Listener {
-  fn new(acceptor: SslAcceptor, rcvbuf: Option<libc::c_int>) -> Listener {
-    let socket = listening_socket(loopback(0), rcvbuf);
+  fn new(address: Ipv4Addr, acceptor: Acceptor, rcvbuf: Option<libc::c_int>) -> Listener {
+    let socket = listening_socket((address, 0).into(), rcvbuf);
     Listener {
+      address,
       port: socket.local_addr().unwrap().port(),
       state: ListenerState::Open,
       socket: Some(socket),
       placeholder: None,
       filler: None,
       rcvbuf,
-      acceptor: Arc::new(acceptor),
+      acceptor,
     }
   }
 
@@ -94,30 +114,27 @@ impl Listener {
     if self.state == state {
       return;
     }
+    let address = SocketAddr::from((self.address, self.port));
     let placeholder = self
       .placeholder
       .take()
-      .unwrap_or_else(|| reuseport_socket(loopback(self.port), self.rcvbuf));
+      .unwrap_or_else(|| reuseport_socket(address, self.rcvbuf));
     self.socket = None;
     self.filler = None;
     match state {
-      ListenerState::Open => self.socket = Some(listening_socket(loopback(self.port), self.rcvbuf)),
+      ListenerState::Open => self.socket = Some(listening_socket(address, self.rcvbuf)),
       ListenerState::Full => {
         // With a backlog of 0 the kernel queues one connection, and drops
         // the SYN of the next.
-        let socket = reuseport_socket(loopback(self.port), self.rcvbuf);
+        let socket = reuseport_socket(address, self.rcvbuf);
         listen(&socket, 0);
         self.socket = Some(TcpListener::from(socket));
-        self.filler = TcpStream::connect_timeout(&loopback(self.port), FILLER_TIMEOUT).ok();
+        self.filler = TcpStream::connect_timeout(&address, FILLER_TIMEOUT).ok();
       }
       ListenerState::Refusing => self.placeholder = Some(placeholder),
     }
     self.state = state;
   }
-}
-
-fn loopback(port: u16) -> SocketAddr {
-  SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
 
 /// A TCP socket on `address` that takes connections and shares its port, as
@@ -289,11 +306,12 @@ impl Shared {
   }
 }
 
-/// A gateway on 127.0.0.1, run by the model on real sockets.
+/// A gateway on a loopback address, run by the model on real sockets.
 pub struct Gateway {
   shared: Arc<Shared>,
   threads: Vec<JoinHandle<()>>,
   certificates: Arc<Certificates>,
+  address: Ipv4Addr,
   port: u16,
   udp_port: u16,
   second_port: Option<u16>,
@@ -308,15 +326,35 @@ impl Gateway {
   /// A gateway that presents certificates issued before, so that several
   /// gateways share one test CA.
   pub fn with_certificates(setup: Setup, certificates: Arc<Certificates>) -> Gateway {
-    Gateway::with_codec(setup, certificates, Box::new(OpensslEsp))
+    Gateway::with_parts(
+      setup,
+      Parts {
+        certificates: Some(certificates),
+        ..Parts::default()
+      },
+    )
   }
 
   /// A gateway that seals and opens ESP with `codec` instead of its own.
   pub fn with_codec(setup: Setup, certificates: Arc<Certificates>, codec: Box<dyn EspCodec>) -> Gateway {
+    Gateway::with_parts(
+      setup,
+      Parts {
+        certificates: Some(certificates),
+        codec: Some(codec),
+        ..Parts::default()
+      },
+    )
+  }
+
+  pub fn with_parts(setup: Setup, parts: Parts) -> Gateway {
     assert!(
       !env::vars_os().any(|(name, _)| is_proxy_variable(&name)),
       "a test with a variable that names a proxy of this machine"
     );
+    let address = parts.address.unwrap_or(Ipv4Addr::LOCALHOST);
+    let certificates = parts.certificates.unwrap_or_else(|| Arc::new(Certificates::issue()));
+    let codec = parts.codec.unwrap_or_else(|| Box::new(OpensslEsp));
     let refuse_renegotiation = setup.faults.contains(&Fault::RefuseRenegotiation);
     let hellos = refuse_renegotiation.then(|| Ssl::new_ex_index::<u32>().unwrap());
     let rcvbuf = setup
@@ -324,14 +362,15 @@ impl Gateway {
       .iter()
       .any(|fault| matches!(fault, Fault::TunnelNotRead { .. }))
       .then_some(SMALL_RCVBUF);
-    let mut listeners = vec![Listener::new(
-      acceptor(certificates.get(setup.certificate), hellos),
-      rcvbuf,
-    )];
+    let first = parts
+      .acceptor
+      .unwrap_or_else(|| always(acceptor(certificates.get(setup.certificate), hellos)));
+    let mut listeners = vec![Listener::new(address, first, rcvbuf)];
     if setup.second_listener {
-      listeners.push(Listener::new(acceptor(&certificates.second, None), None));
+      let second = always(acceptor(&certificates.second, None));
+      listeners.push(Listener::new(address, second, None));
     }
-    let udp = UdpSocket::bind(loopback(0)).unwrap();
+    let udp = UdpSocket::bind((address, 0)).unwrap();
     set_option(&udp, libc::SO_RCVBUF, UDP_RCVBUF);
     udp.set_read_timeout(Some(POLL)).unwrap();
     let addresses = Addresses {
@@ -371,6 +410,7 @@ impl Gateway {
       shared,
       threads,
       certificates,
+      address,
       port: addresses.port,
       udp_port: addresses.udp_port,
       second_port: addresses.second_port,
@@ -378,9 +418,9 @@ impl Gateway {
     }
   }
 
-  /// `https://127.0.0.1:<port>/`.
+  /// `https://<address>:<port>/`.
   pub fn url(&self) -> String {
-    format!("https://127.0.0.1:{}/", self.port)
+    format!("https://{}:{}/", self.address, self.port)
   }
 
   pub fn port(&self) -> u16 {
@@ -482,6 +522,10 @@ fn spawn(name: &str, shared: &Arc<Shared>, run: fn(&Arc<Shared>)) -> JoinHandle<
     .unwrap()
 }
 
+fn always(acceptor: SslAcceptor) -> Acceptor {
+  Arc::new(move |_| acceptor.clone())
+}
+
 fn acceptor(issued: &gpapi::testing::Issued, hellos: Option<Index<Ssl, u32>>) -> SslAcceptor {
   let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
   builder.set_private_key(&issued.key).unwrap();
@@ -518,8 +562,8 @@ fn accept(shared: &Arc<Shared>) {
           continue;
         };
         accepted = true;
-        let acceptor = Arc::clone(&listener.acceptor);
         let conn = state.conns.len();
+        let acceptor = (listener.acceptor)(conn);
         let (commands, received) = mpsc::channel();
         let Ok(handle) = stream.try_clone() else {
           continue;

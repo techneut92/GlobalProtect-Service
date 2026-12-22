@@ -27,4 +27,4 @@ pub use measures::{ClientEspDrops, ClientReport, Measures};
 pub use model::GatewayModel;
 pub use records::{Carrier, Records, RequestKind};
 pub use scenario::{Answer, At, ConfigTemplate, Conns, Fault, Location, Nlb, NlbElement, Scenario, Setup};
-pub use shell::Gateway;
+pub use shell::{Gateway, Parts};
