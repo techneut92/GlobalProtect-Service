@@ -125,7 +125,7 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GH_PAT }}
       run: |
-        gh -R techneut92/GlobalProtect-openconnect-dw \
+        gh -R techneut92/GlobalProtect-Service \
           release download ${{ inputs.tag }} \
           --pattern '*[^offline].tar.gz' \
           --dir build-${{ matrix.package }}
@@ -175,7 +175,7 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GH_PAT }}
       run: |
-        gh -R techneut92/GlobalProtect-openconnect-dw \
+        gh -R techneut92/GlobalProtect-Service \
           release download ${{ inputs.tag }} \
           --pattern '*[^offline].tar.gz' \
           --dir docker-image
@@ -301,8 +301,8 @@ jobs:
         TAG: ${{ inputs.tag }}
       run: |
         mkdir assets
-        gh -R techneut92/GlobalProtect-openconnect-dw release download "$TAG" --dir assets
+        gh -R techneut92/GlobalProtect-Service release download "$TAG" --dir assets
         rm -f assets/SHA256SUMS
         (cd assets && sha256sum -- * > ../SHA256SUMS)
         cat SHA256SUMS
-        gh -R techneut92/GlobalProtect-openconnect-dw release upload "$TAG" SHA256SUMS --clobber
+        gh -R techneut92/GlobalProtect-Service release upload "$TAG" SHA256SUMS --clobber
