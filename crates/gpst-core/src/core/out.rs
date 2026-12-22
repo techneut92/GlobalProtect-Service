@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{Violation, io::Action};
+use super::{Violation, esp::Retired, io::Action};
 use crate::{ConnId, Line, Packet, TaskId, UdpGen};
 
 /// What a task does.
@@ -26,9 +26,16 @@ pub(super) enum Cargo {
   HealthProbe,
 }
 
+enum Queued {
+  Action(Action, Option<Cargo>),
+  /// The last line of an association: its datagrams are ahead of it, and each
+  /// may still turn out not to have left.
+  Retired(Retired),
+}
+
 #[derive(Default)]
 pub(super) struct Out {
-  queue: VecDeque<(Action, Option<Cargo>)>,
+  queue: VecDeque<Queued>,
   last_conn: ConnId,
   last_task: TaskId,
   last_socket: UdpGen,
@@ -64,7 +71,10 @@ impl Out {
   }
 
   pub fn pop(&mut self) -> Option<Action> {
-    let (action, cargo) = self.queue.pop_front()?;
+    let (action, cargo) = match self.queue.pop_front()? {
+      Queued::Action(action, cargo) => (action, cargo),
+      Queued::Retired(retired) => return Some(Action::Log(retired.line())),
+    };
     if let Action::SendUdp { socket, .. } = &action {
       self.taken = cargo.map(|cargo| (*socket, cargo));
     }
@@ -81,7 +91,20 @@ impl Out {
 
   fn push_with(&mut self, action: Action, cargo: Option<Cargo>) {
     self.account(&action);
-    self.queue.push_back((action, cargo));
+    self.queue.push_back(Queued::Action(action, cargo));
+  }
+
+  pub fn retire(&mut self, retired: Retired) {
+    self.queue.push_back(Queued::Retired(retired));
+  }
+
+  /// The association that the driver's last action belongs to, if it ended
+  /// since.
+  pub fn retired(&mut self) -> Option<&mut Retired> {
+    self.queue.iter_mut().find_map(|queued| match queued {
+      Queued::Retired(retired) => Some(retired),
+      Queued::Action(..) => None,
+    })
   }
 
   /// The datagram that the driver took last, once: it left, unless the
@@ -95,12 +118,12 @@ impl Out {
   pub fn not_opened(&mut self, socket: UdpGen) -> Vec<Cargo> {
     self.socket.take_if(|open| *open == socket);
     let mut dropped = Vec::new();
-    self.queue.retain(|(action, cargo)| match action {
-      Action::SendUdp { socket: to, .. } if *to == socket => {
+    self.queue.retain(|queued| match queued {
+      Queued::Action(Action::SendUdp { socket: to, .. }, cargo) if *to == socket => {
         dropped.extend(*cargo);
         false
       }
-      Action::CloseUdp { socket: to } => *to != socket,
+      Queued::Action(Action::CloseUdp { socket: to }, _) => *to != socket,
       _ => true,
     });
     dropped

@@ -23,7 +23,7 @@ use crate::{
     Inbound, Outbound, Probe,
     health::Verdict,
     mtu,
-    sa::{self, InboundCounts, SaError, SealError},
+    sa::{self, Dropped, InboundCounts, SaError, SealError},
   },
   settings::{Applied, Esp, Settings},
   timers::{Due, Keepalive},
@@ -34,6 +34,9 @@ const BURST: u32 = 3;
 /// A probe is repeated while the counter is at most this.
 const REPEATS: u32 = 5;
 const REPEAT_AFTER: Duration = Duration::from_secs(1);
+/// openconnect's main loop sleeps no longer before the device is up
+/// (`oc/mainloop.c:200-205`).
+const STEP_WITHOUT_DEVICE: Duration = Duration::from_secs(1);
 
 /// What went over ESP, probes and their answers included, and what the
 /// client dropped.
@@ -50,6 +53,7 @@ pub struct EspCounts {
   pub forged: u64,
   pub stale: u64,
   pub malformed: u64,
+  /// Datagrams that did not leave: the socket refused them or did not open.
   pub send_errors: u64,
   pub receive_errors: u64,
 }
@@ -105,11 +109,49 @@ pub(super) struct Association {
   /// The last burst or bring-up probe, or the last data packet that left.
   last_tx: Time,
   state: State,
-  /// Reading the socket failed in this step, which sends no probe then.
-  resting: bool,
+  /// When reading the socket failed, until the next step: this one sends no
+  /// probe.
+  resting: Option<Time>,
   /// Why ESP no longer carries the tunnel.
   stopped: Option<&'static str>,
   counts: EspCounts,
+}
+
+/// What the last line of an association tells.
+pub(super) struct Retired {
+  spi_out: u32,
+  spi_in: u32,
+  last_unknown_spi: u32,
+  lasted: Duration,
+  why: &'static str,
+  counts: EspCounts,
+}
+
+impl Retired {
+  pub fn line(&self) -> Line {
+    let EspCounts {
+      received,
+      sent,
+      probes,
+      answers,
+      unknown_spi,
+      forged,
+      stale,
+      malformed,
+      send_errors,
+      receive_errors,
+    } = self.counts;
+    Line::info(format!(
+      "ESP keys 0x{:08x}/0x{:08x} retired after {} s ({}): in {received}, out {sent}, probes {answers}/{probes} \
+       answered; dropped {unknown_spi} with an unknown SPI (last 0x{:08x}), {forged} not authentic, {stale} old or \
+       repeated, {malformed} malformed; {send_errors} send errors, {receive_errors} receive errors",
+      self.spi_out,
+      self.spi_in,
+      self.lasted.as_secs(),
+      self.why,
+      self.last_unknown_spi,
+    ))
+  }
 }
 
 /// The address the probes for `target` come from, read as openconnect's
@@ -143,7 +185,7 @@ impl Association {
       counter: 0,
       last_tx: configured,
       state: State::Probing,
-      resting: false,
+      resting: None,
       stopped: None,
       counts: EspCounts::default(),
     })
@@ -205,29 +247,15 @@ impl Association {
     self.attempt.is_none_or(|attempt| now >= attempt.after(long))
   }
 
-  fn retired(&self, now: Time, why: &str) -> Line {
-    let EspCounts {
-      received,
-      sent,
-      probes,
-      answers,
-      unknown_spi,
-      forged,
-      stale,
-      malformed,
-      send_errors,
-      receive_errors,
-    } = self.counts();
-    Line::info(format!(
-      "ESP keys 0x{:08x}/0x{:08x} retired after {} s ({}): in {received}, out {sent}, probes {answers}/{probes} \
-       answered; dropped {unknown_spi} with an unknown SPI (last 0x{:08x}), {forged} not authentic, {stale} old or \
-       repeated, {malformed} malformed; {send_errors} send errors, {receive_errors} receive errors",
-      self.outbound.spi(),
-      self.inbound.spi(),
-      now.since(self.configured).as_secs(),
-      self.stopped.unwrap_or(why),
-      self.inbound.counts().last_unknown_spi,
-    ))
+  fn retired(&self, now: Time, why: &'static str) -> Retired {
+    Retired {
+      spi_out: self.outbound.spi(),
+      spi_in: self.inbound.spi(),
+      last_unknown_spi: self.inbound.counts().last_unknown_spi,
+      lasted: now.since(self.configured),
+      why: self.stopped.unwrap_or(why),
+      counts: self.counts(),
+    }
   }
 
   #[cfg(test)]
@@ -343,29 +371,31 @@ impl Core {
       return;
     };
     self.not_sent(cargo);
-    count(&mut self.esp_counts().send_errors);
     self.out.line(match cargo {
       Cargo::Data => Line::error(format!("Failed to send ESP packet: {error}")),
       Cargo::Probe | Cargo::HealthProbe => Line::debug("Failed to send ESP probe"),
     });
   }
 
-  /// Takes back what [`Core::seal`] counted.
+  /// Takes back what [`Core::seal`] counted. If the association ended in the
+  /// step that sent the datagram, its line waits behind that, and the totals
+  /// have its counts already.
   fn not_sent(&mut self, cargo: Cargo) {
-    let counts = self.esp_counts();
-    uncount(&mut counts.sent);
-    match cargo {
-      Cargo::Data => self.health.unsent(),
-      Cargo::Probe | Cargo::HealthProbe => uncount(&mut counts.probes),
+    let correct = |counts: &mut EspCounts| {
+      uncount(&mut counts.sent);
+      if cargo != Cargo::Data {
+        uncount(&mut counts.probes);
+      }
+      count(&mut counts.send_errors);
+    };
+    if let Some(retired) = self.out.retired() {
+      correct(&mut retired.counts);
+      correct(&mut self.counters.esp);
+    } else if let Plane::Esp(esp) = &mut self.plane {
+      correct(&mut esp.counts);
     }
-  }
-
-  /// The counts of the association, or of all those before it if it ended in
-  /// the step that sent something.
-  fn esp_counts(&mut self) -> &mut EspCounts {
-    match &mut self.plane {
-      Plane::Esp(esp) => &mut esp.counts,
-      _ => &mut self.counters.esp,
+    if cargo == Cargo::Data {
+      self.health.unsent();
     }
   }
 
@@ -398,14 +428,14 @@ impl Core {
     }
     self.out.line(Line::error(format!("ESP receive error: {error}")));
     count(&mut esp.counts.receive_errors);
-    esp.resting = true;
+    esp.resting = Some(self.now);
     self.stop_esp("receive error");
   }
 
   /// Another step begins, so the probes go on.
   pub(super) fn end_rest(&mut self) {
     if let Plane::Esp(esp) = &mut self.plane {
-      esp.resting = false;
+      esp.resting = None;
     }
   }
 
@@ -450,7 +480,7 @@ impl Core {
     }
     let opened = match esp.inbound.open(datagram) {
       Ok(opened) => opened,
-      Err(dropped) => return self.health.dropped(&dropped),
+      Err(dropped) => return self.dropped(&dropped),
     };
     let answer = esp.probe.is_answer(opened.packet.data());
     self.health.received(self.now, answer, esp.is_up());
@@ -462,15 +492,21 @@ impl Core {
       }
       return;
     }
-    let mut lines = Vec::new();
     let limit = mtu::receive_mtu(esp.applied.settings.mtu);
-    let packet = esp.inbound.unpack(opened, limit, &mut lines);
-    self.out.lines(lines);
-    // Without a device, openconnect clears its queue (`oc/mainloop.c:249-253`).
-    if let Ok(packet) = packet
-      && self.scripts.brought_up()
+    match esp.inbound.unpack(opened, limit) {
+      // Without a device, openconnect clears its queue (`oc/mainloop.c:249-253`).
+      Ok(packet) if self.scripts.brought_up() => self.deliver(packet),
+      Ok(_) => {}
+      Err(dropped) => self.dropped(&dropped),
+    }
+  }
+
+  fn dropped(&mut self, dropped: &Dropped) {
+    self.health.dropped(dropped);
+    if let Plane::Esp(esp) = &mut self.plane
+      && let Some(line) = esp.inbound.report(dropped)
     {
-      self.deliver(packet);
+      self.out.line(line);
     }
   }
 
@@ -503,7 +539,10 @@ impl Core {
       State::Up(timers) => (timers.deadline(), self.health.deadline()),
       // An attempt falls back to TLS before a new one is due.
       State::Probing => (
-        (!esp.resting && esp.may_repeat()).then(|| esp.last_tx.after(REPEAT_AFTER)),
+        match esp.resting {
+          Some(failed) => (!self.scripts.brought_up()).then(|| failed.after(STEP_WITHOUT_DEVICE)),
+          None => esp.may_repeat().then(|| esp.last_tx.after(REPEAT_AFTER)),
+        },
         esp.attempt.map(|attempt| attempt.after(self.config.limits.esp_wait)),
       ),
     };
@@ -562,7 +601,7 @@ impl Core {
       return;
     }
     let limits = &self.config.limits;
-    let probe = if esp.resting {
+    let probe = if esp.resting.is_some() {
       None
     } else if esp.may_repeat() && self.now >= esp.last_tx.after(REPEAT_AFTER) {
       Some(esp.counter.saturating_add(1))
@@ -638,7 +677,7 @@ impl Core {
       return None;
     };
     self.out.spi = None;
-    self.out.line(esp.retired(self.now, why));
+    self.out.retire(esp.retired(self.now, why));
     self.counters.esp = self.counters.esp.plus(esp.counts());
     Some(esp.applied)
   }

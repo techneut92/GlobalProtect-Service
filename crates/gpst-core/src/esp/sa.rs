@@ -4,7 +4,10 @@
 //! cryptography of GnuTLS's build (`oc/gnutls-esp.c`) on RustCrypto.
 //! `Inbound::unpack` takes a data packet out of LZO (`:412-430`).
 
-use std::fmt;
+use std::{
+  fmt,
+  mem::{Discriminant, discriminant},
+};
 
 use aes::{
   Aes128, Aes256, Block,
@@ -118,12 +121,32 @@ pub enum Dropped {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Malformed {
-  /// Not IPv4 (4), IPv6 (41) or a packet compressed with LZO (5).
-  NextHeader(u8),
-  /// A pad length beyond the payload, or CBC pad bytes other than `1, 2, ...`.
-  Padding,
+  /// Not IPv4 (4), IPv6 (41) or a packet compressed with LZO (5), at the end
+  /// of `len` bytes of payload.
+  NextHeader { next_header: u8, len: usize },
+  /// GCM: no packet is left before the padding.
+  Short,
+  /// The same with CBC, and this pad length.
+  PadLength(u8),
+  /// CBC pad bytes other than `1, 2, ...`.
+  PadBytes,
   /// Not one whole LZO stream of a packet within the limit.
   Lzo,
+}
+
+impl fmt::Display for Malformed {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Malformed::NextHeader { next_header, len } => write!(
+        f,
+        "Received ESP packet of {len} bytes with unrecognised payload type {next_header:02x}"
+      ),
+      Malformed::Short => f.write_str("Short ESP GCM packet"),
+      Malformed::PadLength(padlen) => write!(f, "Invalid padding length {padlen:02x} in ESP"),
+      Malformed::PadBytes => f.write_str("Invalid padding bytes in ESP"),
+      Malformed::Lzo => f.write_str("LZO decompression of ESP packet failed"),
+    }
+  }
 }
 
 /// The datagrams an inbound security association took and dropped.
@@ -552,7 +575,8 @@ pub struct Inbound {
   window: ReplayWindow,
   cipher: Cipher,
   counts: InboundCounts,
-  lzo_failed: bool,
+  /// The kinds of malformed packets that had their line.
+  reported: Vec<Discriminant<Malformed>>,
 }
 
 impl fmt::Debug for Inbound {
@@ -573,7 +597,7 @@ impl Inbound {
       window: ReplayWindow::new(),
       cipher: Cipher::new(suite, keys)?,
       counts: InboundCounts::default(),
-      lzo_failed: false,
+      reported: Vec::new(),
     })
   }
 
@@ -618,10 +642,9 @@ impl Inbound {
   /// compressed. Probe answers and the health come before this: openconnect
   /// looks for them in the packet as it came.
   ///
-  /// A packet that does not decompress counts as malformed instead of taken,
-  /// with an error line for the first one. So does one that decompresses to
-  /// nothing.
-  pub fn unpack(&mut self, opened: Opened, limit: usize, lines: &mut Vec<Line>) -> Result<Packet, Dropped> {
+  /// A packet that does not decompress counts as malformed instead of taken.
+  /// So does one that decompresses to nothing.
+  pub fn unpack(&mut self, opened: Opened, limit: usize) -> Result<Packet, Dropped> {
     if opened.next_header != NEXT_HEADER_LZO {
       return Ok(opened.packet);
     }
@@ -631,11 +654,21 @@ impl Inbound {
     }
     self.counts.packets = self.counts.packets.saturating_sub(1);
     self.counts.malformed = self.counts.malformed.saturating_add(1);
-    if !self.lzo_failed {
-      self.lzo_failed = true;
-      lines.push(Line::error("LZO decompression of ESP packet failed"));
-    }
     Err(Dropped::Malformed(Malformed::Lzo))
+  }
+
+  /// openconnect's line for a malformed packet, once for each kind: the
+  /// gateway could fill the log with them.
+  pub fn report(&mut self, dropped: &Dropped) -> Option<Line> {
+    let Dropped::Malformed(malformed) = dropped else {
+      return None;
+    };
+    let kind = discriminant(malformed);
+    if self.reported.contains(&kind) {
+      return None;
+    }
+    self.reported.push(kind);
+    Some(Line::error(malformed.to_string()))
   }
 
   fn open_counted(&mut self, mut datagram: Packet) -> Result<Opened, Dropped> {
@@ -696,13 +729,18 @@ impl Inbound {
   /// The length of the inner packet and its next header, as
   /// `oc/esp.c:328-398` reads the trailer. GCM's pad bytes are not checked.
   fn trailer(&self, payload: &[u8]) -> Result<(usize, u8), Dropped> {
-    let padding = Dropped::Malformed(Malformed::Padding);
-    let next_header = *payload.last().ok_or(padding)?;
+    let next_header = *payload.last().ok_or(Dropped::Malformed(Malformed::Short))?;
     if ![4, 41, NEXT_HEADER_LZO].contains(&next_header) {
-      return Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
+      let len = payload.len();
+      return Err(Dropped::Malformed(Malformed::NextHeader { next_header, len }));
     }
     let [.., padlen, _] = *payload else {
-      return Err(padding);
+      return Err(Dropped::Malformed(Malformed::Short));
+    };
+    let no_packet = if self.suite.is_gcm() {
+      Malformed::Short
+    } else {
+      Malformed::PadLength(padlen)
     };
     let padlen = usize::from(padlen);
     let Some(inner_len) = payload
@@ -710,7 +748,7 @@ impl Inbound {
       .checked_sub(padlen.saturating_add(2))
       .filter(|len| *len > 0)
     else {
-      return Err(padding);
+      return Err(Dropped::Malformed(no_packet));
     };
     if !self.suite.is_gcm() {
       // A gateway may pad by more than the least that fills a block.
@@ -718,7 +756,7 @@ impl Inbound {
         .get(inner_len..inner_len.saturating_add(padlen))
         .unwrap_or_default();
       if pad.iter().zip(1..=u8::MAX).any(|(byte, expected)| *byte != expected) {
-        return Err(padding);
+        return Err(Dropped::Malformed(Malformed::PadBytes));
       }
     }
     Ok((inner_len, next_header))
@@ -1203,8 +1241,20 @@ mod tests {
       let longest: Vec<u8> = (1..=255).collect();
       let mut wrong = long.clone();
       wrong[20] = 0;
-      let malformed = |next_header| Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
-      let padding = Err(Dropped::Malformed(Malformed::Padding));
+      let malformed = |next_header| {
+        Err(Dropped::Malformed(Malformed::NextHeader {
+          next_header,
+          len: len + 5,
+        }))
+      };
+      let no_packet = |padlen| {
+        Err(Dropped::Malformed(if gcm {
+          Malformed::Short
+        } else {
+          Malformed::PadLength(padlen)
+        }))
+      };
+      let pad_bytes = Err(Dropped::Malformed(Malformed::PadBytes));
       let cases: Vec<(Vec<u8>, Result<usize, Dropped>)> = vec![
         (payload(len, good, 3, 4), Ok(len)),
         (payload(len, good, 3, 41), Ok(len)),
@@ -1212,18 +1262,18 @@ mod tests {
         (payload(len, good, 3, 6), malformed(6)),
         (payload(len, good, 3, 0), malformed(0)),
         (payload(len, good, 3, 17), malformed(17)),
-        (payload(len, &[1, 2, 9], 3, 4), if gcm { Ok(len) } else { padding }),
-        (payload(len, &[0, 0, 0], 3, 4), if gcm { Ok(len) } else { padding }),
-        (payload(len, good, (len + 3) as u8, 4), padding),
+        (payload(len, &[1, 2, 9], 3, 4), if gcm { Ok(len) } else { pad_bytes }),
+        (payload(len, &[0, 0, 0], 3, 4), if gcm { Ok(len) } else { pad_bytes }),
+        (payload(len, good, (len + 3) as u8, 4), no_packet((len + 3) as u8)),
         (
           payload(len, good, (len + 2) as u8, 4),
-          if gcm { Ok(1) } else { padding },
+          if gcm { Ok(1) } else { pad_bytes },
         ),
-        (payload(len, good, 255, 4), padding),
+        (payload(len, good, 255, 4), no_packet(255)),
         // More padding than a block takes, up to the longest there is.
         (payload(20, &long, 26, 4), Ok(20)),
         (payload(15, &longest, 255, 41), Ok(15)),
-        (payload(20, &wrong, 26, 4), if gcm { Ok(20) } else { padding }),
+        (payload(20, &wrong, 26, 4), if gcm { Ok(20) } else { pad_bytes }),
       ];
       let count = cases.len() as u64;
       let mut sa = inbound(suite);
@@ -1241,6 +1291,50 @@ mod tests {
       }
       let counts = sa.counts();
       assert_eq!(counts.malformed + counts.packets, count);
+    }
+  }
+
+  /// `oc/esp.c:362-391`.
+  #[test]
+  fn each_kind_of_malformed_packet_has_openconnects_line_once() {
+    for suite in Suite::ALL {
+      let unknown = (
+        payload(27, &[1, 2, 3], 3, 0x3c),
+        "Received ESP packet of 32 bytes with unrecognised payload type 3c",
+      );
+      let cases = if suite.is_gcm() {
+        vec![unknown, (payload(27, &[1, 2, 3], 30, 4), "Short ESP GCM packet")]
+      } else {
+        vec![
+          unknown,
+          (payload(27, &[1, 2, 3], 30, 4), "Invalid padding length 1e in ESP"),
+          (payload(27, &[1, 2, 4], 3, 4), "Invalid padding bytes in ESP"),
+        ]
+      };
+      let mut sa = inbound(suite);
+      let mut seq = 0;
+      for round in 0..2 {
+        for (payload, line) in &cases {
+          seq += 1;
+          let dropped = sa.open(Packet::new(&authentic(suite, seq, payload))).unwrap_err();
+          let expected = (round == 0).then(|| Line::error(*line));
+          assert_eq!(sa.report(&dropped), expected, "{suite:?}, round {round}");
+        }
+      }
+      // Another value is no other kind.
+      let other = sa.open(Packet::new(&authentic(suite, seq + 1, &payload(27, &[1, 2, 3], 3, 0))));
+      assert_eq!(sa.report(&other.unwrap_err()), None);
+      assert_eq!(sa.counts().malformed, u64::from(seq) + 1);
+      for dropped in [
+        Dropped::Short,
+        Dropped::UnknownSpi(1),
+        Dropped::Forged,
+        Dropped::Stale(1),
+      ] {
+        assert_eq!(sa.report(&dropped), None);
+      }
+      let dropped = Dropped::Malformed(Malformed::Lzo);
+      assert_eq!(sa.report(&dropped), Some(Line::error(LZO_FAILED)));
     }
   }
 
@@ -1267,7 +1361,6 @@ mod tests {
   fn an_lzo_packet_opens_as_it_came_and_unpacks() {
     for suite in Suite::ALL {
       let (mut out, mut sa) = (outbound(suite), inbound(suite));
-      let mut lines = Vec::new();
       for len in 1..=70 {
         let stream = compressed(&inner(len));
         let opened = sa.open(sealed_lzo(&mut out, &stream)).unwrap();
@@ -1275,14 +1368,14 @@ mod tests {
           (opened.next_header, opened.packet.data()),
           (NEXT_HEADER_LZO, &stream[..])
         );
-        let packet = sa.unpack(opened, LIMIT, &mut lines).unwrap();
+        let packet = sa.unpack(opened, LIMIT).unwrap();
         assert_eq!(packet.data(), inner(len), "{suite:?}");
       }
       let expected = InboundCounts {
         packets: 70,
         ..InboundCounts::default()
       };
-      assert_eq!((sa.counts(), &lines[..]), (expected, &[][..]));
+      assert_eq!(sa.counts(), expected);
     }
   }
 
@@ -1304,13 +1397,12 @@ mod tests {
   fn a_packet_that_is_not_compressed_unpacks_to_itself() {
     let suite = Suite::Aes128Gcm16;
     let (mut out, mut sa) = (outbound(suite), inbound(suite));
-    let mut lines = Vec::new();
     for (packet, next_header) in [(inner(40), 4), (compressed(&inner(40)), 4), (vec![0x60; 40], 41)] {
       let opened = sa.open(Packet::new(&seal(&mut out, &packet))).unwrap();
       assert_eq!(opened.next_header, next_header);
-      assert_eq!(sa.unpack(opened, 1, &mut lines).unwrap().data(), packet);
+      assert_eq!(sa.unpack(opened, 1).unwrap().data(), packet);
     }
-    assert_eq!((sa.counts().packets, sa.counts().malformed, lines.len()), (3, 0, 0));
+    assert_eq!((sa.counts().packets, sa.counts().malformed), (3, 0));
   }
 
   #[test]
@@ -1330,16 +1422,12 @@ mod tests {
       let (mut out, mut sa) = (outbound(suite), inbound(suite));
       let mut lines = Vec::new();
       let opened = sa.open(sealed_lzo(&mut out, &compressed(&inner(40)))).unwrap();
-      assert_eq!(
-        sa.unpack(opened, 40, &mut lines).unwrap().data(),
-        inner(40),
-        "at the limit"
-      );
-      assert_eq!(lines, []);
+      assert_eq!(sa.unpack(opened, 40).unwrap().data(), inner(40), "at the limit");
       for (number, (name, stream)) in (1..).zip(streams) {
         let opened = sa.open(sealed_lzo(&mut out, stream)).unwrap();
-        let dropped = sa.unpack(opened, 40, &mut lines).unwrap_err();
+        let dropped = sa.unpack(opened, 40).unwrap_err();
         assert_eq!(dropped, Dropped::Malformed(Malformed::Lzo), "{suite:?}: {name}");
+        lines.extend(sa.report(&dropped));
         let expected = InboundCounts {
           packets: 1,
           malformed: number,
@@ -1349,15 +1437,13 @@ mod tests {
         assert_eq!(lines, [Line::error(LZO_FAILED)], "{suite:?}: {name}");
       }
       let opened = sa.open(sealed_lzo(&mut out, &good)).unwrap();
-      assert!(
-        sa.unpack(opened, 40, &mut lines).is_ok(),
-        "{suite:?}: the next good one"
-      );
+      assert!(sa.unpack(opened, 40).is_ok(), "{suite:?}: the next good one");
       assert_eq!((sa.counts().packets, lines.len()), (2, 1));
 
       let mut next = inbound(suite);
       let opened = next.open(sealed_lzo(&mut out, &with_more)).unwrap();
-      assert!(next.unpack(opened, 40, &mut lines).is_err());
+      let next_dropped = next.unpack(opened, 40).unwrap_err();
+      lines.extend(next.report(&next_dropped));
       assert_eq!(lines.len(), 2, "the next association has a line of its own");
     }
   }
@@ -1374,7 +1460,7 @@ mod tests {
         stream.pop();
         let mut sa = inbound(suite);
         let opened = sa.open(sealed_lzo(&mut outbound(suite), &stream)).unwrap();
-        let packet = sa.unpack(opened, LIMIT, &mut Vec::new());
+        let packet = sa.unpack(opened, LIMIT);
         if len == whole_blocks {
           assert_eq!(packet.unwrap().data(), inner(len), "{suite:?}");
         } else {
@@ -1388,7 +1474,7 @@ mod tests {
         let mut sa = inbound(suite);
         let opened = sa.open(Packet::new(&authentic(suite, 1, &payload))).unwrap();
         assert_eq!(opened.packet.len(), 10);
-        let packet = sa.unpack(opened, LIMIT, &mut Vec::new()).unwrap();
+        let packet = sa.unpack(opened, LIMIT).unwrap();
         assert_eq!(packet.data(), inner(9), "{suite:?}");
       }
     }
@@ -1408,7 +1494,7 @@ mod tests {
       assert!(probe.is_answer(opened.packet.data()), "{suite:?}: labelled as LZO only");
       let opened = sa.open(sealed_lzo(&mut out, &compressed(&answer))).unwrap();
       assert!(!probe.is_answer(opened.packet.data()), "{suite:?}: compressed");
-      let packet = sa.unpack(opened, LIMIT, &mut Vec::new()).unwrap();
+      let packet = sa.unpack(opened, LIMIT).unwrap();
       assert_eq!(packet.data(), answer);
     }
   }
@@ -1754,7 +1840,10 @@ mod tests {
       let mut sa = Inbound::new(suite, spi, &keys).unwrap();
       assert_eq!(
         sa.open(Packet::new(&packet)).unwrap_err(),
-        Dropped::Malformed(Malformed::NextHeader(1))
+        Dropped::Malformed(Malformed::NextHeader {
+          next_header: 1,
+          len: plain.len(),
+        })
       );
       assert_eq!(sa.window().next(), u64::from(seq) + 1);
       assert_eq!(sa.counts().malformed, 1);

@@ -418,7 +418,7 @@ fn open(inbound: &mut Inbound, wire: &[u8]) -> Result<(u32, u8, Vec<u8>), Droppe
   let result = (opened.seq, opened.next_header, opened.packet.to_vec());
   let compressed = opened.next_header == NEXT_HEADER_LZO;
   let mut counts = inbound.counts();
-  match inbound.unpack(opened, FUZZ_LIMIT, &mut Vec::new()) {
+  match inbound.unpack(opened, FUZZ_LIMIT) {
     Ok(packet) if compressed => {
       assert!((1..=FUZZ_LIMIT).contains(&packet.len()) && packet.capacity() <= FUZZ_LIMIT + ROOM);
     }
@@ -446,16 +446,19 @@ fn openconnects_trailer(suite: Suite, payload: &[u8]) -> Result<(usize, u8), Dro
   }
   let next_header = payload[len - 1];
   if ![4, 5, 41].contains(&next_header) {
-    return Err(Dropped::Malformed(Malformed::NextHeader(next_header)));
+    return Err(Dropped::Malformed(Malformed::NextHeader { next_header, len }));
   }
-  let padding = Err(Dropped::Malformed(Malformed::Padding));
   if len < 2 || len <= 2 + usize::from(payload[len - 2]) {
-    return padding;
+    return Err(Dropped::Malformed(if suite.is_gcm() {
+      Malformed::Short
+    } else {
+      Malformed::PadLength(payload[len - 2])
+    }));
   }
   let padlen = usize::from(payload[len - 2]);
   let inner = len - 2 - padlen;
   if !suite.is_gcm() && (0..padlen).any(|at| usize::from(payload[inner + at]) != at + 1) {
-    return padding;
+    return Err(Dropped::Malformed(Malformed::PadBytes));
   }
   Ok((inner, next_header))
 }

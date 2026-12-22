@@ -742,7 +742,11 @@ fn a_socket_that_does_not_open_is_tried_again_by_the_next_probe() {
   esp.secs(1);
   esp.opens();
   esp.quiet();
-  assert_eq!(esp.core.counters().esp, EspCounts::default());
+  let expected = EspCounts {
+    send_errors: 4,
+    ..EspCounts::default()
+  };
+  assert_eq!(esp.core.counters().esp, expected);
   esp.no_socket = None;
   esp.secs(1);
   esp.opens();
@@ -841,6 +845,64 @@ fn a_pause_keeps_the_probe_count_and_last_tx() {
   esp.falls_back();
 }
 
+/// The probe goes out in the step of the fallback, so the keys are retired
+/// before the driver tries to send it.
+#[test]
+fn the_line_of_retired_keys_knows_a_last_probe_that_did_not_leave() {
+  type Fault = fn(&mut Rig, Option<NetError>);
+  let unreachable = || Some(NetError("Network is unreachable".into()));
+  let cases: [(&str, Fault); 3] = [
+    ("it left", |_, _| {}),
+    ("not sent", |rig, error| rig.no_sending = error),
+    ("no socket", |rig, error| rig.no_socket = error),
+  ];
+  for (name, fail) in cases {
+    let mut esp = Esp::up(config());
+    esp.secs(3);
+    fail(&mut esp, unreachable());
+    esp.input(Input::Pause);
+    assert!(esp.logged(FALLBACK), "{name}");
+    let left = u64::from(name == "it left");
+    let expected = EspCounts {
+      received: 1,
+      sent: 3 + left,
+      probes: 3 + left,
+      answers: 1,
+      send_errors: 1 - left,
+      ..EspCounts::default()
+    };
+    assert_eq!(esp.core.counters().esp, expected, "{name}");
+    let retired = esp.retired();
+    let out = format!("(pause): in 1, out {0}, probes 1/{0} answered;", 3 + left);
+    let errors = format!("0 malformed; {} send errors, 0 receive errors", 1 - left);
+    assert!(
+      retired.contains(&out) && retired.ends_with(&errors),
+      "{name}: {retired}"
+    );
+  }
+}
+
+#[test]
+fn the_line_of_retired_keys_knows_a_last_packet_that_did_not_leave() {
+  let mut esp = Esp::up(config());
+  let Plane::Esp(association) = &mut esp.core.plane else {
+    panic!("no ESP");
+  };
+  association.outbound().set_next_seq(sa::SEQ_END - 1);
+  esp.no_sending = Some(NetError("Network is unreachable".into()));
+  esp.tun(packet(1));
+  assert!(matches!(esp.next(), Action::SendUdp { .. }));
+  esp.closes_udp();
+  esp.falls_back();
+  let counts = esp.core.counters().esp;
+  assert_eq!((counts.sent, counts.probes, counts.send_errors), (3, 3, 1));
+  let retired = esp.retired();
+  assert!(
+    retired.contains("(sequence numbers used up): in 1, out 3, probes 1/3") && retired.contains("; 1 send errors"),
+    "{retired}"
+  );
+}
+
 #[test]
 fn a_pause_is_told_before_what_follows_it() {
   let esp = paused(config(), 3_000, |_| {});
@@ -873,20 +935,39 @@ fn a_pause_is_told_before_what_follows_it() {
 }
 
 #[test]
-fn a_packet_of_dead_peer_detection_or_one_that_did_not_leave_keeps_last_tx() {
-  // The second before the pause has a probe, or a packet that did not leave.
-  let probe = |esp: &mut Esp| esp.pass(Duration::from_millis(3_500));
-  let unsent = |esp: &mut Esp| {
+fn a_probe_on_a_tunnel_that_is_up_or_a_packet_that_did_not_leave_keeps_last_tx() {
+  type Before<'a> = &'a dyn Fn(&mut Esp);
+  // What the second before the pause has.
+  let dpd_probe = |esp: &mut Esp| {
     esp.pass(Duration::from_millis(3_500));
+    assert_eq!(esp.probes(), [3]);
+  };
+  let unsent = |esp: &mut Esp| {
+    dpd_probe(esp);
     esp.no_sending = Some(NetError("Network is unreachable".into()));
     esp.tun(packet(1));
     esp.no_sending = None;
   };
-  for before in [&probe as &dyn Fn(&mut Esp), &unsent] {
-    let mut esp = paused(dpd(3), 3_500, before);
+  let health_probe = |esp: &mut Esp| {
+    for n in 0..5 {
+      esp.tun(packet(n));
+    }
+    assert_eq!(esp.sent().len(), 5);
+    esp.pass(Duration::from_millis(1_999));
+    esp.quiet();
+    esp.pass(Duration::from_millis(1));
+    assert_eq!(esp.probes(), [3], "the window is over");
+  };
+  let cases: [(CoreConfig, u64, Before); 3] = [
+    (dpd(3), 3_500, &dpd_probe),
+    (dpd(3), 3_500, &unsent),
+    (config(), 2_500, &health_probe),
+  ];
+  for (config, at, before) in cases {
+    let mut esp = paused(config, at, before);
     esp.closes_udp();
     esp.opens();
-    esp.actions.pop_front();
+    assert_eq!(esp.probes(), [4], "a repeat, for which nobody waits");
     esp.closes_udp();
     esp.falls_back();
   }
@@ -936,49 +1017,101 @@ fn a_udp_receive_error_falls_back_without_counting_a_failure() {
   assert_eq!(esp.elapsed(), 6.0);
 }
 
+/// An answer brings ESP up on the socket after the first one, on which nothing
+/// that is still under way counts.
+fn comes_up_on_another_socket(esp: &mut Esp) {
+  let datagram = esp.answer_datagram();
+  let socket = UdpGen(1);
+  assert_ne!(esp.socket, socket);
+  esp.input(Input::Udp { socket, datagram });
+  let error = NetError("Connection refused".into());
+  esp.input(Input::UdpError { socket, error });
+  esp.quiet();
+  assert!(!esp.is_up());
+  esp.answer();
+  assert!(esp.is_up());
+  assert!(!esp.logged(FALLBACK));
+  esp.input(Input::Cancel);
+  let retired = esp.retired();
+  assert!(
+    retired.contains("(the end of the session)"),
+    "the error is over: {retired}"
+  );
+}
+
 #[test]
 fn a_udp_receive_error_within_5_s_leaves_esp_its_time() {
-  // As the first probes are out, and as ESP is up.
-  for up in [false, true] {
-    let (mut esp, conn) = Esp::probing(config());
-    if up {
-      esp.answer();
-      esp.closes(conn);
-      esp.bring_up_device();
-    }
-    esp.secs(2);
-    esp.actions.clear();
+  let mut esp = Esp::up(config());
+  esp.secs(2);
+  esp.error();
+  esp.closes_udp();
+  esp.quiet();
+  assert_eq!(esp.core.transport(), Some(Transport::Negotiating));
+  // openconnect's main loop sleeps until something comes, or to the fallback.
+  let due = esp.core.poll_deadline().unwrap();
+  assert_eq!(due.since(Time::from_secs(1000)), Duration::from_secs(5));
+  esp.secs(1);
+  esp.quiet();
+  esp.input(Input::Tick);
+  esp.opens();
+  assert_eq!(esp.probes(), [3]);
+  comes_up_on_another_socket(&mut esp);
+}
+
+#[test]
+fn before_the_device_is_up_the_probes_go_on_a_second_after_a_receive_error() {
+  let (mut esp, conn) = Esp::probing(config());
+  esp.pass(Duration::from_millis(1_300));
+  assert_eq!(esp.probes(), [3]);
+  esp.error();
+  esp.closes_udp();
+  esp.pass(Duration::from_millis(999));
+  esp.quiet();
+  esp.pass(Duration::from_millis(1));
+  esp.opens();
+  assert_eq!(esp.probes(), [4]);
+  esp.quiet();
+  comes_up_on_another_socket(&mut esp);
+  esp.closes(conn);
+
+  // An input in between is a step too.
+  let (mut esp, _) = Esp::probing(config());
+  esp.pass(Duration::from_millis(990));
+  esp.error();
+  esp.closes_udp();
+  esp.pass(Duration::from_millis(5));
+  esp.input(Input::Tick);
+  esp.quiet();
+  esp.pass(Duration::from_millis(5));
+  esp.opens();
+  assert_eq!(esp.probes(), [3], "a second after the first ones");
+}
+
+#[test]
+fn a_port_that_stays_closed_gets_four_more_probes_before_tls() {
+  let (mut esp, conn) = Esp::probing(config());
+  for seq in 3..=6 {
+    esp.pass(Duration::from_millis(10));
     esp.error();
     esp.closes_udp();
+    esp.pass(Duration::from_millis(999));
     esp.quiet();
-    assert_eq!(esp.core.transport(), Some(Transport::Negotiating));
-    esp.secs(1);
-    // openconnect sends no probe before its next step.
-    esp.quiet();
-    esp.input(Input::Tick);
+    esp.pass(Duration::from_millis(1));
     esp.opens();
-    assert_eq!(esp.probes().len(), 1);
-    // One of the socket that is gone.
-    let datagram = esp.answer_datagram();
-    esp.input(Input::Udp {
-      socket: UdpGen(1),
-      datagram,
-    });
-    let socket = UdpGen(1);
-    let error = NetError("Connection refused".into());
-    esp.input(Input::UdpError { socket, error });
-    esp.quiet();
-    assert!(!esp.is_up());
-    esp.answer();
-    assert!(esp.is_up(), "up: {up}");
-    assert!(!esp.logged(FALLBACK));
-    esp.input(Input::Cancel);
-    let retired = esp.retired();
-    assert!(
-      retired.contains("(the end of the session)"),
-      "the error is over: {retired}"
-    );
+    assert_eq!(esp.probes(), [seq]);
   }
+  esp.error();
+  esp.closes_udp();
+  assert_eq!(esp.elapsed(), 4.04);
+  esp.pass(Duration::from_millis(959));
+  esp.quiet();
+  esp.pass(Duration::from_millis(1));
+  assert!(esp.logged(FALLBACK));
+  esp.request(conn, TUNNEL);
+  esp.data(conn, "START_TUNNEL");
+  assert!(esp.is_running());
+  assert!(esp.retired().contains("retired after 5 s (no probe answered)"));
+  assert!(esp.retired().ends_with("5 receive errors"), "{}", esp.retired());
 }
 
 #[test]
@@ -1076,16 +1209,27 @@ fn what_the_client_drops_is_counted_and_changes_nothing() {
   esp.closes(conn);
   esp.bring_up_device();
   esp.datagram(answer);
-  let unknown = esp.seal(&[0x45; 40], 99);
-  esp.datagram(unknown);
-  esp.quiet();
+  let lines = esp.lines.len();
+  for next_header in [99, 99, 6] {
+    let unknown = esp.seal(&[0x45; 40], next_header);
+    esp.datagram(unknown);
+    esp.quiet();
+  }
+  let line = Line::error("Received ESP packet of 48 bytes with unrecognised payload type 63");
+  assert_eq!(esp.lines[lines..], [line], "the first one's");
   let counts = esp.core.counters().esp;
   assert_eq!(
     (counts.received, counts.answers, counts.unknown_spi, counts.forged),
     (1, 1, 1, 1)
   );
-  assert_eq!((counts.stale, counts.malformed), (1, 1));
+  assert_eq!((counts.stale, counts.malformed), (1, 3));
   assert!(esp.is_up());
+  // Another kind has a line of its own.
+  let datagram = esp.seal(&[17, 0, 0], 5);
+  esp.datagram(datagram);
+  assert_eq!(esp.count("LZO decompression of ESP packet failed"), 1);
+  esp.receives(60);
+  assert_eq!(esp.written(), [60]);
 }
 
 #[test]

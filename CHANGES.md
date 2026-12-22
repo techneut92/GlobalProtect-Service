@@ -1481,8 +1481,10 @@ Pull request 6b of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   the probes that bring ESP up, dead peer detection, the health check that
   leaves a lossy ESP, receive errors, and a pause that keeps the keys. When ESP
   does not come up or fails, the tunnel goes over TLS until the next
-  configuration. One line per set of keys tells how ESP did and what was
-  dropped. `core::Counters` has the ESP counts, and `Core::accepts_data` holds
+  configuration. A UDP port that opens a moment after the first probes still
+  gives ESP. One line per set of keys tells how ESP did and what was dropped or
+  could not be sent, and the first malformed packet of each kind has
+  openconnect's error line. `core::Counters` has the ESP counts, and `Core::accepts_data` holds
   for the UDP socket too. `CoreConfig::esp` takes effect, as `false` for a
   session over TLS alone.
   In `settings` the reason after a computed MTU is now "ESP disabled" for a
