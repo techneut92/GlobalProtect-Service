@@ -1290,9 +1290,9 @@ The second step of `docs/native-tunnel.md`, for tests only:
   feature, which is now also built for gpapi's own tests.
 - **Workspace:** `default-members` lists gpclient, gpservice and gpauth, so a
   build without `-p`, such as the Nix package, builds only the shipped crates
-  and none of the test features. CI checks that their normal build has
-  neither the openconnect crate's `testing` feature nor gpapi's
-  `test-support`.
+  and none of the test features. `apps/gpservice/tests/shipped_features.rs`
+  (new) checks with `cargo tree` that their normal build has neither the
+  openconnect crate's `testing` feature nor gpapi's `test-support`.
 
 ### Third-party components
 
