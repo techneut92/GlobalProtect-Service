@@ -1,0 +1,1438 @@
+//! The gateway's XML: its error forms and JavaScript answers
+//! (`gpst_xml_or_error`, `oc/gpst.c:106-356`), the HIP check answer
+//! (`:1133-1155`) and the getconfig document (`gpst_parse_config_xml`,
+//! `:518-868`).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use xml::reader::{EventReader, ParserConfig, XmlEvent};
+
+use crate::{
+  Failure, Line,
+  esp::keys::{EspKeys, Ipsec, Key, MAX_KEY},
+  esp::suite::{Cipher, Mac},
+};
+use tunnel_types::cparse::{atoi, atol, inet_pton4, inet_pton6, is_space, strtoul, until_nul};
+
+/// The deepest nesting read; the gateway's documents use four levels.
+const MAX_DEPTH: usize = 256;
+/// The path of the tunnel GET that needs no line.
+pub const STANDARD_TUNNEL_PATH: &str = "/ssl-tunnel-connect.sslvpn";
+
+/// An element of a gateway document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Element {
+  pub name: String,
+  pub attributes: Vec<(String, String)>,
+  pub children: Vec<Node>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+  Element(Element),
+  Text(String),
+}
+
+impl Element {
+  pub fn attribute(&self, name: &str) -> Option<&str> {
+    self
+      .attributes
+      .iter()
+      .find(|(have, _)| have == name)
+      .map(|(_, value)| value.as_str())
+  }
+
+  /// The child elements, in document order.
+  pub fn elements(&self) -> impl Iterator<Item = &Element> {
+    self.children.iter().filter_map(|node| match node {
+      Node::Element(element) => Some(element),
+      Node::Text(_) => None,
+    })
+  }
+
+  /// The text of the element and all its descendants, as libxml2's
+  /// `xmlNodeGetContent` gives it.
+  pub fn content(&self) -> String {
+    let mut text = String::new();
+    let mut stack: Vec<std::slice::Iter<'_, Node>> = vec![self.children.iter()];
+    while let Some(nodes) = stack.last_mut() {
+      match nodes.next() {
+        Some(Node::Text(part)) => text.push_str(part),
+        Some(Node::Element(element)) => stack.push(element.children.iter()),
+        None => {
+          stack.pop();
+        }
+      }
+    }
+    text
+  }
+}
+
+/// The first root element of `body`, parsed strictly, with an explicit stack
+/// so that no nesting can exhaust the thread's.
+fn parse_strict(body: &[u8]) -> Option<Element> {
+  let config = ParserConfig::new()
+    .whitespace_to_characters(true)
+    .cdata_to_characters(true)
+    .ignore_comments(true)
+    .trim_whitespace(false);
+  let reader = EventReader::new_with_config(body, config);
+  let mut stack: Vec<Element> = Vec::new();
+  for event in reader {
+    match event.ok()? {
+      XmlEvent::StartElement { name, attributes, .. } => {
+        if stack.len() >= MAX_DEPTH {
+          return None;
+        }
+        stack.push(Element {
+          name: name.local_name,
+          attributes: attributes
+            .into_iter()
+            .map(|attribute| (attribute.name.local_name, attribute.value))
+            .collect(),
+          children: Vec::new(),
+        });
+      }
+      XmlEvent::EndElement { .. } => {
+        let done = stack.pop()?;
+        match stack.last_mut() {
+          Some(parent) => parent.children.push(Node::Element(done)),
+          None => return Some(done),
+        }
+      }
+      XmlEvent::Characters(text) | XmlEvent::CData(text) | XmlEvent::Whitespace(text) => {
+        if let Some(parent) = stack.last_mut() {
+          parent.children.push(Node::Text(text));
+        }
+      }
+      XmlEvent::EndDocument => return None,
+      _ => {}
+    }
+  }
+  None
+}
+
+/// Whether `rest`, after an `&`, starts a character or entity reference.
+fn starts_reference(rest: &[u8]) -> bool {
+  let Some(end) = rest.iter().position(|byte| *byte == b';') else {
+    return false;
+  };
+  let name = rest.get(..end).unwrap_or_default();
+  match name.split_first() {
+    Some((b'#', number)) => match number.split_first() {
+      Some((b'x', hex)) => !hex.is_empty() && hex.iter().all(u8::is_ascii_hexdigit),
+      _ => !number.is_empty() && number.iter().all(u8::is_ascii_digit),
+    },
+    Some((first, rest)) => {
+      (first.is_ascii_alphabetic() || matches!(first, b'_' | b':'))
+        && rest
+          .iter()
+          .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.' | b'-'))
+    }
+    None => false,
+  }
+}
+
+/// The one recovery pass: without a byte-order mark, and with each `&` that
+/// starts no reference escaped.
+fn recovered(body: &[u8]) -> Vec<u8> {
+  let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+  let mut out = Vec::with_capacity(body.len());
+  for (at, byte) in body.iter().enumerate() {
+    let rest = body.get(at.saturating_add(1)..).unwrap_or_default();
+    if *byte == b'&' && !starts_reference(rest) {
+      out.extend_from_slice(b"&amp;");
+    } else {
+      out.push(*byte);
+    }
+  }
+  out
+}
+
+/// The root element of `body`, or None when it is not XML even after the
+/// recovery pass.
+pub fn document(body: &[u8]) -> Option<Element> {
+  parse_strict(body).or_else(|| parse_strict(&recovered(body)))
+}
+
+/// libxml2's view of a body: up to its first NUL.
+fn c_text(body: &[u8]) -> &[u8] {
+  until_nul(body)
+}
+
+/// openconnect's handling of a gateway error text (`oc/gpst.c:332-350`).
+fn error_text<T>(text: &str, lines: &mut Vec<Line>) -> Result<T, Failure> {
+  match text {
+    "GlobalProtect gateway does not exist" | "GlobalProtect portal does not exist" => {
+      lines.push(Line::debug(text));
+      Err(Failure::NoSuchGateway)
+    }
+    "Invalid authentication cookie"
+    | "Portal name not found"
+    | "Valid client certificate is required"
+    | "Allow Automatic Restoration of SSL VPN is disabled" => {
+      lines.push(Line::error(text));
+      Err(Failure::Refused)
+    }
+    _ => {
+      lines.push(Line::error(text));
+      Err(Failure::Invalid)
+    }
+  }
+}
+
+/// openconnect's `gpst_xml_or_error`: the error forms first, then `parse`
+/// for any other document. `body` is None when the request ended without
+/// one, as after a redirect.
+pub fn xml_or_error<T>(
+  body: Option<&[u8]>,
+  lines: &mut Vec<Line>,
+  parse: impl FnOnce(&Element, &mut Vec<Line>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+  let Some(body) = body else {
+    lines.push(Line::error("Empty response from server"));
+    return Err(Failure::Invalid);
+  };
+  let body = c_text(body);
+  let Some(root) = document(body) else {
+    return javascript(body, lines);
+  };
+  let result = match root.name.as_str() {
+    "response" if root.attribute("status") == Some("error") => {
+      if let Some(error) = root.elements().find(|child| child.name == "error") {
+        return error_text(&error.content(), lines);
+      }
+      Err(Failure::Invalid)
+    }
+    "prelogin-response" => {
+      let mut failed = false;
+      let mut message = None;
+      for child in root.elements() {
+        if child.name == "status" {
+          failed = child.content() != "Success";
+        } else if child.name == "msg" {
+          message = Some(child.content());
+        }
+      }
+      if failed {
+        return match message {
+          Some(message) => error_text(&message, lines),
+          None => Err(Failure::Invalid),
+        };
+      }
+      parse(&root, lines)
+    }
+    "challenge" => Err(Failure::Invalid),
+    "html" => {
+      if let Some(body) = root.elements().find(|child| child.name == "body") {
+        let text = body.content();
+        return javascript(c_text(text.as_bytes()), lines);
+      }
+      Err(Failure::Invalid)
+    }
+    _ => parse(&root, lines),
+  };
+  if matches!(result, Err(Failure::Invalid)) {
+    lines.push(Line::error("Failed to parse XML server response"));
+  }
+  result
+}
+
+/// What `parse_javascript` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Javascript {
+  /// `Error` rather than `Challenge`.
+  pub error: bool,
+  pub message: Vec<u8>,
+  pub input: Vec<u8>,
+}
+
+/// The JavaScript answer as openconnect's `parse_javascript` reads it
+/// (`oc/gpst.c:142-211`).
+pub fn parse_javascript(text: &[u8]) -> Option<Javascript> {
+  const STATUS: &[u8] = b"var respStatus = \"";
+  const PROMPT: &[u8] = b"var respMsg = \"";
+  const INPUT: &[u8] = b"thisForm.inputStr.value = \"";
+  let text = c_text(text);
+  let byte = |at: usize| text.get(at).copied().unwrap_or(0);
+  let find = |from: usize, wanted: u8| {
+    text
+      .get(from..)
+      .and_then(|rest| rest.iter().position(|byte| *byte == wanted))
+      .and_then(|offset| from.checked_add(offset))
+  };
+  let skip = |mut at: usize, semicolons: bool| {
+    while (semicolons && byte(at) == b';') || is_space(byte(at)) {
+      at = at.checked_add(1)?;
+    }
+    Some(at)
+  };
+  let expect = |at: usize, wanted: &[u8]| {
+    text
+      .get(at..)
+      .filter(|rest| rest.starts_with(wanted))
+      .and_then(|_| at.checked_add(wanted.len()))
+  };
+
+  let at = skip(0, false)?;
+  let start = expect(at, STATUS)?;
+  let end = find(start, b'"')?;
+  let status = text.get(start..).unwrap_or_default();
+  let error = if status.starts_with(b"Challeng") {
+    false
+  } else if status.starts_with(b"Error") {
+    true
+  } else {
+    return None;
+  };
+
+  let at = skip(end.checked_add(1)?, true)?;
+  let start = expect(at, PROMPT)?;
+  let mut end = start;
+  loop {
+    end = find(end.checked_add(1)?, b'"')?;
+    if byte(end.checked_sub(1)?) != b'\\' {
+      break;
+    }
+  }
+  let quoted = text.get(start.checked_sub(1)?..=end)?;
+  let message = json_string(quoted).unwrap_or_else(|| {
+    quoted
+      .get(1..quoted.len().saturating_sub(1))
+      .unwrap_or_default()
+      .to_vec()
+  });
+
+  let at = skip(end.checked_add(1)?, true)?;
+  let start = expect(at, INPUT)?;
+  let end = find(start, b'"')?;
+  let input = text.get(start..end)?.to_vec();
+  let at = skip(end.checked_add(1)?, true)?;
+  if at != text.len() {
+    return None;
+  }
+  Some(Javascript { error, message, input })
+}
+
+/// The string a JSON document that is one string literal holds, decoded as
+/// openconnect's bundled `json.c` decodes it; None if `quoted` is not one.
+pub fn json_string(quoted: &[u8]) -> Option<Vec<u8>> {
+  let (&b'"', mut rest) = quoted.split_first()? else {
+    return None;
+  };
+  let mut out = Vec::new();
+  let hex4 = |digits: &[u8]| -> Option<u32> {
+    let digits = digits.get(..4)?;
+    digits.iter().try_fold(0u32, |value, digit| {
+      Some(value.checked_mul(16)? | char::from(*digit).to_digit(16)?)
+    })
+  };
+  loop {
+    let (&byte, after) = rest.split_first()?;
+    rest = after;
+    match byte {
+      b'"' => return rest.is_empty().then_some(out),
+      b'\\' => {
+        let (&escape, after) = rest.split_first()?;
+        rest = after;
+        match escape {
+          b'b' => out.push(0x08),
+          b'f' => out.push(0x0c),
+          b'n' => out.push(b'\n'),
+          b'r' => out.push(b'\r'),
+          b't' => out.push(b'\t'),
+          b'u' => {
+            let mut code = hex4(rest)?;
+            rest = rest.get(4..)?;
+            if code & 0xf800 == 0xd800 {
+              if rest.len() < 6 || !rest.starts_with(b"\\u") {
+                return None;
+              }
+              let low = hex4(rest.get(2..)?)?;
+              rest = rest.get(6..)?;
+              code = 0x10000 | ((code & 0x3ff) << 10) | (low & 0x3ff);
+            }
+            let mut utf8 = [0u8; 4];
+            let len = encode_utf8(code, &mut utf8);
+            out.extend_from_slice(utf8.get(..len)?);
+          }
+          other => out.push(other),
+        }
+      }
+      other => out.push(other),
+    }
+  }
+}
+
+/// json.c's UTF-8 encoding of a code point, surrogates included.
+fn encode_utf8(code: u32, out: &mut [u8; 4]) -> usize {
+  let byte = |value: u32| (value & 0xff) as u8;
+  if code <= 0x7f {
+    out[0] = byte(code);
+    1
+  } else if code <= 0x7ff {
+    out[0] = byte(0xc0 | (code >> 6));
+    out[1] = byte(0x80 | (code & 0x3f));
+    2
+  } else if code <= 0xffff {
+    out[0] = byte(0xe0 | (code >> 12));
+    out[1] = byte(0x80 | ((code >> 6) & 0x3f));
+    out[2] = byte(0x80 | (code & 0x3f));
+    3
+  } else {
+    out[0] = byte(0xf0 | (code >> 18));
+    out[1] = byte(0x80 | ((code >> 12) & 0x3f));
+    out[2] = byte(0x80 | ((code >> 6) & 0x3f));
+    out[3] = byte(0x80 | (code & 0x3f));
+    4
+  }
+}
+
+/// A body that is not XML, read as JavaScript. No request of the tunnel
+/// takes a challenge, so every form fails.
+fn javascript<T>(body: &[u8], lines: &mut Vec<Line>) -> Result<T, Failure> {
+  match parse_javascript(body) {
+    Some(Javascript {
+      error: true, message, ..
+    }) => {
+      lines.push(Line::error(String::from_utf8_lossy(c_text(&message))));
+    }
+    Some(Javascript {
+      error: false, message, ..
+    }) => {
+      lines.push(Line::debug(format!(
+        "Challenge: {}",
+        String::from_utf8_lossy(c_text(&message))
+      )));
+    }
+    None => {
+      lines.push(Line::error("Failed to parse non-XML server response"));
+      lines.push(Line::debug(format!("The response was {} bytes long", body.len())));
+    }
+  }
+  Err(Failure::Invalid)
+}
+
+/// The answer to `hipreportcheck.esp`: whether a report is needed.
+pub fn hip_check(body: Option<&[u8]>, lines: &mut Vec<Line>) -> Result<bool, Failure> {
+  xml_or_error(body, lines, |root, _| {
+    if root.name != "response" {
+      return Err(Failure::Invalid);
+    }
+    let needed = root
+      .elements()
+      .find(|child| child.name == "hip-report-needed")
+      .ok_or(Failure::Invalid)?;
+    match needed.content().as_str() {
+      "no" => Ok(false),
+      "yes" => Ok(true),
+      _ => Err(Failure::Invalid),
+    }
+  })
+}
+
+/// The answer to `hipreport.esp` or `logout.esp`: any document that is not
+/// an error.
+pub fn any_document(body: Option<&[u8]>, lines: &mut Vec<Line>) -> Result<(), Failure> {
+  xml_or_error(body, lines, |_, _| Ok(()))
+}
+
+/// What the getconfig parser needs of the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context<'a> {
+  /// False when IPv6 is disabled.
+  pub ipv6: bool,
+  /// False while ESP is off for the attempt.
+  pub esp: bool,
+  /// The numeric address of the connected gateway.
+  pub peer: Option<&'a str>,
+}
+
+/// A getconfig document, read as openconnect reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayConfig {
+  pub addr: Option<String>,
+  pub netmask: Option<String>,
+  pub addr6: Option<String>,
+  pub mtu: i32,
+  pub lifetime: Option<i32>,
+  pub user_expires: Option<i64>,
+  pub lifetime_notify_prior: Option<i32>,
+  pub lifetime_notify_message: Option<String>,
+  pub idle_timeout: Option<i32>,
+  pub tunnel_path: Option<String>,
+  pub timeout: Option<i32>,
+  /// At most three, `<dns>` and `<dns-v6>` together, without duplicates.
+  pub dns: Vec<String>,
+  pub wins: [Option<String>; 3],
+  pub domain: Option<String>,
+  /// In openconnect's list order: the last one received first.
+  pub split_includes: Vec<String>,
+  pub split_excludes: Vec<String>,
+  /// The CSTP options for the script, in openconnect's list order.
+  pub options: Vec<(String, String)>,
+  /// The last usable keys of an `<ipsec>`, and its UDP port.
+  pub keys: Option<EspKeys>,
+  pub udp_port: Option<u16>,
+  /// Where ESP probes go: `<gw-address-v6>` or `<gw-address>`.
+  pub probe_target: Option<IpAddr>,
+}
+
+impl GatewayConfig {
+  /// Prepends a CSTP option, as openconnect's `add_option_steal` does.
+  fn option(&mut self, name: &str, value: &str) {
+    self.options.insert(0, (name.to_owned(), value.to_owned()));
+  }
+}
+
+/// openconnect's `xml_to_key`: `<bits>` and the hex pairs of each `<val>`.
+/// None unless the bits are a multiple of 8, the pairs number bits / 8, and
+/// they fit openconnect's 64-byte buffer.
+fn key(element: &Element) -> Option<Key> {
+  let mut expected: Option<i32> = None;
+  let mut bytes = Vec::new();
+  let mut pairs = 0usize;
+  for child in element.elements() {
+    if child.name == "bits" {
+      let bits = atoi(child.content().as_bytes());
+      if bits & 7 != 0 {
+        return None;
+      }
+      expected = Some(bits >> 3);
+    } else if child.name == "val" {
+      let text = child.content();
+      for [high, low] in c_text(text.as_bytes()).as_chunks::<2>().0 {
+        pairs = pairs.saturating_add(1);
+        if bytes.len() < MAX_KEY {
+          bytes.push(nybble(*high) << 4 | nybble(*low));
+        }
+      }
+    }
+  }
+  let expected = usize::try_from(expected?).ok()?;
+  (pairs == expected && pairs <= MAX_KEY).then_some(Key(bytes))
+}
+
+/// openconnect's `nybble`: 0 for a byte that is not hex.
+fn nybble(byte: u8) -> u8 {
+  char::from(byte)
+    .to_digit(16)
+    .and_then(|digit| u8::try_from(digit).ok())
+    .unwrap_or(0)
+}
+
+/// An SPI as `htonl(strtoul(s, NULL, 16))` reads it: its low 32 bits, with
+/// a warning when there are more.
+fn spi(text: &str, lines: &mut Vec<Line>) -> u32 {
+  let (value, _) = strtoul(text.as_bytes(), 16);
+  let low = (value & 0xffff_ffff) as u32;
+  if u64::from(low) != value {
+    lines.push(Line::warning(format!(
+      "ESP SPI '{text}' does not fit in 32 bits; using its low 32 bits, 0x{low:08x}"
+    )));
+  }
+  low
+}
+
+/// One `<ipsec>` element (`oc/gpst.c:676-711`).
+fn ipsec(element: &Element, lines: &mut Vec<Line>) -> Ipsec {
+  let mut ipsec = Ipsec::default();
+  for member in element.elements() {
+    let text = || member.content();
+    match member.name.as_str() {
+      // openconnect keeps the low 16 bits, as htons() does.
+      "udp-port" => ipsec.udp_port = Some((atoi(text().as_bytes()) & 0xffff) as u16),
+      "enc-algo" => {
+        let name = text();
+        ipsec.cipher = Cipher::from_name(&name);
+        if ipsec.cipher.is_none() {
+          lines.push(Line::error(format!("Unknown ESP encryption algorithm: {name}")));
+        }
+      }
+      "hmac-algo" => {
+        let name = text();
+        ipsec.mac = Mac::from_name(&name);
+        if ipsec.mac.is_none() {
+          lines.push(Line::error(format!("Unknown ESP MAC algorithm: {name}")));
+        }
+      }
+      "c2s-spi" => ipsec.spi_out = Some(spi(&text(), lines)),
+      "s2c-spi" => ipsec.spi_in = Some(spi(&text(), lines)),
+      "ekey-c2s" => ipsec.enc_out = key(member),
+      "ekey-s2c" => ipsec.enc_in = key(member),
+      "akey-c2s" => ipsec.mac_out = key(member),
+      "akey-s2c" => ipsec.mac_in = key(member),
+      "ipsec-mode" => {
+        let mode = text();
+        if mode != "esp-tunnel" {
+          lines.push(Line::error(format!(
+            "GlobalProtect config sent ipsec-mode={mode} (expected esp-tunnel)"
+          )));
+        }
+      }
+      _ => {}
+    }
+  }
+  ipsec
+}
+
+/// The elements openconnect ignores without a line (`oc/gpst.c:739-749`),
+/// and those that serve only NLB.
+const IGNORED: &[&str] = &[
+  "need-tunnel",
+  "bw-c2s",
+  "bw-s2c",
+  "default-gateway-v6",
+  "no-direct-access-to-local-network",
+  "ip-address-preferred",
+  "ip-address-v6-preferred",
+  "ipv6-connection",
+  "portal",
+  "user",
+  "use-ssl-tunnel",
+  "valid-period",
+  "default-gateway",
+  "in-tunnel-gw-cert-chksum",
+];
+
+/// The elements that make a gateway NLB, which the engine does not serve.
+const NLB: &[&str] = &["hs-key", "enc-hs-key", "tunnel-opaque"];
+
+/// A getconfig document, from its root (`gpst_parse_config_xml`).
+pub fn getconfig(root: &Element, context: Context<'_>, lines: &mut Vec<Line>) -> Result<GatewayConfig, Failure> {
+  if root.name != "response" {
+    return Err(Failure::Invalid);
+  }
+  let mut config = GatewayConfig::default();
+  let mut nlb = false;
+  let mut gw4: Option<Ipv4Addr> = None;
+  let mut gw6: Option<Ipv6Addr> = None;
+  for element in root.elements() {
+    let name = element.name.as_str();
+    let text = || element.content();
+    match name {
+      "ip-address" => {
+        let addr = text();
+        config.option("ipaddr", &addr);
+        config.addr = Some(addr);
+      }
+      "ip-address-v6" => {
+        if context.ipv6 {
+          let addr = text();
+          config.option("ipaddr6", &addr);
+          config.addr6 = Some(addr);
+        }
+      }
+      "netmask" => {
+        let netmask = text();
+        config.option("netmask", &netmask);
+        config.netmask = Some(netmask);
+      }
+      "mtu" => config.mtu = atoi(text().as_bytes()),
+      "lifetime" => config.lifetime = Some(atoi(text().as_bytes())),
+      "user-expires" | "user_expires" => config.user_expires = Some(atol(text().as_bytes())),
+      "lifetime-notify-prior" => config.lifetime_notify_prior = Some(atoi(text().as_bytes())),
+      "lifetime-notify-message" => config.lifetime_notify_message = Some(text()),
+      "quarantine" => {
+        let value = text();
+        if value != "no" {
+          lines.push(Line::debug(format!(
+            "WARNING: Config XML contains <quarantine> tag with value of \"{value}\". \
+VPN connectivity may be disabled or limited."
+          )));
+        }
+      }
+      "disconnect-on-idle" => {
+        let seconds = atoi(text().as_bytes());
+        lines.push(Line::info(format!(
+          "Idle timeout is {} minutes.",
+          seconds.wrapping_div(60)
+        )));
+        config.idle_timeout = Some(seconds);
+      }
+      "ssl-tunnel-url" => {
+        let path = text();
+        if path.chars().any(|c| c == ' ' || c.is_control()) {
+          return Err(Failure::Invalid);
+        }
+        if path != STANDARD_TUNNEL_PATH {
+          lines.push(Line::info(format!("Non-standard SSL tunnel path: {path}")));
+        }
+        config.tunnel_path = Some(path);
+      }
+      "timeout" => {
+        let seconds = atoi(text().as_bytes());
+        lines.push(Line::info(format!(
+          "Tunnel timeout (rekey interval) is {} minutes.",
+          seconds.wrapping_div(60)
+        )));
+        config.timeout = Some(seconds);
+      }
+      "gw-address" => {
+        if let Some(addr) = inet_pton4(text().as_bytes()) {
+          gw4 = Some(addr);
+        }
+      }
+      "gw-address-v6" => {
+        if let Some(addr) = inet_pton6(text().as_bytes()) {
+          gw6 = Some(addr);
+        }
+      }
+      "connected-gw-ip" => {
+        let connected = text();
+        if let Some(peer) = context.peer
+          && connected != peer
+        {
+          lines.push(Line::debug(format!(
+            "Config XML <connected-gw-ip> address ({connected}) differs from external gateway address ({peer}). \
+Please report this to <openconnect-devel@lists.infradead.org>, including any problems with ESP or other \
+apparent loss of connectivity or performance."
+          )));
+        }
+      }
+      "dns" | "dns-v6" => {
+        for member in element.elements() {
+          if config.dns.len() >= 3 {
+            break;
+          }
+          if member.name == "member" {
+            let server = member.content();
+            if !config.dns.contains(&server) {
+              config.option("DNS", &server);
+              config.dns.push(server);
+            }
+          }
+        }
+      }
+      "wins" => {
+        let mut index = 0usize;
+        for member in element.elements() {
+          if index >= config.wins.len() {
+            break;
+          }
+          if member.name == "member" {
+            let server = member.content();
+            config.option("WINS", &server);
+            if let Some(slot) = config.wins.get_mut(index) {
+              *slot = Some(server);
+            }
+            index = index.saturating_add(1);
+          }
+        }
+      }
+      "dns-suffix" => {
+        let members: Vec<String> = element
+          .elements()
+          .filter(|member| member.name == "member")
+          .map(Element::content)
+          .collect();
+        if !members.is_empty() {
+          let domain = members.join(" ");
+          config.option("search", &domain);
+          config.domain = Some(domain);
+        }
+      }
+      "access-routes" | "access-routes-v6" | "exclude-access-routes" | "exclude-access-routes-v6" => {
+        let exclude = name.starts_with('e');
+        for member in element.elements().filter(|member| member.name == "member") {
+          let route = member.content();
+          if exclude {
+            config.option("split-exclude", &route);
+            config.split_excludes.insert(0, route);
+          } else {
+            config.option("split-include", &route);
+            config.split_includes.insert(0, route);
+          }
+        }
+      }
+      "ipsec" => {
+        if context.esp {
+          let parsed = ipsec(element, lines);
+          match EspKeys::from_ipsec(&parsed, lines) {
+            Some(keys) => config.keys = Some(keys),
+            None => lines.push(Line::error(
+              "Server's ESP configuration is incomplete or uses unknown algorithms.",
+            )),
+          }
+          if parsed.udp_port.is_some() {
+            config.udp_port = parsed.udp_port;
+          }
+        }
+      }
+      _ if NLB.contains(&name) => nlb = true,
+      _ if IGNORED.contains(&name) => {}
+      _ => {
+        let content = text();
+        if name.contains('6') {
+          lines.push(Line::error(format!(
+            "Potential IPv6-related GlobalProtect config tag <{name}>: {content}"
+          )));
+        } else {
+          lines.push(Line::debug(format!(
+            "Unknown GlobalProtect config tag <{name}>: {content}"
+          )));
+        }
+      }
+    }
+  }
+  if nlb {
+    return Err(Failure::NotSupported("NLB gateway".into()));
+  }
+  if config.keys.is_some() {
+    if let (Some(gw6), Some(_)) = (gw6, &config.addr6) {
+      config.probe_target = Some(IpAddr::V6(gw6));
+      lines.push(Line::info("ESP magic selected from gw-address-v6"));
+    } else if let (Some(gw4), Some(_)) = (gw4, &config.addr) {
+      config.probe_target = Some(IpAddr::V4(gw4));
+      lines.push(Line::info("ESP magic selected from gw-address"));
+    } else {
+      config.keys = None;
+    }
+  }
+  if config.keys.is_none() && context.esp {
+    lines.push(Line::error(
+      "Did not receive ESP keys and matching gateway in GlobalProtect config; tunnel will be TLS only.",
+    ));
+  }
+  Ok(config)
+}
+
+/// The answer to `getconfig.esp`: the document, or the failure openconnect
+/// gives, "errors getting SSL/VPN config" as a refused cookie included.
+pub fn getconfig_answer(
+  body: Option<&[u8]>,
+  context: Context<'_>,
+  lines: &mut Vec<Line>,
+) -> Result<GatewayConfig, Failure> {
+  let result = xml_or_error(body, lines, |root, lines| getconfig(root, context, lines));
+  match result {
+    Err(Failure::Invalid) if body.map(c_text) == Some(b"errors getting SSL/VPN config") => Err(Failure::Refused),
+    other => other,
+  }
+}
+
+#[cfg(test)]
+#[allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::indexing_slicing,
+  clippy::arithmetic_side_effects
+)]
+mod tests {
+  use super::*;
+  use crate::{Level, esp::suite::Suite};
+
+  const CONTEXT: Context<'static> = Context {
+    ipv6: true,
+    esp: true,
+    peer: Some("192.0.2.10"),
+  };
+
+  fn texts(lines: &[Line]) -> Vec<String> {
+    lines.iter().map(|line| line.text.clone()).collect()
+  }
+
+  fn parse(inner: &str) -> (Result<GatewayConfig, Failure>, Vec<Line>) {
+    config_in(inner, CONTEXT)
+  }
+
+  fn config_in(inner: &str, context: Context<'_>) -> (Result<GatewayConfig, Failure>, Vec<Line>) {
+    let body = format!("<?xml version=\"1.0\"?>\n<response status=\"success\">{inner}</response>");
+    let mut lines = Vec::new();
+    let result = getconfig_answer(Some(body.as_bytes()), context, &mut lines);
+    (result, lines)
+  }
+
+  fn ok(inner: &str) -> (GatewayConfig, Vec<Line>) {
+    let (result, lines) = parse(inner);
+    (result.unwrap(), lines)
+  }
+
+  const ADDRESS: &str = "<ip-address>10.0.0.2</ip-address><netmask>255.255.255.255</netmask>";
+
+  const ESP: &str = "<gw-address>10.99.0.1</gw-address><ipsec><udp-port>4501</udp-port>\
+<ipsec-mode>esp-tunnel</ipsec-mode><enc-algo>aes-128-cbc</enc-algo><hmac-algo>sha1</hmac-algo>\
+<c2s-spi>0x1a2b3c4d</c2s-spi><s2c-spi>0x5e6f7a8b</s2c-spi>\
+<akey-s2c><bits>160</bits><val>1413121110090807060504030201000f0e0d0c0b</val></akey-s2c>\
+<ekey-s2c><bits>128</bits><val>ffeeddccbbaa99887766554433221100</val></ekey-s2c>\
+<akey-c2s><bits>160</bits><val>0102030405060708090a0b0c0d0e0f1011121314</val></akey-c2s>\
+<ekey-c2s><bits>128</bits><val>00112233445566778899aabbccddeeff</val></ekey-c2s></ipsec>";
+
+  #[test]
+  fn addresses_and_numbers_are_read_as_openconnect_reads_them() {
+    let (config, _) = ok(&format!(
+      "{ADDRESS}<ip-address-v6>fd00::2</ip-address-v6><mtu>1400</mtu><lifetime>86400</lifetime>\
+<user-expires>1767225600</user-expires><lifetime-notify-prior>3600</lifetime-notify-prior>\
+<lifetime-notify-message>soon</lifetime-notify-message>"
+    ));
+    assert_eq!(config.addr.as_deref(), Some("10.0.0.2"));
+    assert_eq!(config.netmask.as_deref(), Some("255.255.255.255"));
+    assert_eq!(config.addr6.as_deref(), Some("fd00::2"));
+    assert_eq!(config.mtu, 1400);
+    assert_eq!(config.lifetime, Some(86400));
+    assert_eq!(config.user_expires, Some(1767225600));
+    assert_eq!(config.lifetime_notify_prior, Some(3600));
+    assert_eq!(config.lifetime_notify_message.as_deref(), Some("soon"));
+    let (config, _) = ok(&format!(
+      "{ADDRESS}<mtu>abc</mtu><lifetime>12x</lifetime><user_expires>-5</user_expires>"
+    ));
+    assert_eq!(
+      (config.mtu, config.lifetime, config.user_expires),
+      (0, Some(12), Some(-5))
+    );
+    let (config, _) = ok(ADDRESS);
+    assert_eq!((config.mtu, config.lifetime, config.timeout), (0, None, None));
+  }
+
+  #[test]
+  fn ipv6_is_skipped_when_disabled() {
+    let context = Context { ipv6: false, ..CONTEXT };
+    let (config, _) = config_in(&format!("{ADDRESS}<ip-address-v6>fd00::2</ip-address-v6>"), context);
+    let config = config.unwrap();
+    assert_eq!(config.addr6, None);
+    assert!(!config.options.iter().any(|(name, _)| name == "ipaddr6"));
+  }
+
+  #[test]
+  fn later_elements_override_earlier_ones() {
+    let (config, _) = ok(
+      "<ip-address>10.0.0.9</ip-address><mtu>1200</mtu><ip-address>10.0.0.2</ip-address>\
+<mtu>1400</mtu><dns-suffix><member>a.example.com</member></dns-suffix>\
+<dns-suffix><member>b.example.com</member></dns-suffix>",
+    );
+    assert_eq!(config.addr.as_deref(), Some("10.0.0.2"));
+    assert_eq!(config.mtu, 1400);
+    assert_eq!(config.domain.as_deref(), Some("b.example.com"));
+    assert_eq!(
+      config.options,
+      [
+        ("search".to_string(), "b.example.com".to_string()),
+        ("search".into(), "a.example.com".into()),
+        ("ipaddr".into(), "10.0.0.2".into()),
+        ("ipaddr".into(), "10.0.0.9".into())
+      ]
+    );
+  }
+
+  #[test]
+  fn timers_are_read_as_atoi_and_logged() {
+    let (config, lines) = ok(&format!(
+      "{ADDRESS}<timeout>10800</timeout><disconnect-on-idle>3599</disconnect-on-idle>"
+    ));
+    assert_eq!(config.timeout, Some(10800));
+    assert_eq!(config.idle_timeout, Some(3599));
+    let lines = texts(&lines);
+    assert!(lines.contains(&"Tunnel timeout (rekey interval) is 180 minutes.".to_string()));
+    assert!(lines.contains(&"Idle timeout is 59 minutes.".to_string()));
+    let (config, lines) = ok(&format!("{ADDRESS}<timeout>abc</timeout>"));
+    assert_eq!(config.timeout, Some(0));
+    assert!(texts(&lines).contains(&"Tunnel timeout (rekey interval) is 0 minutes.".to_string()));
+    let (config, _) = ok(&format!("{ADDRESS}<timeout>-90</timeout>"));
+    assert_eq!(config.timeout, Some(-90));
+  }
+
+  #[test]
+  fn the_tunnel_path_is_used_as_given_unless_it_breaks_the_request_line() {
+    let (config, lines) = ok(&format!(
+      "{ADDRESS}<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>"
+    ));
+    assert_eq!(config.tunnel_path.as_deref(), Some(STANDARD_TUNNEL_PATH));
+    assert!(!texts(&lines).iter().any(|line| line.starts_with("Non-standard")));
+    let (config, lines) = ok(&format!("{ADDRESS}<ssl-tunnel-url>/other?x=1</ssl-tunnel-url>"));
+    assert_eq!(config.tunnel_path.as_deref(), Some("/other?x=1"));
+    let line = lines.iter().find(|line| line.text.starts_with("Non-standard")).unwrap();
+    assert_eq!(
+      (line.text.as_str(), line.level),
+      ("Non-standard SSL tunnel path: /other?x=1", Level::Info)
+    );
+    for bad in ["/a b", "/a&#9;b", "/a&#10;b", "/a&#127;"] {
+      let (result, lines) = parse(&format!("{ADDRESS}<ssl-tunnel-url>{bad}</ssl-tunnel-url>"));
+      assert_eq!(result, Err(Failure::Invalid), "{bad}");
+      assert!(texts(&lines).contains(&"Failed to parse XML server response".to_string()));
+    }
+    let (config, _) = ok(ADDRESS);
+    assert_eq!(config.tunnel_path, None, "the path in use stays");
+  }
+
+  #[test]
+  fn dns_servers_are_shared_deduplicated_and_at_most_three() {
+    let (config, _) = ok(&format!(
+      "{ADDRESS}<dns><member>10.0.0.53</member><member>10.0.0.53</member><member>10.0.0.54</member></dns>\
+<dns-v6><member>fd00::53</member><member>10.0.0.55</member></dns-v6>"
+    ));
+    assert_eq!(config.dns, ["10.0.0.53", "10.0.0.54", "fd00::53"]);
+    let dns: Vec<_> = config.options.iter().filter(|(name, _)| name == "DNS").collect();
+    assert_eq!(dns.len(), 3);
+  }
+
+  #[test]
+  fn wins_restarts_its_index_for_each_element() {
+    let (config, _) = ok(&format!(
+      "{ADDRESS}<wins><member>a</member><member>b</member><member>c</member><member>d</member></wins>\
+<wins><member>e</member></wins>"
+    ));
+    assert_eq!(config.wins, [Some("e".into()), Some("b".into()), Some("c".into())]);
+    assert_eq!(config.options.iter().filter(|(name, _)| name == "WINS").count(), 4);
+  }
+
+  #[test]
+  fn suffixes_are_joined_with_spaces() {
+    let (config, _) = ok(&format!(
+      "{ADDRESS}<dns-suffix><member>a.example.com</member><member>b.example.com</member></dns-suffix>"
+    ));
+    assert_eq!(config.domain.as_deref(), Some("a.example.com b.example.com"));
+    let (config, _) = ok(&format!("{ADDRESS}<dns-suffix><member></member></dns-suffix>"));
+    assert_eq!(
+      config.domain.as_deref(),
+      Some(""),
+      "a member, even empty, sets the domain"
+    );
+    let (config, _) = ok(&format!("{ADDRESS}<dns-suffix></dns-suffix>"));
+    assert_eq!(config.domain, None);
+  }
+
+  #[test]
+  fn route_order_is_reversed_and_lists_are_prepended() {
+    let (config, _) = ok(&format!(
+      "{ADDRESS}<access-routes><member>a</member><member>b</member></access-routes>\
+<exclude-access-routes><member>x</member></exclude-access-routes>\
+<access-routes-v6><member>c</member></access-routes-v6>\
+<exclude-access-routes-v6><member>y</member></exclude-access-routes-v6>"
+    ));
+    assert_eq!(config.split_includes, ["c", "b", "a"]);
+    assert_eq!(config.split_excludes, ["y", "x"]);
+  }
+
+  #[test]
+  fn esp_keys_and_target_come_from_the_document() {
+    let (config, lines) = ok(&format!("{ADDRESS}{ESP}"));
+    let keys = config.keys.unwrap();
+    assert_eq!(keys.suite, Suite::Aes128CbcSha1);
+    assert_eq!((keys.spi_out, keys.spi_in), (0x1a2b3c4d, 0x5e6f7a8b));
+    assert_eq!(keys.outbound.enc[0], 0x00);
+    assert_eq!(keys.inbound.enc[0], 0xff);
+    assert_eq!(keys.outbound.mac[0], 0x01);
+    assert_eq!(keys.inbound.mac[0], 0x14);
+    assert_eq!(config.udp_port, Some(4501));
+    assert_eq!(config.probe_target, Some("10.99.0.1".parse().unwrap()));
+    assert_eq!(texts(&lines), ["ESP magic selected from gw-address"]);
+  }
+
+  #[test]
+  fn the_ipv6_probe_address_wins_with_an_ipv6_client() {
+    let esp = ESP.replace(
+      "<gw-address>10.99.0.1</gw-address>",
+      "<gw-address>10.99.0.1</gw-address><gw-address-v6>fd00:99::1</gw-address-v6>",
+    );
+    let (config, lines) = ok(&format!("{ADDRESS}<ip-address-v6>fd00::2</ip-address-v6>{esp}"));
+    assert_eq!(config.probe_target, Some("fd00:99::1".parse().unwrap()));
+    assert!(texts(&lines).contains(&"ESP magic selected from gw-address-v6".to_string()));
+    let (config, _) = ok(&format!("{ADDRESS}{esp}"));
+    assert_eq!(
+      config.probe_target,
+      Some("10.99.0.1".parse().unwrap()),
+      "no IPv6 address: gw-address"
+    );
+  }
+
+  #[test]
+  fn gw_address_zero_is_a_valid_target() {
+    let esp = ESP.replace("10.99.0.1", "0.0.0.0");
+    let (config, _) = ok(&format!("{ADDRESS}{esp}"));
+    assert_eq!(config.probe_target, Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+  }
+
+  #[test]
+  fn incomplete_esp_means_tls_only() {
+    let esp = ESP.replace("<hmac-algo>sha1</hmac-algo>", "<hmac-algo>sha384</hmac-algo>");
+    let (config, lines) = ok(&format!("{ADDRESS}{esp}"));
+    assert_eq!(config.keys, None);
+    assert_eq!(
+      texts(&lines),
+      [
+        "Unknown ESP MAC algorithm: sha384",
+        "Server's ESP configuration is incomplete or uses unknown algorithms.",
+        "Did not receive ESP keys and matching gateway in GlobalProtect config; tunnel will be TLS only."
+      ]
+    );
+    assert!(lines.iter().all(|line| line.level == Level::Error && line.cause));
+
+    let no_target = ESP.replace("<gw-address>10.99.0.1</gw-address>", "");
+    let (config, lines) = ok(&format!("{ADDRESS}{no_target}"));
+    assert_eq!(config.keys, None);
+    assert_eq!(
+      texts(&lines),
+      ["Did not receive ESP keys and matching gateway in GlobalProtect config; tunnel will be TLS only."]
+    );
+
+    let (config, lines) = ok(ADDRESS);
+    assert_eq!(config.keys, None);
+    assert_eq!(lines.len(), 1, "no <ipsec> at all");
+
+    let context = Context { esp: false, ..CONTEXT };
+    let (config, lines) = config_in(&format!("{ADDRESS}{ESP}"), context);
+    assert_eq!(config.unwrap().keys, None, "ESP off: <ipsec> is not read");
+    assert!(lines.is_empty());
+  }
+
+  #[test]
+  fn keys_follow_xml_to_key() {
+    for (bad, why) in [
+      (
+        "<bits>127</bits><val>00112233445566778899aabbccddeeff</val>",
+        "bits not a multiple of 8",
+      ),
+      (
+        "<bits>128</bits><val>00112233445566778899aabbccddee</val>",
+        "too few pairs",
+      ),
+      (
+        "<bits>128</bits><val>00112233445566778899aabbccddeeff00</val>",
+        "too many pairs",
+      ),
+      ("<val>00112233445566778899aabbccddeeff</val>", "no bits"),
+      (
+        "<bits>528</bits><val>0000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000000000000000ffff</val>",
+        "over 64 bytes",
+      ),
+    ] {
+      let esp = ESP.replace("<bits>128</bits><val>00112233445566778899aabbccddeeff</val>", bad);
+      let (config, _) = ok(&format!("{ADDRESS}{esp}"));
+      assert_eq!(config.keys, None, "{why}");
+    }
+    let lenient = ESP.replace(
+      "<bits>128</bits><val>00112233445566778899aabbccddeeff</val>",
+      "<bits>128</bits><val>zz1122334455667788</val><val>99aabbccddeeff0</val>",
+    );
+    let (config, _) = ok(&format!("{ADDRESS}{lenient}"));
+    let keys = config.keys.unwrap();
+    assert_eq!(keys.outbound.enc[0], 0, "a byte that is not hex reads as 0");
+    assert_eq!(
+      keys.outbound.enc[15], 0xff,
+      "an odd last digit is dropped; the values accumulate"
+    );
+  }
+
+  #[test]
+  fn spis_read_as_strtoul_reads_them() {
+    let cases = [
+      ("0x1a2b3c4d", 0x1a2b3c4d, false),
+      ("1a2b3c4d", 0x1a2b3c4d, false),
+      ("  +0X10zz", 0x10, false),
+      ("-1", 0xffff_ffff, true),
+      ("123456789", 0x23456789, true),
+      ("xyz", 0, false),
+    ];
+    for (text, spi, warned) in cases {
+      let esp = ESP.replace("0x1a2b3c4d", text);
+      let (config, lines) = ok(&format!("{ADDRESS}{esp}"));
+      assert_eq!(config.keys.unwrap().spi_out, spi, "{text}");
+      let warning = lines.iter().find(|line| line.text.starts_with("ESP SPI"));
+      assert_eq!(warning.is_some(), warned, "{text}");
+      if let Some(warning) = warning {
+        assert!(!warning.cause);
+      }
+    }
+  }
+
+  #[test]
+  fn ipsec_mode_and_unknown_ipsec_children() {
+    let esp = ESP
+      .replace("esp-tunnel", "transport")
+      .replace("<udp-port>", "<extra>1</extra><udp-port>");
+    let (config, lines) = ok(&format!("{ADDRESS}{esp}"));
+    assert!(config.keys.is_some());
+    assert_eq!(
+      texts(&lines),
+      [
+        "GlobalProtect config sent ipsec-mode=transport (expected esp-tunnel)",
+        "ESP magic selected from gw-address"
+      ]
+    );
+    assert!(lines[0].cause);
+  }
+
+  #[test]
+  fn a_later_config_without_udp_port_has_none() {
+    let esp = ESP.replace("<udp-port>4501</udp-port>", "");
+    let (config, _) = ok(&format!("{ADDRESS}{esp}"));
+    assert_eq!(config.udp_port, None);
+    assert!(config.keys.is_some());
+    let esp = ESP.replace("<udp-port>4501</udp-port>", "<udp-port>70001</udp-port>");
+    assert_eq!(ok(&format!("{ADDRESS}{esp}")).0.udp_port, Some(4465));
+  }
+
+  #[test]
+  fn each_nlb_element_is_not_supported() {
+    for element in [
+      "<hs-key><bits>8</bits><val>00</val></hs-key>",
+      "<hs-key/>",
+      "<enc-hs-key>abc</enc-hs-key>",
+      "<tunnel-opaque><valid-period>1</valid-period></tunnel-opaque>",
+    ] {
+      let (result, _) = parse(&format!("{ADDRESS}{element}"));
+      assert_eq!(result, Err(Failure::NotSupported("NLB gateway".into())), "{element}");
+    }
+  }
+
+  #[test]
+  fn other_elements_have_openconnects_lines_or_none() {
+    let (_, lines) = ok(&format!(
+      "{ADDRESS}<valid-period>3600</valid-period><default-gateway>10.0.0.1</default-gateway>\
+<in-tunnel-gw-cert-chksum>0123</in-tunnel-gw-cert-chksum><need-tunnel>yes</need-tunnel><portal>p</portal>\
+<quarantine>no</quarantine><connected-gw-ip>192.0.2.10</connected-gw-ip>"
+    ));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+
+    let (_, lines) = ok(&format!(
+      "{ADDRESS}<quarantine>yes</quarantine><connected-gw-ip>192.0.2.1</connected-gw-ip>\
+<client-ipv6-tag>x</client-ipv6-tag><something-else><a>y</a> z</something-else>"
+    ));
+    let quarantine = &lines[0];
+    assert_eq!(quarantine.level, Level::Debug);
+    assert_eq!(
+      quarantine.text,
+      "WARNING: Config XML contains <quarantine> tag with value of \"yes\". VPN connectivity may be disabled or limited."
+    );
+    assert!(lines[1].text.starts_with(
+      "Config XML <connected-gw-ip> address (192.0.2.1) differs from external gateway address (192.0.2.10)."
+    ));
+    assert_eq!(lines[1].level, Level::Debug);
+    assert_eq!(
+      lines[2].text,
+      "Potential IPv6-related GlobalProtect config tag <client-ipv6-tag>: x"
+    );
+    assert_eq!((lines[2].level, lines[2].cause), (Level::Error, true));
+    assert_eq!(lines[3].text, "Unknown GlobalProtect config tag <something-else>: y z");
+    assert_eq!(lines[3].level, Level::Debug);
+  }
+
+  #[test]
+  fn the_root_must_be_a_response() {
+    let mut lines = Vec::new();
+    let result = getconfig_answer(
+      Some(b"<config><ip-address>10.0.0.2</ip-address></config>"),
+      CONTEXT,
+      &mut lines,
+    );
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(texts(&lines), ["Failed to parse XML server response"]);
+  }
+
+  #[test]
+  fn errors_getting_ssl_vpn_config_is_a_refused_cookie() {
+    let mut lines = Vec::new();
+    let result = getconfig_answer(Some(b"errors getting SSL/VPN config"), CONTEXT, &mut lines);
+    assert_eq!(result, Err(Failure::Refused));
+    assert_eq!(lines[0].text, "Failed to parse non-XML server response");
+  }
+
+  fn answer(body: &str) -> (Result<(), Failure>, Vec<Line>) {
+    let mut lines = Vec::new();
+    (any_document(Some(body.as_bytes()), &mut lines), lines)
+  }
+
+  #[test]
+  fn error_texts_map_to_their_failures_in_either_form() {
+    for (text, failure, level) in [
+      (
+        "GlobalProtect gateway does not exist",
+        Failure::NoSuchGateway,
+        Level::Debug,
+      ),
+      (
+        "GlobalProtect portal does not exist",
+        Failure::NoSuchGateway,
+        Level::Debug,
+      ),
+      ("Invalid authentication cookie", Failure::Refused, Level::Error),
+      ("Portal name not found", Failure::Refused, Level::Error),
+      ("Valid client certificate is required", Failure::Refused, Level::Error),
+      (
+        "Allow Automatic Restoration of SSL VPN is disabled",
+        Failure::Refused,
+        Level::Error,
+      ),
+      ("Something else", Failure::Invalid, Level::Error),
+    ] {
+      for body in [
+        format!("<response status=\"error\"><error>{text}</error></response>"),
+        format!("<prelogin-response><status>Error</status><msg>{text}</msg></prelogin-response>"),
+      ] {
+        let (result, lines) = answer(&body);
+        assert_eq!(result, Err(failure.clone()), "{body}");
+        assert_eq!(lines.len(), 1, "{body}");
+        assert_eq!((lines[0].text.as_str(), lines[0].level), (text, level));
+      }
+    }
+  }
+
+  #[test]
+  fn error_forms_without_their_text_are_invalid() {
+    let (result, lines) = answer("<response status=\"error\"><other/></response>");
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(texts(&lines), ["Failed to parse XML server response"]);
+    let (result, lines) = answer("<prelogin-response><status>Error</status></prelogin-response>");
+    assert_eq!(result, Err(Failure::Invalid));
+    assert!(lines.is_empty());
+  }
+
+  #[test]
+  fn a_prelogin_success_goes_to_the_requests_parser() {
+    let body = b"<prelogin-response><status>Success</status></prelogin-response>";
+    let mut lines = Vec::new();
+    assert_eq!(any_document(Some(body), &mut lines), Ok(()), "the logout succeeds");
+    let result = getconfig_answer(Some(body), CONTEXT, &mut lines);
+    assert_eq!(result, Err(Failure::Invalid), "getconfig needs <response>");
+    let (result, _) = answer("<prelogin-response><msg>ignored</msg></prelogin-response>");
+    assert_eq!(result, Ok(()), "no status at all");
+  }
+
+  #[test]
+  fn a_challenge_is_invalid() {
+    let (result, lines) = answer("<challenge><user>u</user><respmsg>OTP</respmsg></challenge>");
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(texts(&lines), ["Failed to parse XML server response"]);
+  }
+
+  #[test]
+  fn an_html_or_javascript_answer_is_parsed_as_openconnect_does() {
+    let script = "var respStatus = \"Error\";\nvar respMsg = \"Session expired\";\nthisForm.inputStr.value = \"x\";\n";
+    for body in [script.to_string(), format!("<html><head/><body>{script}</body></html>")] {
+      let (result, lines) = answer(&body);
+      assert_eq!(result, Err(Failure::Invalid));
+      assert_eq!(lines.len(), 1, "{body}");
+      assert_eq!(
+        (lines[0].text.as_str(), lines[0].level),
+        ("Session expired", Level::Error)
+      );
+    }
+    let (result, lines) = answer(&script.replace("Error", "Challenge"));
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(
+      (lines[0].text.as_str(), lines[0].level),
+      ("Challenge: Session expired", Level::Debug)
+    );
+    let (result, lines) = answer("<html><head/></html>");
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(texts(&lines), ["Failed to parse XML server response"]);
+    let (result, lines) = answer("not xml at all");
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(
+      texts(&lines),
+      [
+        "Failed to parse non-XML server response",
+        "The response was 14 bytes long"
+      ]
+    );
+  }
+
+  #[test]
+  fn escapes_in_the_message_decode_as_json() {
+    let script = |message: &str| {
+      format!("var respStatus = \"Error\"; var respMsg = \"{message}\"; thisForm.inputStr.value = \"\";")
+    };
+    for (message, decoded) in [
+      ("a\\\"b", "a\"b"),
+      ("tab\\there", "tab\there"),
+      ("\\u00e9t\\u00e9", "\u{e9}t\u{e9}"),
+      ("\\ud83d\\ude00", "\u{1f600}"),
+      ("odd \\q escape", "odd q escape"),
+      ("bad \\u12", "bad \\u12"),
+      ("lone \\ud800 x", "lone \\ud800 x"),
+    ] {
+      let parsed = parse_javascript(script(message).as_bytes()).unwrap_or_else(|| panic!("{message}"));
+      assert!(parsed.error);
+      assert_eq!(String::from_utf8(parsed.message).unwrap(), decoded, "{message}");
+    }
+  }
+
+  #[test]
+  fn javascript_must_match_exactly() {
+    let good = "  var respStatus = \"Challenge\";;\nvar respMsg = \"m\";\tthisForm.inputStr.value = \"i\";  ";
+    let parsed = parse_javascript(good.as_bytes()).unwrap();
+    assert_eq!(
+      (parsed.error, parsed.message, parsed.input),
+      (false, b"m".to_vec(), b"i".to_vec())
+    );
+    assert!(
+      parse_javascript(b"var respStatus = \"Challenge\"; var respMsg = \"m\"; thisForm.inputStr.value = \"i\"; x")
+        .is_none()
+    );
+    assert!(
+      parse_javascript(b"var respStatus = \"Other\"; var respMsg = \"m\"; thisForm.inputStr.value = \"i\";").is_none()
+    );
+    assert!(
+      parse_javascript(b"var respStatus = \"Error\"; var respMsg = \"\"; thisForm.inputStr.value = \"i\";").is_none(),
+      "an empty message makes openconnect search past it"
+    );
+    assert!(parse_javascript(b"var respStatus = \"Error\"; var respMsg = \"").is_none());
+    assert!(parse_javascript(b"").is_none());
+    let nul = b"var respStatus = \"Error\"; var respMsg = \"m\"; thisForm.inputStr.value = \"i\";\0junk";
+    assert!(parse_javascript(nul).is_some(), "the body ends at its NUL");
+  }
+
+  #[test]
+  fn hip_check_answers() {
+    let check = |body: &str| hip_check(Some(body.as_bytes()), &mut Vec::new());
+    assert_eq!(
+      check("<response><hip-report-needed>no</hip-report-needed></response>"),
+      Ok(false)
+    );
+    assert_eq!(
+      check("<response><hip-report-needed>yes</hip-report-needed></response>"),
+      Ok(true)
+    );
+    assert_eq!(
+      check("<response><hip-report-needed>maybe</hip-report-needed></response>"),
+      Err(Failure::Invalid)
+    );
+    assert_eq!(check("<response><other/></response>"), Err(Failure::Invalid));
+    assert_eq!(
+      check("<hip><hip-report-needed>no</hip-report-needed></hip>"),
+      Err(Failure::Invalid)
+    );
+  }
+
+  #[test]
+  fn no_body_is_an_empty_response() {
+    let mut lines = Vec::new();
+    assert_eq!(any_document(None, &mut lines), Err(Failure::Invalid));
+    assert_eq!(texts(&lines), ["Empty response from server"]);
+    let mut lines = Vec::new();
+    assert_eq!(any_document(Some(b""), &mut lines), Err(Failure::Invalid));
+    assert_eq!(lines[0].text, "Failed to parse non-XML server response");
+  }
+
+  #[test]
+  fn the_recovery_pass_takes_a_bom_and_bare_ampersands_and_nothing_more() {
+    let (result, _) = answer("\u{feff}<response><a>x</a></response>");
+    assert_eq!(result, Ok(()));
+    let mut lines = Vec::new();
+    let body = format!(
+      "<response status=\"success\">{ADDRESS}<lifetime-notify-message>A & B &amp; C &#65;</lifetime-notify-message></response>"
+    );
+    let config = getconfig_answer(Some(body.as_bytes()), CONTEXT, &mut lines).unwrap();
+    assert_eq!(config.lifetime_notify_message.as_deref(), Some("A & B & C A"));
+    let (result, lines) = answer("<response><a>x</b></response>");
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(lines[0].text, "Failed to parse non-XML server response");
+    assert!(document(b"<response><a>&nbsp;</a></response>").is_none());
+  }
+
+  #[test]
+  fn deep_nesting_is_refused_without_exhausting_the_stack() {
+    let deep = "<a>".repeat(100_000);
+    assert!(document(deep.as_bytes()).is_none());
+    let fine = format!("{}{}", "<a>".repeat(100), "</a>".repeat(100));
+    assert!(document(fine.as_bytes()).is_some());
+  }
+
+  #[test]
+  fn content_gathers_all_descendant_text() {
+    let root = document(b"<r>a<b>b<c>c</c></b><![CDATA[d]]><!-- e -->f</r>").unwrap();
+    assert_eq!(root.content(), "abcdf");
+  }
+}

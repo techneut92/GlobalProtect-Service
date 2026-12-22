@@ -1,0 +1,832 @@
+//! openconnect's HTTP/1.1 client as far as the `.esp` requests use it: the
+//! POST encoder (`oc/http.c:865-890`, `:1422-1438`), the response reader
+//! (`:236-520`), the cookie jar (`:47-98`), the status rules (`:961-996`) and
+//! the redirect rules (`:646-728`).
+
+use zeroize::Zeroize;
+
+use crate::{Failure, Line};
+use tunnel_types::cparse::{atoi, is_space, strtol};
+
+/// The most headers an answer may have.
+pub const MAX_HEADERS: usize = 64;
+/// The most bytes the status line and headers may take.
+pub const MAX_HEAD: usize = 16 * 1024;
+/// The largest body read.
+pub const MAX_BODY: usize = 1024 * 1024;
+const MAX_CHUNK_LINE: usize = 1024;
+
+/// The cookies the gateway set in this session, in the order they came.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct CookieJar(Vec<(String, String)>);
+
+impl CookieJar {
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+
+  /// Sets `name`, in place if it is there; an empty value removes it.
+  pub fn set(&mut self, name: &str, value: &str) {
+    let existing = self.0.iter().position(|(have, _)| have == name);
+    match (existing, value.is_empty()) {
+      (Some(at), true) => {
+        let mut removed = self.0.remove(at);
+        removed.1.zeroize();
+      }
+      (Some(at), false) => {
+        if let Some((_, old)) = self.0.get_mut(at) {
+          old.zeroize();
+          *old = value.to_owned();
+        }
+      }
+      (None, true) => {}
+      (None, false) => self.0.push((name.to_owned(), value.to_owned())),
+    }
+  }
+
+  pub fn clear(&mut self) {
+    for (_, value) in &mut self.0 {
+      value.zeroize();
+    }
+    self.0.clear();
+  }
+
+  pub fn get(&self, name: &str) -> Option<&str> {
+    self
+      .0
+      .iter()
+      .find(|(have, _)| have == name)
+      .map(|(_, value)| value.as_str())
+  }
+}
+
+impl Drop for CookieJar {
+  fn drop(&mut self) {
+    self.clear();
+  }
+}
+
+impl std::fmt::Debug for CookieJar {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_list().entries(self.0.iter().map(|(name, _)| name)).finish()
+  }
+}
+
+/// A POST of a form to `path`, which has no leading slash, as openconnect
+/// writes it.
+pub fn post(host: &str, port: u16, user_agent: &str, jar: &CookieJar, path: &str, body: &[u8]) -> Vec<u8> {
+  let mut request = Vec::with_capacity(body.len().saturating_add(256));
+  request.extend_from_slice(format!("POST /{path} HTTP/1.1\r\n").as_bytes());
+  if port == 443 {
+    request.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
+  } else {
+    request.extend_from_slice(format!("Host: {host}:{port}\r\n").as_bytes());
+  }
+  request.extend_from_slice(format!("User-Agent: {user_agent}\r\n").as_bytes());
+  if !jar.is_empty() {
+    let cookies: Vec<String> = jar.0.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    request.extend_from_slice(format!("Cookie: {}\r\n", cookies.join("; ")).as_bytes());
+  }
+  let pad = 64usize.saturating_sub(body.len() % 64);
+  request.extend_from_slice(b"X-Pad: ");
+  request.resize(request.len().saturating_add(pad), b'0');
+  request.extend_from_slice(b"\r\n");
+  request.extend_from_slice(b"Content-Type: application/x-www-form-urlencoded\r\n");
+  request.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+  request.extend_from_slice(body);
+  request
+}
+
+/// An answer, read whole.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Response {
+  pub status: u16,
+  /// The last `Location` header.
+  pub location: Option<String>,
+  /// The `Set-Cookie` headers, in order: name and value, the value empty to
+  /// remove the cookie.
+  pub cookies: Vec<(String, String)>,
+  /// The connection closes after this answer.
+  pub close: bool,
+  pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for Response {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Response")
+      .field("status", &self.status)
+      .field("location", &self.location)
+      .field("cookies", &self.cookies.len())
+      .field("close", &self.close)
+      .field("body", &self.body.len())
+      .finish()
+  }
+}
+
+/// Why an answer could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpError {
+  /// The answer broke the protocol; the line says how, as openconnect says
+  /// it where it has a line for it.
+  Malformed(String),
+  /// The connection closed before the whole answer arrived.
+  Closed,
+}
+
+impl HttpError {
+  /// The failure of the request: a closed connection did not answer.
+  pub fn failure(&self) -> Failure {
+    match self {
+      HttpError::Malformed(_) => Failure::Invalid,
+      HttpError::Closed => Failure::OutOfReach,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+  Length(usize),
+  Chunked,
+  /// No length and no chunks: up to the end of the connection.
+  ToClose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Chunk {
+  Size,
+  Data(usize),
+  DataEnd,
+  Trailer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+  Head,
+  Body(BodyKind, Chunk),
+  Done,
+}
+
+/// Reads one answer from the bytes of a connection, whatever reads they
+/// arrive in.
+#[derive(Debug)]
+pub struct ResponseParser {
+  buf: Vec<u8>,
+  state: State,
+  response: Response,
+}
+
+impl Default for ResponseParser {
+  fn default() -> ResponseParser {
+    ResponseParser::new()
+  }
+}
+
+impl ResponseParser {
+  pub fn new() -> ResponseParser {
+    ResponseParser {
+      buf: Vec::new(),
+      state: State::Head,
+      response: Response {
+        status: 0,
+        location: None,
+        cookies: Vec::new(),
+        close: false,
+        body: Vec::new(),
+      },
+    }
+  }
+
+  /// Bytes received after the whole answer.
+  pub fn surplus(&self) -> &[u8] {
+    if self.state == State::Done { &self.buf } else { &[] }
+  }
+
+  /// Adds bytes of the connection; the answer once it is whole.
+  pub fn feed(&mut self, data: &[u8], lines: &mut Vec<Line>) -> Result<Option<Response>, HttpError> {
+    if self.state == State::Done {
+      self.buf.extend_from_slice(data);
+      return Ok(None);
+    }
+    self.buf.extend_from_slice(data);
+    self.advance(lines)
+  }
+
+  /// The end of the connection: the answer, if the end completes it.
+  pub fn eof(&mut self, lines: &mut Vec<Line>) -> Result<Response, HttpError> {
+    match self.advance(lines)? {
+      Some(response) => Ok(response),
+      None => match self.state {
+        State::Body(BodyKind::ToClose, _) => {
+          self.state = State::Done;
+          Ok(self.response.clone())
+        }
+        _ => Err(HttpError::Closed),
+      },
+    }
+  }
+
+  fn advance(&mut self, lines: &mut Vec<Line>) -> Result<Option<Response>, HttpError> {
+    loop {
+      match self.state.clone() {
+        State::Head => {
+          if !self.head(lines)? {
+            return Ok(None);
+          }
+        }
+        State::Body(BodyKind::Length(len), _) => {
+          let missing = len.saturating_sub(self.response.body.len());
+          let take = missing.min(self.buf.len());
+          self.response.body.extend(self.buf.drain(..take));
+          if self.response.body.len() < len {
+            return Ok(None);
+          }
+          return Ok(Some(self.finish()));
+        }
+        State::Body(BodyKind::ToClose, _) => {
+          if self.response.body.len().saturating_add(self.buf.len()) > MAX_BODY {
+            return Err(too_large());
+          }
+          self.response.body.append(&mut self.buf);
+          return Ok(None);
+        }
+        State::Body(BodyKind::Chunked, chunk) => match self.chunk(chunk)? {
+          Some(done) => {
+            if done {
+              return Ok(Some(self.finish()));
+            }
+          }
+          None => return Ok(None),
+        },
+        State::Done => return Ok(None),
+      }
+    }
+  }
+
+  fn finish(&mut self) -> Response {
+    self.state = State::Done;
+    self.response.clone()
+  }
+
+  /// Reads the status line and headers; false while they are incomplete.
+  fn head(&mut self, lines: &mut Vec<Line>) -> Result<bool, HttpError> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Response::new(&mut headers);
+    let mut config = httparse::ParserConfig::default();
+    config.allow_obsolete_multiline_headers_in_responses(true);
+    let len = match config.parse_response(&mut parsed, &self.buf) {
+      Ok(httparse::Status::Complete(len)) => len,
+      Ok(httparse::Status::Partial) => {
+        if self.buf.len() > MAX_HEAD {
+          return Err(HttpError::Malformed("HTTP response headers too large".into()));
+        }
+        return Ok(false);
+      }
+      Err(error) => return Err(HttpError::Malformed(format!("Failed to parse HTTP response: {error}"))),
+    };
+    if len > MAX_HEAD {
+      return Err(HttpError::Malformed("HTTP response headers too large".into()));
+    }
+    let status = parsed.code.unwrap_or(0);
+    if status == 0 {
+      return Err(HttpError::Malformed("Failed to parse HTTP response".into()));
+    }
+    let mut close = parsed.version == Some(0);
+    let mut kind = BodyKind::ToClose;
+    let mut location = None;
+    let mut cookies = Vec::new();
+    for header in parsed.headers.iter() {
+      let value = header.value;
+      if header.name.eq_ignore_ascii_case("Set-Cookie") {
+        let (name, value) = set_cookie(value, lines)?;
+        cookies.push((name, value));
+      } else if header.name.eq_ignore_ascii_case("Connection") {
+        if value.eq_ignore_ascii_case(b"close") {
+          close = true;
+        }
+      } else if header.name.eq_ignore_ascii_case("Location") {
+        location = Some(String::from_utf8_lossy(value).into_owned());
+      } else if header.name.eq_ignore_ascii_case("Content-Length") {
+        let len = atoi(value);
+        let len =
+          usize::try_from(len).map_err(|_| HttpError::Malformed(format!("Response body has negative size ({len})")))?;
+        if len > MAX_BODY {
+          return Err(too_large());
+        }
+        kind = BodyKind::Length(len);
+      } else if header.name.eq_ignore_ascii_case("Transfer-Encoding") {
+        if !value.eq_ignore_ascii_case(b"chunked") {
+          return Err(HttpError::Malformed(format!(
+            "Unknown Transfer-Encoding: {}",
+            String::from_utf8_lossy(value)
+          )));
+        }
+        kind = BodyKind::Chunked;
+      }
+    }
+    self.buf.drain(..len);
+    if status == 100 {
+      return Ok(true);
+    }
+    if kind == BodyKind::ToClose && !close {
+      return Err(HttpError::Malformed(
+        "Cannot receive HTTP 1.0 body without closing connection".into(),
+      ));
+    }
+    self.response.status = status;
+    self.response.close = close;
+    self.response.location = location.or(self.response.location.take());
+    self.response.cookies.extend(cookies);
+    self.state = State::Body(kind, Chunk::Size);
+    Ok(true)
+  }
+
+  /// One line of the chunked body, without its CRLF.
+  fn line(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+    let end = self.buf.iter().position(|byte| *byte == b'\n');
+    // Measured on the line, not on the buffer, so that no read size matters.
+    if end.unwrap_or(self.buf.len()) > MAX_CHUNK_LINE {
+      return Err(HttpError::Malformed("Error in chunked decoding: line too long".into()));
+    }
+    let Some(end) = end else {
+      return Ok(None);
+    };
+    let mut line: Vec<u8> = self.buf.drain(..=end).collect();
+    line.pop();
+    if line.last() == Some(&b'\r') {
+      line.pop();
+    }
+    Ok(Some(line))
+  }
+
+  /// Advances the chunked body: whether it is done, or None for more bytes.
+  fn chunk(&mut self, chunk: Chunk) -> Result<Option<bool>, HttpError> {
+    match chunk {
+      Chunk::Size => {
+        let Some(line) = self.line()? else {
+          return Ok(None);
+        };
+        let (len, used) = strtol(&line, 16);
+        let rest = line.get(used..).unwrap_or_default();
+        let rest = if used > 0 {
+          let spaces = rest.iter().take_while(|byte| is_space(**byte)).count();
+          rest.get(spaces..).unwrap_or_default()
+        } else {
+          rest
+        };
+        if used == 0 || rest.first().is_some_and(|byte| *byte != b';') {
+          return Err(HttpError::Malformed(format!(
+            "Error in chunked decoding. Expected hexadecimal chunk length, got: '{}'",
+            String::from_utf8_lossy(&line)
+          )));
+        }
+        if len == 0 {
+          self.state = State::Body(BodyKind::Chunked, Chunk::Trailer);
+          return Ok(Some(false));
+        }
+        let len =
+          usize::try_from(len).map_err(|_| HttpError::Malformed(format!("HTTP chunk length is negative ({len})")))?;
+        if len > MAX_BODY.saturating_sub(self.response.body.len()) {
+          return Err(too_large());
+        }
+        self.state = State::Body(BodyKind::Chunked, Chunk::Data(len));
+        Ok(Some(false))
+      }
+      Chunk::Data(left) => {
+        let take = left.min(self.buf.len());
+        self.response.body.extend(self.buf.drain(..take));
+        let left = left.saturating_sub(take);
+        if left > 0 {
+          self.state = State::Body(BodyKind::Chunked, Chunk::Data(left));
+          return Ok(None);
+        }
+        self.state = State::Body(BodyKind::Chunked, Chunk::DataEnd);
+        Ok(Some(false))
+      }
+      Chunk::DataEnd | Chunk::Trailer => {
+        let Some(line) = self.line()? else {
+          return Ok(None);
+        };
+        if !line.is_empty() {
+          return Err(HttpError::Malformed(format!(
+            "Error in chunked decoding. Expected '', got: '{}'",
+            String::from_utf8_lossy(&line)
+          )));
+        }
+        if chunk == Chunk::Trailer {
+          return Ok(Some(true));
+        }
+        self.state = State::Body(BodyKind::Chunked, Chunk::Size);
+        Ok(Some(false))
+      }
+    }
+  }
+}
+
+fn too_large() -> HttpError {
+  HttpError::Malformed(format!("HTTP response body over {MAX_BODY} bytes"))
+}
+
+/// A `Set-Cookie` value as openconnect reads it: the name up to `=` and the
+/// value up to `;`.
+fn set_cookie(value: &[u8], lines: &mut Vec<Line>) -> Result<(String, String), HttpError> {
+  let semicolon = value.iter().position(|byte| *byte == b';');
+  let Some(equals) = value.iter().position(|byte| *byte == b'=') else {
+    return Err(HttpError::Malformed("Invalid cookie offered: Set-Cookie".into()));
+  };
+  let name_end = semicolon.map_or(equals, |semicolon| semicolon.min(equals));
+  let value_start = equals.saturating_add(1);
+  let value_end = semicolon.filter(|semicolon| *semicolon > equals).unwrap_or(value.len());
+  let name = String::from_utf8_lossy(value.get(..name_end).unwrap_or_default()).into_owned();
+  let value = String::from_utf8_lossy(value.get(value_start..value_end).unwrap_or_default()).into_owned();
+  if name == "ClientCertAuthFailed" {
+    lines.push(Line::error("SSL certificate authentication failed"));
+  }
+  Ok((name, value))
+}
+
+/// What a redirect does to the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redirect {
+  /// Nothing beyond the failed request.
+  Ignored,
+  /// Later connections go to this host and port, and the jar is cleared.
+  SwitchHost { host: String, port: u16 },
+  /// openconnect's `handle_redirect` failed, with its line.
+  Failed,
+}
+
+/// openconnect's `handle_redirect` for the `Location` of an answer other
+/// than 200, on a session at `host` and `port`.
+pub fn redirect(location: &str, host: &str, port: u16, lines: &mut Vec<Line>) -> Redirect {
+  if let Some(rest) = location.strip_prefix("https://") {
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (new_host, new_port) = match authority.rsplit_once(':') {
+      Some((name, port_text)) => {
+        let (value, used) = strtol(port_text.as_bytes(), 10);
+        if used == port_text.len() {
+          match u16::try_from(value).ok().filter(|port| *port > 0) {
+            Some(port) => (name, port),
+            None => {
+              lines.push(Line::error(format!(
+                "Failed to parse redirected URL '{location}': Invalid argument"
+              )));
+              return Redirect::Failed;
+            }
+          }
+        } else {
+          (authority, 443)
+        }
+      }
+      None => (authority, 443),
+    };
+    if !new_host.eq_ignore_ascii_case(host) || new_port != port {
+      return Redirect::SwitchHost {
+        host: new_host.to_owned(),
+        port: new_port,
+      };
+    }
+    return Redirect::Ignored;
+  }
+  if location.is_empty() || location.starts_with('#') || location.starts_with('/') {
+    return Redirect::Ignored;
+  }
+  if location.contains("://") {
+    lines.push(Line::error(format!(
+      "Cannot follow redirection to non-https URL '{location}'"
+    )));
+    return Redirect::Failed;
+  }
+  Redirect::Ignored
+}
+
+/// The result of an answer's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer<'a> {
+  /// The body of a 200 answer; None after a redirect openconnect handled,
+  /// which then reads as an empty response.
+  pub body: Result<Option<&'a [u8]>, Failure>,
+  pub redirect: Option<Redirect>,
+}
+
+/// openconnect's rules for the status of an answer to a GlobalProtect
+/// request, which follows no redirect (`oc/http.c:961-996`).
+pub fn answer<'a>(response: &'a Response, host: &str, port: u16, lines: &mut Vec<Line>) -> Answer<'a> {
+  if response.status != 200
+    && let Some(location) = &response.location
+  {
+    let redirect = redirect(location, host, port, lines);
+    let body = if redirect == Redirect::Failed {
+      Err(Failure::Invalid)
+    } else {
+      Ok(None)
+    };
+    return Answer {
+      body,
+      redirect: Some(redirect),
+    };
+  }
+  if response.body.is_empty() || response.status != 200 {
+    if response.body.is_empty() {
+      lines.push(Line::error("Unexpected empty response body from server"));
+    } else {
+      lines.push(Line::error(format!(
+        "Unexpected {} result from server",
+        response.status
+      )));
+    }
+    let failure = match response.status {
+      401 | 403 => Failure::Refused,
+      512 => Failure::BadCredentials,
+      405 => Failure::NotSupported("HTTP 405".into()),
+      _ => Failure::Invalid,
+    };
+    return Answer {
+      body: Err(failure),
+      redirect: None,
+    };
+  }
+  Answer {
+    body: Ok(Some(&response.body)),
+    redirect: None,
+  }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod tests {
+  use super::*;
+
+  fn parse(chunks: &[&[u8]]) -> Result<Response, HttpError> {
+    let mut parser = ResponseParser::new();
+    let mut lines = Vec::new();
+    for chunk in chunks {
+      if let Some(response) = parser.feed(chunk, &mut lines)? {
+        return Ok(response);
+      }
+    }
+    parser.eof(&mut lines)
+  }
+
+  fn split_every(data: &[u8], size: usize) -> Vec<&[u8]> {
+    data.chunks(size).collect()
+  }
+
+  #[test]
+  fn the_post_has_openconnects_header_order_and_pad() {
+    let mut jar = CookieJar::default();
+    let request = post(
+      "gw.example.com",
+      443,
+      "PAN GlobalProtect",
+      &jar,
+      "ssl-vpn/getconfig.esp",
+      b"a=1",
+    );
+    assert_eq!(
+      String::from_utf8(request).unwrap(),
+      format!(
+        "POST /ssl-vpn/getconfig.esp HTTP/1.1\r\nHost: gw.example.com\r\nUser-Agent: PAN GlobalProtect\r\n\
+X-Pad: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1",
+        "0".repeat(61)
+      )
+    );
+    jar.set("a", "1");
+    jar.set("b", "2");
+    let request = post("gw", 8443, "UA", &jar, "x", &[b'z'; 64]);
+    let text = String::from_utf8(request).unwrap();
+    assert!(text.starts_with("POST /x HTTP/1.1\r\nHost: gw:8443\r\nUser-Agent: UA\r\nCookie: a=1; b=2\r\nX-Pad: "));
+    assert!(
+      text.contains(&format!("X-Pad: {}\r\n", "0".repeat(64))),
+      "a full block of 64 pads 64"
+    );
+  }
+
+  #[test]
+  fn the_jar_replaces_in_place_and_removes_on_an_empty_value() {
+    let mut jar = CookieJar::default();
+    jar.set("a", "1");
+    jar.set("b", "2");
+    jar.set("a", "3");
+    assert_eq!(jar.0, [("a".into(), "3".into()), ("b".into(), "2".into())]);
+    jar.set("a", "");
+    assert_eq!(jar.get("a"), None);
+    jar.set("c", "");
+    assert_eq!(jar.0.len(), 1);
+    assert_eq!(format!("{jar:?}"), "[\"b\"]");
+  }
+
+  #[test]
+  fn bodies_by_length_chunks_or_close_read_the_same_over_any_split() {
+    let forms: [&[u8]; 3] = [
+      b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world",
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6 ; ext\r\n world\r\n0\r\n\r\n",
+      b"HTTP/1.0 200 OK\r\n\r\nhello world",
+    ];
+    for form in forms {
+      for size in [1, 2, 7, form.len()] {
+        let response = parse(&split_every(form, size)).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+          response.body,
+          b"hello world",
+          "{} split by {size}",
+          String::from_utf8_lossy(form)
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn headers_set_cookies_location_and_close() {
+    let mut lines = Vec::new();
+    let response = parse(&[b"HTTP/1.1 302 Found\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=\r\nLocation: /x\r\nLocation: /y\r\nConnection: Close\r\nContent-Length: 0\r\n\r\n"]).unwrap();
+    assert_eq!(
+      response.cookies,
+      [("a".into(), "1".into()), ("b".into(), String::new())]
+    );
+    assert_eq!(response.location.as_deref(), Some("/y"));
+    assert!(response.close);
+    assert!(response.body.is_empty());
+    assert_eq!(
+      set_cookie(b"ClientCertAuthFailed=1", &mut lines).unwrap().0,
+      "ClientCertAuthFailed"
+    );
+    assert_eq!(lines[0].text, "SSL certificate authentication failed");
+    assert_eq!(set_cookie(b"a;b=c", &mut lines).unwrap(), ("a".into(), "c".into()));
+    assert!(set_cookie(b"novalue", &mut lines).is_err());
+  }
+
+  #[test]
+  fn a_continue_is_skipped() {
+    let response = parse(&[b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"]).unwrap();
+    assert_eq!(response.body, b"ok");
+  }
+
+  #[test]
+  fn malformed_answers_are_refused() {
+    for answer in [
+      &b"HTTP/1.1 200 OK\r\n\r\nbody"[..],
+      b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabX\r\n",
+      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-2\r\n",
+      b"SSH-2.0-OpenSSH\r\n\r\n",
+      b"HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n",
+    ] {
+      assert!(
+        matches!(parse(&[answer]), Err(HttpError::Malformed(_))),
+        "{}",
+        String::from_utf8_lossy(answer)
+      );
+    }
+    let many: String = (0..MAX_HEADERS + 1).map(|n| format!("X-{n}: v\r\n")).collect();
+    assert!(parse(&[format!("HTTP/1.1 200 OK\r\n{many}\r\n").as_bytes()]).is_err());
+    let long = format!("HTTP/1.1 200 OK\r\nX: {}", "v".repeat(MAX_HEAD));
+    assert!(matches!(parse(&[long.as_bytes()]), Err(HttpError::Malformed(_))));
+  }
+
+  #[test]
+  fn an_answer_cut_short_is_a_closed_connection() {
+    assert_eq!(
+      parse(&[b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"]),
+      Err(HttpError::Closed)
+    );
+    assert_eq!(parse(&[b"HTTP/1.1 200"]), Err(HttpError::Closed));
+    assert_eq!(parse(&[]), Err(HttpError::Closed));
+    assert_eq!(HttpError::Closed.failure(), Failure::OutOfReach);
+  }
+
+  #[test]
+  fn bytes_after_the_answer_are_kept() {
+    let mut parser = ResponseParser::new();
+    let mut lines = Vec::new();
+    let response = parser
+      .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokSTART", &mut lines)
+      .unwrap()
+      .unwrap();
+    assert_eq!(response.body, b"ok");
+    assert_eq!(parser.surplus(), b"START");
+  }
+
+  fn response(status: u16, location: Option<&str>, body: &[u8]) -> Response {
+    Response {
+      status,
+      location: location.map(str::to_owned),
+      cookies: Vec::new(),
+      close: false,
+      body: body.to_vec(),
+    }
+  }
+
+  #[test]
+  fn status_rules_are_openconnects() {
+    let mut lines = Vec::new();
+    for (status, failure) in [
+      (401, Failure::Refused),
+      (403, Failure::Refused),
+      (512, Failure::BadCredentials),
+      (405, Failure::NotSupported("HTTP 405".into())),
+      (500, Failure::Invalid),
+      (302, Failure::Invalid),
+    ] {
+      let answer = response(status, None, b"x");
+      assert_eq!(answer_of(&answer, &mut lines), Err(failure));
+      assert_eq!(
+        lines.pop().unwrap().text,
+        format!("Unexpected {status} result from server")
+      );
+    }
+    let empty = response(200, None, b"");
+    assert_eq!(answer_of(&empty, &mut lines), Err(Failure::Invalid));
+    assert_eq!(lines.pop().unwrap().text, "Unexpected empty response body from server");
+    let empty_401 = response(401, None, b"");
+    assert_eq!(answer_of(&empty_401, &mut lines), Err(Failure::Refused));
+    assert_eq!(lines.pop().unwrap().text, "Unexpected empty response body from server");
+    let ok = response(200, Some("https://other/"), b"<x/>");
+    assert_eq!(
+      answer_of(&ok, &mut lines),
+      Ok(Some(&b"<x/>"[..])),
+      "a Location on 200 is ignored"
+    );
+  }
+
+  fn answer_of<'a>(response: &'a Response, lines: &mut Vec<Line>) -> Result<Option<&'a [u8]>, Failure> {
+    answer(response, "gw.example.com", 443, lines).body
+  }
+
+  #[test]
+  fn a_location_on_any_other_status_is_a_redirect_that_fails() {
+    let mut lines = Vec::new();
+    for status in [401, 403, 512, 302] {
+      let response = response(status, Some("/elsewhere"), b"x");
+      let answer = answer(&response, "gw", 443, &mut lines);
+      assert_eq!(answer.body, Ok(None), "{status}: no body, so an empty response");
+      assert_eq!(answer.redirect, Some(Redirect::Ignored));
+    }
+    let response = response(302, Some("ftp://x/"), b"");
+    let answer = answer(&response, "gw", 443, &mut lines);
+    assert_eq!(answer.body, Err(Failure::Invalid));
+    assert!(lines.is_empty() || lines.iter().all(|line| line.text.starts_with("Cannot follow")));
+  }
+
+  #[test]
+  fn redirects_follow_openconnects_table() {
+    let mut lines = Vec::new();
+    let host = "gw.example.com";
+    assert_eq!(
+      redirect("https://other.example.com/global-protect", host, 443, &mut lines),
+      Redirect::SwitchHost {
+        host: "other.example.com".into(),
+        port: 443
+      }
+    );
+    assert_eq!(
+      redirect("https://gw.example.com:8443/x", host, 443, &mut lines),
+      Redirect::SwitchHost {
+        host: "gw.example.com".into(),
+        port: 8443
+      }
+    );
+    assert_eq!(
+      redirect("https://GW.example.com/x", host, 443, &mut lines),
+      Redirect::Ignored
+    );
+    assert_eq!(
+      redirect("https://gw.example.com:443", host, 443, &mut lines),
+      Redirect::Ignored
+    );
+    for ignored in ["", "#top", "/ssl-vpn/other.esp", "relative/path"] {
+      assert_eq!(redirect(ignored, host, 443, &mut lines), Redirect::Ignored, "{ignored}");
+    }
+    assert!(lines.is_empty());
+
+    assert_eq!(redirect("https://gw:0/", host, 443, &mut lines), Redirect::Failed);
+    assert_eq!(
+      lines.pop().unwrap().text,
+      "Failed to parse redirected URL 'https://gw:0/': Invalid argument"
+    );
+    assert_eq!(redirect("https://gw:70000/", host, 443, &mut lines), Redirect::Failed);
+    lines.clear();
+    assert_eq!(
+      redirect("HTTPS://gw.example.com/", host, 443, &mut lines),
+      Redirect::Failed
+    );
+    assert_eq!(
+      lines.pop().unwrap().text,
+      "Cannot follow redirection to non-https URL 'HTTPS://gw.example.com/'"
+    );
+    assert_eq!(
+      redirect("http://gw.example.com/", host, 443, &mut lines),
+      Redirect::Failed
+    );
+    assert_eq!(
+      redirect("https://[::1]/", host, 443, &mut lines),
+      Redirect::SwitchHost {
+        host: "[::1]".into(),
+        port: 443
+      },
+      "a port that does not parse stays in the host"
+    );
+  }
+}
