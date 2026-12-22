@@ -1,0 +1,29 @@
+# The settings and the tun program's environment openconnect gives for getconfig/06-mtu-zero.xml.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+user-mtu 1300
+
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 1295
+included-route 10.20.0.0/16
+truncated false
+
+env CISCO_CSTP_OPTIONS=split-include=10.20.0.0/16\nnetmask=255.255.255.255\nipaddr=10.0.0.2
+env CISCO_SPLIT_INC=1
+env CISCO_SPLIT_INC_0_ADDR=10.20.0.0
+env CISCO_SPLIT_INC_0_MASK=255.255.0.0
+env CISCO_SPLIT_INC_0_MASKLEN=16
+env GP_DNS_DOMAINS=
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=1295
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNFD={fd}
+env VPNGATEWAY=127.0.0.1
+env VPNPID={pid}

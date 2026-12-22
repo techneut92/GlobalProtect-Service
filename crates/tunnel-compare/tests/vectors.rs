@@ -1,0 +1,122 @@
+//! The checks the default `cargo test` runs on the committed golden
+//! vectors of `crates/gpst-core/tests/vectors/`, which `tests/capture.rs`
+//! captured from openconnect.
+
+use std::fs;
+
+use gp_testgw::{
+  RequestKind, Suite,
+  esp::{EspCodec, OpensslEsp, Sa},
+  frame,
+};
+use tunnel_compare::vectors::{
+  self, ESP_PACKETS, USER_MTU, blocks, corpus, frame_packets, stem, suite_name, unescape, unhex, value,
+};
+
+/// Every committed ESP vector opens, with gp-testgw's independent ESP, to
+/// the packet it records, under the sequence numbers 1, 2 and so on.
+#[test]
+fn every_esp_vector_opens_to_its_inner_packet() {
+  let files = vectors::files(&vectors::dir().join("esp"), "txt");
+  assert_eq!(files.len(), Suite::ALL.len(), "{files:?}");
+  for suite in Suite::ALL {
+    let path = vectors::dir().join(format!("esp/{}.txt", suite_name(suite)));
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let blocks = blocks(&text);
+    let sa_block = &blocks[0];
+    let field = |name| unhex(value(sa_block, name).unwrap()).unwrap();
+    let spi = value(sa_block, "spi").unwrap();
+    let sa = Sa {
+      spi: u32::from_str_radix(spi.trim_start_matches("0x"), 16).unwrap(),
+      suite,
+      enc_key: field("enc-key"),
+      mac_key: field("mac-key"),
+    };
+    assert_eq!(blocks.len(), ESP_PACKETS + 1, "{}", path.display());
+    for (number, block) in blocks[1..].iter().enumerate() {
+      let wire = unhex(value(block, "wire").unwrap()).unwrap();
+      let opened = OpensslEsp.open(&sa, &wire).unwrap();
+      assert_eq!(opened.seq as usize, number + 1, "{}", path.display());
+      assert_eq!(Some(opened.seq.to_string().as_str()), value(block, "seq"));
+      assert_eq!(opened.inner, unhex(value(block, "inner").unwrap()).unwrap());
+      assert_eq!(opened.next_header.to_string(), value(block, "next-header").unwrap());
+    }
+  }
+}
+
+/// The committed frames carry the packets written into the tun, and end
+/// with dead peer detection.
+#[test]
+fn the_frame_vectors_carry_the_packets_written() {
+  let text = fs::read_to_string(vectors::dir().join("frames.txt")).unwrap();
+  let frames: Vec<(Vec<u8>, Vec<u8>)> = blocks(&text)
+    .iter()
+    .map(|block| {
+      let field = |name| unhex(value(block, name).unwrap_or_default()).unwrap();
+      (field("header"), field("packet"))
+    })
+    .collect();
+  let packets: Vec<Vec<u8>> = frames
+    .iter()
+    .map(|(_, packet)| packet.clone())
+    .filter(|packet| !packet.is_empty())
+    .collect();
+  assert_eq!(packets, frame_packets());
+  for (head, packet) in &frames {
+    assert_eq!(head.len(), frame::HEADER);
+    assert_eq!(head[..4], frame::MAGIC);
+    assert_eq!(usize::from(u16::from_be_bytes([head[6], head[7]])), packet.len());
+  }
+  assert!(
+    frames.last().unwrap().1.is_empty(),
+    "no dead peer detection frame at the end"
+  );
+}
+
+/// Every committed request reads back as one HTTP request.
+#[test]
+fn the_request_vectors_are_whole_requests() {
+  let files = vectors::files(&vectors::dir().join("requests"), "txt");
+  assert_eq!(files.len(), 3, "{files:?}");
+  for path in files {
+    let text = fs::read_to_string(&path).unwrap();
+    let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    let requests: Vec<&[&str]> = body
+      .split(|line| line.is_empty())
+      .filter(|block| !block.is_empty())
+      .collect();
+    assert!(!requests.is_empty(), "{}", path.display());
+    for block in requests {
+      let escaped = block[1..].join("\n");
+      let raw = unescape(&escaped).unwrap_or_else(|| panic!("{}: {escaped}", path.display()));
+      let (request, used) = gp_testgw::http::parse(&raw).unwrap().unwrap();
+      assert_eq!(used, raw.len(), "{}", path.display());
+      if request.method == "POST" {
+        assert_eq!(request.header("Host"), Some("{gateway}"), "{}", block[0]);
+      }
+      assert_eq!(
+        format!("{:?}", RequestKind::of(&request)),
+        block[0].rsplit(' ').next().unwrap()
+      );
+    }
+  }
+}
+
+/// Every document of the corpus has its capture, and none depends on the
+/// loopback connection: each has a non-zero `<mtu>` or a user MTU.
+#[test]
+fn every_corpus_document_has_its_environment() {
+  let corpus = corpus();
+  assert!(corpus.len() >= 10, "{corpus:?}");
+  for path in corpus {
+    let name = stem(&path);
+    let document = fs::read_to_string(&path).unwrap();
+    let mtu_is_zero = document.contains("<mtu>0</mtu>") || !document.contains("<mtu>");
+    let has_user_mtu = USER_MTU.iter().any(|(doc, _)| *doc == name);
+    assert_eq!(mtu_is_zero, has_user_mtu, "{name}");
+    let captured = vectors::dir().join(format!("env/{name}.txt"));
+    let text = fs::read_to_string(&captured).unwrap_or_else(|error| panic!("{}: {error}", captured.display()));
+    assert!(text.contains("\nmtu "), "{name}");
+    assert!(text.contains("\nenv "), "{name}");
+  }
+}

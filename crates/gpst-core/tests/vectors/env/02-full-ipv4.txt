@@ -1,0 +1,49 @@
+# The settings and the tun program's environment openconnect gives for getconfig/02-full-ipv4.xml.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+user-mtu none
+
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 1400
+dns 10.0.0.53
+dns 10.0.0.54
+search-domain corp.example.com
+search-domain example.com
+included-route 192.168.10.0/24
+included-route 10.30.0.0/16
+included-route 10.20.0.0/16
+excluded-route 10.20.5.0/24
+truncated false
+
+env CISCO_CSTP_OPTIONS=split-exclude=10.20.5.0/24\nsplit-include=192.168.10.0/24\nsplit-include=10.30.0.0/16\nsplit-include=10.20.0.0/16\nsearch=corp.example.com example.com\nWINS=10.0.0.60\nDNS=10.0.0.54\nDNS=10.0.0.53\nnetmask=255.255.255.255\nipaddr=10.0.0.2
+env CISCO_DEF_DOMAIN=corp.example.com example.com
+env CISCO_SPLIT_EXC=1
+env CISCO_SPLIT_EXC_0_ADDR=10.20.5.0
+env CISCO_SPLIT_EXC_0_MASK=255.255.255.0
+env CISCO_SPLIT_EXC_0_MASKLEN=24
+env CISCO_SPLIT_INC=3
+env CISCO_SPLIT_INC_0_ADDR=192.168.10.0
+env CISCO_SPLIT_INC_0_MASK=255.255.255.0
+env CISCO_SPLIT_INC_0_MASKLEN=24
+env CISCO_SPLIT_INC_1_ADDR=10.30.0.0
+env CISCO_SPLIT_INC_1_MASK=255.255.0.0
+env CISCO_SPLIT_INC_1_MASKLEN=16
+env CISCO_SPLIT_INC_2_ADDR=10.20.0.0
+env CISCO_SPLIT_INC_2_MASK=255.255.0.0
+env CISCO_SPLIT_INC_2_MASKLEN=16
+env GP_DNS_DOMAINS=
+env IDLE_TIMEOUT=3600
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_DNS=10.0.0.53 10.0.0.54
+env INTERNAL_IP4_MTU=1400
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNFD={fd}
+env VPNGATEWAY=127.0.0.1
+env VPNPID={pid}

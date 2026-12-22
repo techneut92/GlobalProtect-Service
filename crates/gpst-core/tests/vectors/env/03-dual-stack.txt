@@ -1,0 +1,46 @@
+# The settings and the tun program's environment openconnect gives for getconfig/03-dual-stack.xml.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+user-mtu none
+
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 fd00::2/128
+gateway-ip 127.0.0.1
+mtu 1300
+dns 10.0.0.53
+dns fd00::53
+search-domain corp.example.com
+included-route fd00:30::1/64
+included-route fd00:20::/48
+included-route 10.20.0.0/16
+excluded-route fd00:20:5::/64
+truncated false
+
+env CISCO_CSTP_OPTIONS=split-exclude=fd00:20:5::/64\nsplit-include=fd00:30::1/64\nsplit-include=fd00:20::/48\nsplit-include=10.20.0.0/16\nsearch=corp.example.com\nDNS=fd00::53\nDNS=10.0.0.53\nipaddr6=fd00::2\nnetmask=255.255.255.255\nipaddr=10.0.0.2
+env CISCO_DEF_DOMAIN=corp.example.com
+env CISCO_IPV6_SPLIT_EXC=1
+env CISCO_IPV6_SPLIT_EXC_0_ADDR=fd00:20:5::
+env CISCO_IPV6_SPLIT_EXC_0_MASKLEN=64
+env CISCO_IPV6_SPLIT_INC=2
+env CISCO_IPV6_SPLIT_INC_0_ADDR=fd00:30::1
+env CISCO_IPV6_SPLIT_INC_0_MASKLEN=64
+env CISCO_IPV6_SPLIT_INC_1_ADDR=fd00:20::
+env CISCO_IPV6_SPLIT_INC_1_MASKLEN=48
+env CISCO_SPLIT_INC=1
+env CISCO_SPLIT_INC_0_ADDR=10.20.0.0
+env CISCO_SPLIT_INC_0_MASK=255.255.0.0
+env CISCO_SPLIT_INC_0_MASKLEN=16
+env GP_DNS_DOMAINS=
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_DNS=10.0.0.53 fd00::53
+env INTERNAL_IP4_MTU=1300
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env INTERNAL_IP6_ADDRESS=fd00::2
+env LOG_LEVEL=3
+env VPNFD={fd}
+env VPNGATEWAY=127.0.0.1
+env VPNPID={pid}
