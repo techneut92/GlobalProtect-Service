@@ -1660,6 +1660,8 @@ fn proxy_gone_for_18_s() {
     assert_eq!(connects(run), asked_each_time(3), "{}", run.summary());
     assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
     assert!(within(run.reconnects[0], 32.5, 34.0), "{}", run.summary());
+    let back = run.measures.time_to_tls.expect("no ping after the outage");
+    assert!(within(back, 29.5, 31.0), "{}", run.summary());
   }
   runs.passed();
 }

@@ -622,30 +622,34 @@ fn serve(shared: &Shared, conn: usize, client: &TcpStream) {
     ProxyKind::Socks5 => socks_proxy(shared, conn, client),
   };
   if let Ok(Some((gateway, early))) = opened {
-    relay(client, &gateway, &early);
+    relay(shared, client, &gateway, &early);
   }
   let _ = client.shutdown(Shutdown::Both);
 }
 
 /// Carries bytes both ways until either side closes, `early` first.
-fn relay(client: &TcpStream, gateway: &TcpStream, early: &[u8]) {
+fn relay(shared: &Shared, client: &TcpStream, gateway: &TcpStream, early: &[u8]) {
   thread::scope(|scope| {
     scope.spawn(|| {
-      copy(gateway, client);
+      copy(shared, gateway, client);
       // What the gateway sent last still reaches the client.
       let _ = client.shutdown(Shutdown::Write);
     });
     let mut towards = gateway;
     if towards.write_all(early).is_ok() {
-      copy(client, gateway);
+      copy(shared, client, gateway);
     }
     let _ = gateway.shutdown(Shutdown::Both);
   });
 }
 
-fn copy(mut from: &TcpStream, mut to: &TcpStream) {
+fn copy(shared: &Shared, mut from: &TcpStream, mut to: &TcpStream) {
   let mut buffer = vec![0; 16 * 1024];
   while let Ok(len @ 1..) = from.read(&mut buffer) {
+    // The accept loop cuts the connection, once it refuses new ones.
+    if shared.gone() {
+      continue;
+    }
     if to.write_all(&buffer[..len]).is_err() {
       return;
     }
