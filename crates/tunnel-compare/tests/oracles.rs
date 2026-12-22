@@ -1,9 +1,10 @@
 //! The engine's ports against openconnect's own code, in default
-//! `cargo test`: the MTU against PR 3's C oracle, and the route
-//! normalisation of tunnel-types against the openconnect crate's C.
+//! `cargo test`: the MTU and the replay window against PR 3's C oracle, and
+//! the route normalisation of tunnel-types against the openconnect crate's
+//! C.
 
 use gp_testgw::Suite as TestSuite;
-use gpst_core::esp::{PathInfo, Suite, mtu};
+use gpst_core::esp::{PathInfo, ReplayWindow, Suite, mtu};
 use tunnel_compare::oracle::{self, Family};
 
 const USER_MTUS: [u32; 9] = [1, 100, 576, 1000, 1279, 1280, 1300, 1400, 9000];
@@ -83,6 +84,54 @@ impl SplitMix64 {
 
   fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
     items[(self.next() % items.len() as u64) as usize]
+  }
+}
+
+/// Runs of sequence numbers as a gateway's ESP gives them: in order, late,
+/// repeated, far ahead, or near the end of the space, wrap included.
+fn sequence(rng: &mut SplitMix64, len: usize) -> Vec<u32> {
+  let mut highest: u32 = match rng.next() % 4 {
+    0 => 0,
+    1 => 0xffff_ff00,
+    _ => rng.next() as u32 % 10_000,
+  };
+  let mut sequence = Vec::with_capacity(len);
+  for _ in 0..len {
+    let roll = rng.next();
+    let seq = match roll % 16 {
+      0..6 => highest.wrapping_add(1),
+      6..9 => highest.wrapping_sub((roll >> 8) as u32 % 70),
+      9..11 => highest.wrapping_add((roll >> 8) as u32 % 140),
+      11 => highest,
+      12 => (roll >> 8) as u32 % 140,
+      13 => u32::MAX - (roll >> 8) as u32 % 140,
+      14 => highest.wrapping_sub(64 + (roll >> 8) as u32 % 3),
+      _ => (roll >> 16) as u32,
+    };
+    sequence.push(seq);
+    highest = highest.max(seq);
+  }
+  sequence
+}
+
+#[test]
+fn the_replay_window_equals_openconnects() {
+  let mut rng = SplitMix64(5);
+  for run in 0..2_000 {
+    let mut ours = ReplayWindow::new();
+    let mut theirs = oracle::ReplayWindow::default();
+    for seq in sequence(&mut rng, 300) {
+      assert_eq!(
+        ours.accept(seq),
+        theirs.check(seq),
+        "run {run}, sequence number {seq:#x}"
+      );
+      assert_eq!(
+        (ours.next(), ours.backlog()),
+        (theirs.next, theirs.backlog),
+        "run {run}"
+      );
+    }
   }
 }
 
