@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 6a of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over TLS with its virtual-time harness) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 6b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS with its virtual-time harness) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -210,7 +210,8 @@ gpst-core/src/
     out.rs         the action queue, the identifiers, and the account the invariants are checked against
     conn.rs        Link: one role's connection and the exchange on it; keep-alive, retry once, redirects
     setup.rs       the steps of one gpst_setup
-    data.rs        Plane: transport state, security associations, UDP generation, the 32-packet queue, what waits for the device
+    data.rs        Plane: what carries the tunnel; the TLS tunnel, the 32-packet queue, what waits for the device
+    esp.rs         the tunnel over ESP: its association, probes, dead peer, health and UDP socket, and the fallback to TLS
     tun.rs         the tun device and the runs of the vpnc-script, one at a time
     background.rs  Background: a HIP check or a rekey preparation beside the tunnel
     nlb.rs         NlbControl: the states of the NLB control exchange (§3.18)
@@ -264,7 +265,7 @@ impl Core {
     pub fn poll_action(&mut self) -> Option<Action>;
     pub fn poll_deadline(&self) -> Option<Time>;
     pub fn accepts_tun(&self) -> bool;
-    pub fn accepts_data(&self) -> bool;    // whether the driver may read tunnel_conn() (§3.6)
+    pub fn accepts_data(&self) -> bool;    // whether the driver may read tunnel_conn() and the UDP socket (§3.6)
     pub fn tunnel_conn(&self) -> Option<ConnId>;
     pub fn transport(&self) -> Option<Transport>;
     pub fn counters(&self) -> Counters;    // tun bytes and packets; ESP counts and drops by kind
@@ -272,7 +273,7 @@ impl Core {
 }
 ```
 
-PR 6a builds the core with ESP off, whatever `esp` says, and without `proxy`, which comes with PR 11c. The ESP counts of `Counters` come with PR 6b.
+The core has no `proxy` yet; it comes with PR 11c. The ESP counts of `Counters` are of every SA of the attempt, probes and their answers included.
 
 `Limits::OPENCONNECT` holds every number openconnect uses, plus the engine's one guard of its own. Tests shrink them through `CoreConfig::limits` in L1 and L2, and through gpst's `TestHooks` above that (§2.8); production never does.
 
@@ -307,11 +308,11 @@ pub enum Input {
     ConnectFailed { conn: ConnId, error: ConnError },
     TlsData { conn: ConnId, data: Bytes },                 // Bytes and Packet show only their length in Debug
     TlsClosed { conn: ConnId, error: Option<NetError> },
-    UdpOpened { gen: UdpGen },
-    UdpOpenFailed { gen: UdpGen, error: NetError },
-    Udp { gen: UdpGen, datagram: Packet },
-    UdpError { gen: UdpGen, error: NetError },             // a receive error, ECONNREFUSED included
-    UdpSendFailed { gen: UdpGen, error: NetError },        // about the last SendUdp
+    UdpOpened { socket: UdpGen },
+    UdpOpenFailed { socket: UdpGen, error: NetError },
+    Udp { socket: UdpGen, datagram: Packet },
+    UdpError { socket: UdpGen, error: NetError },          // a receive error, ECONNREFUSED included
+    UdpSendFailed { socket: UdpGen, error: NetError },     // about the last SendUdp
     Tun(Packet),
     TunUp { name: String },
     TunFailed { error: String },
@@ -335,9 +336,9 @@ pub enum Action {
     Connect { conn: ConnId, addr: SocketAddr, server_name: String, port: u16, proxy: Option<Proxy>, verify: VerifyPolicy }, // with a proxy, addr is the proxy's
     SendTls { conn: ConnId, data: Packet },                // one TLS record each, or as few as its size allows
     Close { conn: ConnId },                                // once per Connect, also after ConnectFailed or TlsClosed
-    OpenUdp { gen: UdpGen, local: Option<IpAddr>, remote: SocketAddr, send_buffer: usize },
-    SendUdp { gen: UdpGen, datagram: Packet },
-    CloseUdp { gen: UdpGen },
+    OpenUdp { socket: UdpGen, local: Option<IpAddr>, remote: SocketAddr, send_buffer: usize },
+    SendUdp { socket: UdpGen, datagram: Packet },
+    CloseUdp { socket: UdpGen },
     CreateTun,
     WriteTun(Packet),
     RunScript { task: TaskId, reason: ScriptReason, env: Vec<(String, Option<String>)> },
@@ -382,11 +383,11 @@ pub struct End {
    - `UdpSendFailed` after `SendUdp`;
    - `TunUp` or `TunFailed` after `CreateTun`.
 
-   The core therefore knows at once whether a probe left the machine. A probe that did not leave never counts (`oc/gpst.c:2279-2281`, P0020).
+   The core therefore knows at once whether a probe left the machine. A probe that did not leave never counts (`oc/gpst.c:2279-2281`, P0020). A socket that did not open gets no further action, `CloseUdp` included: the core takes back the datagrams it had queued for it.
 4. **Per-connection order.** The inputs of one connection arrive in the order that connection produced them, over one channel.
 5. **Ticks.** A `Tick` comes at or after `poll_deadline()`. An extra tick does no harm.
 6. **Reading the tun.** The driver reads the tun only while `accepts_tun()` holds and the tunnel connection has less than 64 KiB unwritten.
-7. **Reading the tunnel.** The driver reads the connection of `tunnel_conn()` only while `accepts_data()` holds (§3.6), so what the gateway sends meanwhile waits in the socket. Every other connection is always read.
+7. **Reading the tunnel.** The driver reads the connection of `tunnel_conn()` and the UDP socket only while `accepts_data()` holds (§3.6), so what the gateway sends meanwhile waits in the socket. Every other connection is always read.
 8. **The end.** Nothing comes after `End`.
 
 **Races, and how each is excluded:**
@@ -593,7 +594,7 @@ Inside `Running`, the data plane is in one of four states:
 
 | State | openconnect `dtls_state` | Reported `Transport` |
 |---|---|---|
-| `Off`: no SA and no TLS tunnel (inside a setup or a reconnect) | NOSECRET without TLS | `Tls` |
+| `Off`: no SA and no TLS tunnel (inside a setup, a reconnect or a fallback, whose tunnel GET is under way) | NOSECRET without TLS | `Tls` |
 | `Probing`: SA installed, waiting for a probe answer; UDP open, or closed until the next probe after a dead peer, a lossy verdict, a receive error or a pause (§3.6) | SECRET, SLEEPING | `Negotiating` |
 | `Esp`: a probe was answered, and ESP carries the tunnel | ESTABLISHED | `Esp` |
 | `Tls { conn }`: `START_TUNNEL` arrived on `conn` | NOSECRET with TLS | `Tls` |
@@ -603,7 +604,7 @@ Inside `Running`, the data plane is in one of four states:
   - a proxy, from the start (§3.19);
   - a first configuration without usable ESP keys (§3.5);
   - the P0020 verdict "until the next login" (§3.8).
-- **Reporting** follows openconnect's mapping of its UDP state (`crates/openconnect/src/ffi/tunnel.rs:49-55`). The core reports the transport after a `handle` in which it changed. The first report comes when `FirstSetup` succeeds, which is where openconnect's main loop starts (`oc/mainloop.c:170-188`).
+- **Reporting** follows openconnect's mapping of its UDP state (`crates/openconnect/src/ffi/tunnel.rs:49-55`). The core reports the transport after a `handle` in which it changed. The first report comes when `FirstSetup` succeeds, which is where openconnect's main loop starts (`oc/mainloop.c:170-188`), and none comes while the session ends, after that loop.
 
 ### 3.3 Session setup
 
@@ -831,18 +832,17 @@ Rule 3 is a check of its own. It runs after rules 1 and 2 in every `handle`, whe
 - **A receive error** (`UdpError`, ECONNREFUSED from an ICMP port unreachable included) follows `oc/esp.c:252-273`:
   1. "ESP receive error: %s" (error), `CloseUdp`, and the data plane goes back to `Probing` with the same SA and probe counter.
   2. The health records no failure: `failed()` does not run, so there is no "ESP carried the tunnel" line, and the later `replaced()` cannot disable ESP.
-  3. Rules 1 and 2 are skipped in that `handle`, because `esp_mainloop` returns before its probe block. Rule 3 applies at once. Once `attempt_started + 5 s` has passed, which after ESP carried the tunnel is nearly always, the tunnel falls back to TLS in the same `handle`, and ESP returns only with the next configuration. Within those 5 s, the rules apply from the next `handle` on, and the next probe opens a new socket.
+  3. Rules 1 and 2 are skipped in that `handle`, because `esp_mainloop` returns before its probe block. Rule 3 applies at once. Once `attempt_started + 5 s` has passed, which after ESP carried the tunnel is nearly always, the tunnel falls back to TLS in the same `handle`, and ESP returns only with the next configuration. Within those 5 s, the rules apply from the next `handle` on, and the next probe opens a new socket. Until then `poll_deadline()` knows only rule 3, as openconnect's main loop then sleeps with the timeout of that rule alone. Pings, or anything else that wakes the core, bring the next `handle` sooner.
 
   A receive error in `Probing` does the same: the socket closes, rule 3 still applies in that `handle`, and rules 1 and 2 go on from the next one, whose first probe opens a new socket. The engine reproduces openconnect here, `switches` and `time_to_tls` included: one ICMP error moves openconnect to TLS until the next configuration, and so it moves the engine. Retrying ESP with the same keys instead is a later experiment (§9).
 - The HIP and rekey timers run as §3.10 says. openconnect's ESP rekey timer ("Rekey not implemented for ESP", `oc/esp.c:476-478`) never fires for GlobalProtect and is not ported.
 
 **Fallback to TLS** (`gpst_connect`, `oc/gpst.c:1016-1131`):
 
-1. The data plane goes `Off`, and the core reports `Tls`. The error line is "Failed to connect ESP tunnel; using HTTPS instead.".
+1. The data plane goes `Off`, and the core reports `Tls`. The SA is retired here, with `CloseUdp`: openconnect reads no ESP during the blocking GET either, and starting the TLS tunnel or the next configuration ends the keys in any case (`oc/gpst.c:1116-1124`). The error line is "Failed to connect ESP tunnel; using HTTPS instead.".
 2. **The tunnel GET goes on the main connection when it is still open,** which it is during the first 5 s after a setup: the setup's getconfig and HIP check ran on it, and only an ESP that came up closes it. openconnect's `openconnect_open_https` returns at once while a connection exists (`oc/gpst.c:1039`, `oc/gnutls.c:2261-2262`). A connection that closed meanwhile is replaced by a new one, under the keep-alive rule of §3.4. After ESP ran, the main connection is gone, so the GET opens a new one.
 3. The GET runs under the 30 s exchange deadline (`oc/gpst.c:1035-1038`).
 4. On `START_TUNNEL`:
-   - the SA is dropped, since starting the TLS tunnel invalidates the ESP keys (`oc/gpst.c:1116-1124`);
    - the data plane goes to `Tls { conn }`;
    - `last_rx = last_tx = now`;
    - the health's `replaced()` runs (§3.8).
@@ -874,11 +874,11 @@ Rule 3 is a check of its own. It runs after rules 1 and 2 in every `handle`, whe
 
 **The queue.** While the data plane is `Off` or `Probing`, tun packets wait in a queue of at most 32 (`oc/mainloop.c:75-80`). Then `accepts_tun()` turns false and the driver stops reading the tun. The queue drains through the first transport that carries packets.
 
-**Before the device is up.** openconnect brings the device up, its scripts included, before it reads the tunnel for the first time (`oc/mainloop.c:220-241`, `oc/library.c:1844-1884`). What the gateway sends meanwhile waits in the socket, and none of it is lost. The core runs the scripts beside the tunnel, so it keeps those packets itself:
+**Before the device is up.** openconnect brings the device up, its scripts included, before it reads the tunnel for the first time, over TLS or ESP (`oc/mainloop.c:220-241`, `oc/library.c:1844-1884`). What the gateway sends meanwhile waits in the socket, and none of it is lost. The core runs the scripts beside the tunnel, so it keeps those packets itself:
 
 - A packet that comes before the connect script is done waits, one that came in the read of `START_TUNNEL` included. All of them go to the device in order, right after `Event::TunnelUp`, also when the tunnel's connection is gone by then. An end of the session drops them.
 - From 64 KiB on, the room around each packet included, `accepts_data()` is false and the driver leaves the rest in the socket (§2.7). Beyond that bound the core keeps only what the reads under way bring.
-- While `accepts_data()` is false, nobody hears the gateway's answers, so the tunnel's timers stand still. They start again when the device is up.
+- While `accepts_data()` is false, nobody hears the gateway's answers, so the tunnel's timers stand still, those of ESP with its probes and its fallback included. They start again when the device is up.
 
 ### 3.7 ESP data path
 
@@ -940,6 +940,7 @@ A `Packet` has headroom for the 24-byte header and tailroom for 81 bytes (`oc/es
 - The payload is 16 bytes for CBC and 48 for GCM. With NLB it is 56 bytes for both, GCM's 48 followed by `10` to `17` (`oc/gpst.c:2897-2905`, `:3006-3014`).
 - IPv4: id 0x4747, DF set, TTL 64, ICMP id 0x4747.
 - IPv6: hop limit 128, a random 16-bit id.
+- The source is the client's address of that family, read as `inet_addr` and `inet_pton` read it (`oc/gpst.c:2758`, `:2789`). An IPv6 address with a prefix length does not parse, so its probes come from `::`, as openconnect's do.
 - The ICMP sequence number is the probe counter, which the bring-up, DPD and health probes share (`oc/gpst.c:2894`).
 
 ### 3.8 ESP health (P0020)
@@ -1279,6 +1280,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 32 | every cookie of the gateway is kept and goes back with each request (`oc/http.c:47-98`) | at most 64, with 16 KiB of names and values; a cookie beyond that is dropped with a warning (§3.4) | a gateway that sets new names in every answer must not make the jar and each request grow for as long as the session lives (§7.1) |
 | 33 | after a refused certificate, "Failed to open HTTPS connection to %s" is the last error line (`oc/http.c:915-918`) | "Rejecting the server certificate %s: %s" stays the last error line; the other one follows it as a warning (§6.6) | the user sees the pin and the reason instead of a line that says neither |
 | 34 | a connection that closes within a body by length, or within a chunk, is read again and again, without an end and past every deadline (`oc/http.c:411-420`, `:468-478`) | `OutOfReach` at once, and one retry on a reused connection (§3.4) | a gateway must not be able to hang the session; an answer that breaks off is none |
+| 35 | each probe of a burst tries to open the UDP socket if there is none, with an error line per try (`oc/gpst.c:2916-2929`) | one try for the burst, and the next probe tries again 1 s later | the driver learns the result of `OpenUdp` before it sends (§2.7); three tries within a millisecond meet the same failure |
 
 ---
 
@@ -1947,7 +1949,7 @@ Lines that are artefacts of openconnect's C or of GnuTLS get the engine's own te
 
 ### 6.4 New lines
 
-- **Per SA, when it ends** (at a rekey, reconnect, dead peer, lossy verdict, fallback, pause or end), at info:
+- **Per SA, when it ends** (at a fallback, a new configuration, a reconnect or the end), at info. The reason names what ended ESP first: dead peer, most packets lost, receive error, pause, no probe answered, or sequence numbers used up:
 
   ```
   ESP keys 0x%08x/0x%08x retired after %d s (%s): in %u, out %u, probes %u/%u answered;
@@ -2101,7 +2103,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 | `esp::probe` | openconnect's ICMP echo byte for byte, IPv4 and IPv6 (`oc/gpst.c:2735-2801`); payload sizes per suite, and 56 bytes with NLB; each check of the answer rule of §3.7 fails the answer on its own: version, protocol or next header, source, echo-reply type, length and payload, and an answer passes with any id, sequence number and checksum, and with bytes after the payload (`:3001-3034`); probe sequence numbers follow the counter |
 | `esp::mtu` | for every suite, IPv4 and IPv6, path MTU 1280 to 9000: an MTU packet fits the path and MTU + 1 does not (`oc/tests/gp-esp-mtu.c:46-55`, which checks 1500); a path below 1280, 576 included, gives the MTU of a 1280-byte path, as openconnect raises the base to 1280 (`oc/mtucalc.c:83-88`), so such a packet does not fit that path; a user MTU is a payload budget from which the overhead is subtracted; the TLS MTU is the MSS minus 5, or without an MSS the path less the TCP and IP headers and 5. Equality with the C oracle over 576 to 9000 runs in tunnel-compare (§8.7) |
 | `timers` | rekey due at last + interval; DPD at `last_rx + dpd`; repeated after `dpd/2` in whole seconds, 1 s for DPD 3 and DPD 2 (`oc/mainloop.c:498`); dead after `2*dpd`; keepalive after silence, not while data waits; HIP hourly unless forced; `poll_deadline` is the earliest due time; each rekey policy of §3.11 with `T` and `L` of 61, 120, 60, 30, 1, 0, -5, `abc` and absent: `T - 60` without the floor above 60, the floor with a warning from 1 to 60, no timed rekey with a warning at 0 and below and for text, no warning when absent; `max(L - 60, floor)`; `Interval` as given; a remaining-lifetime gateway (each `L` smaller by the time elapsed) gets one rekey 60 s before the end and then the floor, never a shrinking series; `Backoff`: waits of 10, 20, ... s up to 100 s and then 100 s, each taken from the budget after the wait, and the end once a try fails with the budget at 0 or below (`oc/ssl.c:1328-1357`) |
-| `core::data` (transport) | `packets_wait_until_the_connect_script_is_done`, `a_frame_that_start_tunnel_cuts_goes_on_in_the_next_read` (in a first setup and at a reconnect) (§3.17, row 2) and `a_flood_before_the_device_is_up_stays_in_the_socket` (no more reads from 64 KiB on, no dead peer meanwhile, nothing lost) (§3.6); the burst of three on entering `Probing`; a repeat 1 s after `esp_last_tx` while the counter is at most 5, so up to sequence 6, with a data packet that left also setting `esp_last_tx`, and DPD and health probes raising the counter without setting it (`oc/esp.c:444-470`, `:595`); a new attempt every 60 s, counter 1; a probe answer goes to `Esp` and closes the main connection; the fallback at `attempt_started + 5 s`; a lossy verdict falls back at once; ESP dead at `last_rx + 2*dpd` goes to `Probing` with the same keys; a TLS start drops the SA; `transport_events_follow_openconnects_order`; `new_keys_restart_the_bring_up_probe_count` (P0020); `a_pause_keeps_the_probe_count_and_last_tx` (the counter at most 5 and nothing sent over ESP in the last 1 s: one probe and the fallback in the same `handle`; ESP data sent within the last 1 s, or the counter above 5: a new attempt with counter 1, and `Esp` again on an answer) (§3.13); `a_udp_receive_error_falls_back_without_counting_a_failure` (from `Esp` after 5 s: the line, `CloseUdp`, TLS in the same `handle`, no `failed()`; within 5 s: a new socket at the next probe); `deadline()` arms no window timer below 5 sends |
+| `core::data`, `core::esp` (transport) | `packets_wait_until_the_connect_script_is_done`, `a_frame_that_start_tunnel_cuts_goes_on_in_the_next_read` (in a first setup and at a reconnect) (§3.17, row 2) and `a_flood_before_the_device_is_up_stays_in_the_socket` (no more reads from 64 KiB on, no dead peer meanwhile, nothing lost) (§3.6); the burst of three on entering `Probing`; a repeat 1 s after `esp_last_tx` while the counter is at most 5, so up to sequence 6, with a data packet that left also setting `esp_last_tx`, and DPD and health probes raising the counter without setting it (`oc/esp.c:444-470`, `:595`); a new attempt every 60 s, counter 1; a probe answer goes to `Esp` and closes the main connection; the fallback at `attempt_started + 5 s`; a lossy verdict falls back at once; ESP dead at `last_rx + 2*dpd` goes to `Probing` with the same keys; a TLS start drops the SA; `transport_events_follow_openconnects_order`; `new_keys_restart_the_bring_up_probe_count` (P0020); `a_pause_keeps_the_probe_count_and_last_tx` (the counter at most 5 and nothing sent over ESP in the last 1 s: one probe and the fallback in the same `handle`; ESP data sent within the last 1 s, or the counter above 5: a new attempt with counter 1, and `Esp` again on an answer) (§3.13); `a_udp_receive_error_falls_back_without_counting_a_failure` (from `Esp` after 5 s: the line, `CloseUdp`, TLS in the same `handle`, no `failed()`; within 5 s: a new socket at the next probe); `a_socket_that_does_not_open_is_tried_again_by_the_next_probe` (§3.17, row 35) and `without_a_socket_the_tunnel_falls_back_to_tls_in_time`; `packets_over_esp_wait_until_the_connect_script_is_done` and `a_flood_over_esp_before_the_device_is_up_stays_in_the_socket`; `the_last_sequence_number_leads_to_tls` (§3.17, row 6); `a_loss_before_a_reconnect_leaves_the_new_keys_their_time`; `deadline()` arms no window timer below 5 sends |
 | `core::reconnect` | `reconnects_wait_10_20_and_so_on_up_to_100_s_within_the_budget` (a 300 s budget and every try refused at TCP: tries at 0, 10, 30, 60, 100, 150, 210, 280 and 360 s, "sleep %ds, remaining timeout %ds" before each wait, then "Reconnect failed", a logout and `Exited(-EIO)`; a 1000 s budget reaches waits of 100 s and keeps them; the time a try takes is not taken from the budget) (`oc/ssl.c:1328-1357`); `a_refused_cookie_ends_the_reconnects` (each source of `Refused` at a reconnect try: 403, the four texts in `<error>` and in a prelogin `<msg>`, "errors getting SSL/VPN config", a changed address, 502 on the tunnel GET: "Cookie is no longer valid, ending session", no further try, a logout, `Exited(-EPERM)`) (`oc/ssl.c:1340-1343`); `a_401_or_512_at_a_reconnect_is_tried_again` (either one, then 200 after the 10 s wait: up again, `Event::Reconnected`); `a_pause_during_the_reconnect_loop_restarts_it` (a pause during a wait: "Resuming after a pause; reconnecting" and `Event::Reconnected` at once, with the tun up and with it not yet up, then a try at once with a fresh budget and a 10 s interval) (`oc/ssl.c:1351-1352`, `crates/openconnect/src/ffi/vpn.c:519-539`); `a_tls_dead_peer_reconnects` (in `Tls`, a silent gateway: the dead peer line at `last_rx + 2*dpd`, the tunnel connection closed, `attempt-reconnect`, a setup, `reconnect`, "Tunnel re-established" and `Event::Reconnected`); `a_closed_tunnel_connection_reconnects`; `out_of_reach_means_reconnect_not_the_end` (-EIO from the tunnel GET of a fallback; PR 6b); `a_cancel_during_the_reconnect_loop_quits_with_a_logout`; `nlb_may_come_and_go_between_configurations` (elements only in the second getconfig start an exchange there; without them in the third, ESP comes up without one) (§3.18, N1); `a_vanished_token_ends_the_reconnects_at_once` (`ConnectFailed { TokenGone }` at a try: no further try, `Exited(-ENODEV)`) |
 | `core::conn` | `each_address_gets_10_s_to_connect` (two addresses, the first silent: `Close` at 10 s, then the second under a new `ConnId`) (`oc/ssl.c:136-170`); `refused_moves_to_the_next_address_at_once`; `a_handshake_failure_tries_no_next_address` (`Tls` gives `OutOfReach`, the second address untouched) (`oc/gnutls.c:2274`); every address failed gives `OutOfReach`; the address that connected serves every later connection and the UDP target; the exchange's 30 s deadline includes the connect; `cookies_go_back_until_a_redirect_leaves_the_host`; `a_gateway_with_ever_new_cookies_fills_the_jar_and_no_more` (§3.17, row 32) |
 | `core::setup`, `core::hip` | `no_dtls_sends_the_tunnel_get_in_the_first_setup` (no SA, the GET on the main connection, the TLS MTU) (§3.17, row 1); `ConnectFailed { Unsupported }` in the first setup's first handshake ends the attempt with `unsupported` set, no logout, no tun and no script, and the same one after a completed handshake is `OutOfReach` (§4.7); `an_answer_that_breaks_off_has_openconnects_code` (§3.4); a refused certificate ends a first setup and stays its last error line (§3.17, row 33); a proxy turns ESP off before the first getconfig (§3.19; PR 11c); each row of the wrapper-failure table of §3.9 gives its failure, a spawn failure `Invalid` (§3.17, row 8), none `OutOfReach`; the 60 s wrapper timer sends `Abandon` |
@@ -2124,6 +2126,8 @@ The harness, `crates/gpst-core/tests/sim`, runs a `Core` against the sans-IO `Ga
 - **Seeds.** The seed gives the latency and the jitter of the network, the time a script, the HIP wrapper and the lookup take, and how a read cuts the gateway's bytes. A result under way when the core drops its connection or its task still arrives.
 - **Signer time.** A handshake in four takes up to 400 ms longer, to stand in for a slow PKCS#11 signature.
 - **The device** takes packets, and pings, once the connect script is done; a packet before that fails the run. What the core does not read while `accepts_data()` is false waits in the connection. In `packets_from_before_the_device_is_up_reach_it` the gateway sends up to 200 KB right behind `START_TUNNEL`, or a packet now and then until after the device is up; in `packets_from_before_a_tunnel_closed_reach_the_device` it also closes the tunnel around that time.
+- **UDP.** Datagrams keep their order, apart from one that now and then passes its neighbour, so a burst stays within the replay window. A gateway's closed socket answers with a receive error. A burst from the gateway right after ESP came up takes the place of the bytes behind `START_TUNNEL`.
+- **At any moment.** Beside the rows, a disconnect or pauses fall at any moment of `outage_on_tls`, `outage_18_s`, `pause_during_the_reconnect_loop` and `pause_on_esp`: the session ends in time, or goes on without losing a packet outside the faults.
 - **Controls.** The harness can lose packets, join two records, and end the connect script before the device is up; the ping measure, strict mode and the device must notice.
 - **Rows.** Every row of the matrix of §8.5 with an L2 expectation runs at 100 seeds, in well under a second per seed, with that exact expectation.
 - **Invariants.** After every step, `check_invariants()` holds and `End` is final.
@@ -2229,7 +2233,7 @@ Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three
 | `proxy_wrong_password` | Basic, and SOCKS5, with a wrong password | recorded in PR 11b | the same end; the engine's line names the password | L3 and L4 only | 11c |
 | `proxy_gone_for_18_s` | the proxy refuses connections and drops the open ones from 10 to 28 s | recorded in PR 11b | no session end; recovery no later | L3 and L4 only | 11c |
 
-`loss_answered_with_an_unknown_spi` reproduces openconnect first. `answers_probes` is set only by a probe answered more than 5 s after ESP came up (§3.8). With steady pings, no probe goes out before the loss starts, so the first probing episodes end without a verdict. That is why openconnect stayed on ESP in seeds 1 and 2 of PR 3's baseline; seed 3, whose probe was answered, left it. Whether the engine should leave ESP sooner there is decided after L2 has reproduced it.
+`loss_answered_with_an_unknown_spi` reproduces openconnect first. `answers_probes` is set only by a probe answered more than 5 s after ESP came up (§3.8). With steady pings, no probe goes out before the loss starts, so the first probing episodes end without a verdict. That is why openconnect stayed on ESP in seeds 1 and 2 of PR 3's baseline; seed 3, whose probe was answered, left it. L2 reproduces both: a run leaves ESP only after a probe answered more than 5 s after ESP came up, and otherwise stays on it with every drop counted. Whether the engine should leave ESP sooner there is still open.
 
 ### 8.6 Comparison rules ("at least as good")
 
@@ -2309,7 +2313,7 @@ Loss scenarios run three seeds, and both the worst and the median must pass. ope
 | `cookie` | arbitrary cookies | `filter_opts` and the md5 never panic |
 | `script_env` | arbitrary settings strings | no panic; no NUL reaches the environment; no name is in it twice |
 | `configuration` | arbitrary settings with arbitrary route, DNS and domain strings, through `tunnel_types::configuration::build` | no panic; the `Configuration` budget of §7.1 holds |
-| `core_inputs` | a hand-written decoder turns bytes into inputs and time steps | `check_invariants()` after each step, no panic, no packet for a device that is not up, `End` final |
+| `core_inputs` | a hand-written decoder turns bytes into inputs and time steps, with a gateway that answers over TLS and ESP | `check_invariants()` after each step, no panic, no packet for a device that is not up, `End` final |
 | `nlb_response` | arbitrary datagrams, and authentic responses with an arbitrary plaintext | no panic; a refused response changes nothing; an accepted one gives valid addresses for every family the client has |
 | `lzo` | arbitrary streams, bytes behind them and output limits | no panic; the output stays within the limit; a stream that decodes does so with a limit of its output's length and not with less; the bytes behind a stream play no part unless it is read to its end |
 | `proxy_answer` | arbitrary bytes from an HTTP or a SOCKS5 proxy, in arbitrary splits | no panic; bounds hold; the result does not depend on the split |

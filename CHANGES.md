@@ -1472,6 +1472,30 @@ Pull request 6a of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
 - **`fuzz/`:** the target `core_inputs`, with a synthetic corpus; it also runs
   in gpst-core's default `cargo test`.
 
+## 2026-12-22 - gpst-core, ESP in the core (#86)
+
+Pull request 6b of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core`:** the core now carries the tunnel over ESP, by the
+  rules of openconnect's `esp.c` and `gpst.c` with the patches of this fork:
+  the probes that bring ESP up, dead peer detection, the health check that
+  leaves a lossy ESP, receive errors, and a pause that keeps the keys. When ESP
+  does not come up or fails, the tunnel goes over TLS until the next
+  configuration. One line per set of keys tells how ESP did and what was
+  dropped. `core::Counters` has the ESP counts, and `Core::accepts_data` holds
+  for the UDP socket too. `CoreConfig::esp` takes effect, as `false` for a
+  session over TLS alone.
+  In `settings` the reason after a computed MTU is now "ESP disabled" for a
+  later configuration of a session that gave ESP up, as in openconnect.
+- **`crates/gpst-core/tests/sim`:** the gateway's UDP side. The rows that need
+  ESP but no background work run at 100 seeds each: `total_silence`,
+  `outage_18_s`, `loss_25_percent`, `loss_95_percent`,
+  `loss_answered_with_an_unknown_spi`, `one_way_traffic`,
+  `upload_with_few_answers`, `udp_port_unreachable`, `pause_on_esp`,
+  `pause_on_esp_quiet` and `lzo_from_the_gateway`. The rows of the core over
+  TLS that leave ESP on now start on ESP.
+- **`fuzz/`:** `core_inputs` has a gateway with ESP, and more of a corpus.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
