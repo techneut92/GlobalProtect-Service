@@ -1653,8 +1653,10 @@ engine = file `native = off`                    -> Openconnect   (kill switch)
          else the request's engine, if any       (gpclient's --engine; the GUI's from phase 2 on)
          else file `engine`, if `gateways` is absent or lists the host
          else Engine::default()                  (Native from PR 13 on)
-spec.engine = engine; spec.rekey = file `rekey`
-log "Attempt {n}: tunnel engine {engine} (from {source}), rekey {policy}"
+spec.engine = engine
+spec.rekey  = the request's rekey policy, if any (the GUI's from phase 2 on)
+              else file `rekey`, else RekeyPolicy::Openconnect
+log "Attempt {n}: tunnel engine {engine} (from {source}), rekey {policy} (from {source})"
 ```
 
 The choice holds for the whole attempt, through every gpservice-level reconnect. No failure of one engine starts the other: openconnect runs only where a user or an administrator chose it.
@@ -1702,11 +1704,16 @@ Until PR 12, the reason is therefore in gpservice's journal and in the GUI's log
 #[serde(rename_all = "camelCase")]
 pub enum TunnelEngine { Openconnect, Native }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TunnelRekey { Openconnect, Lifetime, Off, Seconds(u32) }   // §3.11
+
 pub struct ProxyOptions { pub url: String, pub username: Option<String>, pub password: Option<Secret> }
 
 pub struct TunnelOptions {
     /* the 1.7.0 fields */
     #[serde(default)] pub engine: Option<TunnelEngine>,   // None: the backend decides (§4.6)
+    #[serde(default)] pub rekey: Option<TunnelRekey>,     // None: the file's, if any (§4.6)
     #[serde(default)] pub proxy: Option<ProxyOptions>,    // None: the file's, if any (§3.19)
 }
 pub struct ConnectedInfo { /* the 1.7.0 fields */ #[serde(default)] pub engine: Option<TunnelEngine> }
@@ -1719,15 +1726,16 @@ pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsuppo
 - On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because `TunnelOptions` has no `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
 - In source it breaks struct-literal construction of `TunnelOptions`, `ConnectedInfo`, `Failure` and `SkippedGateway`. So the backend's pin (`Cargo.toml:20`, `gp-protocol = "=1.7.0"`) and the GUI's pin move to `=1.8.0` together, and each construction site gets the field.
 
-**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine` and both `unsupported` fields. A request's proxy goes before the file's.
+**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine` and both `unsupported` fields. A request's proxy goes before the file's, and so does its rekey policy. `Seconds` outside 60 to 86400 is warned about and gives the `openconnect` policy, as in the file (§4.5).
 
 **The GUI** (gp-client, a pull request in that repository) gets, in one pull request:
 
-- "Tunnel engine: default / native / openconnect" per connection, where the default sends no value. It shows the option only when the backend's version reads the field, and it shows the running engine in the connection details;
+- "Tunnel engine: default / native / openconnect" in the connection settings of an identity, where the default sends no value. It shows the option only when the backend's version reads the field, and it shows the running engine in the connection details;
+- the rekey policy beside it: "default / as openconnect / at the session's lifetime / every N minutes / off", from 1 to 1440 minutes, where the default sends no value. Only the native engine uses it, so it is off while the identity asks for openconnect, and a line under it says so;
 - the warning of §4.7, in each of its languages, in the window and as a notification, and the notice for a gateway that automatic mode skipped for such a reason;
-- a proxy field per connection, with the password in the keyring, and the proxy for its sign-in window (§3.19).
+- a proxy field in the same settings, with the password in the keyring, and the proxy for its sign-in window (§3.19).
 
-The rekey policy stays out of the protocol: it is a diagnostic for #85. If one policy proves better, it becomes the engine's default, not a user option.
+The rekey policy started as a diagnostic for #85, and an identity can set it too, like the engine. If one policy proves better for everyone, it also becomes the engine's default.
 
 ### 4.9 Rollout
 
@@ -1736,7 +1744,7 @@ The rekey policy stays out of the protocol: it is a diagnostic for #85. If one p
 | 0 | PRs 1 to 11c merged (§9). No release: the maintainer gets a test build | nothing to undo |
 | 1 | The maintainer's own thorough test of that build on a real gateway, and the #85 runs (§8.11) | `engine = openconnect` and reconnect, or the last release |
 | 2 | The first release with the engine, the new PKCS#11 signer and the proxy support. openconnect stays the default, and the release notes announce the file switch, for users who want to try the engine | per user: the file; per gateway: `gateways`; per machine: `native = off` |
-| 3 | gp-protocol 1.8.0, the backend release that reads it, and the GUI release with the warning, the engine option and the proxy field (PR 12) | per connection in the GUI; per machine with `native = off` |
+| 3 | gp-protocol 1.8.0, the backend release that reads it, and the GUI release with the warning, the engine option, the rekey policy and the proxy field (PR 12) | per identity in the GUI; per machine with `native = off` |
 | 4 | The native engine becomes the default (PR 13), only when all of these hold: stage 1 passed on a real gateway, with daily use of the engine and no problem line openconnect lacks; the L4 matrix green on the release commit; #85 explained, or the engine at least equal there; the GUI of stage 3 released. openconnect stays available as a choice | `engine = openconnect` in the file, or the GUI option |
 
 There is no release with the engine before stage 1 has passed, and none with the new default before stage 4. PR 7 (the PKCS#11 signer) and PR 11c (the sign-in's HTTP client) change the sign-in for every user, whichever engine runs, so they wait for stage 1 as well. A fix that cannot wait is released from a branch off the last release tag, without PR 7 and what follows it. The changes to `README.md` and `changelog.md`, which users see from stage 2 on:
@@ -2422,7 +2430,7 @@ A make-before-break login, where gpservice signs in again before the session end
 | 11b | `test/86/proxy` | `gp_testgw::proxy` (§8.3); a `proxy` option in the openconnect crate's builder, used by the tests only so far; openconnect's baseline of the `proxy_*` rows. No engine code | the `proxy_*` rows for openconnect (`#[ignore]`) | a baseline per row; no password in any recorded line |
 | 11c | `feat/86/proxy` | §3.19, phase 1: `Proxy` in tunnel-types; `codec::proxy` and the fuzz target `proxy_answer`; the engine's connections; the openconnect builder's wiring in gpservice and gpclient; gpapi's sign-in and `gpauth`; the file's `proxy` line, the credentials file, gpclient's options; the route pin, the reachability probe and the loopback warning | L1, L3 and L5 of §3.19; the `proxy_*` rows for both engines | every `proxy_*` row passes the rules of §8.6; no password in any log line or argument list; without a setting, no request changes; the earlier L4 rows still pass |
 | | maintainer | the real-gateway stage and the #85 runs (§8.11) | | the exit criteria of §8.11 |
-| 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository) with the engine, the proxy and `unsupported` on `Failure` and `SkippedGateway`; both pins to `=1.8.0`; the request's engine in the order of §4.6; the reason kept in automatic mode (§4.7); `ConnectedInfo.engine`; in gp-client the warning of §4.7, the engine option, the proxy field and the proxy of its sign-in window | protocol round trips both ways between 1.7 and 1.8, a 1.7 GUI reading a failure with `unsupported` included; precedence tests; the L5 rows of §8.9 with `unsupported`; in gp-client, the texts of the warning and the notice in each language, and that no other failure shows them | released together with the GUI |
+| 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository) with the engine, the rekey policy, the proxy and `unsupported` on `Failure` and `SkippedGateway`; both pins to `=1.8.0`; the request's engine and rekey policy in the order of §4.6; the reason kept in automatic mode (§4.7); `ConnectedInfo.engine`; in gp-client the warning of §4.7, the engine option, the rekey policy, the proxy field and the proxy of its sign-in window | protocol round trips both ways between 1.7 and 1.8, a 1.7 GUI reading a failure with `unsupported` included; precedence tests for the engine and the rekey policy, a value out of range included; the L5 rows of §8.9 with `unsupported`; in gp-client, the texts of the warning and the notice in each language, and that no other failure shows them | released together with the GUI |
 | 13 | `feat/86/native-default` | `Engine::default()` becomes `Native` on Linux; the comments of §4.5; README and changelog (§4.9) | the L5 suite, whose expectations of the default change; the full L4 matrix on the release commit | stage 4 of §4.9 holds: first of all, the maintainer's own test on a real gateway has passed |
 
 **Later, each on its own:**
@@ -2495,7 +2503,7 @@ A make-before-break login, where gpservice signs in again before the session end
 | Question | Decision | Reason |
 |---|---|---|
 | What "rekey on lifetime" means | the session `<lifetime>`, as the policy `Lifetime`; `<timeout>` itself is reachable through `Interval` | the experiment needs a policy with no rekey before the session's own end, and one with a fixed interval |
-| A rekey policy in the protocol | no; the backend file only | a diagnostic, not a user option |
+| A rekey policy in the protocol | yes, from gp-protocol 1.8.0 on, before the file's | an identity can set it, like the engine |
 | When `tunnel.conf` is read | once per attempt, in `launch` | rebuilds reuse the stored spec (`vpn_task.rs:991`), and `tunnel_spec` runs only at the start (`:520`) |
 | The v5 path | included | both paths reach `launch`, and the engine needs nothing the v5 spec lacks |
 | Precedence | kill switch, then the request, then the file, then the default engine | the administrator's off overrides everything; an explicit choice beats a machine default |
