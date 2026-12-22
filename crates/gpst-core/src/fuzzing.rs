@@ -49,21 +49,20 @@ fn chunks<'a>(data: &'a [u8], sizes: &[usize]) -> Vec<&'a [u8]> {
 fn read_response(data: &[u8], sizes: &[usize]) -> Result<(Response, Vec<u8>), HttpError> {
   let mut parser = ResponseParser::new();
   let mut lines = Vec::new();
-  let mut response = None;
-  for chunk in chunks(data, sizes) {
-    if let Some(whole) = parser.feed(chunk, &mut lines)? {
-      response.get_or_insert(whole);
+  let mut reads = chunks(data, sizes).into_iter();
+  for chunk in reads.by_ref() {
+    if let Some(response) = parser.feed(chunk, &mut lines)? {
+      let mut surplus = parser.surplus().to_vec();
+      surplus.extend(reads.flatten());
+      return Ok((response, surplus));
     }
   }
-  let response = match response {
-    Some(response) => response,
-    None => parser.eof(&mut lines)?,
-  };
+  let response = parser.eof(&mut lines)?;
   Ok((response, parser.surplus().to_vec()))
 }
 
-/// `http_response`: the first byte chooses the reads. The answer does not
-/// depend on them, and its body stays within the bound.
+/// `http_response`: the first byte chooses the reads. Neither the answer nor
+/// the bytes after it depend on them, and its body stays within the bound.
 pub fn http_response(data: &[u8]) {
   let Some((seed, data)) = data.split_first() else {
     return;

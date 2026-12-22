@@ -9,6 +9,7 @@ use xml::reader::{EventReader, ParserConfig, XmlEvent};
 
 use crate::{
   Failure, Line,
+  codec::http::MAX_BODY,
   esp::keys::{EspKeys, Ipsec, Key, MAX_KEY},
   esp::suite::{Cipher, Mac},
 };
@@ -71,11 +72,15 @@ impl Element {
 /// The first root element of `body`, parsed strictly, with an explicit stack
 /// so that no nesting can exhaust the thread's.
 fn parse_strict(body: &[u8]) -> Option<Element> {
+  // Without a DTD no text outgrows the body; these limits only back that up.
   let config = ParserConfig::new()
     .whitespace_to_characters(true)
     .cdata_to_characters(true)
     .ignore_comments(true)
-    .trim_whitespace(false);
+    .trim_whitespace(false)
+    .max_data_length(MAX_BODY)
+    .max_attribute_length(MAX_BODY)
+    .max_entity_expansion_length(1024);
   let reader = EventReader::new_with_config(body, config);
   let mut stack: Vec<Element> = Vec::new();
   for event in reader {
@@ -112,31 +117,37 @@ fn parse_strict(body: &[u8]) -> Option<Element> {
   None
 }
 
-/// Whether `rest`, after an `&`, starts a character or entity reference.
-fn starts_reference(rest: &[u8]) -> bool {
-  let Some(end) = rest.iter().position(|byte| *byte == b';') else {
-    return false;
-  };
-  let name = rest.get(..end).unwrap_or_default();
-  match name.split_first() {
-    Some((b'#', number)) => match number.split_first() {
-      Some((b'x', hex)) => !hex.is_empty() && hex.iter().all(u8::is_ascii_hexdigit),
-      _ => !number.is_empty() && number.iter().all(u8::is_ascii_digit),
-    },
-    Some((first, rest)) => {
-      (first.is_ascii_alphabetic() || matches!(first, b'_' | b':'))
-        && rest
-          .iter()
-          .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.' | b'-'))
-    }
-    None => false,
-  }
+/// Whether `body` declares a DTD, in any case. No gateway document has one,
+/// and xml-rs expands the entities of an internal subset without a bound.
+fn declares_dtd(body: &[u8]) -> bool {
+  body.split(|byte| *byte == b'<').skip(1).any(|after| {
+    [&b"!doctype"[..], b"!entity"].iter().any(|keyword| {
+      after
+        .get(..keyword.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(keyword))
+    })
+  })
 }
 
-/// The one recovery pass: without a byte-order mark, and with each `&` that
-/// starts no reference escaped.
+/// Whether `rest`, after an `&`, starts a character or entity reference. The
+/// scan ends at the first byte a reference cannot hold, at the latest at the
+/// next `&`, so the scans of one body never overlap.
+fn starts_reference(rest: &[u8]) -> bool {
+  fn is_name(byte: &u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.' | b'-')
+  }
+  let (tail, fits, least): (&[u8], fn(&u8) -> bool, usize) = match rest {
+    [b'#', b'x', hex @ ..] => (hex, u8::is_ascii_hexdigit, 1),
+    [b'#', decimal @ ..] => (decimal, u8::is_ascii_digit, 1),
+    [first, name @ ..] if first.is_ascii_alphabetic() || matches!(first, b'_' | b':') => (name, is_name, 0),
+    _ => return false,
+  };
+  let len = tail.iter().take_while(|byte| fits(byte)).count();
+  len >= least && tail.get(len) == Some(&b';')
+}
+
+/// The one recovery pass: each `&` that starts no reference escaped.
 fn recovered(body: &[u8]) -> Vec<u8> {
-  let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
   let mut out = Vec::with_capacity(body.len());
   for (at, byte) in body.iter().enumerate() {
     let rest = body.get(at.saturating_add(1)..).unwrap_or_default();
@@ -149,9 +160,12 @@ fn recovered(body: &[u8]) -> Vec<u8> {
   out
 }
 
-/// The root element of `body`, or None when it is not XML even after the
-/// recovery pass.
+/// The root element of `body`, or None when it declares a DTD or is not XML
+/// even after the recovery pass.
 pub fn document(body: &[u8]) -> Option<Element> {
+  if declares_dtd(body) {
+    return None;
+  }
   parse_strict(body).or_else(|| parse_strict(&recovered(body)))
 }
 
@@ -1407,9 +1421,36 @@ mod tests {
   }
 
   #[test]
-  fn the_recovery_pass_takes_a_bom_and_bare_ampersands_and_nothing_more() {
-    let (result, _) = answer("\u{feff}<response><a>x</a></response>");
+  fn xml_rs_drops_a_leading_bom() {
+    assert!(parse_strict(b"\xef\xbb\xbf<response><a>x</a></response>").is_some());
+    let (result, _) = answer("\u{feff}<response><a>x & y</a></response>");
     assert_eq!(result, Ok(()));
+  }
+
+  #[test]
+  fn a_reference_is_a_name_or_a_number_up_to_a_semicolon() {
+    for (rest, reference) in [
+      (&b"amp;"[..], true),
+      (b"a;", true),
+      (b"_x.y-z:1;", true),
+      (b"#65;", true),
+      (b"#x4a;", true),
+      (b"#;", false),
+      (b"#x;", false),
+      (b"#X41;", false),
+      (b"#1x;", false),
+      (b"1a;", false),
+      (b"a b;", false),
+      (b"a&b;", false),
+      (b"a", false),
+      (b"", false),
+    ] {
+      assert_eq!(starts_reference(rest), reference, "{}", String::from_utf8_lossy(rest));
+    }
+  }
+
+  #[test]
+  fn the_recovery_pass_escapes_bare_ampersands_and_nothing_more() {
     let mut lines = Vec::new();
     let body = format!(
       "<response status=\"success\">{ADDRESS}<lifetime-notify-message>A & B &amp; C &#65;</lifetime-notify-message></response>"
@@ -1420,6 +1461,37 @@ mod tests {
     assert_eq!(result, Err(Failure::Invalid));
     assert_eq!(lines[0].text, "Failed to parse non-XML server response");
     assert!(document(b"<response><a>&nbsp;</a></response>").is_none());
+  }
+
+  #[test]
+  fn the_recovery_pass_is_linear() {
+    let mut body = b"<r>".to_vec();
+    body.resize(MAX_BODY - 4, b'&');
+    body.extend_from_slice(b"</r>");
+    let started = std::time::Instant::now();
+    let root = document(&body).unwrap();
+    let took = started.elapsed();
+    assert_eq!(root.content().len(), MAX_BODY - 7);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+  }
+
+  #[test]
+  fn a_dtd_is_not_xml() {
+    let amplification = include_bytes!("../../../../fuzz/corpus/gateway_xml/dtd-amplification");
+    assert!(amplification.len() < 1024);
+    assert!(document(amplification).is_none());
+    let (result, lines) = answer(std::str::from_utf8(amplification).unwrap());
+    assert_eq!(result, Err(Failure::Invalid));
+    assert_eq!(lines[0].text, "Failed to parse non-XML server response");
+    for body in [
+      "<!DOCTYPE response><response/>",
+      "<?xml version=\"1.0\"?>\n<!doctype response SYSTEM \"r.dtd\"><response/>",
+      "<response><!ENTITY e \"v\"></response>",
+      "<!DOCTYPE html><html><body>var respStatus = \"Error\";</body></html>",
+    ] {
+      assert!(document(body.as_bytes()).is_none(), "{body}");
+    }
+    assert!(document(b"<response>&lt;!DOCTYPE</response>").is_some());
   }
 
   #[test]

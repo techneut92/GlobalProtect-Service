@@ -196,16 +196,17 @@ impl ResponseParser {
     }
   }
 
-  /// Bytes received after the whole answer.
+  /// The bytes after the whole answer in the read that completed it.
   pub fn surplus(&self) -> &[u8] {
     if self.state == State::Done { &self.buf } else { &[] }
   }
 
-  /// Adds bytes of the connection; the answer once it is whole.
+  /// Adds bytes of the connection; the answer once it is whole. The parser
+  /// reads one answer: bytes fed after it are refused, and belong with the
+  /// surplus to whatever reads next.
   pub fn feed(&mut self, data: &[u8], lines: &mut Vec<Line>) -> Result<Option<Response>, HttpError> {
     if self.state == State::Done {
-      self.buf.extend_from_slice(data);
-      return Ok(None);
+      return Err(HttpError::Malformed("Data after the HTTP response".into()));
     }
     self.buf.extend_from_slice(data);
     self.advance(lines)
@@ -698,7 +699,7 @@ X-Pad: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 
   }
 
   #[test]
-  fn bytes_after_the_answer_are_kept() {
+  fn bytes_after_the_answer_are_kept_and_later_reads_refused() {
     let mut parser = ResponseParser::new();
     let mut lines = Vec::new();
     let response = parser
@@ -707,6 +708,18 @@ X-Pad: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 
       .unwrap();
     assert_eq!(response.body, b"ok");
     assert_eq!(parser.surplus(), b"START");
+    let more = vec![b'x'; MAX_HEAD];
+    assert!(matches!(parser.feed(&more, &mut lines), Err(HttpError::Malformed(_))));
+    assert_eq!(parser.surplus(), b"START");
+
+    let mut parser = ResponseParser::new();
+    parser
+      .feed(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", &mut lines)
+      .unwrap()
+      .unwrap();
+    assert_eq!(parser.surplus(), b"");
+    assert!(matches!(parser.feed(b"x", &mut lines), Err(HttpError::Malformed(_))));
+    assert_eq!(parser.surplus(), b"");
   }
 
   fn response(status: u16, location: Option<&str>, body: &[u8]) -> Response {
