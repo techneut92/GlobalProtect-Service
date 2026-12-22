@@ -98,6 +98,8 @@ pub struct Departure {
   pub seq: Option<u32>,
   pub probe: bool,
   pub echo: Option<(u16, u16)>,
+  /// Whether it went out LZO-compressed.
+  pub compressed: bool,
 }
 
 /// A configuration the gateway handed out.

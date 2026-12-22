@@ -136,6 +136,9 @@ pub enum Fault {
   /// After a rekey, every `every`-th answer over ESP goes out under the
   /// previous configuration's inbound SA, which the client no longer takes.
   StraysOnOldSpi { every: u32 },
+  /// Every answer over ESP but a probe's goes out LZO-compressed, with next
+  /// header 5.
+  EspCompressed,
   /// From `from` on, every ESP packet from the client is ignored.
   EspIgnored { from: At },
   /// `answer` instead of the usual answer to a `request` on `connections`,

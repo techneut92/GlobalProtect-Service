@@ -15,6 +15,7 @@ use crate::{
   frame::{self, Frame, FrameDecoder},
   http::{self, HttpRequest},
   icmp::Echo,
+  lzo,
   records::{Arrival, Carrier, ConfigRecord, Connection, Departure, Records, Request, RequestKind},
   rng::{Rng, keyed},
   scenario::{Answer, At, Fault, Location, NlbElement, Setup},
@@ -23,6 +24,9 @@ use crate::{
 /// The most plaintext a TLS record carries: a request longer than that comes
 /// in several, even in strict mode.
 const MAX_RECORD: usize = 16 * 1024;
+
+/// The ESP next header by which openconnect knows an LZO-compressed packet.
+const NEXT_HEADER_LZO: u8 = 5;
 
 /// What a listener does with a SYN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,6 +852,7 @@ impl GatewayModel {
             seq: None,
             probe: false,
             echo: Some((echo.id, echo.seq)),
+            compressed: false,
           });
           self.send(conn, frame::data(&echo.reply().packet()));
         }
@@ -982,6 +987,7 @@ impl GatewayModel {
       Fault::StraysOnOldSpi { every } => Some((*every).max(1)),
       _ => None,
     });
+    let compressed = !probe && self.has(|fault| matches!(fault, Fault::EspCompressed));
     let Some(keys) = &mut self.keys else {
       return;
     };
@@ -996,7 +1002,12 @@ impl GatewayModel {
     let iv = self.rng.bytes(sa.suite.iv_len());
     let reply = echo.reply().packet();
     let (next_header, _) = protocol(&reply).expect("an echo reply is an IP packet");
-    let mut datagram = self.codec.seal(&sa, seq, &iv, &reply, next_header);
+    let (inner, next_header) = if compressed {
+      (lzo::compress(&reply), NEXT_HEADER_LZO)
+    } else {
+      (reply, next_header)
+    };
+    let mut datagram = self.codec.seal(&sa, seq, &iv, &inner, next_header);
     if let Some(bad_spi) = bad_spi {
       datagram[..4].copy_from_slice(&bad_spi.to_be_bytes());
     }
@@ -1007,6 +1018,7 @@ impl GatewayModel {
       seq: Some(seq),
       probe,
       echo: Some((echo.id, echo.seq)),
+      compressed,
     });
     self.out.push_back(Output::Datagram { to, data: datagram });
   }

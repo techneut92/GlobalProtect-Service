@@ -623,6 +623,28 @@ fn data_is_answered_one_in_k_or_not_at_all_after_a_time() {
 }
 
 #[test]
+fn a_compressing_gateway_compresses_the_data_but_no_probe_answer() {
+  for suite in Suite::ALL {
+    let mut model = configured(Setup::esp(suite).strict().fault(Fault::EspCompressed));
+    let probe = echo(1, PROBE);
+    let answers = esp(&mut model, SECOND, &probe);
+    let opened = answers[0].as_ref().unwrap();
+    assert_eq!((opened.next_header, &opened.inner), (4, &probe.reply().packet()));
+
+    let ping = echo(2, PEER_HOST);
+    let answers = esp(&mut model, SECOND, &ping);
+    let opened = answers[0].as_ref().unwrap();
+    let stream = lzo::compress(&ping.reply().packet());
+    assert_eq!((opened.next_header, &opened.inner), (5, &stream), "{suite:?}");
+
+    let records = model.records();
+    let departures: Vec<_> = records.departures.iter().map(|d| (d.probe, d.compressed)).collect();
+    assert_eq!(departures, [(true, false), (false, true)]);
+    assert!(records.violations.is_empty(), "{:?}", records.violations);
+  }
+}
+
+#[test]
 fn each_config_moves_the_start_of_a_fault() {
   let mut model = configured(Setup::default().fault(Fault::DataUnanswered {
     from: At::EachConfig {

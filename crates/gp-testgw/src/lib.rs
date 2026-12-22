@@ -9,6 +9,7 @@ pub mod esp;
 pub mod frame;
 pub mod http;
 pub mod icmp;
+pub mod lzo;
 pub mod measures;
 pub mod model;
 pub mod records;
