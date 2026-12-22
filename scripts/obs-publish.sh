@@ -65,7 +65,7 @@ done
 # 4. debian.changelog → prepend an entry generated from changelog.md's section
 #    for this release (fall back to a generic line if the section is missing).
 notes="$("$repo_root/scripts/release-notes.sh" --bullets "$VERSION" "$repo_root/changelog.md")"
-[ -n "$notes" ] || notes="Update to ${VERSION}. See https://github.com/techneut92/GlobalProtect-openconnect-dw/releases/tag/v${VERSION}"
+[ -n "$notes" ] || notes="Update to ${VERSION}. See https://github.com/techneut92/GlobalProtect-Service/releases/tag/v${VERSION}"
 
 {
   echo "${PKG} (${VERSION}-1) unstable; urgency=medium"

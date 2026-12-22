@@ -4,7 +4,7 @@
 
 set -e
 
-REPO="techneut92/GlobalProtect-openconnect-dw"
+REPO="techneut92/GlobalProtect-Service"
 TAG=$1
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"

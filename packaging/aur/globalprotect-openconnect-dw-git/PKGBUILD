@@ -6,7 +6,7 @@ pkgver=1.7.1.r697.gdcfb4b4
 pkgrel=1
 pkgdesc="GlobalProtect VPN backend and CLI (gpservice, gpclient, gpauth) with smart-card (PKCS#11), SAML and certificate sign-in, based on OpenConnect (development version)"
 arch=('x86_64' 'aarch64')
-url="https://github.com/techneut92/GlobalProtect-openconnect-dw"
+url="https://github.com/techneut92/GlobalProtect-Service"
 license=('GPL-3.0-only' 'MIT' 'LGPL-2.1-only' 'GPL-2.0-or-later')
 
 makedepends=('git' 'make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
@@ -18,7 +18,7 @@ conflicts=("${_pkgname}" 'globalprotect-openconnect')
 
 install=gp.install
 
-source=("${_pkgname}::git+https://github.com/techneut92/GlobalProtect-openconnect-dw.git#branch=main")
+source=("${_pkgname}::git+https://github.com/techneut92/GlobalProtect-Service.git#branch=main")
 
 sha256sums=('SKIP')
 

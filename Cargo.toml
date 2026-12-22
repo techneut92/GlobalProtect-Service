@@ -12,7 +12,7 @@ members = [
 rust-version = "1.95"
 version = "1.7.1"
 authors = ["Dylan Westra <dylanwestra@gmail.com>"]
-homepage = "https://github.com/techneut92/GlobalProtect-openconnect-dw"
+homepage = "https://github.com/techneut92/GlobalProtect-Service"
 edition = "2024"
 license = "GPL-3.0-only"
 
