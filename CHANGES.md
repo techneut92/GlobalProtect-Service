@@ -1616,8 +1616,10 @@ Pull request 11b of `docs/native-tunnel.md`. gpservice sets no proxy yet:
 - **`crates/gp-testgw`:** `proxy`, an HTTP CONNECT or SOCKS5 proxy on loopback
   in front of one test gateway, with the faults of a proxy; it connects to
   nothing else, and records a hash in place of a user name and password. The
-  scenario matrix has fourteen `proxy_*` rows. A process with this crate drops
-  the variables that name a proxy of the machine before `main`.
+  scenario matrix has fifteen `proxy_*` rows.
+- **`crates/gpapi`:** the `testing` module drops the variables that name a
+  proxy of the machine before `main`, so that no test uses that proxy. The
+  tests of gpapi, gpservice and gpclient have it, and those with gp-testgw.
 - **`crates/openconnect`:** `VpnBuilder::proxy` and `proxy_login`, which only
   the tests use.
 - **`crates/tunnel-compare`:** openconnect's baseline of the `proxy_*` rows. Of
