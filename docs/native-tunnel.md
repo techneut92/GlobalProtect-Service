@@ -1447,7 +1447,7 @@ The rekey policy stays out of the protocol: it is a diagnostic for #85. If one p
 4. Non-blocking `connect(remote)`.
 5. `tokio::net::UdpSocket::from_std`, then `UdpOpened` or `UdpOpenFailed` at once.
 
-**Receive:** `try_recv` into a buffer of `max(2048, mtu + 256)` bytes plus the trailer (`oc/esp.c:234`), until it would block or 64 datagrams have come. Any other error, ECONNREFUSED from an ICMP port unreachable included, becomes `UdpError`. The core then logs "ESP receive error: %s", closes the socket and goes back to `Probing`, as `oc/esp.c:252-273` does; from `Esp` that usually means the fallback to TLS until the next configuration (§3.6). A new socket opens only if a probe goes out before that.
+**Receive:** `try_recv` into a buffer of `Packet::HEADROOM + max(2048, mtu + 256) + Packet::TAILROOM` bytes, until it would block or 64 datagrams have come. For any MTU up to 1792 that is 24 + 2048 + 81 = 2153 bytes, as openconnect reads: its `recv` call adds the 24-byte header to the length with the trailer (`oc/esp.c:234-249`). Some gateways send packets larger than the MTU, and a datagram cut short would count as forged. A driver test, `the_largest_datagram_openconnect_reads_is_opened`, sends an authentic AES-GCM datagram of exactly 2153 bytes, whose packet must reach the device. Any other error, ECONNREFUSED from an ICMP port unreachable included, becomes `UdpError`. The core then logs "ESP receive error: %s", closes the socket and goes back to `Probing`, as `oc/esp.c:252-273` does; from `Esp` that usually means the fallback to TLS until the next configuration (§3.6). A new socket opens only if a probe goes out before that.
 
 **Send:** `try_send`.
 
@@ -1597,7 +1597,7 @@ An error-level line with `cause: true` becomes the attempt's last error line, un
 | HTTP body | 1 MiB |
 | tunnel GET answer | 512 bytes before a decision |
 | GPST frame | 16 + 65535 bytes |
-| datagram | `max(2048, mtu + 256)` plus the trailer |
+| datagram | `Packet::HEADROOM + max(2048, mtu + 256) + Packet::TAILROOM`: 2153 bytes for any MTU up to 1792 (§5.2) |
 | HIP wrapper output | 1 MiB + 1 byte read, then refused |
 | `Configuration` | 1024 bytes per text, 256 entries, 16 KiB in total |
 | bytes after an HTTP answer | those of the read that completed it; a later read is refused |
