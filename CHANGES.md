@@ -1391,6 +1391,32 @@ The fourth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
 - **Workspace:** `crates/gpst-core`, which held only the golden vectors, is
   now a member.
 
+## 2026-12-22 - gpst-core ESP (#86)
+
+The fifth step of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
+
+- **`crates/gpst-core`:** the ESP of the native engine on RustCrypto. `rng`,
+  the random source the driver provides; `esp::sa`, the outbound and inbound
+  security associations, which seal and open ESP as openconnect's GnuTLS
+  build does for every suite, with constant-time MAC and tag checks, the
+  replay check after authentication and a sequence counter that never wraps;
+  `esp::replay`, a port of openconnect's replay window; `esp::probe`, the
+  ICMP echoes that bring ESP up and the rule for their answers; and
+  `esp::health`, a port of P0020's ESP health. Every packet openconnect sent
+  in the golden vectors opens to its inner packet and seals back to the same
+  bytes. Known-answer tests from RFC 3602, RFC 2202, RFC 4231 and the GCM ESP
+  test vectors. An ignored test measures throughput. New dependencies:
+  `aes` 0.9.4, `aes-gcm` 0.11.1 (without default features, with `aes` and
+  `hazmat`), `hmac` 0.13, `sha1` 0.11 and `sha2` 0.11.
+- **`crates/tunnel-compare`:** the replay window against openconnect's C
+  oracle over random sequences with late, repeated and wrapping numbers, in
+  default `cargo test`.
+- **`fuzz/`:** the targets `esp_open`, `replay_window` and `probe_answer`,
+  with a synthetic corpus; each also runs in gpst-core's default `cargo test`.
+- **Release profile:** `opt-level = 3` for gpst-core and the crates of its
+  ciphers and hashes, while the rest of the build stays optimised for size.
+  The build cost and the throughput are recorded in the design, §8.10.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 4 of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, and the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 5 of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes and health) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -818,7 +818,7 @@ Rule 3 is a check of its own. It runs after rules 1 and 2 in every `handle`, whe
 
 The client offers exactly openconnect's list: `enc-algo=aes-256-gcm,aes-128-gcm,aes-128-cbc,` and `hmac-algo=sha1,` (`oc/gpst.c:882-883`). It accepts every suite of §1.3.
 
-**Sending: `Outbound::seal(packet, next_header)`** (`oc/esp.c:153-205`):
+**Sending: `Outbound::seal(packet, next_header, rng, lines)`** (`oc/esp.c:153-205`), which takes the core's `Rng` and log lines since the SA owns neither:
 
 1. **Next header** is 41 when the first nibble of the packet is 6, else 4. Probes pass it explicitly.
 2. **Sequence numbers** start at 1 for each SA (`oc/esp.c:690-692`). Internally the counter is a u64.
@@ -888,7 +888,9 @@ A `Packet` has headroom for the 24-byte header and tailroom for 81 bytes (`oc/es
 - **`poll(now)`** returns `None`, `Probe` or `Lossy`.
   - On `Probe`, the core sends a probe and reports whether it left the machine, by the synchronous rule of §2.7. A probe that did not leave does not count (`oc/gpst.c:2279-2281`).
   - `deadline()` gives the next probe time while probing. Otherwise it gives the window's end only once the window holds at least 5 sends. A window with fewer sends arms no timer, as `gpst_esp_lossy` arms none (`oc/gpst.c:2240-2247`). It is judged at the first `poll` after its end, whenever an input or another timer brings one, and sends made after its nominal end until then still count in it.
-- **Counting sends.** The core counts a send at seal time and takes it back on `UdpSendFailed`.
+- **Counting sends.** The core counts a send at seal time with `sent`, and takes it back with `unsent` on `UdpSendFailed`.
+- **Probes that left.** After `Probe`, the core reports a probe that left the machine with `probe_left`.
+- **Drops.** `dropped` counts the datagrams the inbound SA dropped with an unknown SPI, as forged or as stale, for the failure report, as openconnect's `gp_esp` counts them (`oc/esp.c:207-221`, `:318-324`). Short and malformed ones are not counted there.
 - **`answers_probes`** is set by a probe answer on an established tunnel more than 5 s after ESP started (`oc/gpst.c:2216-2218`). It is never reset within an attempt, as in openconnect. Without it a gateway is left to dead peer detection (`oc/gpst.c:2271-2276`). That rule explains openconnect's `loss-spi` baseline (§8.5).
 - **One silence is forgiven** (`oc/gpst.c:2220-2225`).
 - **Until the next login.** `replaced()` can set `esp_disabled` with "ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login". It does so when ESP failed within 10 minutes of a rekey, either lossy or for the second time. That needs a rekey, so under the policies `lifetime` and `off` it does not trigger while no rekey happens (§3.11).
@@ -1895,6 +1897,33 @@ CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo
 **Build cost.** PR 5 and PR 10 record the compile time and peak memory of `gpservice`'s release build in the build container, before and after, together with the size of the stripped binary. A rise that the container cannot take blocks the pull request.
 
 **Throughput.** PR 5 adds an ignored test that seals and opens 100 MiB per suite and prints the rate. PR 9 measures the TLS-mode path the same way. If AES-128-CBC with HMAC-SHA1 stays below 1 Gbit/s on the workstation even at `opt-level = 3`, the CBC suites get an `openssl` backend behind a feature; the `openssl` crate is already a dependency of gpapi.
+
+**Recorded in PR 5** on 2026-12-22, in the build container (12 GiB, no swap, 8 CPUs, `CARGO_BUILD_JOBS=2`) on the workstation (AMD Ryzen 9 9950X3D2), each build from an empty `target/release`:
+
+| Release build | Time (cargo) | Peak memory, anonymous | Stripped size |
+|---|---|---|---|
+| `gpservice`, before (`0522303`) | 54.3 s, 230 crates | 0.78 GiB | 6,315,664 bytes |
+| `gpservice`, after | 55.3 s, 230 crates | 0.78 GiB | 6,315,600 bytes |
+| `gpst-core` on its own | 3.1 s, 30 crates | 0.21 GiB | |
+
+gpservice does not link gpst-core yet. Of the crates the overrides name, only `sha2` 0.10 is in its graph, so before and after differ by noise. The container's own peak, page cache included, stayed at 7.5 to 7.6 GiB of its 12. PR 10 measures again once gpservice links the engine.
+
+Throughput, 1400-byte IPv4 packets, `cargo test -p gpst-core --release --test throughput -- --ignored --nocapture`:
+
+| Suite | Seal | Open |
+|---|---|---|
+| aes-128-cbc-md5 | 3.37 Gbit/s | 5.65 Gbit/s |
+| aes-128-cbc-sha1 | 5.26 Gbit/s | 14.66 Gbit/s |
+| aes-128-cbc-sha256 | 5.18 Gbit/s | 14.13 Gbit/s |
+| aes-256-cbc-md5 | 3.15 Gbit/s | 5.61 Gbit/s |
+| aes-256-cbc-sha1 | 4.69 Gbit/s | 13.84 Gbit/s |
+| aes-256-cbc-sha256 | 4.61 Gbit/s | 13.50 Gbit/s |
+| aes-128-gcm-16 | 31.43 Gbit/s | 29.00 Gbit/s |
+| aes-128-gcm-12 | 30.78 Gbit/s | 28.70 Gbit/s |
+| aes-128-gcm-8 | 31.34 Gbit/s | 28.52 Gbit/s |
+| aes-256-gcm-16 | 29.05 Gbit/s | 25.95 Gbit/s |
+
+AES-128-CBC with HMAC-SHA1 seals at 5.3 Gbit/s, well above 1 Gbit/s, so the CBC suites need no `openssl` backend. Sealing CBC is serial, while opening decrypts eight blocks at a time.
 
 ### 8.11 What needs a real gateway, and #85
 
