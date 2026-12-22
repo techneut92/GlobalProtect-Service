@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 6e of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 7 of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, and gpapi's client identities) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -515,26 +515,33 @@ impl Tunnel {
 
 `Limits` is gpst-core's, re-exported under the feature. gpst wraps a test signer as it wraps gpapi's, so the signer rules of §3.12 and §4.7 apply to it. A run with `client_cert` uses rustls, as a PKCS#11 identity does (§3.16). Three crates enable the feature, each for its tests only: gpst (L3, through a dev-dependency on itself), tunnel-compare (L4) and gpservice (L5, through a dev-dependency). Resolver 2 keeps a dev-dependency's features out of every normal build, and a gpservice test checks that the shipped crates never have the feature (§8.10).
 
-**gpapi additions** (PR 7). Two public functions give the client identity without a verifier, one per TLS library (§3.16):
+**gpapi additions** (PR 7). Two public functions give the client identity without a verifier, one per TLS library (§3.16). The line numbers of `pkcs11.rs` in this section are those before PR 7:
 
-- `utils::pkcs11::client_cert_resolver(cert_uri, key_uri, pin, uid) -> Result<Arc<dyn ResolvesClientCert>>`. It wraps the certified key that `create_pkcs11_client_config` builds today (`crates/gpapi/src/utils/pkcs11.rs:643-669`). It signs synchronously under the session mutex (`:389-397`) and ignores the CA hints, as openconnect sends its certificate whatever the hints say (`GNUTLS_FORCE_CLIENT_CERT`, `oc/gnutls.c:2360-2361`).
-- `request::openssl_identity(cert, key, password) -> Result<OpenSslIdentity>`, the certificate, its key and its chain. It is the decoding part of `create_identity_from_bytes` (PEM, encrypted PKCS#8 and PKCS#12 through OpenSSL), which then uses it too.
+- `utils::pkcs11::client_cert_resolver(cert_uri, key_uri, pin, uid) -> Result<Arc<dyn ResolvesClientCert>>`. It wraps the certified key that `create_pkcs11_client_config` builds (`crates/gpapi/src/utils/pkcs11.rs:643-669`). It signs synchronously under the session mutex (`:389-397`) and ignores the CA hints, as openconnect sends its certificate whatever the hints say (`GNUTLS_FORCE_CLIENT_CERT`, `oc/gnutls.c:2360-2361`).
+- `request::openssl_identity(cert, key, password) -> Result<OpenSslIdentity>`, the certificate, its key and its chain. It is the decoding part of `create_identity_from_bytes` (PEM, encrypted PKCS#8 and PKCS#12 through OpenSSL), which then uses it too. The certificate is the one that belongs to the key, wherever it stands in the file, and the chain follows in the order of its issuers. A key that belongs to none of the certificates is an error.
 
-**The PKCS#11 signer** gains what openconnect does through GnuTLS. Today it signs with RSA-PSS, RSA PKCS#1 and ECDSA P-256, each with SHA-256 only (`pkcs11.rs:353-388`). The sign-in uses the same signer, so it gains the same keys:
+Two more help the engine with the first:
 
-| Case | openconnect | The signer today | From PR 7 on |
+- `utils::pkcs11::protocol_versions(&dyn ResolvesClientCert) -> &'static [&'static SupportedProtocolVersion]`, TLS 1.2 alone for a key that signs no scheme of TLS 1.3, with the line of the table below, else rustls's defaults. The engine calls it on the identity before gpst wraps its key.
+- `TokenError::unsupported_algorithm() -> Option<&str>`, the `{algorithm}` of §4.7 when nothing can sign with the client key.
+
+**The PKCS#11 signer** gains what openconnect does through GnuTLS. Before PR 7 it signed with RSA-PSS, RSA PKCS#1 and ECDSA P-256, each with SHA-256 only (`pkcs11.rs:353-388`). It also gave TLS the ECDSA signature as the token makes it, two numbers side by side instead of DER, so no gateway took one. The sign-in uses the same signer, so it gains the same keys:
+
+| Case | openconnect | The signer before | From PR 7 on |
 |---|---|---|---|
 | ECDSA P-384 and P-521 | any key GnuTLS can use through the token (`oc/gnutls.c:1247-1342`, `:1575-1640`) | no scheme offered (`:353-366`) | ECDSA with SHA-384 and SHA-512 on their curves |
 | Ed25519 | the same | "unsupported PKCS#11 key type" (`:731-735`) | `CKK_EC_EDWARDS` with `CKM_EDDSA` |
 | RSA with SHA-384 or SHA-512 | the same | no | PSS and PKCS#1 with SHA-256, SHA-384 and SHA-512 |
 | RSA on a token without PSS | TLS 1.3 off, "Private key appears not to support RSA-PSS. Disabling TLSv1.3" (`oc/gnutls.c:1899-1922`) | fails while signing | PKCS#1 only and TLS 1.2 only, with the same line |
-| a token without the combined mechanism | the same | fails while signing | the digest computed on the host, then `CKM_ECDSA` or `CKM_RSA_PKCS` over it |
-| a certificate URI whose label finds no key | the key is looked up by the certificate's `CKA_ID` (`oc/gnutls.c:1247-1342`) | the label only, or the first key on the token | by the URI, then by the certificate's `CKA_ID`; never simply the first key when there are several |
+| a token without the combined mechanism | the same | fails while signing | the digest computed on the host, then `CKM_ECDSA`, `CKM_RSA_PKCS` or `CKM_RSA_PKCS_PSS` over it |
+| a certificate URI whose label finds no key | the key is looked up by the certificate's `CKA_ID` (`oc/gnutls.c:1247-1342`) | the label only, or the first key on the token | by the URI, then by the certificate's `CKA_ID`, unless the key has a URI of its own; of several keys the one with the certificate's modulus or `CKA_ID`, never simply the first |
 | the issuing CAs | added from the token and the system store, without the root (`oc/gnutls.c:1712-1793`) | the leaf alone (`:672-748`) | the same as openconnect |
 | a key with `CKA_ALWAYS_AUTHENTICATE` (PIV slot 9c) | GnuTLS asks the PIN callback again (GnuTLS's documentation; its source was not read) | fails while signing | a context-specific login with the same PIN before each signature |
 | a token that needs no login | no PIN asked | "a PIN is required" (`:654-667`) | no PIN needed when the token reports no `CKF_LOGIN_REQUIRED` |
 
-The schemes on offer come from the token's mechanism list (`C_GetMechanismList`), so the engine never offers one the token cannot sign.
+| a session that ended: the card was pulled and put back, or the module was finalized | left to GnuTLS (not checked) | every later signature with the same `ClientConfig` fails | a new session on the same token, by its serial number and label, with a login and the signature again, once. A PIN that is refused is never tried again by the same identity |
+
+The schemes on offer come from the token's mechanism list (`C_GetMechanismList`), so the engine never offers one the token cannot sign. A token that lists nothing gets the mechanisms with SHA-256, as before.
 
 `build_client_config` stays `pub(crate)` (`pkcs11.rs:751-778`). The engine builds its own `ClientConfig`, because its verifier differs (§3.16).
 
@@ -1288,6 +1295,11 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 34 | a connection that closes within a body by length, or within a chunk, is read again and again, without an end and past every deadline (`oc/http.c:411-420`, `:468-478`) | `OutOfReach` at once, and one retry on a reused connection (§3.4) | a gateway must not be able to hang the session; an answer that breaks off is none |
 | 35 | each probe of a burst tries to open the UDP socket if there is none, with an error line per try (`oc/gpst.c:2916-2929`), and none after the burst of a configuration, as the state stays at SECRET, so the tunnel goes over TLS at 5 s (`oc/mainloop.c:234`) | one try for the burst, and the next probes try again 1 s apart until then | the driver learns the result of `OpenUdp` before it sends (§2.7), and three tries within a millisecond meet the same failure; a socket that opens a second later still gives ESP |
 | 36 | the attempt-reconnect script of a rekey runs after the old transport has closed (`oc/ssl.c:1308-1330`) | that of a prepared rekey runs before it, while the tunnel still carries packets (§3.10) | the script only restores the route to the gateway, which the tunnel has at that time anyway, and its run would be a gap in the traffic at every rekey. If the old transport fails meanwhile, the rekey goes on without it, on the prepared connection, as openconnect's does. A pause meanwhile finds a tunnel that is up, so it follows §3.13 and stops the rekey |
+| 37 | a client key on P-521 signs in with TLS 1.2 | the same with TLS 1.3 only. With TLS 1.2 an OpenSSL gateway refuses it, "wrong curve", when the key is on a token | OpenSSL wants the certificate's curve among the groups of the ClientHello, and rustls has no key exchange on P-521 with ring. PIV cards have no such keys. A key in a file goes through OpenSSL (§3.16) and works |
+| 38 | an Ed448 key on a token can sign in, as GnuTLS has Ed448 for TLS (not checked with a token) | `Unsupported("client key: Ed448 is not supported")` before any connection (§4.7) | rustls has no such scheme |
+| 39 | a key with `CKA_ALWAYS_AUTHENTICATE` signs however the token takes the message (GnuTLS, not checked) | through `C_SignUpdate` and `C_SignFinal`; a token without these for its mechanism refuses, and the handshake fails with that error | cryptoki has no login between `C_SignInit` and `C_Sign` |
+| 40 | a reader with a PIN pad of its own asks for the PIN there, `CKF_PROTECTED_AUTHENTICATION_PATH` (GnuTLS, not checked) | "a PIN is required", as the sign-in before the tunnel | the sign-in never knew such readers, so no session gets as far as the tunnel |
+| 41 | the `serial`, `model` and `manufacturer` of a `pkcs11:` URI choose the token | its `token` label alone does, as in the sign-in | the sign-in and the tunnel must take the same card. It differs only with two cards of one label in the readers |
 
 ---
 

@@ -1587,6 +1587,27 @@ Pull request 6e of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   `core_inputs` has a gateway behind a load balancer; both run in gpst-core's
   default `cargo test`. The crate builds with cargo-fuzz on nightly.
 
+## 2026-12-22 - gpapi, client identities for the tunnel (#86)
+
+Pull request 7 of `docs/native-tunnel.md`. The portal and gateway login uses
+all of it, so it changes how a smart card signs in:
+
+- **`crates/gpapi/src/utils/pkcs11.rs`** and the new files under it:
+  `client_cert_resolver` and `protocol_versions` for a `ClientConfig` of the
+  caller's own. The signer moved to `pkcs11/signer.rs`, the search for the
+  certificate, its key and its issuers to `pkcs11/identity.rs`, and what both
+  need of a token to `pkcs11/token.rs`, so that tests can put a token in memory
+  in its place. New are ECDSA P-256 (its signatures were not in the form TLS
+  wants), P-384 and P-521, Ed25519, RSA with SHA-384 and SHA-512, tokens
+  without PSS or without the mechanisms that hash, keys that always
+  authenticate, tokens without a login, the issuing CAs, the key by the ID or
+  the modulus of the certificate, and a session that is opened again.
+  `TokenError::unsupported_algorithm` names a key that nothing here signs with.
+- **`crates/gpapi/src/utils/request.rs`:** `openssl_identity`, the certificate,
+  key and chain of a PEM or PKCS#12 file for OpenSSL.
+  `create_identity_from_bytes` uses it, and so takes keys in the older PEM
+  forms and certificates in any order.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

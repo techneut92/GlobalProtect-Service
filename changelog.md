@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Added
+
+- **More smart cards can sign in to the portal and gateway:** those with an
+  ECDSA key (P-256, P-384 or P-521) or an Ed25519 key, with a key that asks for
+  the PIN at every signature (PIV slot 9c), without RSA-PSS (over TLS 1.2), and
+  tokens that need no PIN.
+- **The certificates of the issuing CAs are sent along** with that of a smart
+  card, from the card and from the system, for a gateway that knows only the
+  root.
+- **Client certificate files with a key in the older PEM forms**
+  (`BEGIN RSA PRIVATE KEY` and `BEGIN EC PRIVATE KEY`) work, encrypted or not,
+  and the certificates in the file can be in any order.
+
+### Changed
+
+- **The private key of a smart card is found by its certificate** when the URI
+  gives a label that only the certificate has. With several keys on the card
+  the one of the certificate is used, not the first.
+
+### Fixed
+
+- **A smart card that was taken out and put back** between two requests of one
+  sign-in no longer makes the rest of the sign-in fail.
+- **An error about a damaged key file could quote a line of the key.** It no
+  longer does.
+
 ## [1.7.1] - 2026-12-22
 
 ### Fixed
