@@ -12,6 +12,11 @@ Files: crates/gpapi/*
 Copyright: 2024 Kevin Yue
 License: Expat
 
+Files: crates/gpst-core/src/esp/lzo.rs
+Copyright: 2006 Reimar Doeffinger
+           2026 Dylan Westra
+License: LGPL-2.1+
+
 Files: crates/openconnect/deps/openconnect/*
 Copyright: 2008-2016 Intel Corporation
            David Woodhouse, Daniel Lenski and the OpenConnect contributors
@@ -48,6 +53,15 @@ License: LGPL-2.1
  This library is free software; you can redistribute it and/or modify it
  under the terms of the GNU Lesser General Public License version 2.1, as
  published by the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU Lesser General Public
+ License version 2.1 can be found in "/usr/share/common-licenses/LGPL-2.1".
+
+License: LGPL-2.1+
+ This library is free software; you can redistribute it and/or modify it
+ under the terms of the GNU Lesser General Public License as published by the
+ Free Software Foundation; either version 2.1 of the License, or (at your
+ option) any later version.
  .
  On Debian systems, the complete text of the GNU Lesser General Public
  License version 2.1 can be found in "/usr/share/common-licenses/LGPL-2.1".

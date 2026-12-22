@@ -1454,7 +1454,8 @@ manifest (both GPL-compatible):
 `crates/gpst-core/src/esp/lzo.rs` is a Rust port of the LZO 1x decoder of
 FFmpeg (Copyright (c) 2006 Reimar Doeffinger), as openconnect ships it in
 `lzo.c`, and is licensed LGPL-2.1-or-later. The text of that licence is
-`COPYING.LGPL` in the openconnect submodule.
+`COPYING.LGPL` in the openconnect submodule. `packaging/deb/copyright` and the
+licence table of the README name the file.
 
 Rust dependencies are MIT/Apache-2.0 (e.g. `reqwest`, `keyring`, `ksni`, `zbus`,
 `png`, `gtk`), all compatible with GPL-3.0.
