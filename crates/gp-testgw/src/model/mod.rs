@@ -756,6 +756,9 @@ impl GatewayModel {
   }
 
   fn on_tunnel(&mut self, conn: usize, data: &[u8]) {
+    if self.setup.capture_tunnel {
+      self.records.connections[conn].tunnel_bytes.extend_from_slice(data);
+    }
     let state = &mut self.conns[conn];
     let continued = !state.decoder.is_empty();
     state.decoder.push(data);
