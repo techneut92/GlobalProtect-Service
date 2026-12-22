@@ -1,0 +1,3 @@
+var respStatus = "Error";
+var respMsg = "No";
+thisForm.inputStr.value = "";

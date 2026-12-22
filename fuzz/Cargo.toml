@@ -99,3 +99,10 @@ path = "fuzz_targets/core_inputs.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nlb_response"
+path = "fuzz_targets/nlb_response.rs"
+test = false
+doc = false
+bench = false

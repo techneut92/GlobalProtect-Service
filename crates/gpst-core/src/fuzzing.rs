@@ -7,24 +7,27 @@ use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+use aes::cipher::{KeyInit, array::Array};
+use aes_gcm::{AeadInOut, Aes256Gcm};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use tunnel_types::{
   configuration::{self, IpInfo, MAX_ENTRIES, MAX_TEXT, MAX_TOTAL},
   cparse,
 };
 
 use crate::{
-  Cookie, Packet,
+  Cookie, Level, Packet,
   codec::{
     gpst::{self, Frame, FrameDecoder},
     http::{HttpError, MAX_BODY, Response, ResponseParser},
-    nlb::Assigned,
+    nlb::{self, Assigned, Elements, Families},
     tunnel_get::{AnswerDecoder, MAX_ANSWER, Progress, START_TUNNEL, Started},
     xml::{self, Context},
   },
   cookie::filter_opts,
   esp::{
     Inbound, Outbound, PathInfo, Probe, ReplayWindow, Suite,
-    keys::DirectionKeys,
+    keys::{DirectionKeys, Key},
     lzo,
     sa::{Dropped, InboundCounts, Malformed, NEXT_HEADER_LZO, next_header_of},
   },
@@ -238,6 +241,107 @@ pub fn tunnel_get_answer(data: &[u8]) {
     }
     _ => assert!(!data.starts_with(START_TUNNEL)),
   }
+}
+
+/// The `hs-key` of the control exchanges here.
+const HS_KEY: [u8; 32] = *b"\0\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
+
+/// The control response with `text` as its tunnel info, as the gateway of
+/// [`HS_KEY`] seals it; None for a text no datagram holds.
+fn control_response(text: &[u8]) -> Option<Vec<u8>> {
+  let iv = [0xa5; 12];
+  let mut sealed = text.to_vec();
+  let tag = Aes256Gcm::new_from_slice(&HS_KEY)
+    .unwrap()
+    .encrypt_inout_detached(&Array::from(iv), b"", sealed.as_mut_slice().into())
+    .unwrap();
+  let field = STANDARD.encode([&tag[..], &iv, &sealed].concat());
+  let len = u16::try_from(field.len()).ok()?;
+  let mut datagram = [0; 16].to_vec();
+  datagram.extend_from_slice(&[1, 4, 0, 22]);
+  datagram.extend_from_slice(&len.to_be_bytes());
+  datagram.extend_from_slice(field.as_bytes());
+  Some(datagram)
+}
+
+/// `nlb_response`: the first byte chooses the client's families, and what the
+/// rest is: a datagram, one behind the header of a response, the text of an
+/// authentic response, or what stands in the document of one. A refusal has
+/// its error line and an accepted response none, but a usable address for each
+/// family the client has; the header's other form changes nothing.
+pub fn nlb_response(data: &[u8]) {
+  read_control_response(data);
+}
+
+/// What the response gives, once it is held to all of that.
+fn read_control_response(data: &[u8]) -> Option<Assigned> {
+  let (flags, data) = data.split_first()?;
+  let client = Families {
+    ipv4: flags & 1 == 0,
+    ipv6: flags & 2 != 0,
+  };
+  let mut datagram = match (flags >> 2) & 3 {
+    0 => Some(data.to_vec()),
+    1 => Some([&[0; 16], data].concat()),
+    2 => control_response(data),
+    _ => control_response(&[b"<response status=\"success\">", data, b"</response>"].concat()),
+  }?;
+  let key = |bytes: &[u8]| Some(Key(bytes.to_vec()));
+  let elements = Elements {
+    hs_key: key(&HS_KEY),
+    enc_hs_key: key(b"enc"),
+    tunnel_opaque: key(b"opaque"),
+    ..Elements::default()
+  };
+  let exchange = elements.exchange(&mut Vec::new()).unwrap();
+  if !nlb::is_response(&datagram) {
+    assert_eq!(nlb::stray(&datagram).level, Level::Error);
+  }
+  let mut lines = Vec::new();
+  let assigned = exchange.response(&datagram, client, &mut lines);
+  assert!(lines.len() < 8, "{} lines", lines.len());
+  let refused = lines.iter().any(|line| line.level == Level::Error);
+  let Some(assigned) = assigned else {
+    assert!(refused || datagram.len() < 17, "a refusal without a reason");
+    return None;
+  };
+  assert!(!refused, "{lines:?}");
+  assert!(are_addresses(&assigned), "{assigned:?}");
+  let Assigned { dns, wins, .. } = &assigned;
+  assert!(dns.as_ref().is_none_or(|dns| dns.len() <= 3));
+  assert!(wins.as_ref().is_none_or(|wins| wins.len() <= 2));
+  let mut settings = Settings {
+    addr: client.ipv4.then(|| "10.0.0.2".to_owned()),
+    addr6: client.ipv6.then(|| "fd00::2".to_owned()),
+    ..Settings::default()
+  };
+  settings.assign(&assigned, &mut lines);
+  if client.ipv4 || client.ipv6 {
+    let target = assigned.target(client).expect("where the probes go");
+    assert_eq!(target.is_ipv4(), client.ipv4);
+    assert!(Probe::nlb(source_of(&settings, target), target).is_some());
+  }
+  if client.ipv4 {
+    assert_eq!(settings.addr, assigned.vip);
+  }
+  if client.ipv6 {
+    assert_eq!(settings.addr6, assigned.vip6);
+  }
+  assert_eq!(
+    (settings.addr.is_some(), settings.addr6.is_some()),
+    (client.ipv4, client.ipv6)
+  );
+  datagram[..8].copy_from_slice(b"\x01\0\0\0CTPG");
+  let other = exchange.response(&datagram, client, &mut Vec::new());
+  assert_eq!(other.as_ref(), Some(&assigned));
+  other
+}
+
+/// The client's address of the family of `target`.
+fn source_of(settings: &Settings, target: IpAddr) -> IpAddr {
+  let (v4, v6) = settings.addresses();
+  let own = if target.is_ipv4() { v4 } else { v6 };
+  own.expect("an address").parse().expect("a usable one")
 }
 
 /// `gateway_xml`: every gateway answer parser, the settings of a getconfig
@@ -829,6 +933,19 @@ mod tests {
   }
 
   #[test]
+  fn nlb_response_lite() {
+    fuzz_lite("nlb_response", 14, nlb_response);
+  }
+
+  #[test]
+  fn the_nlb_corpus_has_responses_of_both_kinds() {
+    let corpus = corpus("nlb_response");
+    let accepted: Vec<Assigned> = corpus.iter().filter_map(|input| read_control_response(input)).collect();
+    assert_eq!((corpus.len(), accepted.len()), (12, 5));
+    assert!(accepted.iter().any(|assigned| assigned.wins.is_some()));
+  }
+
+  #[test]
   fn core_inputs_lite() {
     fuzz_lite("core_inputs", 13, core_inputs);
   }
@@ -836,7 +953,7 @@ mod tests {
   /// The corpus gets the core to each end and through what lies between.
   #[test]
   fn the_core_corpus_reaches_every_phase() {
-    let mut reached = [0; 14];
+    let mut reached = [0; 18];
     for input in corpus("core_inputs") {
       let run = core_inputs::run(&input);
       let flags = [
@@ -854,6 +971,10 @@ mod tests {
         run.checked,
         run.check_failed,
         run.rekeyed,
+        run.nlb_up,
+        run.nlb_restored,
+        run.nlb_failed,
+        run.nlb_line,
       ];
       for (count, flag) in reached.iter_mut().zip(flags) {
         *count += usize::from(flag);

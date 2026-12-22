@@ -1,13 +1,13 @@
 //! `core_inputs`: the core under inputs a decoder makes of arbitrary bytes.
 
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{collections::VecDeque, net::SocketAddr, sync::LazyLock, time::Duration};
 
 use tunnel_types::{RekeyPolicy, Transport};
 
-use super::{CountingRng, test_keys};
+use super::{CountingRng, control_response, test_keys};
 use crate::{
   Action, Bytes, ConnId, Cookie, Core, CoreConfig, End, Event, Failure, HipConfig, Input, Packet, TaskId, Time, UdpGen,
-  codec::gpst,
+  codec::{gpst, nlb},
   core::{ConnError, HipError, NetError, ScriptReason, ScriptStatus},
   esp::{Inbound, Outbound, PathInfo, Suite},
   verify::{Acceptance, Rejection},
@@ -27,6 +27,19 @@ const ESP_CONFIG: &str = "<response status=\"success\"><ssl-tunnel-url>/ssl-tunn
   <ekey-s2c><bits>128</bits><val>000102030405060708090a0b0c0d0e0f</val></ekey-s2c>\
   <akey-c2s><bits>160</bits><val>404142434445464748494a4b4c4d4e4f50515253</val></akey-c2s>\
   <akey-s2c><bits>160</bits><val>404142434445464748494a4b4c4d4e4f50515253</val></akey-s2c></ipsec></response>";
+/// What a gateway behind a load balancer adds to either: the key of
+/// [`control_response`], and two texts that no line may show.
+static NLB_CONFIGS: LazyLock<[String; 2]> = LazyLock::new(|| {
+  let key: String = super::HS_KEY.iter().map(|byte| format!("{byte:02x}")).collect();
+  let elements = format!(
+    "<hs-key><bits>256</bits><val>{key}</val></hs-key><enc-hs-key>{SECRET}</enc-hs-key>\
+     <tunnel-opaque><val>{SECRET}</val></tunnel-opaque></response>"
+  );
+  [CONFIG, ESP_CONFIG].map(|config| config.replace("</response>", &elements))
+});
+/// What it gives the client, over ESP and over TLS.
+const TUNNEL_INFO: &str = "<ip-address>10.107.0.108</ip-address><in-tunnel-gw-ip>10.107.0.1</in-tunnel-gw-ip>";
+const NLB_LINE: &[u8] = b"110 10.107.0.108   10.107.0.1     START_TUNNEL";
 const SUITE: Suite = Suite::Aes128CbcSha1;
 const NO_HIP: &str = "<response><hip-report-needed>no</hip-report-needed></response>";
 const HIP: &str = "<response><hip-report-needed>yes</hip-report-needed></response>";
@@ -70,6 +83,11 @@ pub(super) struct Reached {
   pub checked: bool,
   pub check_failed: bool,
   pub rekeyed: bool,
+  /// Behind a load balancer.
+  pub nlb_up: bool,
+  pub nlb_restored: bool,
+  pub nlb_failed: bool,
+  pub nlb_line: bool,
 }
 
 /// The gateway's associations of the last configuration.
@@ -105,6 +123,8 @@ enum Owed {
   Report(TaskId),
   /// The answer to a probe.
   Probe(Vec<u8>),
+  /// The response to a control request.
+  Response,
 }
 
 struct Run<'a> {
@@ -116,6 +136,7 @@ struct Run<'a> {
   last_task: TaskId,
   /// The answer to each getconfig.
   configuration: &'static str,
+  nlb: bool,
   peer: Peer,
   socket: Option<UdpGen>,
   last_socket: UdpGen,
@@ -231,19 +252,31 @@ impl Run<'_> {
       }
       Action::SendUdp { socket, datagram } => {
         assert_eq!(self.socket, Some(socket));
-        // The gateway takes each sequence number once.
-        let opened = self.peer.inbound.open(datagram).unwrap();
+        let answer = if datagram.data().starts_with(nlb::REQUEST) {
+          assert!(self.nlb, "a control request without NLB");
+          assert!(datagram.len() <= 2048);
+          Some(Owed::Response)
+        } else {
+          // The gateway takes each sequence number once.
+          let opened = self.peer.inbound.open(datagram).unwrap();
+          probe_answer(opened.packet.data()).map(|reply| {
+            assert_eq!(reply.len(), if self.nlb { 84 } else { 44 }, "a probe");
+            Owed::Probe(reply)
+          })
+        };
         if self.no_sending {
           let error = NetError("no route".into());
           self.core.handle(self.now, Input::UdpSendFailed { socket, error });
           self.check();
-        } else if let Some(reply) = probe_answer(opened.packet.data()) {
-          self.owed.push_back(Owed::Probe(reply));
+        } else {
+          self.owed.extend(answer);
         }
       }
       Action::CloseUdp { socket } => {
         assert_eq!(self.socket.take(), Some(socket));
-        self.owed.retain(|owed| !matches!(owed, Owed::Probe(_)));
+        self
+          .owed
+          .retain(|owed| !matches!(owed, Owed::Probe(_) | Owed::Response));
       }
       Action::CreateTun => {
         let input = if std::mem::take(&mut self.no_device) {
@@ -286,6 +319,10 @@ impl Run<'_> {
         self.reached.checked |= line.text == "GlobalProtect HIP check done";
         self.reached.check_failed |= line.text.starts_with("GlobalProtect HIP check failed");
         self.reached.rekeyed |= line.text == "GlobalProtect rekey due";
+        self.reached.nlb_up |= line.text.starts_with("NLB tunnel-control established");
+        self.reached.nlb_restored |= line.text.starts_with("NLB tunnel restored");
+        self.reached.nlb_failed |= line.text.starts_with("NLB tunnel-control failed");
+        self.reached.nlb_line |= line.text.starts_with("NLB SSL tunnel response: vip=10.107.0.108");
       }
       Action::Event(Event::TunnelUp(_)) => self.reached.tunnel_up = true,
       Action::Event(Event::Reconnected) => self.reached.reconnected = true,
@@ -323,7 +360,7 @@ impl Run<'_> {
       }),
       Some(Owed::Connection(conn)) => self.connected(conn),
       Some(Owed::Answer(conn, "")) => {
-        let mut data = b"START_TUNNEL".to_vec();
+        let mut data = if self.nlb { NLB_LINE } else { b"START_TUNNEL" }.to_vec();
         if self.greets {
           data.extend_from_slice(gpst::encode(Packet::new(&EARLY)).data());
         }
@@ -333,7 +370,7 @@ impl Run<'_> {
         });
       }
       Some(Owed::Answer(conn, body)) => {
-        if body == ESP_CONFIG {
+        if body.contains("<ipsec>") {
           self.peer = Peer::new();
         }
         let data = response(("200 OK", "", body));
@@ -351,6 +388,7 @@ impl Run<'_> {
         let datagram = self.peer.seal(&reply, 4);
         self.datagram(datagram);
       }
+      Some(Owed::Response) => self.response(TUNNEL_INFO.as_bytes()),
       None => {
         if let Some(conn) = self.core.tunnel_conn() {
           let data = Bytes(gpst::encode(Packet::new(&[0x45; 40])).to_vec());
@@ -360,6 +398,14 @@ impl Run<'_> {
           self.datagram(datagram);
         }
       }
+    }
+  }
+
+  /// An authentic control response with `info` as its tunnel info.
+  fn response(&mut self, info: &[u8]) {
+    let document = [b"<response status=\"success\">", info, b"</response>"].concat();
+    if let Some(datagram) = control_response(&document) {
+      self.datagram(Packet::new(&datagram));
     }
   }
 
@@ -378,6 +424,22 @@ impl Run<'_> {
   fn task(&mut self) -> TaskId {
     let back = u32::from(self.byte() % 3);
     TaskId(self.last_task.0.wrapping_sub(back))
+  }
+
+  /// A control response that is not the one asked for.
+  fn control_response(&mut self, kind: u8, text: &[u8]) {
+    let datagram = match kind % 4 {
+      0 => return self.response(&[TUNNEL_INFO.as_bytes(), text].concat()),
+      1 => control_response(text),
+      2 => control_response(TUNNEL_INFO.as_bytes()).map(|mut datagram| {
+        datagram[40] ^= 1;
+        datagram
+      }),
+      _ => Some([&[0; 16], text].concat()),
+    };
+    if let Some(datagram) = datagram {
+      self.datagram(Packet::new(&datagram));
+    }
   }
 
   fn step(&mut self) {
@@ -481,6 +543,9 @@ impl Run<'_> {
         // One that is not authentic, whole or known, or an authentic one with
         // an arbitrary inner packet, once or twice.
         let (kind, inner) = (self.byte(), self.some());
+        if self.nlb && kind & 32 != 0 {
+          return self.control_response(kind, &inner);
+        }
         let next_header = [4, 41, 5, 99][usize::from(kind >> 6)];
         let mut datagram = self.peer.seal(&inner, next_header).to_vec();
         match kind % 5 {
@@ -534,7 +599,12 @@ pub(super) fn run(data: &[u8]) -> Reached {
     owed: VecDeque::new(),
     last_conn: ConnId(0),
     last_task: TaskId(0),
-    configuration: if flags & 16 == 0 { CONFIG } else { ESP_CONFIG },
+    configuration: match (flags & 16 != 0, flags & 128 != 0) {
+      (false, false) => CONFIG,
+      (true, false) => ESP_CONFIG,
+      (esp, true) => &NLB_CONFIGS[usize::from(esp)],
+    },
+    nlb: flags & 128 != 0,
     peer: Peer::new(),
     socket: None,
     last_socket: UdpGen(0),
