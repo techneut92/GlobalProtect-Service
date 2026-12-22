@@ -11,39 +11,20 @@ use log::info;
 
 use crate::command::CommandPipe;
 use crate::ffi::{self, Command};
-use crate::tunnel::{Configuration, PeerCertRejection, Statistics, Transport, TunnelState};
+use crate::tunnel::TunnelState;
 use crate::vpn_utils::{check_executable, find_csd_wrapper, find_vpnc_script};
+use tunnel_types::{
+  Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport, VpnSessionInfo, VpnSessionWarning,
+};
 
 /// How long [`Vpn::statistics`] waits for a fresh sample.
 const STATISTICS_WAIT: Duration = Duration::from_secs(1);
-
-/// How long openconnect waits for the gateway to answer the logout that ends
-/// a session. The attempt ends after that wait and the tunnel's teardown, so a
-/// caller that waits for the end needs a longer limit.
-pub const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type OnConnectedCallback = Arc<RwLock<Option<Box<dyn FnOnce(VpnSessionInfo) + 'static + Send + Sync>>>>;
 /// Unlike the connected callback this can fire many times (per internal
 /// reconnect and per pause), so it is `Fn` and never taken.
 type OnReconnectedCallback = Arc<RwLock<Option<Box<dyn Fn() + 'static + Send + Sync>>>>;
 type OnTransportChangedCallback = Arc<RwLock<Option<Box<dyn Fn(Transport) + 'static + Send + Sync>>>>;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VpnSessionInfo {
-  pub lifetime_secs: Option<u32>,
-  pub user_expires: Option<u32>,
-  pub lifetime_warning: Option<VpnSessionWarning>,
-  /// Tunnel interface name (e.g. `tun0`), set once the tun device is up.
-  pub tun_iface: Option<String>,
-  pub ipv4: Option<String>,
-  pub ipv6: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VpnSessionWarning {
-  pub prior_secs: u32,
-  pub message: String,
-}
 
 pub(crate) fn session_info_from_raw(raw: *const ffi::VpnSessionInfoRaw) -> VpnSessionInfo {
   if raw.is_null() {
@@ -120,30 +101,6 @@ pub struct Vpn {
   transport_callback: OnTransportChangedCallback,
   pipe: CommandPipe,
   tunnel: TunnelState,
-}
-
-/// How [`Vpn::connect`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectEnd {
-  /// The server certificate failed verification, so the tunnel never came up.
-  PeerCertRejected,
-  /// [`Vpn::disconnect`] came before the attempt ended, other than on a
-  /// refused certificate. openconnect's code is then that of the step it
-  /// interrupted, such as `-EINTR` or `-EIO`, and is only logged.
-  Cancelled,
-  /// Any other end: 1 when the local setup failed, else openconnect's
-  /// negative errno, such as `-EPIPE` when the gateway ended the session or
-  /// `-EPERM` when it no longer accepts the cookie. A [`Vpn::pause`] that
-  /// ends the attempt ends it here too, often with `-EINTR`.
-  Exited(i32),
-}
-
-impl ConnectEnd {
-  /// The gateway no longer accepts the session's cookie: only signing in
-  /// again brings the tunnel back.
-  pub fn session_ended(self) -> bool {
-    self == Self::Exited(-libc::EPERM)
-  }
 }
 
 thread_local! {
@@ -246,9 +203,9 @@ impl Vpn {
   }
 
   /// End the running attempt with a logout, which openconnect gives up after
-  /// [`LOGOUT_TIMEOUT`], and every later attempt of this `Vpn` at its start.
-  /// Each ends as [`ConnectEnd::Cancelled`], unless a refused certificate
-  /// ended it first.
+  /// [`LOGOUT_TIMEOUT`](crate::LOGOUT_TIMEOUT), and every later attempt of
+  /// this `Vpn` at its start. Each ends as [`ConnectEnd::Cancelled`], unless a
+  /// refused certificate ended it first.
   pub fn disconnect(&self) {
     self.pipe.cancel();
   }
@@ -745,6 +702,7 @@ fn csd_group_of(uid: u32, primary_gid: Option<u32>) -> Result<u32, VpnError> {
 mod tests {
   use super::*;
   use std::ffi::{CString, c_void};
+  use tunnel_types::LOGOUT_TIMEOUT;
 
   fn builder() -> VpnBuilder {
     Vpn::builder("vpn.example.com", "authcookie=x").script("/bin/sh".to_string())
@@ -872,13 +830,6 @@ mod tests {
       Some(c"deadbeef-0000".to_owned())
     );
     assert_eq!(options(builder().host_id(None::<String>)), None);
-  }
-
-  #[test]
-  fn only_a_refused_cookie_ends_the_session() {
-    assert!(ConnectEnd::Exited(-libc::EPERM).session_ended());
-    assert!(!ConnectEnd::Exited(-libc::EPIPE).session_ended());
-    assert!(!ConnectEnd::Cancelled.session_ended());
   }
 
   #[test]

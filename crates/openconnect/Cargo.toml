@@ -6,6 +6,7 @@ license.workspace = true
 links = "openconnect"
 
 [dependencies]
+tunnel-types = { path = "../tunnel-types" }
 log.workspace = true
 is_executable.workspace = true
 uzers.workspace = true

@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::with_vpn;
-use crate::tunnel::{Configuration, InterfaceAddress, PeerCertRejection, Statistics, Transport};
+use tunnel_types::{Configuration, InterfaceAddress, PeerCertRejection, Statistics, Transport};
 
 /// `struct oc_split_include` of openconnect.h.
 #[repr(C)]
