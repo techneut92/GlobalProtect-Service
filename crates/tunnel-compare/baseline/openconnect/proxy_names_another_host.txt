@@ -1,0 +1,21 @@
+# Design §8.5, row proxy_names_another_host: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-132-g69991d90b05f, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+proxy_names_another_host seed 7: gap_rtt 30.11 s, gap_up 30.11 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 278 (0 outside the window), answers 59, rtt_p50 0.00 s, rtt_p99 0.01 s, switches 0, end Exited(-5) at 33.10 s, load 2 connections 2 getconfig 1 hip checks 0 hip reports 0 logouts
+  proxy: 5 connections, 2 to the gateway, 0 datagrams
+  VPNGATEWAY 127.0.0.2
+  0.01 s on 0: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  3.01 s on 1: CONNECT gateway.gp-testgw.test:<gateway port>, no login: 200
+  13.07 s on 2: CONNECT other.gp-testgw.test:<gateway port>, no login: 403
+  33.09 s on 3: CONNECT other.gp-testgw.test:<gateway port>, no login: 403
+  33.09 s on 4: CONNECT other.gp-testgw.test:<gateway port>, no login: 403
+  error: Read error on SSL session: The TLS connection was non-properly terminated.
+  error: Packet receive error: Operation not permitted
+  error: Empty response from server
+  error: Proxy CONNECT request failed: 403
+  error: Failed to open HTTPS connection to other.gp-testgw.test
+  error: Proxy CONNECT request failed: 403
+  error: Failed to open HTTPS connection to other.gp-testgw.test
+  error: Reconnect failed
+  error: Proxy CONNECT request failed: 403
+  error: Failed to open HTTPS connection to other.gp-testgw.test
+  error: Logout failed.
