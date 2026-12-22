@@ -692,6 +692,7 @@ impl GatewayModel {
         xml.push_str(&format!("<{name}>{}</{name}>", escape(value)));
       }
     };
+    element("ssl-tunnel-url", &template.ssl_tunnel_url);
     element("ip-address", &template.ip_address);
     element("netmask", &template.netmask);
     element("ip-address-v6", &template.ip_address_v6);

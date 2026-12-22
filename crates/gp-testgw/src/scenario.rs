@@ -218,6 +218,8 @@ impl Fault {
 /// The settings of every configuration the gateway hands out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigTemplate {
+  /// The path of the tunnel GET, which every gateway names.
+  pub ssl_tunnel_url: Option<String>,
   pub ip_address: Option<String>,
   pub netmask: Option<String>,
   pub ip_address_v6: Option<String>,
@@ -236,6 +238,7 @@ pub struct ConfigTemplate {
 impl Default for ConfigTemplate {
   fn default() -> Self {
     ConfigTemplate {
+      ssl_tunnel_url: Some("/ssl-tunnel-connect.sslvpn".into()),
       ip_address: Some("10.0.0.2".into()),
       netmask: Some("255.255.255.255".into()),
       ip_address_v6: None,

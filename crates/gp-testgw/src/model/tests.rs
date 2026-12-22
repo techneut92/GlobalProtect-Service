@@ -223,6 +223,18 @@ fn a_tunnel_over_tls_answers_keepalives_and_echoes() {
 }
 
 #[test]
+fn every_configuration_names_the_tunnel_path() {
+  let mut model = model(Setup::tls_only());
+  open(&mut model, Duration::ZERO, 0);
+  let answers = sent(&bytes(&mut model, Duration::ZERO, 0, &post(GETCONFIG)));
+  assert!(
+    answers[0].contains("<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>"),
+    "{}",
+    answers[0]
+  );
+}
+
+#[test]
 fn the_tunnel_bytes_are_kept_only_when_captured() {
   let ping = frame::data(&echo(3, PEER_HOST).packet());
   for capture in [false, true] {
