@@ -1035,7 +1035,7 @@ Each check follows `background_action` (`oc/gpst.c:2030-2082`):
 | HIP | any other, while "failed once" is clear | set "failed once", retry in 60 s |
 | HIP | any other, while "failed once" is set | quit as above (`oc/gpst.c:2069-2081`) |
 
-So an out-of-reach failure between two other failures resets the count: the sequence other, out of reach, other retries each time, as `background_action` clears `gp_background_failed` for an out-of-reach result (`oc/gpst.c:2072-2078`). Each retry logs "GlobalProtect HIP check failed; trying again in 60 seconds". A HIP wrapper failure is never `OutOfReach` (§3.9).
+So an out-of-reach failure between two other failures resets the count: the sequence other, out of reach, other retries each time, as `background_action` clears `gp_background_failed` for an out-of-reach result (`oc/gpst.c:2071-2072`). Each retry logs "GlobalProtect HIP check failed; trying again in 60 seconds". A HIP wrapper failure is never `OutOfReach` (§3.9).
 
 openconnect polls for the background result every 100 ms (`oc/gpst.c:1809`). The engine gets it as an input at once.
 
@@ -1085,7 +1085,7 @@ The rekey connection therefore carries `[hipreportcheck, getconfig, hipreportche
 
 ### 3.12 Reconnect
 
-This ports `ssl_reconnect` (`oc/ssl.c:1308-1369`) and `do_reconnect` (`oc/gpst.c:2591-2611`).
+This ports `ssl_reconnect` (`oc/ssl.c:1308-1369`) and `do_reconnect` (`oc/gpst.c:2623-2636`).
 
 **Triggers:** TLS dead peer; `TlsClosed` on the tunnel connection; the rekey (`rekeyed = true`); `OutOfReach` from the tunnel GET of a fallback. An ESP death is not a trigger; it goes to `Probing` (§3.6).
 
