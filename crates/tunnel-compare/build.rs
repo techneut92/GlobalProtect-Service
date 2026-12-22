@@ -15,12 +15,14 @@ fn main() {
   println!("cargo:rerun-if-env-changed=DEP_OPENCONNECT_BUILD");
   println!("cargo:rerun-if-changed=csrc");
 
-  cc::Build::new()
-    .file("csrc/seqno.c")
-    .include(&build)
-    .include(&src)
-    .warnings(false)
-    .compile("tc_seqno_oracle");
+  for (file, library) in [("seqno", "tc_seqno_oracle"), ("lzo1x", "tc_lzo_oracle")] {
+    cc::Build::new()
+      .file(format!("csrc/{file}.c"))
+      .include(&build)
+      .include(&src)
+      .warnings(false)
+      .compile(library);
+  }
 
   let mut mtu = cc::Build::new();
   mtu.file("csrc/mtu.c").include(&build).include(&src).warnings(false);

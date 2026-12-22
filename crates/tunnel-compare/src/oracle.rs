@@ -1,7 +1,7 @@
-//! openconnect's own C for the replay window and the MTUs, built against its
-//! patched tree, so that the Rust engine's numbers can be held against it.
+//! openconnect's own C for the replay window, the MTUs and LZO, built
+//! against its patched tree, so that the Rust engine can be held against it.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 
 use gp_testgw::Suite;
 
@@ -19,6 +19,7 @@ unsafe extern "C" {
   fn tc_esp_mtu(suite: *const CSuite, family: c_int, path_mtu: c_int, user_mtu: c_int) -> c_int;
   fn tc_tls_mtu(family: c_int, path_mtu: c_int, user_mtu: c_int) -> c_int;
   fn tc_esp_wire_size(suite: *const CSuite, family: c_int, inner_len: c_int) -> c_int;
+  fn tc_lzo1x_decode(out: *mut c_void, outlen: *mut c_int, input: *const c_void, inlen: *mut c_int) -> c_int;
 }
 
 /// openconnect's constants (`openconnect-internal.h`).
@@ -112,6 +113,49 @@ pub fn esp_wire_size(suite: Suite, family: Family, inner_len: u32) -> Result<u32
   // SAFETY: suite lives through the call, which only reads it.
   let size = unsafe { tc_esp_wire_size(&suite, family.c(), c(inner_len)) };
   u32::try_from(size).map_err(|_| size)
+}
+
+/// `AV_LZO_INPUT_PADDING` and `AV_LZO_OUTPUT_PADDING` (`lzo.h`): what the
+/// decoder may read and write beyond its buffers.
+const LZO_INPUT_PADDING: usize = 8;
+const LZO_OUTPUT_PADDING: usize = 12;
+
+/// What openconnect's LZO decoder makes of a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzoDecoded {
+  /// 0, or `AV_LZO_INPUT_DEPLETED` 1, `AV_LZO_OUTPUT_FULL` 2,
+  /// `AV_LZO_INVALID_BACKPTR` 4 and `AV_LZO_ERROR` 8, or-ed.
+  pub errors: c_int,
+  pub output: Vec<u8>,
+  /// The bytes of the stream it did not read.
+  pub unread: usize,
+}
+
+/// Decodes `stream` into at most `limit` bytes, with `after`, and zeros
+/// where it ends, behind the stream in memory.
+pub fn lzo_decode(stream: &[u8], after: &[u8], limit: usize) -> LzoDecoded {
+  let size = |len: usize| c_int::try_from(len).expect("a size that fits a C int");
+  let mut input = [stream, after].concat();
+  input.resize(input.len().max(stream.len() + LZO_INPUT_PADDING), 0);
+  let mut output = vec![0; limit + LZO_OUTPUT_PADDING];
+  let (mut unread, mut room) = (size(stream.len()), size(limit));
+  // SAFETY: both buffers have the padding the decoder asks for beyond the
+  // sizes it is given, and it writes no more than the two sizes otherwise.
+  let errors = unsafe {
+    tc_lzo1x_decode(
+      output.as_mut_ptr().cast(),
+      &mut room,
+      input.as_ptr().cast(),
+      &mut unread,
+    )
+  };
+  let left = |len: c_int| usize::try_from(len).expect("a length the decoder leaves is not negative");
+  output.truncate(limit - left(room));
+  LzoDecoded {
+    errors,
+    output,
+    unread: left(unread),
+  }
 }
 
 fn c(value: u32) -> c_int {
@@ -208,5 +252,28 @@ mod tests {
     assert_eq!(tls_mtu(Family::V6, 1500, None), Ok(1435));
     assert_eq!(tls_mtu(Family::V4, 1000, None), Ok(1235));
     assert_eq!(tls_mtu(Family::V4, 1500, Some(1300)), Ok(1295));
+  }
+
+  #[test]
+  fn the_lzo_oracle_decodes_and_names_its_errors() {
+    let decoded = |stream: &[u8], limit| {
+      let decoded = lzo_decode(stream, &[], limit);
+      (decoded.errors, decoded.output, decoded.unread)
+    };
+    // "abc", 5 bytes from 3 back, "xy" and the end marker.
+    let stream = b"\x14abc\x23\x0a\0xy\x11\0\0";
+    assert_eq!(decoded(stream, 10), (0, b"abcabcabxy".to_vec(), 0));
+    assert_eq!(decoded(&[stream, &b"more"[..]].concat(), 10).2, 4);
+    assert_eq!(decoded(stream, 9), (2, b"abcabcabx".to_vec(), 3));
+    assert_eq!(decoded(&stream[..7], 10).0, 1);
+    assert_eq!(decoded(b"\x14abc\x23\x0c\0\x11\0\0", 10).0, 4);
+    assert_eq!(decoded(b"\x12a\x0f", 10).0, 8);
+    assert_eq!(decoded(b"", 0), (3, Vec::new(), 0));
+    let cut = lzo_decode(b"\x01abcd\x11", &[0, 0], 10);
+    assert_eq!(
+      (cut.errors, cut.output),
+      (0, b"abcd".to_vec()),
+      "the bytes behind count"
+    );
   }
 }
