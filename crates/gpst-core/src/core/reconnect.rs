@@ -108,9 +108,9 @@ impl Core {
     let Phase::Reconnecting(reconnect) = &mut self.phase else {
       return;
     };
-    // openconnect goes on without the token; the engine cannot sign again
-    // (design §3.17, row 13).
-    if failure == Failure::TokenGone || reconnect.backoff.spent() {
+    // openconnect goes on without the token; the engine cannot sign again,
+    // and must not after a refused PIN (design §3.17, rows 13 and 45).
+    if matches!(failure, Failure::TokenGone | Failure::PinRefused) || reconnect.backoff.spent() {
       return self.give_up(failure);
     }
     if failure == Failure::Refused {

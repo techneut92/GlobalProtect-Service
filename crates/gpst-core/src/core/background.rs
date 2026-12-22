@@ -294,8 +294,9 @@ impl Core {
   fn hip_check_failed(&mut self, failure: Failure) {
     let last = match failure {
       Failure::Refused | Failure::BadCredentials => true,
-      // Without its token the session goes on until it needs a signature.
-      Failure::OutOfReach | Failure::TokenGone => {
+      // Without its token or PIN the session goes on until it needs a
+      // signature.
+      Failure::OutOfReach | Failure::TokenGone | Failure::PinRefused => {
         self.beside.hip_failed = false;
         false
       }

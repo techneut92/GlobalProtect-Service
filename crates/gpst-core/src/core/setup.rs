@@ -177,10 +177,7 @@ impl Core {
     let unsupported = self.site.unsupported.take();
     let rejected = self.site.rejected.take();
     if let Some(reason) = &unsupported {
-      self.out.line(Line::error(format!(
-        "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine \
-         (engine = openconnect in /etc/gpservice/tunnel.conf)"
-      )));
+      self.out.line(Line::cannot_serve(reason));
     }
     self
       .out

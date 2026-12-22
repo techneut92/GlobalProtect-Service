@@ -127,6 +127,9 @@ pub enum ConnError {
   Unsupported(String),
   /// The signer failed, and the token that holds the key is absent.
   TokenGone,
+  /// The token refused the PIN, in its words. A card locks after a few tries,
+  /// so nothing tries again by itself (design §3.12).
+  PinRefused(String),
 }
 
 impl ConnError {
@@ -146,7 +149,7 @@ impl fmt::Display for ConnError {
       ConnError::Unreachable => "No route to host",
       ConnError::TimedOut => "Connection timed out",
       ConnError::Reset => "Connection reset by peer",
-      ConnError::Tls(error) | ConnError::Unsupported(error) => error,
+      ConnError::Tls(error) | ConnError::Unsupported(error) | ConnError::PinRefused(error) => error,
       ConnError::CertRejected(rejection) => &rejection.reason,
       ConnError::TokenGone => "the smart card is gone",
     })

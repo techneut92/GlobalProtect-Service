@@ -540,3 +540,16 @@ fn the_token_that_is_gone_ends_the_first_setup() {
   rig.fail(conn, ConnError::TokenGone);
   rig.failed_first(Failure::TokenGone);
 }
+
+#[test]
+fn a_refused_pin_ends_the_first_setup() {
+  let mut rig = Rig::started(config(), &[FIRST, SECOND]);
+  let conn = rig.connect(FIRST);
+  rig.input(Input::TcpConnected { conn });
+  rig.fail(
+    conn,
+    ConnError::PinRefused("Incorrect PIN: C_Login returned PinIncorrect".into()),
+  );
+  assert!(rig.logged("SSL connection failure: Incorrect PIN: C_Login returned PinIncorrect"));
+  rig.failed_first(Failure::PinRefused);
+}

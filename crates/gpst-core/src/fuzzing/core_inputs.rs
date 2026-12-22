@@ -473,7 +473,7 @@ impl Run<'_> {
       }
       12 => {
         let conn = self.conn();
-        let error = match self.byte() % 8 {
+        let error = match self.byte() % 9 {
           0 => ConnError::Refused,
           1 => ConnError::Unreachable,
           2 => ConnError::TimedOut,
@@ -481,6 +481,7 @@ impl Run<'_> {
           4 => ConnError::Tls("alert\r\nforged".into()),
           5 => ConnError::Unsupported("nothing in common".into()),
           6 => ConnError::TokenGone,
+          7 => ConnError::PinRefused("Incorrect PIN".into()),
           _ => ConnError::CertRejected(Rejection {
             pin: "pin-sha256:x".into(),
             reason: "signer not found".into(),

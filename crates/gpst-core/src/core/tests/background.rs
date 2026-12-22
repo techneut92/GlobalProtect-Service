@@ -959,7 +959,7 @@ fn a_hip_check_that_the_gateway_refuses_ends_the_session() {
 }
 
 #[test]
-fn a_smart_card_that_is_out_counts_as_out_of_reach() {
+fn a_smart_card_that_does_not_sign_counts_as_out_of_reach() {
   for over in ALL {
     let mut tunnel = Tunnel::up(over, hip_every_100_s(), 10_000);
     tunnel.secs(100);
@@ -967,7 +967,11 @@ fn a_smart_card_that_is_out_counts_as_out_of_reach() {
     for count in 2..6 {
       tunnel.secs(60);
       let conn = tunnel.connect_beside();
-      tunnel.fail(conn, ConnError::TokenGone);
+      let error = match count % 2 {
+        0 => ConnError::TokenGone,
+        _ => ConnError::PinRefused("Incorrect PIN".into()),
+      };
+      tunnel.fail(conn, error);
       assert_eq!(tunnel.count(HIP_AGAIN), count);
       tunnel.carries();
     }

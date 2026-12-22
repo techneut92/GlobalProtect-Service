@@ -376,6 +376,21 @@ fn a_vanished_token_ends_the_reconnects_at_once() {
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(-19));
 }
 
+/// A smart card locks after a few wrong PINs.
+#[test]
+fn a_refused_pin_ends_the_reconnects_at_once() {
+  let refused = || ConnError::PinRefused("Incorrect PIN".into());
+  let mut rig = lost(config());
+  let conn = rig.connect(FIRST);
+  rig.input(Input::TcpConnected { conn });
+  rig.fail(conn, refused());
+  let logout = rig.connect(FIRST);
+  rig.fail(logout, refused());
+  rig.runs(ScriptReason::Disconnect);
+  assert_eq!(rig.elapsed(), 0.0);
+  assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(-129));
+}
+
 #[test]
 fn a_silent_gateway_fails_a_try_after_30_s() {
   let (mut rig, conn) = at_the_getconfig(config());

@@ -45,6 +45,15 @@ impl Line {
     Line::new(Level::Trace, text, false)
   }
 
+  /// What an end for something the engine does not serve tells the user
+  /// (design §4.7).
+  pub fn cannot_serve(reason: &str) -> Line {
+    Line::error(format!(
+      "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine \
+       (engine = openconnect in /etc/gpservice/tunnel.conf)"
+    ))
+  }
+
   fn new(level: Level, text: impl Into<String>, cause: bool) -> Line {
     let mut text = text.into();
     if text.contains(ends_or_hides) {

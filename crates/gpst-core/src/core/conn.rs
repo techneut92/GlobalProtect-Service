@@ -466,9 +466,11 @@ impl Link {
         cx.site.unsupported = Some(reason);
       }
       error => {
-        if error == ConnError::TokenGone {
-          failure = Failure::TokenGone;
-        }
+        failure = match error {
+          ConnError::TokenGone => Failure::TokenGone,
+          ConnError::PinRefused(_) => Failure::PinRefused,
+          _ => failure,
+        };
         cx.out.line(Line::error(format!("SSL connection failure: {error}")));
       }
     }

@@ -22,6 +22,8 @@ pub enum Failure {
   HipTooBig,
   /// The signer failed and the token is absent.
   TokenGone,
+  /// The token refused the PIN: another try could lock it.
+  PinRefused,
   /// A failure on this machine.
   Local,
 }
@@ -40,6 +42,7 @@ impl Failure {
       Failure::Interrupted => -libc_errno::EINTR,
       Failure::HipTooBig => -libc_errno::E2BIG,
       Failure::TokenGone => -libc_errno::ENODEV,
+      Failure::PinRefused => -libc_errno::EKEYREJECTED,
       Failure::Local => 1,
     }
   }
@@ -58,6 +61,7 @@ impl fmt::Display for Failure {
       Failure::Interrupted => "interrupted",
       Failure::HipTooBig => "the HIP report is too large",
       Failure::TokenGone => "the smart card is gone",
+      Failure::PinRefused => "the smart card refused the PIN",
       Failure::Local => "a failure on this machine",
     })
   }
@@ -75,6 +79,7 @@ mod libc_errno {
   pub const EINVAL: i32 = 22;
   pub const EPIPE: i32 = 32;
   pub const EOPNOTSUPP: i32 = 95;
+  pub const EKEYREJECTED: i32 = 129;
 }
 
 #[cfg(test)]
@@ -93,6 +98,7 @@ mod tests {
     assert_eq!(Failure::Interrupted.errno(), -4);
     assert_eq!(Failure::HipTooBig.errno(), -7);
     assert_eq!(Failure::TokenGone.errno(), -19);
+    assert_eq!(Failure::PinRefused.errno(), -129);
     assert_eq!(Failure::Local.errno(), 1);
   }
 
