@@ -105,7 +105,12 @@ SCENARIOS = {
 # gpservice's own lines, for either engine, and the ends of the native one.
 OTHERS = [
     ("Attempt 3 started for vpn.example.com", "event"),
-    ("Attempt 3: tunnel engine openconnect (from the default)", "event"),
+    ("Attempt 3: tunnel engine openconnect (from the request)", "event"),
+    (
+        "Attempt 3: openconnect will be removed soon as a tunnel engine. To change to the native engine, choose it "
+        "in the app. If the native engine does not work, report it at https://example.com/issues",
+        "event",
+    ),
     (
         "Attempt 3: tunnel engine native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
         "event",
