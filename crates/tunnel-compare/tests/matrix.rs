@@ -9,36 +9,43 @@
 //!   It asserts the engine column, the rules of §8.6 beside that run and the
 //!   baseline, and that nothing else differs but what [`INTENDED`] lists.
 //! - `engine_alone::<row>` is for the rows openconnect cannot run.
+//! - `broken_engine::<fault>` runs an engine with a fault, which `engine::<row>`
+//!   has to find.
 //! - `openconnect_through_a_proxy::<row>` and `engine_left_out::<row>` are the
-//!   `proxy_*` rows.
+//!   `proxy_*` rows. The latter fail until the engine has a proxy.
 //!
 //! Every test asserts that the row's fault took effect, and that no ping was
 //! lost outside the fault window.
 //!
 //! The rows measure time, so they run one at a time, also under
-//! `cargo test -p tunnel-compare --test matrix -- --ignored`; one row runs
-//! with `--exact engine::<row>`.
+//! `cargo test -p tunnel-compare --test matrix -- --ignored --skip
+//! engine_left_out`; one row runs with `--exact engine::<row>`. Each prints the
+//! build it ran: a table of the rows holds for one build only.
 
 use std::{
+  collections::BTreeSet,
   fs,
   path::{Path, PathBuf},
   slice,
-  sync::{Mutex, MutexGuard, PoisonError},
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::Duration,
 };
 
 use gp_testgw::{
-  Carrier, RequestKind, Scenario,
+  Carrier, Certificates, ClientEspDrops, Gateway, RequestKind, Scenario,
+  esp::{EspCodec, OpenError, Opened, OpensslEsp, Sa},
   matrix::proxies,
   nlb::{VIP, VIP6},
   proxy::{Exchange, Login},
   scenario::ClientAction,
 };
+use gpst::{Spec, TestHooks};
 use openconnect::Transport;
 use tunnel_compare::{
   build_id::{self, build_id},
-  compare, matrix,
-  rules::{self, Numbers, Terms},
+  compare::{self, Difference},
+  matrix,
+  rules::{self, Broken, Numbers, Terms},
   run::{self, Client, ProxyRun, Run, Tools},
 };
 
@@ -54,9 +61,14 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 fn tools() -> Tools {
+  tools_in("tunnel-compare")
+}
+
+/// With the reports in `dir` of the target's directory for tests.
+fn tools_in(dir: &str) -> Tools {
   Tools::new(
     Path::new(env!("CARGO_BIN_EXE_tun-recorder")),
-    &Path::new(env!("CARGO_TARGET_TMPDIR")).join("tunnel-compare"),
+    &Path::new(env!("CARGO_TARGET_TMPDIR")).join(dir),
   )
 }
 
@@ -64,15 +76,17 @@ fn baselines() -> PathBuf {
   build_id::root().join("crates/tunnel-compare/baseline/openconnect")
 }
 
-/// Runs `scenario` with `client`, which may not lose a ping outside the fault
-/// window, and writes the report.
+/// Runs `scenario` with `client` and writes the report.
 fn run(scenario: &Scenario, seed: u64, client: Client, tools: &Tools, build: &str) -> Run {
-  let run = run::run(scenario, seed, client, tools);
+  reported(run::run(scenario, seed, client, tools), tools, build)
+}
+
+fn reported(run: Run, tools: &Tools, build: &str) -> Run {
   let report = run.write_report(&tools.reports, build);
   println!(
-    "{} with {}\n  report: {}",
+    "{} with {}\n  build: {build}\n  report: {}",
     run.summary(),
-    client.name(),
+    run.client.name(),
     report.display()
   );
   run
@@ -126,46 +140,216 @@ fn record(name: &str, build: &str, runs: &[Run]) {
   println!("recorded {}", path.display());
 }
 
-/// What the design lists as a difference between the clients in a scenario, by
-/// the names of [`compare::Difference`] and of the rules of §8.6. Each of them
-/// has to show, and nothing else may.
+/// One thing in which the engine's run is not openconnect's, or a rule of §8.6
+/// that it breaks.
+#[derive(Debug, Clone)]
+struct Finding {
+  /// The name of a [`compare::Difference`] or of a rule.
+  what: String,
+  theirs: String,
+  ours: String,
+  text: String,
+}
+
+impl Finding {
+  fn difference(seed: u64, difference: Difference) -> Finding {
+    Finding {
+      text: format!("seed {seed}: {difference}"),
+      what: difference.what,
+      theirs: difference.theirs,
+      ours: difference.ours,
+    }
+  }
+
+  fn rule(beside: &str, rule: Broken) -> Finding {
+    Finding {
+      text: format!("beside {beside}: {rule}"),
+      what: rule.what.to_owned(),
+      theirs: rule.theirs,
+      ours: rule.ours,
+    }
+  }
+}
+
+/// A difference that the design lists: its name, and what openconnect and the
+/// engine give there. openconnect's is [`ANY`] where it depends on its timers.
+type Listed = (&'static str, Option<&'static str>, &'static str);
+
+const ANY: Option<&str> = None;
+
+/// What the design lists for some scenarios. Each of it has to show, with
+/// these values, and nothing else may.
 struct Intended {
   scenarios: &'static [&'static str],
-  what: &'static [&'static str],
+  what: &'static [Listed],
 }
+
+/// The getconfig of a reconnect as [`Difference`] shows it, with the client's
+/// address in it.
+macro_rules! getconfig_again {
+  ($pad:literal, $length:literal, $address:literal) => {
+    concat!(
+      r#""POST /ssl-vpn/getconfig.esp HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nUser-Agent: PAN GlobalProtect\r\n"#,
+      r#"X-Pad: "#,
+      $pad,
+      r#"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: "#,
+      $length,
+      r#"\r\n\r\nclient-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux"#,
+      "&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c",
+      "&clientgpversion=6.3.0-33&preferred-ip=",
+      $address,
+      "&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef",
+      "&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE",
+      r#"&computer=host""#,
+    )
+  };
+}
+
+/// The same for the HIP check after it.
+macro_rules! hip_check_again {
+  ($pad:literal, $length:literal, $address:literal) => {
+    concat!(
+      r#""POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nUser-Agent: PAN GlobalProtect\r\n"#,
+      r#"X-Pad: "#,
+      $pad,
+      r#"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: "#,
+      $length,
+      r#"\r\n\r\nclient-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef"#,
+      "&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE",
+      "&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=",
+      $address,
+      r#"&md5=6f8b10c9749add7bfbc7d3257bf7c17f""#,
+    )
+  };
+}
+
+/// openconnect's error after a request it gave up.
+const NOT_OPENED: Option<&str> = Some(r#"Some("Failed to open HTTPS connection to 127.0.0.1")"#);
 
 const INTENDED: &[Intended] = &[
   // §6.3: "The gateway did not answer {what} within 30 s" for "Failed
   // select()" and what openconnect makes of it.
   Intended {
-    scenarios: &["silent_at_handshake", "silent_at_getconfig", "silent_at_hip_check"],
-    what: &["last error line"],
+    scenarios: &["silent_at_handshake"],
+    what: &[(
+      "last error line",
+      NOT_OPENED,
+      r#"Some("The gateway did not answer the configuration request within 30 s")"#,
+    )],
+  },
+  Intended {
+    scenarios: &["silent_at_getconfig"],
+    what: &[(
+      "last error line",
+      Some(r#"Some("Error reading HTTP response: Input/output error")"#),
+      r#"Some("The gateway did not answer the configuration request within 30 s")"#,
+    )],
+  },
+  // openconnect tries the check again on a new connection, for which no time
+  // is left.
+  Intended {
+    scenarios: &["silent_at_hip_check"],
+    what: &[
+      (
+        "last error line",
+        NOT_OPENED,
+        r#"Some("The gateway did not answer the HIP check within 30 s")"#,
+      ),
+      (
+        "events",
+        Some(r#"["PROBLEM no answer in time", "PROBLEM Failed to reconnect"]"#),
+        r#"["PROBLEM no answer in time"]"#,
+      ),
+    ],
   },
   // §6.3: openconnect names Basic authentication at a 401, whatever the
   // gateway asked for.
   Intended {
     scenarios: &["unauthorized_at_a_reconnect"],
-    what: &["last error line"],
+    what: &[(
+      "last error line",
+      Some(r#"Some("Server '127.0.0.1' requested Basic authentication which is disabled by default")"#),
+      r#"Some("Unexpected 401 result from server")"#,
+    )],
   },
-  // §6.3: the engine names the pause, and nothing after a stop.
+  // §6.3: the engine names the pause.
   Intended {
-    scenarios: &[
-      "pause_at_handshake",
-      "pause_at_getconfig",
-      "pause_at_hip_check",
-      "disconnect_at_handshake",
-      "disconnect_at_getconfig",
-      "disconnect_at_hip_check",
-    ],
-    what: &["last error line"],
+    scenarios: &["pause_at_handshake", "pause_at_hip_check"],
+    what: &[(
+      "last error line",
+      NOT_OPENED,
+      r#"Some("The tunnel was paused before it was up")"#,
+    )],
   },
-  // §6.3: openconnect tries the check again on a new connection, for which no
-  // time is left, or which the pause or the stop fails at once.
   Intended {
-    scenarios: &["silent_at_hip_check", "pause_at_hip_check", "disconnect_at_hip_check"],
-    what: &["events"],
+    scenarios: &["pause_at_getconfig"],
+    what: &[(
+      "last error line",
+      Some(r#"Some("Error reading HTTP response: Interrupted system call")"#),
+      r#"Some("The tunnel was paused before it was up")"#,
+    )],
+  },
+  // §6.3: the engine logs no error at a stop, so the line before it stays:
+  // none, or that of the configuration it had.
+  Intended {
+    scenarios: &["disconnect_at_handshake"],
+    what: &[("last error line", NOT_OPENED, "None")],
+  },
+  Intended {
+    scenarios: &["disconnect_at_getconfig"],
+    what: &[(
+      "last error line",
+      Some(r#"Some("Error reading HTTP response: Interrupted system call")"#),
+      "None",
+    )],
+  },
+  Intended {
+    scenarios: &["disconnect_at_hip_check"],
+    what: &[(
+      "last error line",
+      NOT_OPENED,
+      r#"Some("No MTU received. Calculated 65478 for SSL tunnel. No ESP keys received")"#,
+    )],
+  },
+  // §6.3: openconnect tries the check again, which the pause or the stop fails
+  // at once.
+  Intended {
+    scenarios: &["pause_at_hip_check", "disconnect_at_hip_check"],
+    what: &[("events", Some(r#"["PROBLEM Failed to reconnect"]"#), "[]")],
   },
   // §3.18, N6: no route to the private gateway on a full tunnel.
+  Intended {
+    scenarios: &[
+      "nlb_on_esp_as_a_full_tunnel",
+      "nlb_answer_lost_twice",
+      "nlb_without_an_answer",
+      "nlb_on_tls",
+      "nlb_on_tls_with_a_longer_line",
+      "nlb_rekey",
+      "nlb_outage_18_s",
+      "nlb_pause",
+      "nlb_110_line_without_elements",
+      "nlb_first_address_repeated",
+      "nlb_first_address_repeated_at_a_rekey",
+    ],
+    what: &[("included_routes", Some(r#"["10.107.0.1/32"]"#), "[]")],
+  },
+  Intended {
+    scenarios: &["nlb_on_tls_ipv6"],
+    what: &[
+      ("included_routes", Some(r#"["fd00:107::1/128", "10.107.0.1/32"]"#), "[]"),
+      ("CISCO_IPV6_SPLIT_INC", Some(r#"Some("1")"#), "None"),
+      ("CISCO_IPV6_SPLIT_INC_0_ADDR", Some(r#"Some("fd00:107::1")"#), "None"),
+      ("CISCO_IPV6_SPLIT_INC_0_MASKLEN", Some(r#"Some("128")"#), "None"),
+      (
+        "CISCO_CSTP_OPTIONS",
+        Some(
+          r#"Some("split-include=fd00:107::1/128\nsplit-include=10.107.0.1/32\nipaddr6=fd00:107::108\nnetmask=255.255.255.255\nipaddr=10.107.0.108")"#,
+        ),
+        r#"Some("ipaddr6=fd00:107::108\nnetmask=255.255.255.255\nipaddr=10.107.0.108")"#,
+      ),
+    ],
+  },
   Intended {
     scenarios: &[
       "nlb_on_esp_as_a_full_tunnel",
@@ -182,24 +366,46 @@ const INTENDED: &[Intended] = &[
       "nlb_first_address_repeated_at_a_rekey",
     ],
     what: &[
-      "included_routes",
-      "CISCO_CSTP_OPTIONS",
-      "CISCO_SPLIT_INC",
-      "CISCO_SPLIT_INC_0_ADDR",
-      "CISCO_SPLIT_INC_0_MASK",
-      "CISCO_SPLIT_INC_0_MASKLEN",
+      ("CISCO_SPLIT_INC", Some(r#"Some("1")"#), "None"),
+      ("CISCO_SPLIT_INC_0_ADDR", Some(r#"Some("10.107.0.1")"#), "None"),
+      ("CISCO_SPLIT_INC_0_MASK", Some(r#"Some("255.255.255.255")"#), "None"),
+      ("CISCO_SPLIT_INC_0_MASKLEN", Some(r#"Some("32")"#), "None"),
     ],
   },
   Intended {
-    scenarios: &["nlb_on_tls_ipv6"],
-    what: &[
-      "CISCO_IPV6_SPLIT_INC",
-      "CISCO_IPV6_SPLIT_INC_0_ADDR",
-      "CISCO_IPV6_SPLIT_INC_0_MASKLEN",
+    scenarios: &[
+      "nlb_on_esp_as_a_full_tunnel",
+      "nlb_answer_lost_twice",
+      "nlb_rekey",
+      "nlb_outage_18_s",
+      "nlb_pause",
+      "nlb_first_address_repeated_at_a_rekey",
     ],
+    what: &[(
+      "CISCO_CSTP_OPTIONS",
+      Some(
+        r#"Some("split-include=10.107.0.1/32\nDNS=10.107.0.54\nDNS=10.107.0.53\nnetmask=255.255.255.255\nipaddr=10.107.0.108")"#,
+      ),
+      r#"Some("DNS=10.107.0.54\nDNS=10.107.0.53\nnetmask=255.255.255.255\nipaddr=10.107.0.108")"#,
+    )],
   },
-  // §3.17, row 1: without ESP, one setup with TLS's MTU. openconnect does a
-  // setup for ESP, takes its connection for a dead peer and does another.
+  Intended {
+    scenarios: &[
+      "nlb_without_an_answer",
+      "nlb_on_tls",
+      "nlb_on_tls_with_a_longer_line",
+      "nlb_110_line_without_elements",
+      "nlb_first_address_repeated",
+    ],
+    what: &[(
+      "CISCO_CSTP_OPTIONS",
+      Some(r#"Some("split-include=10.107.0.1/32\nnetmask=255.255.255.255\nipaddr=10.107.0.108")"#),
+      r#"Some("netmask=255.255.255.255\nipaddr=10.107.0.108")"#,
+    )],
+  },
+  // §3.17, row 1: without ESP, one setup with TLS's MTU, here that of
+  // loopback. openconnect does a setup for ESP, takes its connection for a dead
+  // peer and does another.
   Intended {
     scenarios: &[
       "nlb_on_tls",
@@ -208,102 +414,310 @@ const INTENDED: &[Intended] = &[
       "nlb_110_line_without_elements",
       "nlb_first_address_repeated",
     ],
-    what: &["requests", "events", "mtu", "INTERNAL_IP4_MTU", "last error line"],
+    what: &[
+      ("mtu", Some("Some(65454)"), "Some(65478)"),
+      ("INTERNAL_IP4_MTU", Some(r#"Some("65454")"#), r#"Some("65478")"#),
+    ],
+  },
+  Intended {
+    scenarios: &["nlb_on_tls", "nlb_on_tls_with_a_longer_line", "nlb_on_tls_ipv6"],
+    what: &[
+      (
+        "requests",
+        Some("[[Getconfig, HipCheck], [Getconfig, HipCheck, TunnelGet], [Logout]]"),
+        "[[Getconfig, HipCheck, TunnelGet], [Logout]]",
+      ),
+      ("events", Some(r#"["PROBLEM dead peer"]"#), "[]"),
+      (
+        "last error line",
+        ANY,
+        r#"Some("No MTU received. Calculated 65478 for SSL tunnel. ESP disabled")"#,
+      ),
+    ],
   },
   // The same row: the second getconfig of openconnect is still one of the
   // connect, that of the engine one of the reconnect, with the VIP in it. The
   // reconnect itself is that of N2 and N5: openconnect's fails.
   Intended {
     scenarios: &["nlb_110_line_without_elements", "nlb_first_address_repeated"],
-    what: &["Getconfig number 1"],
+    what: &[
+      (
+        "Getconfig number 1",
+        Some(getconfig_again!(
+          "0000000000000000000000000000000000000000",
+          "408",
+          "10.0.0.2"
+        )),
+        getconfig_again!("000000000000000000000000000000000000", "412", "10.107.0.108"),
+      ),
+      ("reconnects", Some("0"), "1"),
+      (
+        "last error line",
+        Some(r#"Some("Reconnect failed")"#),
+        r#"Some("Read error on SSL session: the gateway closed the connection")"#,
+      ),
+    ],
   },
   Intended {
     scenarios: &["nlb_110_line_without_elements"],
-    what: &["HipCheck number 1"],
+    what: &[
+      (
+        "requests",
+        Some("[[Getconfig, HipCheck], [Getconfig, HipCheck, TunnelGet], [Getconfig, Getconfig, Getconfig], [Logout]]"),
+        "[[Getconfig, HipCheck, TunnelGet], [Getconfig, HipCheck, TunnelGet], [Logout]]",
+      ),
+      (
+        "HipCheck number 1",
+        Some(hip_check_again!("000000000000000000000000", "296", "10.0.0.2")),
+        hip_check_again!("00000000000000000000", "300", "10.107.0.108"),
+      ),
+      (
+        "events",
+        Some(
+          r#"["PROBLEM dead peer", "event remaining timeout", "event remaining timeout", "PROBLEM Reconnect failed"]"#,
+        ),
+        r#"["event Tunnel re-established"]"#,
+      ),
+    ],
+  },
+  Intended {
+    scenarios: &["nlb_first_address_repeated"],
+    what: &[
+      (
+        "requests",
+        Some("[[Getconfig, HipCheck], [Getconfig, HipCheck, TunnelGet], [Getconfig], [Logout]]"),
+        "[[Getconfig, HipCheck, TunnelGet], [Getconfig, HipCheck, TunnelGet], [Logout]]",
+      ),
+      (
+        "events",
+        Some(r#"["PROBLEM dead peer", "PROBLEM no longer valid", "PROBLEM Reconnect failed"]"#),
+        r#"["event Tunnel re-established"]"#,
+      ),
+    ],
   },
   // N3: a setup over TLS, where openconnect ends.
   Intended {
     scenarios: &["nlb_incomplete"],
     what: &[
-      "requests",
-      "HIP checks",
-      "logouts",
-      "settings",
-      "session",
-      "tun program",
-      "last error line",
+      (
+        "requests",
+        Some("[[Getconfig]]"),
+        "[[Getconfig, HipCheck, TunnelGet], [Logout]]",
+      ),
+      ("transports", Some("[]"), "[Tls]"),
+      ("HIP checks", Some("0"), "1"),
+      ("logouts", Some("0"), "1"),
+      ("settings", Some("given: false"), "given: true"),
+      (
+        "session",
+        Some("None"),
+        r#"Some(VpnSessionInfo { lifetime_secs: None, user_expires: None, lifetime_warning: None, tun_iface: Some("(script)"), ipv4: Some("10.107.0.108"), ipv6: None })"#,
+      ),
+      ("tun program", Some("ran: false"), "ran: true"),
+      (
+        "last error line",
+        Some(r#"Some("NLB requires a 256-bit hs-key for the tunnel-control exchange")"#),
+        r#"Some("No MTU received. Calculated 65478 for SSL tunnel. No ESP keys received")"#,
+      ),
     ],
   },
   // N4: the client keeps its address.
   Intended {
     scenarios: &["nlb_plain_start_tunnel"],
     what: &[
-      "ipv4",
-      "session",
-      "CISCO_CSTP_OPTIONS",
-      "INTERNAL_IP4_ADDRESS",
-      "INTERNAL_IP4_NETADDR",
+      (
+        "ipv4",
+        Some(r#"Some(InterfaceAddress { address: "10.99.0.1", prefix_length: 32 })"#),
+        r#"Some(InterfaceAddress { address: "10.0.0.2", prefix_length: 32 })"#,
+      ),
+      (
+        "session",
+        Some(
+          r#"Some(VpnSessionInfo { lifetime_secs: None, user_expires: None, lifetime_warning: None, tun_iface: Some("(script)"), ipv4: Some("10.99.0.1"), ipv6: None })"#,
+        ),
+        r#"Some(VpnSessionInfo { lifetime_secs: None, user_expires: None, lifetime_warning: None, tun_iface: Some("(script)"), ipv4: Some("10.0.0.2"), ipv6: None })"#,
+      ),
+      (
+        "CISCO_CSTP_OPTIONS",
+        Some(r#"Some("netmask=255.255.255.255\nipaddr=10.99.0.1")"#),
+        r#"Some("netmask=255.255.255.255\nipaddr=10.0.0.2")"#,
+      ),
+      (
+        "INTERNAL_IP4_ADDRESS",
+        Some(r#"Some("10.99.0.1")"#),
+        r#"Some("10.0.0.2")"#,
+      ),
+      (
+        "INTERNAL_IP4_NETADDR",
+        Some(r#"Some("10.99.0.1")"#),
+        r#"Some("10.0.0.2")"#,
+      ),
     ],
   },
   // N5: the rekey goes through, where openconnect ends.
   Intended {
     scenarios: &["nlb_first_address_repeated_at_a_rekey"],
-    what: &["requests", "events", "last error line"],
+    what: &[
+      (
+        "requests",
+        Some("[[Getconfig, HipCheck], [HipCheck, Getconfig], [Logout]]"),
+        "[[Getconfig, HipCheck], [HipCheck, Getconfig, HipCheck], [Logout]]",
+      ),
+      (
+        "events",
+        Some(
+          r#"["event ESP tunnel connected", "event rekey due", "event rekey due", "PROBLEM no longer valid", "PROBLEM Reconnect failed"]"#,
+        ),
+        r#"["event ESP tunnel connected", "event rekey due", "event rekey due", "event Tunnel re-established", "event ESP tunnel connected"]"#,
+      ),
+      (
+        "transports",
+        Some("[Negotiating, Esp]"),
+        "[Negotiating, Esp, Negotiating, Esp]",
+      ),
+      ("reconnects", Some("0"), "1"),
+      (
+        "last error line",
+        Some(r#"Some("Reconnect failed")"#),
+        r#"Some("No MTU received. Calculated 65454 for ESP tunnel")"#,
+      ),
+    ],
   },
 ];
 
-/// The name of a rule of §8.6 in its finding.
-fn rule_name(finding: &str) -> &str {
-  let ranks = ["Worst: ", "Median: "];
-  let finding = ranks
-    .iter()
-    .find_map(|rank| finding.strip_prefix(rank))
-    .unwrap_or(finding);
-  finding.split(':').next().unwrap_or(finding)
+/// `findings` of `scenario` without those that [`INTENDED`] lists, and with
+/// each of its differences that does not show.
+fn unintended(scenario: &str, findings: Vec<Finding>) -> Vec<Finding> {
+  let entries = INTENDED.iter();
+  let entries = entries.filter(|intended| intended.scenarios.contains(&scenario));
+  let listed: Vec<&Listed> = entries.flat_map(|intended| intended.what).collect();
+  let shows = |what: &str| findings.iter().any(|finding| finding.what == what);
+  let missing = listed.iter().filter(|(what, ..)| !shows(what));
+  let missing = missing.map(|(what, _, ours)| Finding {
+    what: (*what).to_owned(),
+    theirs: String::new(),
+    ours: String::new(),
+    text: format!("{what}: the difference that the design lists does not show, {ours} of the engine"),
+  });
+  let missing: Vec<Finding> = missing.collect();
+  let others = findings.into_iter().filter_map(|finding| {
+    let Some((_, theirs, ours)) = listed.iter().find(|(what, ..)| *what == finding.what) else {
+      return Some(finding);
+    };
+    if finding.ours == *ours && theirs.is_none_or(|theirs| finding.theirs == theirs) {
+      return None;
+    }
+    let theirs = theirs.unwrap_or("anything");
+    let text = format!(
+      "{}\n  where the design lists\n    openconnect {theirs}\n    engine      {ours}",
+      finding.text
+    );
+    Some(Finding { text, ..finding })
+  });
+  others.chain(missing).collect()
 }
 
-/// `findings` of `scenario`, by name, without those that [`INTENDED`] lists,
-/// and with each of its names that found nothing.
-fn unintended(scenario: &str, findings: Vec<(String, String)>) -> Vec<String> {
-  let intended = INTENDED
-    .iter()
-    .filter(|intended| intended.scenarios.contains(&scenario));
-  let intended: Vec<&str> = intended.flat_map(|intended| intended.what).copied().collect();
-  let missing = intended
-    .iter()
-    .filter(|name| !findings.iter().any(|(what, _)| what == *name));
-  let missing: Vec<String> = missing
-    .map(|name| format!("{name}: the difference that the design lists does not show"))
-    .collect();
-  let others = findings.into_iter();
-  let others = others.filter(|(what, _)| !intended.contains(&what.as_str()));
-  let others = others.map(|(_, finding)| finding).chain(missing);
-  others.map(|finding| format!("{scenario}: {finding}")).collect()
+/// The findings that [`INTENDED`] lists for `scenario`.
+fn as_listed(scenario: &str) -> Vec<Finding> {
+  let entries = INTENDED.iter();
+  let entries = entries.filter(|intended| intended.scenarios.contains(&scenario));
+  let listed = entries.flat_map(|intended| intended.what);
+  listed
+    .map(|(what, theirs, ours)| Finding {
+      what: (*what).to_owned(),
+      theirs: theirs.unwrap_or("whatever its timers give").to_owned(),
+      ours: (*ours).to_owned(),
+      text: format!("{what} differs"),
+    })
+    .collect()
+}
+
+fn names(findings: &[Finding]) -> Vec<&str> {
+  findings.iter().map(|finding| finding.what.as_str()).collect()
 }
 
 #[test]
 fn a_listed_difference_has_to_show_and_covers_no_other() {
-  let finding = |what: &str| (what.to_owned(), format!("{what}: 1, not 2"));
-  let listed = ["requests", "events", "mtu", "INTERNAL_IP4_MTU", "last error line"];
-  let routes = INTENDED
-    .iter()
-    .find(|intended| intended.what.contains(&"CISCO_SPLIT_INC"));
-  let routes = routes.unwrap().what;
-  let all = || -> Vec<_> { listed.iter().chain(routes).map(|what| finding(what)).collect() };
-  assert_eq!(unintended("nlb_on_tls", all()), [""; 0]);
-  let mut more = all();
-  more.push(finding("dns"));
-  assert_eq!(unintended("nlb_on_tls", more), ["nlb_on_tls: dns: 1, not 2"]);
-  assert_eq!(unintended("nlb_on_tls", all()[1..].to_vec()).len(), 1, "requests");
-  assert_eq!(unintended("hip_check_beside_esp", vec![finding("mtu")]).len(), 1);
-  assert_eq!(unintended("hip_check_beside_esp", Vec::new()), [""; 0]);
-  for (rule, name) in [
-    ("logouts: 1, openconnect 0", "logouts"),
-    ("Worst: gap_rtt: never, openconnect 0.05 s, at most 0.31 s", "gap_rtt"),
-    ("Median: lost outside the window: 1", "lost outside the window"),
-  ] {
-    assert_eq!(rule_name(rule), name);
+  let finding = |what: &str| Finding {
+    what: what.to_owned(),
+    theirs: "2".to_owned(),
+    ours: "1".to_owned(),
+    text: format!("{what}: 1, not 2"),
+  };
+  let scenarios = INTENDED.iter().flat_map(|intended| intended.scenarios);
+  let scenarios: BTreeSet<&str> = scenarios.copied().collect();
+  assert!(scenarios.contains("nlb_on_tls"));
+  for scenario in scenarios {
+    let all = as_listed(scenario);
+    assert!(unintended(scenario, all.clone()).is_empty(), "{scenario}");
+    let mut more = all.clone();
+    more.push(finding("dns"));
+    assert_eq!(names(&unintended(scenario, more)), ["dns"], "{scenario}");
+    for (index, listed) in all.iter().enumerate() {
+      let mut fewer = all.clone();
+      fewer.remove(index);
+      let left = unintended(scenario, fewer);
+      assert_eq!(names(&left), [listed.what.as_str()], "{scenario}");
+      assert!(left[0].text.contains("does not show"), "{}", left[0].text);
+      // The name alone excuses nothing.
+      let mut other = all.clone();
+      other[index].ours.push('x');
+      let left = unintended(scenario, other);
+      assert_eq!(names(&left), [listed.what.as_str()], "{scenario}");
+      assert!(left[0].text.contains(&listed.ours), "{}", left[0].text);
+    }
   }
+  let mut others = as_listed("nlb_incomplete");
+  let ended = others.iter_mut().find(|finding| finding.what == "last error line");
+  ended.unwrap().theirs = r#"Some("Reconnect failed")"#.to_owned();
+  assert_eq!(names(&unintended("nlb_incomplete", others)), ["last error line"]);
+  assert_eq!(
+    names(&unintended("hip_check_beside_esp", vec![finding("mtu")])),
+    ["mtu"]
+  );
+  assert!(unintended("hip_check_beside_esp", Vec::new()).is_empty());
+}
+
+/// A scenario that no row has, or a second value for a name, would go
+/// unnoticed.
+#[test]
+fn the_design_lists_each_difference_of_a_scenario_once() {
+  let scenarios = RUN_BY_BOTH.iter().flat_map(|row| matrix::scenarios(row));
+  let scenarios: BTreeSet<String> = scenarios.map(|scenario| scenario.name).collect();
+  for scenario in INTENDED.iter().flat_map(|intended| intended.scenarios) {
+    assert!(scenarios.contains(*scenario), "{scenario}");
+    let listed = as_listed(scenario);
+    let once: BTreeSet<&str> = names(&listed).into_iter().collect();
+    assert_eq!(once.len(), listed.len(), "{scenario}: {:?}", names(&listed));
+  }
+}
+
+/// What §8.6 has to say about the engine's runs of `scenario`, one for each
+/// seed: how they differ from openconnect's, and the rules they break beside
+/// those and beside `recorded`, the baseline of the row.
+fn judged(scenario: &Scenario, recorded: &[Numbers], theirs: &[Run], ours: &[Run]) -> Vec<Finding> {
+  let mut found = Vec::new();
+  for (theirs, ours) in theirs.iter().zip(ours) {
+    found.extend(bad_esp(ours));
+    let differences = compare::differences(theirs, ours).into_iter();
+    found.extend(differences.map(|difference| Finding::difference(ours.seed, difference)));
+  }
+  let terms = Terms {
+    duration: scenario.duration.as_secs_f64(),
+    paused_early: matches!(scenario.actions[..], [(at, ClientAction::Pause)] if at < secs(5.0)),
+  };
+  let numbers = |runs: &[Run]| -> Vec<Numbers> {
+    let lines = runs.iter().map(Run::summary);
+    lines.map(|line| Numbers::parse(&line).unwrap()).collect()
+  };
+  let baseline = recorded.iter().filter(|run| run.scenario == scenario.name);
+  let baseline: Vec<Numbers> = baseline.cloned().collect();
+  let ours = numbers(ours);
+  for (beside, theirs) in [("the baseline", baseline), ("the run before it", numbers(theirs))] {
+    let rules = rules::broken_by_seeds(&theirs, &ours, terms).into_iter();
+    found.extend(rules.map(|rule| Finding::rule(beside, rule)));
+  }
+  unintended(&scenario.name, found)
 }
 
 /// Runs the scenarios of a row with the engine, each seed right after a run
@@ -313,44 +727,22 @@ fn engine_row(name: &'static str, check: fn(&[Run])) {
   let (tools, build) = (tools(), build_id());
   let recorded = Numbers::baseline(&baselines(), name);
   let mut runs = Vec::new();
-  let mut findings = Vec::new();
+  let mut findings = 0;
   for scenario in matrix::scenarios(name) {
-    let mut found = Vec::new();
-    let terms = Terms {
-      duration: scenario.duration.as_secs_f64(),
-      paused_early: matches!(scenario.actions[..], [(at, ClientAction::Pause)] if at < secs(5.0)),
-    };
-    let numbers = |run: &Run| Numbers::parse(&run.summary()).unwrap();
-    let (mut theirs, mut ours) = (Vec::new(), Vec::new());
-    for seed in scenario.seeds.clone() {
-      let openconnect = run(&scenario, seed, Client::Openconnect, &tools, &build);
-      let engine = run(&scenario, seed, Client::Engine, &tools, &build);
-      theirs.push(numbers(&openconnect));
-      ours.push(numbers(&engine));
-      if let Some(bad) = bad_esp(&engine) {
-        found.push(("ESP".to_owned(), format!("seed {seed}: {bad}")));
-      }
-      for difference in compare::differences(&openconnect, &engine) {
-        let text = format!("seed {seed}: {difference}");
-        found.push((difference.what, text));
-      }
-      runs.push(engine);
+    let both = scenario.seeds.iter().map(|seed| {
+      let openconnect = run(&scenario, *seed, Client::Openconnect, &tools, &build);
+      (openconnect, run(&scenario, *seed, Client::Engine, &tools, &build))
+    });
+    let (theirs, ours): (Vec<Run>, Vec<Run>) = both.unzip();
+    for finding in judged(&scenario, &recorded, &theirs, &ours) {
+      println!("{}: {}", scenario.name, finding.text);
+      findings += 1;
     }
-    let baseline: Vec<Numbers> = recorded
-      .iter()
-      .filter(|run| run.scenario == scenario.name)
-      .cloned()
-      .collect();
-    for (which, theirs) in [("the baseline", baseline), ("the run before it", theirs)] {
-      for rule in rules::broken_by_seeds(&theirs, &ours, terms) {
-        found.push((rule_name(&rule).to_owned(), format!("beside {which}: {rule}")));
-      }
-    }
-    findings.extend(unintended(&scenario.name, found));
+    runs.extend(ours);
   }
-  println!("{}", findings.join("\n"));
   check(&runs);
-  assert!(findings.is_empty(), "{} findings", findings.len());
+  println!("{name}: findings {findings}, build {build}");
+  assert_eq!(findings, 0);
 }
 
 /// Runs a row of what openconnect does not have with the engine alone.
@@ -365,17 +757,159 @@ fn engine_only_row(name: &'static str, check: fn(&[Run])) {
   }
   for run in &runs {
     assert_eq!(run.measures.lost_outside_window, 0, "{}", run.summary());
-    assert_eq!(bad_esp(run), None, "{}", run.summary());
+    assert!(bad_esp(run).is_none(), "{:?}: {}", bad_esp(run), run.summary());
   }
   check(&runs);
+  println!("{name}: findings 0, build {build}");
 }
 
-/// Datagrams that the engine could not open or took for repeated: no scenario
-/// has any.
-fn bad_esp(run: &Run) -> Option<String> {
-  let drops = &run.measures.esp_drops;
-  let bad = [drops.forged, drops.malformed, drops.replayed];
-  (bad != [0; 3]).then(|| format!("ESP not authentic, malformed, repeated: {bad:?}"))
+/// The ESP that the engine dropped without a cause in the scenario. Two of
+/// them have answers on an SPI that the client does not know, and each of those
+/// has to be counted, but for the last ones on their way. Nothing else sends
+/// what the engine cannot take.
+fn bad_esp(run: &Run) -> Option<Finding> {
+  const ON_THEIR_WAY: u64 = 3;
+  let drops = run.measures.esp_drops;
+  let unknown_spi = match run.scenario.as_str() {
+    "loss_answered_with_an_unknown_spi" | "stray_packets_on_old_spis" => strays(run) as u64,
+    _ => 0,
+  };
+  let counted = unknown_spi.saturating_sub(ON_THEIR_WAY)..=unknown_spi;
+  let expected = ClientEspDrops {
+    unknown_spi: drops.unknown_spi,
+    ..ClientEspDrops::default()
+  };
+  if drops == expected && counted.contains(&drops.unknown_spi) {
+    return None;
+  }
+  Some(Finding {
+    what: "ESP".to_owned(),
+    theirs: format!("{unknown_spi} on an unknown SPI"),
+    ours: format!("{drops:?}"),
+    text: format!(
+      "seed {}: ESP: dropped {} with an unknown SPI of {unknown_spi}, {} not authentic, {} old or repeated, {} malformed",
+      run.seed, drops.unknown_spi, drops.forged, drops.replayed, drops.malformed
+    ),
+  })
+}
+
+/// Each guard of an engine row finds what it is there for: the engine or its
+/// gateway has a fault, and the run goes through the judges of the row.
+mod broken_engine {
+  use super::*;
+
+  /// The first scenario of `row` with openconnect, and with an engine that
+  /// `prepare` changed, whose gateway has `codec`.
+  fn judged_with_a_fault(
+    row: &str,
+    codec: impl EspCodec + 'static,
+    prepare: impl FnOnce(&mut Spec, &mut TestHooks),
+  ) -> (Vec<Finding>, Run) {
+    let _alone = alone();
+    let (tools, build) = (tools_in("tunnel-compare/broken-engine"), build_id());
+    let scenario = matrix::scenarios(row).remove(0);
+    let seed = scenario.seeds[0];
+    let openconnect = run(&scenario, seed, Client::Openconnect, &tools, &build);
+    let setup = scenario.gateway_for(seed).strict();
+    let gateway = Gateway::with_codec(setup, Arc::new(Certificates::issue()), Box::new(codec));
+    let engine = run::run_engine_on(gateway, &scenario, seed, &tools, prepare);
+    let engine = [reported(engine, &tools, &build)];
+    let recorded = Numbers::baseline(&baselines(), row);
+    let findings = judged(&scenario, &recorded, &[openconnect], &engine);
+    for finding in &findings {
+      println!("{}: {}", scenario.name, finding.text);
+    }
+    let [engine] = engine;
+    (findings, engine)
+  }
+
+  /// Dead peer detection at 10 s where the scenario has 3 s.
+  #[test]
+  #[ignore = "L4, 2 x 30 s"]
+  fn that_leaves_a_dead_esp_late_is_found() {
+    let (findings, engine) = judged_with_a_fault("total_silence", OpensslEsp, |spec, _| spec.dpd = 10);
+    let to_tls = engine.measures.time_to_tls.expect("no TLS");
+    assert!(within(to_tls, 15.0, 25.0), "{}", engine.summary());
+    let found = names(&findings);
+    // Beside the baseline and beside the run before it.
+    for rule in ["time_to_tls", "gap_rtt", "gap_up"] {
+      let times = found.iter().filter(|what| **what == rule).count();
+      assert_eq!(times, 2, "{rule}: {found:?}");
+    }
+  }
+
+  #[test]
+  #[ignore = "L4, 1 s"]
+  fn that_sends_another_request_is_found() {
+    let another = "another-system";
+    let (findings, _) = judged_with_a_fault("getconfig_redirected_to_another_host", OpensslEsp, |spec, _| {
+      spec.os_version = Some(another.to_owned());
+    });
+    assert_eq!(names(&findings), ["Getconfig number 0"]);
+    let given = [&findings[0].theirs, &findings[0].ours].map(|request| request.contains(another));
+    assert_eq!(given, [false, true], "{}", findings[0].text);
+  }
+
+  /// OpenSSL's, but for some answers to the pings, each kind of them one in 30.
+  #[derive(Default)]
+  struct Damaging {
+    answers: u32,
+    damaged: Arc<Mutex<ClientEspDrops>>,
+  }
+
+  impl EspCodec for Damaging {
+    fn seal(&mut self, sa: &Sa, seq: u32, iv: &[u8], inner: &[u8], next_header: u8) -> Vec<u8> {
+      // The answer to a probe is the shortest packet; ESP is to come up.
+      if inner.len() <= 80 {
+        return OpensslEsp.seal(sa, seq, iv, inner, next_header);
+      }
+      self.answers += 1;
+      let mut damaged = self.damaged.lock().unwrap();
+      match self.answers % 30 {
+        10 => {
+          damaged.forged += 1;
+          let mut datagram = OpensslEsp.seal(sa, seq, iv, inner, next_header);
+          *datagram.last_mut().unwrap() ^= 1;
+          datagram
+        }
+        20 => {
+          damaged.malformed += 1;
+          OpensslEsp.seal(sa, seq, iv, inner, 0x63)
+        }
+        0 => {
+          damaged.replayed += 1;
+          OpensslEsp.seal(sa, seq - 1, iv, inner, next_header)
+        }
+        _ => OpensslEsp.seal(sa, seq, iv, inner, next_header),
+      }
+    }
+
+    fn open(&mut self, sa: &Sa, datagram: &[u8]) -> Result<Opened, OpenError> {
+      OpensslEsp.open(sa, datagram)
+    }
+  }
+
+  #[test]
+  #[ignore = "L4, 2 x 20 s"]
+  fn that_cannot_take_some_datagrams_is_found() {
+    let codec = Damaging::default();
+    let damaged = Arc::clone(&codec.damaged);
+    let (findings, engine) = judged_with_a_fault("hip_report_needed", codec, |_, _| ());
+    let damaged = *damaged.lock().unwrap();
+    assert!(damaged.forged >= 10, "{damaged:?}");
+    assert_eq!(engine.measures.esp_drops, damaged, "{}", engine.summary());
+    let esp = findings.iter().find(|finding| finding.what == "ESP");
+    let text = &esp.expect("no finding about ESP").text;
+    for kind in [
+      format!("{} not authentic", damaged.forged),
+      format!("{} old or repeated", damaged.replayed),
+      format!("{} malformed", damaged.malformed),
+    ] {
+      assert!(text.contains(&kind), "{kind}: {text}");
+    }
+    let found = names(&findings);
+    assert!(found.contains(&"lost outside the window"), "{found:?}");
+  }
 }
 
 /// Whether the run is the engine's, for the rows whose columns differ in
@@ -412,6 +946,13 @@ fn assert_gap_within(runs: &[Run], from: f64, to: f64) {
 /// The tunnel carried the pings, one every 50 ms, without a break.
 fn assert_no_gap(runs: &[Run]) {
   assert_gap_below(runs, 0.2);
+}
+
+/// The engine's column of §8.5, where it asks for more than openconnect's.
+fn assert_our_gap_at_most(runs: &[Run], limit: f64) {
+  for run in runs.iter().filter(|run| is_ours(run)) {
+    assert!(gap(run) <= secs(limit), "{}", run.summary());
+  }
 }
 
 fn assert_running(runs: &[Run]) {
@@ -519,12 +1060,14 @@ fn assert_hip_checks_beside_the_tunnel(runs: &[Run]) {
 
 fn hip_check_beside_esp(runs: &[Run]) {
   assert_no_gap(runs);
+  assert_our_gap_at_most(runs, 0.1);
   assert_stays_on_esp(runs);
   assert_hip_checks_beside_the_tunnel(runs);
 }
 
 fn hip_check_beside_tls(runs: &[Run]) {
   assert_no_gap(runs);
+  assert_our_gap_at_most(runs, 0.1);
   assert_running(runs);
   assert_hip_checks_beside_the_tunnel(runs);
 }
@@ -534,14 +1077,19 @@ fn rekey_beside_tls(runs: &[Run]) {
   assert_running(runs);
   assert!(runs[0].configs().len() >= 2, "{}", runs[0].summary());
   assert!(first_wait(&runs[0], 1) > secs(6.9), "{}", runs[0].summary());
+  assert_our_gap_at_most(runs, 0.1);
+  for run in runs {
+    let rekey = [HIP_CHECK, GETCONFIG, HIP_CHECK, TUNNEL_GET];
+    assert_eq!(requests(run, 1), rekey, "{}", run.summary());
+  }
 }
 
 fn rekey_beside_esp_with_a_slow_gateway(runs: &[Run]) {
   assert_no_gap(runs);
   assert_running(runs);
   for run in runs {
-    assert_eq!(requests(run, 0)[..2], [GETCONFIG, HIP_CHECK]);
-    assert_eq!(requests(run, 1)[..3], [HIP_CHECK, GETCONFIG, HIP_CHECK]);
+    assert_eq!(requests(run, 0), [GETCONFIG, HIP_CHECK]);
+    assert_eq!(requests(run, 1), [HIP_CHECK, GETCONFIG, HIP_CHECK]);
     assert!(first_wait(run, 1) > secs(2.9), "{}", run.summary());
   }
 }
@@ -552,6 +1100,8 @@ fn total_silence(runs: &[Run]) {
   for run in runs {
     let to_tls = run.measures.time_to_tls.expect("no TLS");
     assert!(within(to_tls, 5.0, 9.0), "{}", run.summary());
+    // Twice the 3 s of dead peer detection, and 1 s.
+    assert!(!is_ours(run) || to_tls <= secs(7.0), "{}", run.summary());
   }
 }
 
@@ -650,6 +1200,7 @@ fn strays(run: &Run) -> usize {
 fn stray_packets_on_old_spis(runs: &[Run]) {
   assert_stays_on_esp(runs);
   assert_no_gap(runs);
+  assert_our_gap_at_most(runs, 0.15);
   for run in runs {
     assert!(run.configs().len() >= 2, "{}", run.summary());
     assert!(strays(run) > 0, "no stray: {}", run.summary());
@@ -1842,8 +2393,7 @@ macro_rules! engine_rows {
 }
 
 /// The rows through a proxy, which the engine leaves out by name until it has
-/// one: `cargo test` lists each with the reason, and the first engine that
-/// takes a proxy fails them.
+/// one: `cargo test` lists each with the reason, and run they fail with it.
 macro_rules! proxy_rows {
   ($($name:ident: $time:literal,)*) => {
     const LEFT_OUT: &[&str] = &[$(stringify!($name)),*];
@@ -1854,7 +2404,6 @@ macro_rules! proxy_rows {
       $(
         #[test]
         #[ignore = "left out: the engine has no proxy before pull request 11c"]
-        #[should_panic(expected = "the engine has no proxy before pull request 11c")]
         fn $name() { super::engine_only_row(stringify!($name), super::$name); }
       )*
     }
@@ -1868,6 +2417,15 @@ fn every_row_is_run_or_left_out_by_name() {
   assert_eq!(RUN_BY_BOTH, ROWS);
   assert_eq!(RUN_BY_THE_ENGINE, ENGINE_ROWS);
   assert_eq!(LEFT_OUT, PROXY_ROWS);
+}
+
+/// What each row of `engine_left_out` fails with.
+#[test]
+#[should_panic(expected = "the engine has no proxy before pull request 11c")]
+fn the_engine_takes_no_scenario_with_a_proxy() {
+  let scenario = matrix::scenarios("proxy_refuses").remove(0);
+  let gateway = Gateway::start(scenario.gateway_for(7).strict());
+  tools().spec(&gateway, &scenario, "true".to_owned());
 }
 
 rows! {

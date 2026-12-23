@@ -9,7 +9,7 @@ use std::{
 };
 
 use gp_testgw::RequestKind;
-use tunnel_types::{Configuration, VpnSessionInfo};
+use tunnel_types::{Configuration, Transport, VpnSessionInfo};
 
 use crate::{run::Run, watch};
 
@@ -20,6 +20,8 @@ pub enum Part {
   Requests,
   /// What the watch script reports (design §6.5).
   Events,
+  /// The transports and the reconnects that the client reported.
+  Callbacks,
   /// The settings the client gave, and the environment of its script.
   Settings,
   /// The traffic counters.
@@ -90,6 +92,20 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
     format!("{their_events:?}"),
     format!("{our_events:?}"),
   );
+  let (their_transports, our_transports) = agreed(theirs, ours, transports);
+  differ(
+    Part::Callbacks,
+    "transports",
+    format!("{their_transports:?}"),
+    format!("{our_transports:?}"),
+  );
+  let (their_reconnects, our_reconnects) = agreed(theirs, ours, reconnects);
+  differ(
+    Part::Callbacks,
+    "reconnects",
+    their_reconnects.len().to_string(),
+    our_reconnects.len().to_string(),
+  );
   match (&theirs.configuration, &ours.configuration) {
     (Some(theirs), Some(ours)) => {
       for ((name, theirs), (_, ours)) in fields(theirs).into_iter().zip(fields(ours)) {
@@ -133,8 +149,11 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
   for (name, theirs, ours) in environments(theirs, ours) {
     differ(Part::Settings, &name, theirs, ours);
   }
-  if let (Some(theirs), Some(ours)) = (counted(theirs), counted(ours)) {
-    differ(Part::Statistics, "counters", theirs, ours);
+  // A client that ended by itself has none.
+  let ran_on = theirs.measures.end.is_none() && ours.measures.end.is_none();
+  if ran_on {
+    let shown = |run: &Run| counted(run).unwrap_or_else(|| "none".to_owned());
+    differ(Part::Statistics, "counters", shown(theirs), shown(ours));
   }
   differ(
     Part::LastErrorLine,
@@ -145,7 +164,7 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
     format!("{:?}", last_error_line(ours)),
   );
   let end = |run: &Run| format!("{:?}", run.end_after_run.as_ref().map(|(code, _)| code));
-  if theirs.measures.end.is_none() && ours.measures.end.is_none() {
+  if ran_on {
     differ(Part::End, "end after the run", end(theirs), end(ours));
   }
   found
@@ -204,6 +223,15 @@ fn sequences(run: &Run) -> Vec<(f64, Vec<RequestKind>)> {
   let connections = run.records.connections.iter();
   let accepted = connections.map(|connection| connection.accepted.as_secs_f64());
   accepted.zip(run.records.requests_per_connection()).collect()
+}
+
+fn transports(run: &Run) -> Vec<(f64, Transport)> {
+  let reported = run.transports.iter();
+  reported.map(|(at, transport)| (at.as_secs_f64(), *transport)).collect()
+}
+
+fn reconnects(run: &Run) -> Vec<(f64, ())> {
+  run.reconnects.iter().map(|at| (at.as_secs_f64(), ())).collect()
 }
 
 /// What `of` gives of both runs, without the times. A thing that one client
@@ -386,6 +414,8 @@ mod tests {
       tx_packets: 3,
       sampled_at: Instant::now(),
     });
+    run.transports = vec![(secs(0.2), Transport::Negotiating), (secs(0.3), Transport::Esp)];
+    run.reconnects = vec![secs(5.0)];
     run.environment = Some(vec![("INTERNAL_IP4_ADDRESS".into(), "10.0.0.2".into())]);
     run.configuration = Some(Configuration {
       mtu: Some(1400),
@@ -412,7 +442,7 @@ mod tests {
   #[test]
   fn each_part_that_differs_shows() {
     type Change = fn(&mut Run);
-    let changes: [(Change, Part); 16] = [
+    let changes: [(Change, Part); 20] = [
       (|run| run.session = Some(ending(None)), Part::Settings),
       (|run| run.session = Some(ending(Some(1003))), Part::Settings),
       (|run| run.configuration = None, Part::Settings),
@@ -462,6 +492,10 @@ mod tests {
         },
         Part::Statistics,
       ),
+      (|run| run.statistics = None, Part::Statistics),
+      (|run| run.transports.clear(), Part::Callbacks),
+      (|run| run.transports[1].1 = Transport::Tls, Part::Callbacks),
+      (|run| run.reconnects.clear(), Part::Callbacks),
       (|run| run.last_error_line = None, Part::LastErrorLine),
       (
         |run| run.end_after_run = Some((ConnectEnd::Exited(-5), secs(10.0))),
@@ -490,6 +524,14 @@ mod tests {
     run.records.connections[1].accepted = secs(8.9);
     assert_eq!(parts(&run), [Part::Requests]);
     run.records.connections[1].accepted = secs(9.5);
+    run.reconnects.push(secs(9.5));
+    run.transports.push((secs(9.6), Transport::Negotiating));
+    assert_eq!(parts(&run), []);
+    run.reconnects[1] = secs(8.9);
+    run.transports[2].0 = secs(8.9);
+    assert_eq!(parts(&run), [Part::Callbacks; 2]);
+    run.reconnects.pop();
+    run.transports.pop();
     run.measures.end = Some(("Exited(-22)".to_owned(), secs(10.0)));
     assert_eq!(parts(&run), [Part::Requests], "how a client ends is compared");
   }

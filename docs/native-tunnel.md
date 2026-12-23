@@ -2346,7 +2346,7 @@ Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three
 
 The matrix of gp-testgw keeps the three `rekey_policy_*` rows that openconnect cannot run apart, as `ENGINE_ROWS`, and the `proxy_*` rows, which L2 cannot run, as `PROXY_ROWS`. There is a baseline for each of `ROWS` and `PROXY_ROWS`.
 
-In `tests/matrix.rs` of tunnel-compare, `openconnect_alone::<row>` holds openconnect to its column, and `engine::<row>` runs each seed with openconnect and then with the engine and applies §8.6. `engine_alone::<row>` is for `ENGINE_ROWS`. The `proxy_*` rows are `openconnect_through_a_proxy::<row>`, and for the engine `engine_left_out::<row>`, which is ignored with the reason and fails with it when it is run, until PR 11c. A default test asserts that every row is run or left out by name.
+In `tests/matrix.rs` of tunnel-compare, `openconnect_alone::<row>` holds openconnect to its column, and `engine::<row>` runs each seed with openconnect and then with the engine and applies §8.6. `engine_alone::<row>` is for `ENGINE_ROWS`. The `proxy_*` rows are `openconnect_through_a_proxy::<row>`, and for the engine `engine_left_out::<row>`, which is ignored with the reason and fails with it when it is run, until PR 11c. A default test asserts that every row is run or left out by name. `broken_engine::<fault>` is the control of `engine::<row>`: an engine with another dead peer detection or another request, or one whose gateway damages some datagrams, goes through the same judges, which have to name the fault.
 
 ### 8.6 Comparison rules ("at least as good")
 
@@ -2383,11 +2383,12 @@ Loss scenarios run three seeds, and both the worst and the median must pass. ope
 How PR 9 applies them (`tunnel_compare::rules` and `compare`):
 
 - The engine is held to the run of openconnect just before it, and to the recorded baseline.
-- Two rules more: `first_answer` is at most openconnect's + 1 s, and two ends are within 1 s of each other.
+- More rules: `first_answer` is at most openconnect's + 1 s, two ends are within 1 s of each other, and `rtt_p50` and `rtt_p99` are at most openconnect's × 1.10 + 0.05 s, unless only one of the sessions ended. The share is that of the gap: a ping that waits for the end of an outage has it in its round trip.
 - A count of `gateway_load` is too high when both the count and its rate per minute are. Where openconnect's session ended and the engine's did not, the rate alone says nothing.
-- Each number of a loss scenario is ranked by itself.
-- Beside the numbers, the bytes of every request, the settings, the script environment, the counters, the last error line and the events of §6.5 are equal. The timers of openconnect count whole seconds (§3.17, row 5), so what only one client did in the last second before the disconnect is left out, but not where a client ended by itself: that second is how it ended. The lines that openconnect logs from its background thread count too; the harness finds their attempt by the kernel's name of the thread.
-- `INTENDED` in `tests/matrix.rs` names, per scenario, each difference that §3.17 or §3.18 lists. It covers nothing else, and a listed difference that does not show fails the row.
+- Each number of a loss scenario is ranked by itself. `time_to_tls` and `time_back_to_esp` are held to the same seed of openconnect too: where it left ESP in one seed of three, neither its worst nor its median run has a time.
+- `esp_drops` of the engine are 0, in every scenario. Only `unknown_spi` is the number of answers the gateway sent on another SPI in the two scenarios with such answers, but for the last few on their way.
+- Beside the numbers, the bytes of every request, the settings, the script environment, the counters, the last error line, the events of §6.5, and the transports and the number of reconnects that the client reported are equal. Where neither client ended by itself, one without counters differs from one with them. The timers of openconnect count whole seconds (§3.17, row 5), so what only one client did in the last second before the disconnect is left out, but not where a client ended by itself: that second is how it ended. The lines that openconnect logs from its background thread count too; the harness finds their attempt by the kernel's name of the thread.
+- `INTENDED` in `tests/matrix.rs` names, per scenario, each difference that §3.17, §3.18 or §6.3 lists, with the engine's value, and openconnect's where that does not depend on its timers. It covers nothing else: another value fails the row, and so does a listed difference that does not show.
 
 ### 8.7 Byte compatibility
 
