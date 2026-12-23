@@ -1,15 +1,19 @@
 //! A tunnel through an HTTP or a SOCKS5 proxy (design §3.19).
 
+#[cfg(unix)]
+use std::fs;
 use std::{
-  fs, io,
+  io,
   net::{Ipv4Addr, SocketAddr},
   sync::{Arc, Mutex},
   thread,
   time::Duration,
 };
 
+#[cfg(unix)]
+use gp_testgw::Fault;
 use gp_testgw::{
-  Fault, Gateway, RequestKind, Setup, Suite,
+  Gateway, RequestKind, Setup, Suite,
   certs::HOST,
   proxy::{
     Access, After407, Credentials, Exchange, Proxy as TestProxy, ProxyFault, ProxyKind, ProxyRecords, ProxySetup,
@@ -18,6 +22,8 @@ use gp_testgw::{
 use gpst::{ConnectEnd, Proxy, ProxyLogin, RekeyPolicy, Spec, TestHooks, Transport};
 use log::Level;
 
+#[cfg(windows)]
+use crate::support::value_of;
 use crate::{
   signer::{Token, demanding},
   support::{CODE_IO, LONG, Run, Script, Seen, limits, quick},
@@ -107,8 +113,10 @@ fn everything_goes_through_the_proxy() {
     // ESP is on offer, and stays unused.
     let gateway = Setup::esp(Suite::Aes128Gcm16)
       .strict()
-      .fault(Fault::HipReportNeeded)
       .config(|config| config.rekey_every(Duration::from_secs(1)));
+    // There is no report on Windows yet.
+    #[cfg(unix)]
+    let gateway = gateway.fault(Fault::HipReportNeeded);
     let gateway = if on_a_token {
       demanding(gateway)
     } else {
@@ -117,16 +125,28 @@ fn everything_goes_through_the_proxy() {
     let proxy = TestProxy::start(setup.clone(), &gateway);
     let login = (setup.access != Access::Open).then(login);
     // What any program sees of this one and of the scripts.
+    #[cfg(unix)]
     let seen =
       "for pid in $PPID $$; do tr '\\0' '\\n' < /proc/$pid/cmdline; done >> \"$DIR/seen\"; env >> \"$DIR/seen\"";
+    #[cfg(unix)]
     let wrapper = Script::new(&format!("{seen}\necho '<hip-report/>'"));
+    #[cfg(unix)]
     let script = Script::new(&format!("{seen}\necho \"$VPNGATEWAY\" >> \"$DIR/gateway\""));
+    #[cfg(windows)]
+    let script = Script::new(|script, reason, env| {
+      script.append_env("seen", reason, env, "\n");
+      script.append("gateway", &format!("{}\n", value_of(env, "VPNGATEWAY")));
+      gpst::ScriptStatus::Exited(0)
+    });
     let mut lookups = None;
     let run = Run::start(&gateway, |spec, hooks| {
       lookups = Some(through(&proxy, login.as_ref(), spec, hooks));
       hooks.limits = limits(quick);
       hooks.client_cert = on_a_token.then(Token::working);
-      spec.hip = Some(wrapper.hip());
+      #[cfg(unix)]
+      {
+        spec.hip = Some(wrapper.hip());
+      }
       spec.rekey = RekeyPolicy::Gateway;
       script.beside(&mut spec.network);
     });
@@ -173,7 +193,7 @@ fn everything_goes_through_the_proxy() {
         .count()
     };
     assert!(with(RequestKind::TunnelGet) >= 3, "{per_connection:?}");
-    assert!(with(RequestKind::HipReport) >= 1, "{per_connection:?}");
+    assert_eq!(with(RequestKind::HipReport) >= 1, cfg!(unix), "{per_connection:?}");
     assert_eq!(with(RequestKind::Logout), 1, "{per_connection:?}");
     assert!(
       asked_for(&by_proxy)
@@ -196,12 +216,16 @@ fn everything_goes_through_the_proxy() {
     ] {
       assert!(ended.has(Level::Info, &line), "{line}: {:#?}", ended.lines);
     }
+    #[cfg(unix)]
     let own = fs::read_to_string("/proc/self/cmdline").unwrap();
+    #[cfg(windows)]
+    let own = std::env::args().collect::<String>();
     let lines: String = ended.lines.iter().map(|line| format!("{}\n", line.text)).collect();
     // A failure names the text and does not print it: it holds this
     // machine's environment.
     for (name, text) in [
       ("the scripts' arguments and environment", script.read("seen")),
+      #[cfg(unix)]
       ("the HIP report's arguments and environment", wrapper.read("seen")),
       ("this program's arguments", own),
       ("the log", lines),

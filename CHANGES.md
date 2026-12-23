@@ -1395,7 +1395,9 @@ on openconnect is refused, and nothing goes past the proxy:
   network there: whoever makes the tunnel gives it a `Setup`. There is no such
   code, no tun adapter and no HIP check yet. The date in the log line about a
   client certificate comes from the crate itself, on every system.
-  `tests/leaks.rs` runs on Windows too, where it counts handles and threads.
+  The tests in `tests` run on Windows too, but for those with a HIP report, a
+  program in the place of the device, or an interrupt of a group of processes.
+  `tests/leaks.rs` counts handles and threads there.
   A test in `tests/l3` closes the device before its packet can be answered, on
   every system.
 - **`crates/gpst-windows`** (new) is for the network of Windows. `plan.rs` reads

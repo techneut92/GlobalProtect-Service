@@ -1,6 +1,8 @@
 //! An attempt against gp-testgw on loopback, with one end of a pair of sockets
 //! for its tun device.
 
+#[cfg(windows)]
+use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 use std::{
@@ -19,9 +21,7 @@ use gp_testgw::{
   device::{TunSocket, pair},
   scenario::DeviceKnobs,
 };
-#[cfg(unix)]
-use gpst::HipWrapper;
-use gpst::{ConnectEnd, Limits, Network, Spec, TestHooks, Transport, Tunnel, VpnSessionInfo};
+use gpst::{ConnectEnd, HipWrapper, Limits, Network, Spec, TestHooks, Transport, Tunnel, VpnSessionInfo};
 #[cfg(windows)]
 use gpst::{Env, ScriptReason, ScriptStatus, Setup};
 use log::Level;
@@ -34,6 +34,10 @@ pub const LONG: Duration = Duration::from_secs(30);
 
 pub const CODE_IO: ConnectEnd = ConnectEnd::Exited(-libc::EIO);
 pub const CODE_INVALID: ConnectEnd = ConnectEnd::Exited(-libc::EINVAL);
+/// These two are numbers of Linux on every system: Windows has another one for
+/// the first, and none for the second.
+pub const CODE_NOT_SUPPORTED: ConnectEnd = ConnectEnd::Exited(-95);
+pub const CODE_PIN_REFUSED: ConnectEnd = ConnectEnd::Exited(-129);
 
 /// A cookie as gpapi builds it, no secret of anyone.
 pub const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=\
@@ -151,6 +155,23 @@ impl Run {
       }
     }
     panic!("{} does not run", self.name);
+  }
+
+  #[cfg(windows)]
+  pub fn processor_time(&self) -> Duration {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetThreadTimes};
+
+    let thread = self.thread.as_ref().unwrap().as_raw_handle();
+    let mut times = [FILETIME::default(); 4];
+    let [created, ended, kernel, user] = &mut times;
+    // SAFETY: the handle is open as long as `self` has the thread, and the call
+    // writes the four times.
+    let told = unsafe { GetThreadTimes(thread, created, ended, kernel, user) };
+    assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
+    let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    // Each is 100 ns.
+    Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100)
   }
 
   pub fn seen(&self) -> Vec<Seen> {
@@ -278,6 +299,19 @@ pub fn quick(limits: &mut Limits) {
   limits.background_retry = soon;
 }
 
+/// A HIP wrapper for a gateway that wants no report. With one the client checks
+/// beside its tunnel, and nothing runs it: there is no such program.
+pub fn idle_wrapper() -> HipWrapper {
+  HipWrapper {
+    program: "/nonexistent/wrapper".into(),
+    // SAFETY: getuid cannot fail.
+    #[cfg(unix)]
+    uid: unsafe { libc::getuid() },
+    #[cfg(windows)]
+    uid: 0,
+  }
+}
+
 /// A script of the test, which ends with its directory.
 #[cfg(unix)]
 pub struct Script {
@@ -328,43 +362,79 @@ impl Script {
   }
 }
 
+/// The value of a variable that `env` sets.
 #[cfg(windows)]
-type Body = Box<dyn Fn(ScriptReason, &Env) -> ScriptStatus + Send + Sync>;
+pub fn value_of<'a>(env: &'a Env, name: &str) -> &'a str {
+  let set = env.iter().rfind(|(variable, _)| variable == name);
+  set.and_then(|(_, value)| value.as_deref()).unwrap_or_default()
+}
 
-/// What a test does in the place of the vpnc-script, and what it was asked.
 #[cfg(windows)]
+type Body = dyn Fn(&Script, ScriptReason, &Env) -> ScriptStatus + Send + Sync;
+
+/// What a test does in the place of the vpnc-script. Its files are texts in
+/// memory.
+#[cfg(windows)]
+#[derive(Clone)]
 pub struct Script {
-  body: Body,
-  reasons: Mutex<Vec<ScriptReason>>,
+  body: Arc<Body>,
+  files: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[cfg(windows)]
 impl Script {
-  pub fn new(body: impl Fn(ScriptReason, &Env) -> ScriptStatus + Send + Sync + 'static) -> Arc<Script> {
-    Arc::new(Script {
-      body: Box::new(body),
-      reasons: Mutex::default(),
-    })
+  pub fn new(body: impl Fn(&Script, ScriptReason, &Env) -> ScriptStatus + Send + Sync + 'static) -> Script {
+    Script {
+      body: Arc::new(body),
+      files: Arc::default(),
+    }
   }
 
   /// Makes it the setup of an injected device.
-  pub fn beside(self: &Arc<Self>, network: &mut Network) {
+  pub fn beside(&self, network: &mut Network) {
     let Network::Injected { script, .. } = network else {
       panic!("no injected device");
     };
-    *script = Some(Arc::clone(self) as _);
+    *script = Some(Arc::new(self.clone()));
   }
 
-  /// Takes the reasons of the runs so far, in their order.
-  pub fn take(&self) -> Vec<ScriptReason> {
-    std::mem::take(&mut self.reasons.lock().unwrap())
+  pub fn append(&self, name: &str, text: &str) {
+    let mut files = self.files.lock().unwrap();
+    files.entry(name.to_owned()).or_default().push_str(text);
+  }
+
+  /// Adds to `name` what `env` would write in a script, with `end` behind each
+  /// variable.
+  pub fn append_env(&self, name: &str, reason: ScriptReason, env: &Env, end: &str) {
+    let mut set = BTreeMap::from([("reason", reason.name())]);
+    for (variable, value) in env {
+      match value {
+        Some(value) => set.insert(variable, value),
+        None => set.remove(variable.as_str()),
+      };
+    }
+    let set = set.iter().map(|(variable, value)| format!("{variable}={value}{end}"));
+    self.append(name, &set.collect::<String>());
+  }
+
+  /// Makes the file `name`, for a run that waits for it.
+  pub fn touch(&self, name: &str) {
+    self.append(name, "");
+  }
+
+  pub fn wait_for(&self, name: &str) {
+    wait(name, || self.files.lock().unwrap().contains_key(name).then_some(()));
+  }
+
+  /// What the runs wrote to `name`.
+  pub fn read(&self, name: &str) -> String {
+    self.files.lock().unwrap().get(name).cloned().unwrap_or_default()
   }
 }
 
 #[cfg(windows)]
 impl Setup for Script {
   fn run(&self, reason: ScriptReason, env: &Env) -> ScriptStatus {
-    self.reasons.lock().unwrap().push(reason);
-    (self.body)(reason, env)
+    (self.body)(self, reason, env)
   }
 }

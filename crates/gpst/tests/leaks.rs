@@ -18,9 +18,9 @@ use gp_testgw::{
 };
 #[cfg(unix)]
 use gpst::Network;
-use gpst::{ConnectEnd, Transport, Tunnel};
 #[cfg(windows)]
-use gpst::{ScriptReason, ScriptStatus};
+use gpst::ScriptStatus;
+use gpst::{ConnectEnd, Transport, Tunnel};
 use support::{Run, Script, Seen, client, wait};
 
 /// The descriptors, threads and children of this process. On Windows the
@@ -166,21 +166,25 @@ fn attempts(certificates: &Arc<Certificates>, how: usize) {
   // Up, once with a script and once with a program, which Windows does not have.
   #[cfg(unix)]
   let script = Script::new("true");
-  #[cfg(windows)]
-  let script = Script::new(|_, _| ScriptStatus::Exited(0));
   for (setup, transport) in [
     (Setup::esp(Suite::Aes128Gcm16), Transport::Esp),
     (Setup::tls_only(), Transport::Tls),
   ] {
     let gateway = gateway(setup);
+    #[cfg(windows)]
+    let script = Script::new(|script, reason, _| {
+      script.append("log", &format!("{}\n", reason.name()));
+      ScriptStatus::Exited(0)
+    });
     let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
     stop_up(run, transport);
     #[cfg(windows)]
     {
-      let reasons = script.take();
-      let first = reasons.iter().take(2);
-      assert!(first.eq(&[ScriptReason::PreInit, ScriptReason::Connect]), "{reasons:?}");
-      assert_eq!(reasons.last(), Some(&ScriptReason::Disconnect));
+      let log = script.read("log");
+      assert!(
+        log.starts_with("pre-init\nconnect\n") && log.ends_with("\ndisconnect\n"),
+        "{log}"
+      );
     }
     #[cfg(unix)]
     {

@@ -1,8 +1,8 @@
 //! The driver against gp-testgw on loopback (design §8.4).
-// They use processes and sockets of Unix. Windows gets its own part of them.
-#![cfg(unix)]
 
 mod certs;
+// The report of Windows comes later, and is no program that a test can replace.
+#[cfg(unix)]
 mod hip;
 mod link;
 mod load;
