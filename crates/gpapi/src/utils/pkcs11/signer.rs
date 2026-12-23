@@ -2,6 +2,7 @@
 
 use std::{
   borrow::Cow,
+  ffi::c_ulong,
   fmt,
   sync::{Arc, Mutex, PoisonError},
 };
@@ -234,7 +235,7 @@ impl Hash {
     PkcsPssParams {
       hash_alg,
       mgf,
-      s_len: (self.bytes() as u64).into(),
+      s_len: (self.bytes() as c_ulong).into(),
     }
   }
 }

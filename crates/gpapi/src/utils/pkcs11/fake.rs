@@ -3,6 +3,7 @@
 
 use std::{
   cell::{Cell, RefCell},
+  ffi::c_ulong,
   sync::{Arc, Mutex, MutexGuard, PoisonError},
   thread,
 };
@@ -335,7 +336,7 @@ impl FakeSession {
 
 fn handle(index: usize) -> ObjectHandle {
   // SAFETY: a handle of this fake, which only gives it back to the fake.
-  unsafe { ObjectHandle::new_from_raw(index as u64 + 1) }
+  unsafe { ObjectHandle::new_from_raw(index as c_ulong + 1) }
 }
 
 fn index(object: ObjectHandle) -> usize {
@@ -494,7 +495,7 @@ fn signature(key: &PKey<Private>, operation: &Operation) -> Option<Vec<u8>> {
       signer.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
       signer.set_signature_md(hash).unwrap();
       signer.set_rsa_mgf1_md(hash).unwrap();
-      let salt = u64::from(pss.s_len) as i32;
+      let salt = usize::from(pss.s_len) as i32;
       signer.set_rsa_pss_saltlen(RsaPssSaltlen::custom(salt)).unwrap();
       let mut signature = Vec::new();
       signer.sign_to_vec(&input, &mut signature).unwrap();
