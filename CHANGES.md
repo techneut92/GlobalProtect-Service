@@ -1450,7 +1450,9 @@ on openconnect is refused, and nothing goes past the proxy:
   certificate comes from the crate itself, on every system.
 - **`apps/gpservice`:** `caller.rs` (new) is the user behind a call: a uid on
   Linux, and on Windows a SID, with the rights of root for an elevated
-  administrator.
+  administrator. `api.rs` (new) has the calls of protocol 6 and the rules on
+  who may do what, which were in `dbus/`. There remain D-Bus itself, polkit,
+  protocol 5 and the exit of a service that nobody uses.
 - **`apps/gpclient`:** builds on Windows with one command, `hip`
   (`src/windows`), which prints the report of the machine. The template of the
   report for other systems, whose Windows part is made up, is not in a build for

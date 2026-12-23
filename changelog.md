@@ -98,6 +98,9 @@
 - **The private key of a smart card is found by its certificate** when the URI
   gives a label that only the certificate has. With several keys on the card
   the one of the certificate is used, not the first.
+- **The service keeps the rules on who may use the VPN apart from D-Bus,** so
+  that the version for Windows can follow the same ones. On Linux nothing
+  changes.
 - **The repository is now `techneut92/GlobalProtect-Service`.** The packages'
   homepage, the download links and the build instructions use the new name.
   GitHub redirects the old one, and the package is still called

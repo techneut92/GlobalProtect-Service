@@ -1,6 +1,7 @@
 //! gpservice, the root service GP Client and `gpclient` connect through.
 //! The binary runs [`run`]; [`compat_v5`] is public for the protocol 5 tests.
 
+mod api;
 mod attempt;
 mod auth_flow;
 mod backoff;

@@ -38,11 +38,11 @@ use tokio::sync::oneshot;
 use tunnel_types::settings_file::{Anchor, AttemptProxy, Requested};
 use tunnel_types::{Engine, Proxy};
 
+use crate::api::Probing;
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
 use crate::caller::Caller;
 use crate::client_identity::{ClientIdentity, RefusedPin};
 use crate::compat_v5;
-use crate::dbus::Probing;
 use crate::failure;
 use crate::gateway_sessions::Ticket;
 use crate::guard::Vetted;

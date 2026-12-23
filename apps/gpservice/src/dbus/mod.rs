@@ -1,12 +1,7 @@
 //! The D-Bus front-end: `GPService1` (protocol 5, as 1.6.1 served it) and
-//! `GPService2` (protocol 6) on one object, over one attempt state, one
-//! controller slot and one authorization path (design 3.3).
-//!
-//! The service serves one user at a time, as 1.6.1 did: while a user's
-//! attempt runs, only that user and root may end it or read its state, and
-//! another user's sign-in or probe is refused, as it is while another user's
-//! probe runs. State changes go only to the callers of the user who started
-//! the attempt.
+//! `GPService2` (protocol 6) on one object, over one [`Api`] and one
+//! authorization path (design 3.3). State changes go only to the callers of
+//! the user who started the attempt.
 
 mod authz;
 mod v5;
@@ -20,14 +15,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gp_protocol::{DisconnectReason, ServiceState, VpnState};
+use gp_protocol::{ServiceState, VpnState};
 use log::{info, warn};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tunnel_types::settings_file::Anchor;
 use zbus::message::Header;
 use zbus::names::BusName;
 
-use crate::attempt::{AttemptInput, Machine};
+use crate::api::Api;
+use crate::attempt::Machine;
 use crate::caller::Caller;
 use crate::compat_v5;
 
@@ -48,7 +44,6 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// such as an admin password prompt, keeps the service up. Counted from the
 /// last admitted call, so unanswered prompts cannot keep it up for good.
 const PROMPT_WAIT: Duration = Duration::from_secs(300);
-const IN_USE: &str = "Another user is using the VPN. Try again once their connection has ended.";
 const RESTARTING: &str = "gpservice is restarting; try again";
 
 /// The admitted calls being served, when the last one began or ended, the
@@ -172,25 +167,14 @@ struct Listener {
   v6: bool,
 }
 
-/// The callers by unique name with their uid and the interfaces they used,
-/// the uid that started the attempt the state describes, which changes only
-/// while no other user's attempt runs, the caller that started it, and the
-/// probes running, by uid. A name is dropped when it leaves the bus.
+/// The callers by unique name, with their uid and the interfaces they used. A
+/// name is dropped when it leaves the bus.
 #[derive(Default)]
-struct Clients {
-  listeners: HashMap<String, Listener>,
-  owner: Option<u32>,
-  /// The caller that started the last attempt, and that attempt.
-  controller: Option<(String, u64)>,
-  /// The controller whose leaving the bus ends its attempt; an explicit
-  /// `Disconnect` stops the watch.
-  watched: Option<String>,
-  probing: HashMap<u32, usize>,
-}
+struct Listeners(HashMap<String, Listener>);
 
-impl Clients {
+impl Listeners {
   fn listen(&mut self, name: &str, uid: u32, interface: Interface) {
-    let listener = self.listeners.entry(name.to_string()).or_default();
+    let listener = self.0.entry(name.to_string()).or_default();
     listener.uid = uid;
     match interface {
       Interface::V5 => listener.v5 = true,
@@ -199,67 +183,22 @@ impl Clients {
   }
 
   fn remove(&mut self, name: &str) {
-    self.listeners.remove(name);
+    self.0.remove(name);
   }
 
-  /// The receivers of a state change on `interface`: the owner's callers,
+  /// The receivers of a state change on `interface`: the callers of `owner`,
   /// none before anyone started an attempt.
-  fn recipients(&self, interface: Interface) -> Vec<String> {
+  fn recipients(&self, owner: Option<u32>, interface: Interface) -> Vec<String> {
     self
-      .listeners
+      .0
       .iter()
-      .filter(|(_, listener)| Some(listener.uid) == self.owner)
+      .filter(|(_, listener)| Some(listener.uid) == owner)
       .filter(|(_, listener)| match interface {
         Interface::V5 => listener.v5,
         Interface::V6 => listener.v6,
       })
       .map(|(name, _)| name.clone())
       .collect()
-  }
-
-  /// Whether a user other than `uid` has an attempt (`busy`) or a probe
-  /// running. Either can keep a PKCS#11 token unlocked for the whole
-  /// process, so two users never overlap.
-  fn used_by_other(&self, uid: u32, busy: bool) -> bool {
-    (busy && self.owner.is_some_and(|owner| owner != uid)) || self.probing.keys().any(|&other| other != uid)
-  }
-
-  /// Whether `caller` may read the state: its user started the attempt it
-  /// describes, or it is root.
-  fn sees(&self, caller: Caller) -> bool {
-    caller.privileged() || self.owner == Some(caller.uid)
-  }
-
-  /// Whether `caller` may act on the attempt: none runs, or `caller`
-  /// [`sees`](Self::sees) it.
-  fn controls(&self, caller: Caller, busy: bool) -> bool {
-    !busy || self.sees(caller)
-  }
-
-  fn is_controller(&self, name: &str, attempt: Option<u64>) -> bool {
-    self
-      .controller
-      .as_ref()
-      .is_some_and(|(controller, of)| controller == name && attempt.is_none_or(|attempt| attempt == *of))
-  }
-}
-
-/// A probe counted in [`Clients::probing`] until it drops, with the probe's
-/// thread: [`crate::auth_flow::probe`] takes it, so the call cannot keep it.
-pub(crate) struct Probing {
-  clients: Arc<Mutex<Clients>>,
-  uid: u32,
-}
-
-impl Drop for Probing {
-  fn drop(&mut self) {
-    let mut clients = self.clients.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(count) = clients.probing.get_mut(&self.uid) {
-      *count -= 1;
-      if *count == 0 {
-        clients.probing.remove(&self.uid);
-      }
-    }
   }
 }
 
@@ -270,45 +209,31 @@ enum Refused {
   Closing,
 }
 
-/// Why an attempt did not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NotStarted {
-  /// Another user's attempt or probe runs.
-  InUse,
-  /// An attempt runs.
-  Busy,
-}
-
-/// What both interfaces share: the machine, the callers and the gate.
+/// What both interfaces share: the calls, the callers and the gate.
 pub(crate) struct Core {
-  machine: Machine,
-  clients: Arc<Mutex<Clients>>,
+  api: Api,
+  listeners: Mutex<Listeners>,
   activity: Arc<Activity>,
   gate: Gate,
-  tokio: tokio::runtime::Handle,
   /// `GP_DBUS_SESSION`: the service runs as the user, who may stop it.
   session: bool,
-  /// Where `tunnel.conf` is, for the probes.
-  settings: Anchor,
   conn: OnceLock<zbus::Connection>,
 }
 
 impl Core {
   pub(crate) fn new(machine: Machine, gate: Gate, session: bool, settings: Anchor) -> Arc<Self> {
     Arc::new(Self {
-      machine,
-      clients: Arc::default(),
+      api: Api::new(machine, settings),
+      listeners: Mutex::default(),
       activity: Activity::new(),
       gate,
-      tokio: tokio::runtime::Handle::current(),
       session,
-      settings,
       conn: OnceLock::new(),
     })
   }
 
-  fn clients(&self) -> MutexGuard<'_, Clients> {
-    self.clients.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+  fn listeners(&self) -> MutexGuard<'_, Listeners> {
+    self.listeners.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
   }
 
   /// Admit the caller through the [`Gate`] and add it to the listeners of
@@ -320,114 +245,20 @@ impl Core {
     let caller = self.gate.admit(header).await.map_err(|_| Refused::Denied)?;
     let active = self.activity.begin().ok_or(Refused::Closing)?;
     drop(checking);
-    if let Some(sender) = header.sender() {
-      self.clients().listen(sender, caller.uid, interface);
-    }
+    self.listeners().listen(sender(header), caller.uid, interface);
     Ok((caller, active))
   }
 
   /// The caller of an ungated member, added to the listeners of `interface`.
   async fn identify(&self, header: &Header<'_>, interface: Interface) -> Option<Caller> {
     let caller = self.gate.identify(header).await.ok()?;
-    if let Some(sender) = header.sender() {
-      self.clients().listen(sender, caller.uid, interface);
-    }
+    self.listeners().listen(sender(header), caller.uid, interface);
     Some(caller)
-  }
-
-  /// The state as `caller` may see it: another user's attempt is not shown.
-  fn visible(&self, caller: Option<Caller>) -> ServiceState {
-    if caller.is_some_and(|caller| self.clients().sees(caller)) {
-      self.machine.current()
-    } else {
-      ServiceState {
-        attempt: 0,
-        state: VpnState::Disconnected {
-          reason: DisconnectReason::Idle,
-        },
-      }
-    }
-  }
-
-  /// Start an attempt for `caller`: its user becomes the owner, whose
-  /// callers receive the state, and the caller the controller, whose leaving
-  /// the bus ends the attempt.
-  fn start(&self, header: &Header<'_>, caller: Caller, input: AttemptInput) -> Result<u64, NotStarted> {
-    let mut clients = self.clients();
-    if clients.used_by_other(caller.uid, self.machine.busy()) {
-      warn!("refused a sign-in from {caller} while another user uses the VPN");
-      return Err(NotStarted::InUse);
-    }
-    let attempt = self.machine.begin(input).map_err(|_| NotStarted::Busy)?;
-    clients.owner = Some(caller.uid);
-    if let Some(sender) = header.sender() {
-      clients.controller = Some((sender.to_string(), attempt));
-      clients.watched = Some(sender.to_string());
-    }
-    Ok(attempt)
-  }
-
-  /// Count a probe from `caller` until the returned guard drops. Refused
-  /// while another user uses the VPN.
-  fn start_probe(&self, caller: Caller) -> Option<Probing> {
-    let mut clients = self.clients();
-    if clients.used_by_other(caller.uid, self.machine.busy()) {
-      warn!("refused a probe from {caller} while another user uses the VPN");
-      return None;
-    }
-    *clients.probing.entry(caller.uid).or_default() += 1;
-    Some(Probing {
-      clients: Arc::clone(&self.clients),
-      uid: caller.uid,
-    })
   }
 
   /// Whether `caller` may act on the attempt by uid, as v5 does.
   fn controls(&self, caller: Caller) -> bool {
-    self.clients().controls(caller, self.machine.busy())
-  }
-
-  /// Whether the caller started `attempt`, or the current one.
-  fn is_controller(&self, header: &Header<'_>, attempt: Option<u64>) -> bool {
-    let Some(sender) = header.sender() else {
-      return false;
-    };
-    let attempt = attempt.or_else(|| Some(self.machine.current().attempt));
-    self.clients().is_controller(sender, attempt)
-  }
-
-  /// End the attempt for `caller`: `user` from its controller, an external
-  /// request from anyone else of its user or root. `false` when another
-  /// user's attempt runs.
-  async fn disconnect(&self, header: &Header<'_>, caller: Caller) -> bool {
-    let reason = {
-      let mut clients = self.clients();
-      if !clients.controls(caller, self.machine.busy()) {
-        warn!("refused a disconnect from {caller} of another user's attempt");
-        return false;
-      }
-      clients.watched = None;
-      if header
-        .sender()
-        .is_some_and(|sender| clients.is_controller(sender, None))
-      {
-        DisconnectReason::User
-      } else {
-        DisconnectReason::ExternalRequest
-      }
-    };
-    self.machine.disconnect(reason).await;
-    true
-  }
-
-  /// Run `check` on tokio's blocking pool: the checks open caller paths,
-  /// which can stall (e.g. on a FUSE mount the caller serves), and must not
-  /// hold up the bus.
-  async fn vet<T: Send + 'static, E: Send + 'static>(
-    &self,
-    check: impl FnOnce() -> Result<T, E> + Send + 'static,
-  ) -> Option<Result<T, E>> {
-    self.tokio.spawn_blocking(check).await.ok()
+    self.api.clients().controls(caller, self.api.machine.busy())
   }
 
   /// Exit if nothing uses the service, for the upgrade hook: root, or in
@@ -438,14 +269,19 @@ impl Core {
     if caller.uid != 0 && !own {
       return None;
     }
-    let state = self.machine.current();
-    let busy = self.machine.busy();
+    let state = self.api.machine.current();
+    let busy = self.api.machine.busy();
     let stopping = self.activity.close_if(|calls| unused(calls.quiet_for(), &state, busy));
     if stopping {
       info!("Nothing uses the service; stopping it for an upgrade");
     }
     Some(stopping)
   }
+}
+
+/// The connection a call came from. The [`Gate`] refuses a call without one.
+fn sender<'a>(header: &'a Header<'_>) -> &'a str {
+  header.sender().map_or("", |sender| sender.as_str())
 }
 
 fn state_json(state: &ServiceState) -> String {
@@ -497,17 +333,21 @@ async fn serve(conn: &zbus::Connection, core: &Arc<Core>) -> zbus::Result<()> {
 async fn broadcast(conn: &zbus::Connection, core: &Core) -> anyhow::Result<()> {
   let v5_iface = conn.object_server().interface::<_, v5::Service1>(OBJ_PATH).await?;
   let v6_iface = conn.object_server().interface::<_, v6::Service2>(OBJ_PATH).await?;
-  let mut events = core.machine.events();
-  let mut last_v5 = v5_json(&core.machine.current());
+  let mut events = core.api.machine.events();
+  let mut last_v5 = v5_json(&core.api.machine.current());
   loop {
     let state = match events.recv().await {
       Ok(state) => state,
-      Err(broadcast::error::RecvError::Lagged(_)) => core.machine.current(),
+      Err(broadcast::error::RecvError::Lagged(_)) => core.api.machine.current(),
       Err(broadcast::error::RecvError::Closed) => break,
     };
     let (v6_names, v5_names) = {
-      let clients = core.clients();
-      (clients.recipients(Interface::V6), clients.recipients(Interface::V5))
+      let owner = core.api.clients().owner;
+      let listeners = core.listeners();
+      (
+        listeners.recipients(owner, Interface::V6),
+        listeners.recipients(owner, Interface::V5),
+      )
     };
     let json = state_json(&state);
     for name in v6_names {
@@ -542,12 +382,12 @@ async fn broadcast(conn: &zbus::Connection, core: &Core) -> anyhow::Result<()> {
 /// instance (the installed binary) instead of reaching this one.
 async fn exit_when_idle(conn: zbus::Connection, core: Arc<Core>, shutdown: mpsc::Sender<()>) {
   let is_idle = |calls: &Calls| {
-    let controlled = core.clients().watched.is_some();
+    let controlled = core.api.clients().watched.is_some();
     idle(
       calls.idle_for(),
       controlled,
-      &core.machine.current(),
-      core.machine.busy(),
+      &core.api.machine.current(),
+      core.api.machine.busy(),
     )
   };
   loop {
@@ -590,16 +430,8 @@ async fn watch_controller(conn: zbus::Connection, core: Arc<Core>) {
       continue;
     }
     let gone = args.name().to_string();
-    let lost = {
-      let mut clients = core.clients();
-      clients.remove(&gone);
-      let lost = clients.watched.as_deref() == Some(gone.as_str());
-      if lost {
-        clients.watched = None;
-      }
-      lost
-    };
-    if lost && core.machine.disconnect(DisconnectReason::ControllerLost).await {
+    core.listeners().remove(&gone);
+    if core.api.gone(&gone).await {
       info!("The controller {gone} left the bus; ended its attempt");
     }
   }
