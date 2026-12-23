@@ -1667,7 +1667,8 @@ the engine yet:
   environment of an engine run may hold its cookie or a key.
 - **`crates/gp-testgw`:** the codec of its ESP also builds the GPST frames, so
   a test can put another one in its place, and the device can send pings that
-  grow byte by byte.
+  grow byte by byte. The outage of `outage_right_after_a_rekey` ends between
+  two SYNs of the kernel for either client.
 - **`crates/gpst`:** the default OS version of a request is openconnect's name
   of the platform, `linux` and not `Linux`.
 - **`crates/gpst-core`:** a fallback reports TLS once TLS carries the tunnel;

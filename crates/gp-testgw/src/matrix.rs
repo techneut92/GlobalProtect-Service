@@ -214,14 +214,18 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
       )]
     }
     "outage_right_after_a_rekey" => {
+      // A client connects 26 to 27 s after the start, by its clock. Linux
+      // repeats the SYN about 5 and 7 s later: the outage ends between the two
+      // for each of them.
+      let until = At::Start(Duration::from_millis(32_500));
       let outage = Fault::Outage {
         from: At::secs(20),
-        until: At::secs(32),
+        until,
       };
       vec![with_window(
         scenario(row, 50, esp().config(rekey(18)).fault(outage)),
         At::secs(20),
-        Some(At::secs(32)),
+        Some(until),
       )]
     }
     "loss_25_percent" => vec![with_seeds(

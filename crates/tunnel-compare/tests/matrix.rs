@@ -1116,7 +1116,19 @@ fn outage_18_s(runs: &[Run]) {
 
 fn outage_right_after_a_rekey(runs: &[Run]) {
   assert_running(runs);
-  assert_gap_within(runs, 12.0, 20.0);
+  assert_gap_within(runs, 12.5, 15.0);
+  for run in runs {
+    // The time to TLS is that of the kernel's SYN, so it does not show how soon
+    // the client noticed: twice the 3 s of dead peer detection after the last
+    // packet, and with openconnect's clock up to 1 s more.
+    let latest = if is_ours(run) { 26.1 } else { 27.1 };
+    let dead = logged_at(run, "ESP detected dead peer");
+    assert!(
+      dead.len() == 1 && (25.9..latest).contains(&dead[0]),
+      "{dead:?}: {}",
+      run.summary()
+    );
+  }
 }
 
 fn loss_25_percent(runs: &[Run]) {
