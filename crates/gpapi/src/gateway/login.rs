@@ -13,9 +13,9 @@ use xmltree::Element;
 
 use crate::{
   credential::Credential,
-  error::{ProtocolError, request_error},
+  error::ProtocolError,
   gp_params::GpParams,
-  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, xml::ElementExt},
+  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
 };
 
 use super::{Gateway, GatewayAuthentication};
@@ -158,8 +158,10 @@ impl LoginRequest {
     let client = Client::try_from(gp_params)?;
 
     let resolved = match context {
-      Some(context) => ResolvedGateway::resolve(context.host()).await,
-      None => ResolvedGateway::default(),
+      // With a proxy nobody here looks the name up, and the address would not
+      // be one that this machine connects to.
+      Some(context) if gp_params.proxy().is_none() => ResolvedGateway::resolve(context.host()).await,
+      _ => ResolvedGateway::default(),
     };
     let params = build_gateway_login_params(&gateway, cred, gp_params, context, &resolved, extend_lifetime);
 
@@ -203,13 +205,11 @@ impl LoginRequest {
   }
 
   async fn send(&self) -> anyhow::Result<GatewayLogin> {
-    let res = self
+    let request = self
       .client
       .post(format!("{}/ssl-vpn/login.esp", self.url))
-      .form(&self.params)
-      .send()
-      .await
-      .map_err(|e| request_error(&self.gateway, e, self.gp_params.has_client_identity()))?;
+      .form(&self.params);
+    let res = send(request, &self.gateway, &self.gp_params).await?;
 
     let peer_certificate = res
       .extensions()
@@ -272,8 +272,8 @@ pub async fn gateway_logout(gateway: &str, cookie: &str, gp_params: &GpParams) -
 
 async fn logout(client: &Client, url: &str, cookie: &str, gp_params: &GpParams) -> anyhow::Result<()> {
   let form = logout_form(cookie, gp_params);
-  let request = client.post(format!("{url}/ssl-vpn/logout.esp")).form(&form).send();
-  let res = tokio::time::timeout(LOGOUT_TIMEOUT, request)
+  let request = client.post(format!("{url}/ssl-vpn/logout.esp")).form(&form);
+  let res = tokio::time::timeout(LOGOUT_TIMEOUT, send(request, &remove_url_scheme(url), gp_params))
     .await
     .map_err(|_| anyhow!("Gateway logout timed out"))??;
   parse_gp_response(res)

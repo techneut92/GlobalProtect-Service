@@ -24,7 +24,10 @@ use openssl::{
   },
 };
 
+mod proxy;
+
 pub use crate::utils::pkcs11::TestCard;
+pub use proxy::{Asked, ProxyDoes, TestProxy};
 
 const DAY: i64 = 86_400;
 

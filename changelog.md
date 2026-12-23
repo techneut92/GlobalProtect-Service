@@ -40,6 +40,9 @@
   fit it is the one that shows the certificate.
 - **A smart card that was taken out and put back** between the requests of a HIP
   report no longer makes the rest of the report fail.
+- **The sign-in failed in a shell whose `ALL_PROXY` or `HTTPS_PROXY` names a
+  SOCKS proxy.** It now goes through that proxy. The tunnel itself does not, as
+  with an HTTP proxy in these variables.
 - **An error about a damaged key file could quote a line of the key.** It no
   longer does.
 - **After a refused server certificate `gpclient` and `gpauth` printed their

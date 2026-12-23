@@ -5,12 +5,12 @@ use std::error::Error as StdError;
 use std::io;
 
 use gp_protocol::{CertificateReason, Failure, FailureKind};
-#[cfg(test)]
-use gpapi::error::ServerTlsError;
 use gpapi::error::{
-  AuthDataParseError, CertificateReason as TlsReason, NonTunnelGateway, PortalError, ProtocolError, ServerTlsErrorKind,
-  TokenError, TokenErrorKind,
+  AuthDataParseError, CertificateReason as TlsReason, NonTunnelGateway, PortalError, ProtocolError, ProxyError,
+  ServerTlsErrorKind, TokenError, TokenErrorKind,
 };
+#[cfg(test)]
+use gpapi::error::{ProxyErrorKind, ServerTlsError};
 use gpapi::utils::GpError;
 use gpapi::utils::redact::redact_secrets;
 use tunnel_types::settings_file::TO_USE_OPENCONNECT;
@@ -70,13 +70,19 @@ pub(crate) fn cannot_serve(
 }
 
 /// What failed, from the most specific error in the chain: a smart card, the
-/// TLS handshake, the network, then what the portal or gateway answered.
+/// TLS handshake, the proxy or the network, then what the portal or gateway
+/// answered.
 pub(crate) fn classify(error: &anyhow::Error) -> FailureKind {
   if let Some(token) = TokenError::from_error(error) {
     return token_kind(token.kind);
   }
   if let Some(tls) = ServerTlsErrorKind::from_error(error) {
     return tls_kind(tls);
+  }
+  // Also when it refused the password: that is none of the portal's, and the
+  // detail says it.
+  if ProxyError::from_error(error).is_some() {
+    return FailureKind::Network;
   }
   let chain: Vec<&(dyn StdError + 'static)> = error.chain().collect();
   if chain.iter().any(|source| network(*source)) {
@@ -220,6 +226,22 @@ mod tests {
     })
   }
 
+  fn proxy_refused() -> ProxyError {
+    ProxyError {
+      proxy: "proxy.example.com:3128".to_string(),
+      kind: ProxyErrorKind::LoginRefused,
+    }
+  }
+
+  #[test]
+  fn a_detail_names_what_the_proxy_did() {
+    let failure = failure(&proxy_refused().into(), Some("vpn.example.com"));
+    assert_eq!(
+      failure.detail,
+      "The proxy proxy.example.com:3128 refused the user name or password"
+    );
+  }
+
   #[test]
   fn classify_table() {
     let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
@@ -272,6 +294,17 @@ mod tests {
         },
       ),
       (anyhow::Error::new(refused).context("prelogin"), FailureKind::Network),
+      (
+        anyhow::Error::new(proxy_refused()).context("gateway login failed"),
+        FailureKind::Network,
+      ),
+      // It got as far as the portal, whose certificate is the matter then.
+      (
+        tls(ServerTlsErrorKind::ServerCertificate(TlsReason::Untrusted)).context(proxy_refused()),
+        FailureKind::ServerCertificate {
+          reason: CertificateReason::Untrusted,
+        },
+      ),
       (
         anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut)),
         FailureKind::Network,

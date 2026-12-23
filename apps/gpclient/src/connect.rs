@@ -14,7 +14,7 @@ use gpapi::{
   clap::{ToVerboseArg, args::Os},
   cookie_store,
   credential::{AuthCookieCredential, Credential, PasswordCredential},
-  error::{NonTunnelGateway, PortalError, ProtocolError, TokenError},
+  error::{NonTunnelGateway, PortalError, ProtocolError, ProxyError, TokenError},
   gateway::{
     GatewayAuthentication, GatewayLogin, GatewayLoginContext, GatewaySelection, SessionExtensionAuth, gateway_login,
     gateway_logout,
@@ -1006,9 +1006,11 @@ fn may_fall_back(err: &anyhow::Error) -> bool {
   TokenError::from_error(err).is_none() && !err.is::<ProtocolError>() && !err.is::<NonTunnelGateway>()
 }
 
-/// A request that got no answer, which says nothing about the cookie it sent.
+/// A request that got no answer of the server, which says nothing about the
+/// cookie it sent.
 fn is_network_error(err: &anyhow::Error) -> bool {
   matches!(err.downcast_ref::<PortalError>(), Some(PortalError::NetworkError(_)))
+    || ProxyError::from_error(err).is_some()
 }
 
 #[cfg(test)]
@@ -1022,7 +1024,7 @@ mod tests {
 
   use gpapi::{
     clap::InfoLevelVerbosity,
-    error::{CertificateReason, ServerTlsErrorKind, TokenErrorKind},
+    error::{CertificateReason, ProxyErrorKind, ServerTlsErrorKind, TokenErrorKind},
   };
 
   use super::*;
@@ -1105,6 +1107,12 @@ mod tests {
     assert!(is_network_error(
       &anyhow::Error::new(PortalError::NetworkError(refused)).context("cached login")
     ));
+
+    let refused_by_the_proxy = ProxyError {
+      proxy: "proxy.example.com:3128".to_string(),
+      kind: ProxyErrorKind::LoginRefused,
+    };
+    assert!(is_network_error(&refused_by_the_proxy.into()));
 
     assert!(!is_network_error(&anyhow::anyhow!(
       "Gateway login error: Invalid cookie"

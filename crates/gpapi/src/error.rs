@@ -1,6 +1,8 @@
 use thiserror::Error;
 
+mod proxy;
 mod server_tls;
+pub use proxy::{ProxyError, ProxyErrorKind};
 pub(crate) use server_tls::request_error;
 pub use server_tls::{CertificateReason, ServerTlsError, ServerTlsErrorKind, is_legacy_renegotiation};
 
