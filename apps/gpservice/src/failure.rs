@@ -23,6 +23,7 @@ pub(crate) fn failure(error: &anyhow::Error, server: Option<&str>) -> Failure {
     kind: classify(error),
     detail: detail(&format!("{error:#}")),
     server: server.map(str::to_owned),
+    unsupported: None,
   }
 }
 
@@ -32,6 +33,7 @@ pub(crate) fn of(kind: FailureKind, detail: &str, server: Option<&str>) -> Failu
     kind,
     detail: self::detail(detail),
     server: server.map(str::to_owned),
+    unsupported: None,
   }
 }
 

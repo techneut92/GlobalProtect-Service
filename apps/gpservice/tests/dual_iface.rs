@@ -34,6 +34,7 @@ fn v6_request(server: &str) -> String {
         client_version: None,
       },
       sso: SsoMode::Embedded,
+      proxy: None,
     },
     credential: AuthCredential::Password {
       username: "alice".to_string(),
@@ -54,6 +55,8 @@ fn v6_request(server: &str) -> String {
       hip: false,
       gateway_ip: IpPreference::Auto,
       auto_extend_session: false,
+      engine: None,
+      rekey: None,
     },
   })
   .unwrap()

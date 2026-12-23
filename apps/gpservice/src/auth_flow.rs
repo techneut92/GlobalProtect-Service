@@ -547,6 +547,7 @@ impl AuthFlow for GatewayAuth {
       walk.skipped.push(SkippedGateway {
         gateway,
         reason: SkipReason::TunnelFailed,
+        unsupported: None,
       });
       let reported = walk.skipped.len();
       let flow = Flow {
@@ -1054,6 +1055,7 @@ impl Flow<'_> {
             } else {
               SkipReason::Rejected
             },
+            unsupported: None,
           });
           last = Some(failure);
         }
@@ -1175,6 +1177,7 @@ impl Flow<'_> {
     let skipped = vec![SkippedGateway {
       gateway: shown,
       reason: SkipReason::Unreachable,
+      unsupported: None,
     }];
     self
       .go_on(
@@ -2545,6 +2548,8 @@ mod tests {
       hip: true,
       gateway_ip: IpPreference::Ipv6,
       auto_extend_session: false,
+      engine: None,
+      rekey: None,
     };
     let certificate = ClientCertificate::Pkcs11 {
       uri: "pkcs11:token=PIV;id=%01".to_string(),

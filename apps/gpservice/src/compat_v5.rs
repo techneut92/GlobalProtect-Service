@@ -125,6 +125,7 @@ pub fn request(
         client_version: args.client_version(),
       },
       sso: SsoMode::Embedded,
+      proxy: None,
     },
     credential,
     gateway: GatewayMode::Ask,
@@ -142,6 +143,8 @@ pub fn request(
       hip: args.hip(),
       gateway_ip: IpPreference::Auto,
       auto_extend_session: false,
+      engine: None,
+      rekey: None,
     },
   };
   Ok((converted, AttemptFlags { v5: true }))
@@ -339,8 +342,10 @@ pub(crate) mod tests {
       skipped: vec![SkippedGateway {
         gateway: wire(1),
         reason: SkipReason::Unreachable,
+        unsupported: None,
       }],
       sign_in: SignInUse::Interactive,
+      engine: None,
     }
   }
 

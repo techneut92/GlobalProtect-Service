@@ -238,8 +238,10 @@ fn connected_info(session: Option<SessionInfo>) -> ConnectedInfo {
     skipped: vec![SkippedGateway {
       gateway: wire(1),
       reason: SkipReason::Unreachable,
+      unsupported: None,
     }],
     sign_in: SignInUse::Interactive,
+    engine: None,
   }
 }
 
@@ -249,6 +251,7 @@ fn every_state() -> Vec<VpnState> {
     kind: FailureKind::Network,
     detail: "unreachable".to_string(),
     server: Some("vpn.example.com".to_string()),
+    unsupported: None,
   };
   let reasons = [
     DisconnectReason::Idle,

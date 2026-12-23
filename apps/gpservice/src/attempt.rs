@@ -1028,6 +1028,7 @@ where
         skipped.push(SkippedGateway {
           gateway: failed,
           reason: SkipReason::TunnelFailed,
+          unsupported: None,
         });
       }
     }
@@ -1102,6 +1103,7 @@ where
       transport: up.transport,
       skipped,
       sign_in: if issued { SignInUse::Issued } else { sign_in },
+      engine: None,
     },
     session: auth.up(&session, up.session),
     extension: Extension::None,
@@ -1569,6 +1571,7 @@ pub(crate) mod fake {
           client_version: None,
         },
         sso: SsoMode::Embedded,
+        proxy: None,
       },
       credential: AuthCredential::Password {
         username: "alice".to_string(),
@@ -1589,6 +1592,8 @@ pub(crate) mod fake {
         hip: false,
         gateway_ip: IpPreference::Auto,
         auto_extend_session: false,
+        engine: None,
+        rekey: None,
       },
     }
   }
