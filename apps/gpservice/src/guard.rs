@@ -1,5 +1,5 @@
-//! Checks on the caller-supplied parts of a request, applied once at the D-Bus
-//! boundary before gpservice acts on them as root: the programs it would run,
+//! Checks on the caller-supplied parts of a request, applied once, where a call
+//! comes in, before gpservice acts on them as root: the programs it would run,
 //! the files it would read, the PKCS#11 URIs it would hand to the TLS stack
 //! and the texts it would pass on, which may hold no control character.
 //! Caller paths are resolved and opened with the caller's own rights, a
@@ -36,6 +36,7 @@ use libc::{SYS_setgroups32 as SYS_SETGROUPS, SYS_setresgid32 as SYS_SETRESGID, S
 use libc::{c_int, c_long};
 use log::warn;
 
+use crate::caller::Caller;
 use crate::failure;
 use crate::proxy;
 
@@ -83,12 +84,6 @@ const MAX_CREDENTIAL_MIB: usize = 1;
 /// What [`copy_regular_file`] fails with for a file that is not regular;
 /// none of the calls it makes return this.
 const NOT_REGULAR: c_int = libc::ESPIPE;
-
-/// The authorised D-Bus caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Caller {
-  pub uid: u32,
-}
 
 impl Caller {
   /// Run `open` with the caller's own rights over the filesystem and return
@@ -962,7 +957,7 @@ pub(crate) enum Refusal {
 
 impl Refusal {
   fn of(caller: Caller, rejection: Rejection) -> Self {
-    warn!("rejected a request from uid {}: {}", caller.uid, rejection.logged());
+    warn!("rejected a request from {caller}: {}", rejection.logged());
     let detail = rejection.to_string();
     let field = match &rejection {
       Rejection::Program { .. } => RejectedField::VpncScript,
@@ -987,7 +982,7 @@ fn refused(kind: FailureKind, detail: &str) -> Refusal {
 pub(crate) fn vet_target(target: &Target, caller: Caller) -> Result<(), Refusal> {
   if let Some(proxy) = &target.proxy {
     proxy::of_request(proxy).map_err(|why| {
-      warn!("rejected a request from uid {}: {why}", caller.uid);
+      warn!("rejected a request from {caller}: {why}");
       refused(FailureKind::Internal, &why)
     })?;
   }

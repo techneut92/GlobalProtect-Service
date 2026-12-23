@@ -4,6 +4,7 @@
 mod attempt;
 mod auth_flow;
 mod backoff;
+mod caller;
 mod cli;
 mod client_identity;
 pub mod compat_v5;

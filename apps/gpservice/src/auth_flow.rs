@@ -39,12 +39,13 @@ use tunnel_types::settings_file::{Anchor, AttemptProxy, Requested};
 use tunnel_types::{Engine, Proxy};
 
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
+use crate::caller::Caller;
 use crate::client_identity::{ClientIdentity, RefusedPin};
 use crate::compat_v5;
 use crate::dbus::Probing;
 use crate::failure;
 use crate::gateway_sessions::Ticket;
-use crate::guard::{Caller, Vetted};
+use crate::guard::Vetted;
 use crate::proxy;
 use crate::session_runtime::SessionRuntime;
 use crate::vpn_task::{TunnelSession, TunnelSpec, requested_engine};
@@ -1811,7 +1812,7 @@ mod tests {
     AttemptInput {
       request: Request::SignIn(Box::new(request)),
       flags: AttemptFlags { v5 },
-      caller: Caller { uid: 4242 },
+      caller: Caller::fake(4242),
     }
   }
 
@@ -2638,7 +2639,7 @@ mod tests {
         _ => Answer::Refused,
       });
       let target = sign_in(&gateway.url, GatewayMode::Ask).target;
-      let client = Arc::new(Client::new(&target, false, Caller { uid: CALLER }, None).unwrap());
+      let client = Arc::new(Client::new(&target, false, Caller::fake(CALLER), None).unwrap());
       let cookie = |name: &str| format!("authcookie={name}&user=alice&portal=vpn.example.com");
       Ticket::issued(&gateway.url, cookie("UNUSED"), Arc::clone(&client))
         .logout()
@@ -2666,7 +2667,7 @@ mod tests {
   fn a_client_without_a_version_sends_the_official_one_of_its_os() {
     let mut target = fake::request().target;
     target.client_certificate = None;
-    let caller = Caller { uid: 4242 };
+    let caller = Caller::fake(4242);
     for (wire, os) in [
       (WireOs::Linux, ClientOs::Linux),
       (WireOs::Windows, ClientOs::Windows),
@@ -2699,7 +2700,7 @@ mod tests {
       });
       let mut target = sign_in(&portal.url, GatewayMode::Ask).target;
       target.sso = SsoMode::External;
-      let caller = Caller { uid: 4242 };
+      let caller = Caller::fake(4242);
       assert_eq!(
         prelogin_reply(&target, caller, None).await,
         ProbeReply::Prompt {
@@ -2731,7 +2732,7 @@ mod tests {
     request.target.client_certificate = Some(certificate);
     request.target.profile.os_version = Some("Fedora 44".to_string());
     request.tunnel = tunnel;
-    let session = GatewaySession::of_request(&request, Caller { uid: CALLER }, "gw1.example.com", "GW-COOKIE");
+    let session = GatewaySession::of_request(&request, Caller::fake(CALLER), "gw1.example.com", "GW-COOKIE");
     (input(request, false), session)
   }
 
@@ -2849,7 +2850,7 @@ mod tests {
         tunnel: Box::new(spec),
       },
       flags: AttemptFlags { v5: true },
-      caller: Caller { uid: CALLER },
+      caller: Caller::fake(CALLER),
     };
     let session = GatewaySession::given("gw1.example.com", "authcookie=GIVEN&user=alice", None);
     let spec = session.tunnel_spec(&connect).unwrap();
@@ -3290,7 +3291,7 @@ mod tests {
       let card = TestCard::insert();
       let gateway = gateway("COOKIE-1");
       let target = with_card(sign_in(&gateway.url, GatewayMode::Ask), &card).target;
-      let client = Arc::new(Client::new(&target, false, Caller { uid: CALLER }, None).unwrap());
+      let client = Arc::new(Client::new(&target, false, Caller::fake(CALLER), None).unwrap());
       let issued = || Ticket::issued(&gateway.url, "authcookie=DROPPED".into(), Arc::clone(&client));
       drop(issued());
       gateway.requested(LOGOUT, 1).await;
@@ -3391,7 +3392,7 @@ mod tests {
         password: "hunter2-pw".to_string(),
       });
       v5_request.server = portal.url.clone();
-      let caller = Caller { uid: 4242 };
+      let caller = Caller::fake(4242);
       let vetted = Vetted::connect_auth(&v5_request, caller).unwrap();
       let (converted, flags) = compat_v5::request(&v5_request, &vetted).unwrap();
       let attempt = AttemptInput {

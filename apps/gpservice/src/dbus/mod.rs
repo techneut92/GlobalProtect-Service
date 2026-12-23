@@ -28,8 +28,8 @@ use zbus::message::Header;
 use zbus::names::BusName;
 
 use crate::attempt::{AttemptInput, Machine};
+use crate::caller::Caller;
 use crate::compat_v5;
-use crate::guard::Caller;
 
 pub(crate) use authz::Gate;
 
@@ -224,16 +224,16 @@ impl Clients {
     (busy && self.owner.is_some_and(|owner| owner != uid)) || self.probing.keys().any(|&other| other != uid)
   }
 
-  /// Whether `uid` may read the state: `uid` started the attempt it
-  /// describes, or is root.
-  fn sees(&self, uid: u32) -> bool {
-    uid == 0 || self.owner == Some(uid)
+  /// Whether `caller` may read the state: its user started the attempt it
+  /// describes, or it is root.
+  fn sees(&self, caller: Caller) -> bool {
+    caller.privileged() || self.owner == Some(caller.uid)
   }
 
-  /// Whether `uid` may act on the attempt: none runs, or `uid`
+  /// Whether `caller` may act on the attempt: none runs, or `caller`
   /// [`sees`](Self::sees) it.
-  fn controls(&self, uid: u32, busy: bool) -> bool {
-    !busy || self.sees(uid)
+  fn controls(&self, caller: Caller, busy: bool) -> bool {
+    !busy || self.sees(caller)
   }
 
   fn is_controller(&self, name: &str, attempt: Option<u64>) -> bool {
@@ -337,7 +337,7 @@ impl Core {
 
   /// The state as `caller` may see it: another user's attempt is not shown.
   fn visible(&self, caller: Option<Caller>) -> ServiceState {
-    if caller.is_some_and(|caller| self.clients().sees(caller.uid)) {
+    if caller.is_some_and(|caller| self.clients().sees(caller)) {
       self.machine.current()
     } else {
       ServiceState {
@@ -355,10 +355,7 @@ impl Core {
   fn start(&self, header: &Header<'_>, caller: Caller, input: AttemptInput) -> Result<u64, NotStarted> {
     let mut clients = self.clients();
     if clients.used_by_other(caller.uid, self.machine.busy()) {
-      warn!(
-        "refused a sign-in from uid {} while another user uses the VPN",
-        caller.uid
-      );
+      warn!("refused a sign-in from {caller} while another user uses the VPN");
       return Err(NotStarted::InUse);
     }
     let attempt = self.machine.begin(input).map_err(|_| NotStarted::Busy)?;
@@ -375,10 +372,7 @@ impl Core {
   fn start_probe(&self, caller: Caller) -> Option<Probing> {
     let mut clients = self.clients();
     if clients.used_by_other(caller.uid, self.machine.busy()) {
-      warn!(
-        "refused a probe from uid {} while another user uses the VPN",
-        caller.uid
-      );
+      warn!("refused a probe from {caller} while another user uses the VPN");
       return None;
     }
     *clients.probing.entry(caller.uid).or_default() += 1;
@@ -390,7 +384,7 @@ impl Core {
 
   /// Whether `caller` may act on the attempt by uid, as v5 does.
   fn controls(&self, caller: Caller) -> bool {
-    self.clients().controls(caller.uid, self.machine.busy())
+    self.clients().controls(caller, self.machine.busy())
   }
 
   /// Whether the caller started `attempt`, or the current one.
@@ -408,8 +402,8 @@ impl Core {
   async fn disconnect(&self, header: &Header<'_>, caller: Caller) -> bool {
     let reason = {
       let mut clients = self.clients();
-      if !clients.controls(caller.uid, self.machine.busy()) {
-        warn!("refused a disconnect from uid {} of another user's attempt", caller.uid);
+      if !clients.controls(caller, self.machine.busy()) {
+        warn!("refused a disconnect from {caller} of another user's attempt");
         return false;
       }
       clients.watched = None;

@@ -12,8 +12,9 @@ use zbus::object_server::SignalEmitter;
 
 use super::{Active, Core, IN_USE, INTERFACE_V5, Interface, NotStarted, OBJ_PATH, RESTARTING, Refused, v5_json};
 use crate::attempt::{AttemptInput, Request, TEARDOWN_LIMIT, V5Answer};
+use crate::caller::Caller;
 use crate::compat_v5;
-use crate::guard::{self, Caller, Rejection, Vetted};
+use crate::guard::{self, Rejection, Vetted};
 
 pub(crate) struct Service1 {
   core: Arc<Core>,

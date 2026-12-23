@@ -21,8 +21,8 @@ use log::{info, warn};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::caller::Caller;
 use crate::failure;
-use crate::guard::Caller;
 use crate::session_runtime::DEFAULT_WARNING_SECS;
 use crate::vpn_task::TunnelSpec;
 
@@ -1645,7 +1645,7 @@ pub(crate) mod fake {
     AttemptInput {
       request: Request::SignIn(Box::new(request())),
       flags: AttemptFlags { v5 },
-      caller: Caller { uid: 4242 },
+      caller: Caller::fake(4242),
     }
   }
 

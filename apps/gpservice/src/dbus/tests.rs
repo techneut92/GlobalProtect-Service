@@ -415,7 +415,7 @@ fn another_users_probe_is_refused_while_an_attempt_runs() {
 fn another_users_sign_in_and_probe_wait_for_a_running_probe() {
   block_on(async {
     let front = front(Some(UID));
-    let probing = front.core.start_probe(Caller { uid: UID + 1 }).unwrap();
+    let probing = front.core.start_probe(Caller::fake(UID + 1)).unwrap();
     let msg = call("Any");
     assert!(is_in_use(front.v5.connect(msg.header(), v5_connect(|req| req)).await));
     assert!(is_in_use(front.v5.connect_auth(msg.header(), v5_sign_in()).await));
@@ -425,7 +425,7 @@ fn another_users_sign_in_and_probe_wait_for_a_running_probe() {
       Err(V6Error::Busy(_))
     ));
     assert!(
-      front.core.start_probe(Caller { uid: UID + 1 }).is_some(),
+      front.core.start_probe(Caller::fake(UID + 1)).is_some(),
       "the same user's probe"
     );
     assert_eq!(front.rig.machine.current().attempt, 0);
@@ -442,7 +442,7 @@ fn a_probe_stuck_past_its_reply_keeps_other_users_out_until_its_thread_ends() {
   static SLOTS: ProbeSlots = ProbeSlots::new(1);
   block_on(async {
     let front = front(Some(UID));
-    let probing = front.core.start_probe(Caller { uid: UID + 1 }).unwrap();
+    let probing = front.core.start_probe(Caller::fake(UID + 1)).unwrap();
     let (release, stuck) = std::sync::mpsc::channel::<()>();
     let blocked = move || async move {
       let _ = stuck.recv();

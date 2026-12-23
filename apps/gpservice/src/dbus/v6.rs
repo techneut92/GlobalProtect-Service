@@ -11,8 +11,9 @@ use zbus::object_server::SignalEmitter;
 
 use super::{Active, Core, IN_USE, Interface, NotStarted, RESTARTING, Refused, state_json};
 use crate::attempt::{AnswerError, AttemptFlags, AttemptInput, ExtendError, Request};
+use crate::caller::Caller;
 use crate::cli::VERSION;
-use crate::guard::{self, Caller, Refusal};
+use crate::guard::{self, Refusal};
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "io.github.techneut92.GPService2.Error")]
@@ -170,7 +171,7 @@ impl Service2 {
     self.controller(&header, None)?;
     let answer: PromptAnswer = parse(&answer, "PromptAnswer")?;
     plain_answer(&answer).map_err(|err| {
-      warn!("rejected an answer from uid {}: {}", caller.uid, err.logged());
+      warn!("rejected an answer from {caller}: {}", err.logged());
       V6Error::InvalidRequest(err.to_string())
     })?;
     self.core.machine.answer(prompt_id, answer).map_err(|err| match err {
@@ -218,7 +219,7 @@ impl Service2 {
   /// The tunnel's counters as JSON, `null` unless connected or reconnecting.
   pub(crate) async fn statistics(&self, #[zbus(header)] header: Header<'_>) -> Result<String> {
     let caller = self.core.gate.identify(&header).await.ok();
-    let sees = caller.is_some_and(|caller| self.core.clients().sees(caller.uid));
+    let sees = caller.is_some_and(|caller| self.core.clients().sees(caller));
     let statistics = if sees {
       let machine = self.core.machine.clone();
       self

@@ -580,7 +580,7 @@ fn with_a_cookie() -> AttemptInput {
   AttemptInput {
     request,
     flags: AttemptFlags { v5: true },
-    caller: Caller { uid: CALLER },
+    caller: Caller::fake(CALLER),
   }
 }
 
