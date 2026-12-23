@@ -1,21 +1,27 @@
 //! The native GlobalProtect tunnel: the driver that gives `gpst-core` its
 //! sockets, threads, processes and clock.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 mod clock;
 mod conn;
 mod driver;
+#[cfg_attr(windows, path = "windows/hip.rs")]
 mod hip;
 mod hooks;
 mod identity;
 mod proxy;
+#[cfg_attr(windows, path = "windows/script.rs")]
 mod script;
 mod shared;
 mod spec;
 mod tls;
+#[cfg_attr(windows, path = "windows/tun.rs")]
 mod tun;
 mod udp;
 mod verify;
+#[cfg(windows)]
+#[path = "windows/winsock.rs"]
+mod winsock;
 
 use std::{fmt, sync::Arc, time::Duration, time::Instant};
 

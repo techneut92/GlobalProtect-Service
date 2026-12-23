@@ -1,9 +1,12 @@
 //! What a tunnel is made from, and its checks.
 
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket as TunEnd;
+#[cfg(unix)]
+use std::os::{fd::OwnedFd as TunEnd, unix::fs::PermissionsExt as _};
 use std::{
   fmt, fs,
   net::Ipv6Addr,
-  os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
   path::{Path, PathBuf},
   sync::Arc,
   time::Duration,
@@ -28,6 +31,11 @@ const CLIENT_VERSION: &str = "6.3.0-33";
 const MTU_MIN: u32 = 576;
 /// The shortest interval of dead peer detection a user can set.
 const DPD_MIN: u32 = 2;
+/// The room for an interface's name, with the zero that ends it.
+#[cfg(unix)]
+const NAME_SIZE: usize = libc::IFNAMSIZ;
+#[cfg(windows)]
+const NAME_SIZE: usize = 128;
 
 /// The value of `os-version` when none is set: a short name of the system, the
 /// same with both engines.
@@ -114,9 +122,10 @@ pub enum Network {
   },
   /// A program gets the packets on a socket, whose number is in `VPNFD`.
   Script { program: String },
-  /// One end of a `SOCK_DGRAM` socketpair stands for the device.
+  /// One end of a `SOCK_DGRAM` socketpair stands for the device, or on Windows
+  /// of a pair of UDP sockets.
   #[cfg(feature = "testing")]
-  Injected { fd: OwnedFd, script: Option<PathBuf> },
+  Injected { fd: TunEnd, script: Option<PathBuf> },
 }
 
 impl Spec {
@@ -177,7 +186,7 @@ pub enum Target {
   Program(String),
   #[cfg_attr(not(feature = "testing"), allow(dead_code))]
   Injected {
-    fd: OwnedFd,
+    fd: TunEnd,
     script: Option<PathBuf>,
   },
 }
@@ -320,10 +329,10 @@ fn target(network: Network) -> Result<(Target, Option<String>), SpecError> {
     } => {
       if let Some(interface) = &interface {
         without_nul("interface", Some(interface))?;
-        if interface.len() >= libc::IFNAMSIZ {
+        if interface.len() >= NAME_SIZE {
           return Err(SpecError::new(format!(
             "The interface name is longer than {} bytes",
-            libc::IFNAMSIZ - 1
+            NAME_SIZE - 1
           )));
         }
       }
@@ -354,7 +363,10 @@ fn without_nul(setting: &str, value: Option<&str>) -> Result<(), SpecError> {
 /// A script that is there must be executable. One that is not fails when it
 /// runs, and may be a command line.
 fn check_executable(path: &Path) -> Result<(), SpecError> {
+  #[cfg(unix)]
   let refused = |meta: fs::Metadata| !meta.is_file() || meta.permissions().mode() & 0o111 == 0;
+  #[cfg(windows)]
+  let refused = |meta: fs::Metadata| !meta.is_file();
   if fs::metadata(path).is_ok_and(refused) {
     return Err(SpecError::new(format!("{} is not executable", path.display())));
   }
@@ -634,19 +646,24 @@ mod tests {
       refused(|spec| spec.user_agent = "PAN\r\nX-Header: 1".into()),
       "The user agent contains a control character"
     );
+    // Windows has no such right.
+    #[cfg(unix)]
     assert_eq!(
       refused(|spec| spec.network = device("/etc/passwd")),
       "/etc/passwd is not executable"
     );
-    assert!(refused(|spec| spec.network = device("/etc")).contains("not executable"));
+    let directory = std::env::temp_dir();
+    let directory = refused(|spec| spec.network = device(directory.to_str().unwrap()));
+    assert!(directory.contains("not executable"), "{directory}");
     let long = refused(|spec| {
       spec.network = Network::Device {
-        interface: Some("tun-16-letters!!".into()),
+        interface: Some("x".repeat(NAME_SIZE)),
         script: "/bin/sh".into(),
         dns_domains: None,
       }
     });
-    assert_eq!(long, "The interface name is longer than 15 bytes");
+    let most = if cfg!(windows) { 127 } else { 15 };
+    assert_eq!(long, format!("The interface name is longer than {most} bytes"));
     // A command line is no file, so it can only fail when it runs.
     assert!(check(|spec| spec.network = device("/usr/share/vpnc-script --flag")).is_ok());
     for pin in [

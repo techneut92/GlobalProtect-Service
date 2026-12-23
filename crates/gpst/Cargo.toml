@@ -25,6 +25,14 @@ zeroize = "1"
 [target.'cfg(unix)'.dependencies]
 uzers.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_System_IO",
+  "Win32_System_WindowsProgramming",
+] }
+
 [dev-dependencies]
 gpst = { path = ".", features = ["testing"] }
 gpapi = { path = "../gpapi", features = ["test-support"] }

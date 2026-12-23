@@ -1144,6 +1144,7 @@ dependencies = [
  "tokio",
  "tunnel-types",
  "uzers",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

@@ -1384,6 +1384,10 @@ on openconnect is refused, and nothing goes past the proxy:
   from source for Windows.
 - **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
   it runs on Windows too, as do the tests of `crates/gpst-core`.
+- **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
+  sends no fragments, and what TCP tells of a path. There is no tun adapter, no
+  script and no HIP check there yet. The date in the log line about a client
+  certificate comes from the crate itself, on every system.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `.cargo/config.toml` (new) links the C runtime of Windows statically.

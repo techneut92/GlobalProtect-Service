@@ -1,5 +1,7 @@
 //! An attempt leaves nothing behind, however it ends. A process of its own,
 //! as it counts what the whole process has.
+// It counts what Linux shows of a process in /proc.
+#![cfg(unix)]
 
 #[allow(dead_code)]
 #[path = "l3/logs.rs"]

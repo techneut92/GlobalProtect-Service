@@ -256,31 +256,24 @@ fn name(certificate: &X509Ref) -> String {
 
 /// The seconds until `time`, and its date for the log.
 fn expiry(time: &Asn1TimeRef) -> Option<(i64, String)> {
-  const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-  ];
+  const DAY: i64 = 86_400;
+  /// The first day of 1970 was a Thursday.
+  const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
   let since = |from: &Asn1TimeRef| {
     let diff = from.diff(time).ok()?;
-    Some(i64::from(diff.days) * 86_400 + i64::from(diff.secs))
+    Some(i64::from(diff.days) * DAY + i64::from(diff.secs))
   };
   let left = since(&*Asn1Time::days_from_now(0).ok()?)?;
-  let unix: libc::time_t = since(&*Asn1Time::from_unix(0).ok()?)?;
-  // SAFETY: a tm of zeros is valid, and gmtime_r fills it from a valid time.
-  let tm = unsafe {
-    let mut tm: libc::tm = std::mem::zeroed();
-    (!libc::gmtime_r(&raw const unix, &raw mut tm).is_null()).then_some(tm)?
+  let unix = since(&*Asn1Time::from_unix(0).ok()?)?;
+  let weekday = DAYS.get(usize::try_from(unix.div_euclid(DAY).rem_euclid(7)).ok()?)?;
+  // OpenSSL writes "Oct  5 14:30:05 2026 GMT".
+  let text = time.to_string();
+  let parts: Vec<&str> = text.split_whitespace().collect();
+  let [month, day, clock, year, zone] = parts[..] else {
+    return None;
   };
-  let day = DAYS.get(usize::try_from(tm.tm_wday).ok()?)?;
-  let month = MONTHS.get(usize::try_from(tm.tm_mon).ok()?)?;
-  let year = i64::from(tm.tm_year) + 1900;
-  let date = format!(
-    "{day}, {:02} {month} {year} {:02}:{:02}:{:02} GMT",
-    tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
-  );
-  Some((left, date))
+  Some((left, format!("{weekday}, {day:0>2} {month} {year} {clock} {zone}")))
 }
-
 /// What the signer of one handshake did. The engine learns from it why the
 /// handshake failed, and never asks a token twice that refused the PIN.
 #[derive(Debug)]
@@ -449,6 +442,8 @@ mod tests {
   fn a_date_is_written_in_gmt() {
     let time = Asn1Time::from_unix(1_792_938_605).unwrap();
     assert_eq!(expiry(&time).unwrap().1, "Sun, 25 Oct 2026 14:30:05 GMT");
+    let time = Asn1Time::from_unix(1_791_210_605).unwrap();
+    assert_eq!(expiry(&time).unwrap().1, "Mon, 05 Oct 2026 14:30:05 GMT");
     let time = Asn1Time::from_unix(951_782_400).unwrap();
     let (left, date) = expiry(&time).unwrap();
     assert_eq!(date, "Tue, 29 Feb 2000 00:00:00 GMT");
