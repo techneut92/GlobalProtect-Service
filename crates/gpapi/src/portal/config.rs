@@ -8,10 +8,10 @@ use xmltree::Element;
 
 use crate::{
   credential::{AuthCookieCredential, Credential},
-  error::{PortalError, request_error},
+  error::PortalError,
   gateway::{Gateway, GatewayLoginContext, GatewaySelection, parse_gateways, parse_mfa},
   gp_params::GpParams,
-  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, xml::ElementExt},
+  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
 };
 
 #[derive(Debug, Serialize, Type)]
@@ -175,12 +175,7 @@ pub async fn retrieve_config(
 
   info!("Retrieve the portal config, user_agent: {}", gp_params.user_agent());
 
-  let res = client
-    .post(&url)
-    .form(&params)
-    .send()
-    .await
-    .map_err(|e| request_error(&server, e, gp_params.has_client_identity()))?;
+  let res = send(client.post(&url).form(&params), &server, gp_params).await?;
 
   let res_xml = parse_gp_response(res).await.or_else(|err| {
     if err.status == StatusCode::NOT_FOUND {
@@ -214,7 +209,15 @@ pub async fn retrieve_config(
   let mut prefer_internal = false;
   if let Some(ihd_node) = root.descendant("internal-host-detection") {
     ihd_enabled = true;
-    prefer_internal = internal_host_detect(ihd_node)
+    prefer_internal = match gp_params.proxy() {
+      None => internal_host_detect(ihd_node),
+      // The lookup would go past the proxy, which is there to reach a gateway
+      // from outside.
+      Some(_) => {
+        info!("A proxy is set, so internal-host-detection is skipped and the external gateways are used");
+        false
+      }
+    };
   }
 
   let (mut gateways, internal_gateways) = parse_gateways(&root, prefer_internal).unwrap_or_else(|| {

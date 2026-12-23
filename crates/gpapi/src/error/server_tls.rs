@@ -3,8 +3,8 @@ use std::{error::Error, ffi::c_int, fmt, iter};
 use log::warn;
 use openssl::{error::ErrorStack, x509::X509VerifyResult};
 
-use super::PortalError;
-use crate::utils::pkcs11::TokenError;
+use super::{PortalError, ProxyError};
+use crate::{gp_params::GpParams, utils::pkcs11::TokenError};
 
 /// Why the server's certificate was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,10 +87,12 @@ impl TokenError {
 }
 
 /// The error of a request to `server` that got no answer: the network error,
-/// under the smart-card or TLS failure behind it when there is one.
-pub(crate) fn request_error(server: &str, error: reqwest::Error, has_client_identity: bool) -> anyhow::Error {
+/// under the failure of the smart card, of TLS or of the proxy behind it when
+/// there is one.
+pub(crate) fn request_error(server: &str, error: reqwest::Error, gp_params: &GpParams) -> anyhow::Error {
   warn!("Network error: {error:?}");
-  let cause = cause(&error, has_client_identity);
+  let cause = cause(&error, gp_params.has_client_identity());
+  let proxy = gp_params.proxy().and_then(|proxy| ProxyError::of(proxy, &error));
   let error = anyhow::Error::new(PortalError::NetworkError(error));
   match cause {
     Some(Cause::Token(token)) => error.context(token),
@@ -98,7 +100,10 @@ pub(crate) fn request_error(server: &str, error: reqwest::Error, has_client_iden
       server: server.to_string(),
       kind,
     }),
-    None => error,
+    None => match proxy {
+      Some(proxy) => error.context(proxy),
+      None => error,
+    },
   }
 }
 
@@ -125,7 +130,7 @@ fn cause(error: &(dyn Error + 'static), has_client_identity: bool) -> Option<Cau
 
 /// `error` and its sources, through the errors that I/O errors and rustls
 /// wrap, which their own `source` skips.
-fn sources<'a>(error: &'a (dyn Error + 'static)) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
+pub(super) fn sources<'a>(error: &'a (dyn Error + 'static)) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
   iter::successors(Some(error), |&error| {
     if let Some(io) = error.downcast_ref::<std::io::Error>()
       && let Some(inner) = io.get_ref()
@@ -272,7 +277,8 @@ mod tests {
 
   use super::*;
   use crate::{
-    test_support::{Issued, http_response, issue, serve_tls},
+    test_support::{http_response, serve_tls},
+    testing::{Issued, issue},
     utils::pkcs11::TokenErrorKind,
   };
 
@@ -465,7 +471,7 @@ mod tests {
   #[tokio::test]
   async fn a_server_without_secure_renegotiation_is_told_apart() {
     let refused = request(serve_legacy_renegotiation(), &ca(), None).await;
-    let error = request_error("vpn.test", refused, false);
+    let error = request_error("vpn.test", refused, &GpParams::builder().build());
     assert!(is_legacy_renegotiation(&error), "{error:?}");
     assert_eq!(
       ServerTlsErrorKind::from_error(&error),

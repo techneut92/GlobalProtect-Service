@@ -13,7 +13,7 @@ use crate::{
   gateway::login::{GatewayLogin, gateway_login_with_extend_lifetime},
   gp_params::GpParams,
   session::SessionRequestArgs,
-  utils::{normalize_server, parse_gp_response, redact::redact_xml, xml::ElementExt},
+  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
 };
 
 const EXTEND_SESSION_MESSAGE: &str = "User Session Extension";
@@ -81,16 +81,22 @@ impl SessionContext {
 }
 
 pub async fn extend_session(ctx: &SessionContext) -> anyhow::Result<()> {
-  extend_session_lifetime(ctx).await?;
+  let auth = ctx
+    .extension_auth()
+    .ok_or_else(|| anyhow::anyhow!("Session extension requires retained gateway auth state"))?;
+  let login = gateway_login_with_extend_lifetime(ctx.server(), &auth.credential, &auth.gp_params).await?;
+  validate_extension_login(login)?;
 
   let base_url = normalize_server(ctx.server())?;
-  let client = build_session_client(ctx.session_args())?;
+  let gp_params = session_params(ctx.session_args(), &auth.gp_params);
+  let client = Client::try_from(&gp_params)?;
   let form = build_extend_session_form(ctx)?;
   let url = format!("{base_url}/ssl-vpn/agentmessage.esp");
 
   info!("Sending extend-session request");
 
-  let response = client.post(&url).form(&form).send().await?;
+  let request = client.post(&url).form(&form);
+  let response = send(request, &remove_url_scheme(&base_url), &gp_params).await?;
   let response = parse_gp_response(response).await?;
   let root = Element::parse(response.as_bytes())?;
   let status = parse_extend_session_status(&root, &response)?;
@@ -103,15 +109,6 @@ pub async fn extend_session(ctx: &SessionContext) -> anyhow::Result<()> {
   }
 }
 
-async fn extend_session_lifetime(ctx: &SessionContext) -> anyhow::Result<()> {
-  let auth = ctx
-    .extension_auth()
-    .ok_or_else(|| anyhow::anyhow!("Session extension requires retained gateway auth state"))?;
-
-  let login = gateway_login_with_extend_lifetime(ctx.server(), &auth.credential, &auth.gp_params).await?;
-  validate_extension_login(login)
-}
-
 fn validate_extension_login(login: GatewayLogin) -> anyhow::Result<()> {
   match login {
     GatewayLogin::Authenticated(_) => Ok(()),
@@ -119,7 +116,9 @@ fn validate_extension_login(login: GatewayLogin) -> anyhow::Result<()> {
   }
 }
 
-fn build_session_client(args: &SessionRequestArgs) -> anyhow::Result<Client> {
+/// The parameters of a request beside `login`, which goes the same way and
+/// trusts the same server.
+fn session_params(args: &SessionRequestArgs, login: &GpParams) -> GpParams {
   let mut builder = GpParams::builder();
   builder.user_agent(args.user_agent().as_deref().unwrap_or_default());
   builder.client_os(args.os().unwrap_or_default());
@@ -128,8 +127,10 @@ fn build_session_client(args: &SessionRequestArgs) -> anyhow::Result<Client> {
   builder.certificate(args.certificate());
   builder.sslkey(args.sslkey());
   builder.key_password(args.key_password());
+  builder.proxy(login.proxy().cloned());
+  builder.ignore_tls_errors(login.ignore_tls_errors());
 
-  Client::try_from(&builder.build())
+  builder.build()
 }
 
 fn parse_cookie_form(args: &SessionRequestArgs) -> anyhow::Result<HashMap<String, String>> {
@@ -168,6 +169,8 @@ fn unix_timestamp() -> u64 {
 
 #[cfg(test)]
 mod tests {
+  use tunnel_types::Proxy;
+
   use crate::{gp_params::ClientOs, session::SessionRequestArgs};
 
   use super::*;
@@ -195,6 +198,24 @@ mod tests {
     assert_eq!(form.get("portal").map(String::as_str), Some("vpn.example.com"));
     assert_eq!(form.get("user").map(String::as_str), Some("alice"));
     assert_eq!(form.get("preferred-ip").map(String::as_str), Some("10.0.0.10"));
+  }
+
+  #[test]
+  fn a_request_beside_the_login_trusts_and_travels_as_the_login_did() {
+    let proxy = Proxy::parse("http://proxy.example.com:3128").unwrap();
+    for (ignore, proxy) in [
+      (false, None),
+      (true, None),
+      (false, Some(proxy.clone())),
+      (true, Some(proxy)),
+    ] {
+      let login = GpParams::builder()
+        .ignore_tls_errors(ignore)
+        .proxy(proxy.clone())
+        .build();
+      let params = session_params(&build_session_args(), &login);
+      assert_eq!((params.ignore_tls_errors(), params.proxy()), (ignore, proxy.as_ref()));
+    }
   }
 
   #[test]

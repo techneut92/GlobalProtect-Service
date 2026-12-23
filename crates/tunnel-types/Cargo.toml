@@ -1,0 +1,19 @@
+[package]
+name = "tunnel-types"
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# For the tests of other crates; never in a normal build.
+testing = []
+
+[dependencies]
+libc = "0.2"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

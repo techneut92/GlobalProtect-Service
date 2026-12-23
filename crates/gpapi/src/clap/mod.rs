@@ -14,9 +14,7 @@ pub fn handle_error(err: anyhow::Error, args: &impl Args) {
   eprintln!("\nError: {:?}", err);
 
   if is_legacy_renegotiation(&err) && !args.fix_openssl() {
-    eprintln!("\nRe-run it with the `--fix-openssl` option to work around this issue, e.g.:\n");
-    let args = std::env::args().collect::<Vec<_>>();
-    eprintln!("{} --fix-openssl {}\n", args[0], args[1..].join(" "));
+    suggest("--fix-openssl", "to work around this issue");
   }
 
   let server_certificate = matches!(
@@ -24,10 +22,16 @@ pub fn handle_error(err: anyhow::Error, args: &impl Args) {
     Some(ServerTlsErrorKind::ServerCertificate(_))
   );
   if server_certificate && !args.ignore_tls_errors() {
-    eprintln!("\nRe-run it with the `--ignore-tls-errors` option to ignore the certificate error, e.g.:\n");
-    let args = std::env::args().collect::<Vec<_>>();
-    eprintln!("{} --ignore-tls-errors {}\n", args[0], args[1..].join(" "));
+    suggest("--ignore-tls-errors", "to ignore the certificate error");
   }
+}
+
+/// Repeats none of the arguments: they can hold a password, a PIN or a cookie.
+fn suggest(option: &str, purpose: &str) {
+  let program = std::env::args_os().next().unwrap_or_default();
+  let program = program.to_string_lossy();
+  eprintln!("\nRe-run it with the `{option}` option before the other arguments {purpose}:\n");
+  eprintln!("{program} {option} ...\n");
 }
 
 #[derive(Debug)]

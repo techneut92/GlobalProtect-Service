@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
 use log::{info, warn};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
 use xmltree::Element;
 
 use crate::{
   gp_params::GpParams,
   process::hip_launcher::HipLauncher,
-  utils::{normalize_server, redact::redact_xml, xml::ElementExt},
+  utils::{normalize_server, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
 };
 
 struct HipReporter<'a> {
@@ -67,7 +67,7 @@ impl HipReporter<'_> {
 
     let params = merge_cookie_params(self.cookie, &params)?;
 
-    let res = self.client.post(&config_url).form(&params).send().await?;
+    let res = self.send(self.client.post(&config_url).form(&params)).await?;
     let res_xml = res.error_for_status()?.text().await?;
     let root = Element::parse(res_xml.as_bytes())?;
 
@@ -79,6 +79,10 @@ impl HipReporter<'_> {
     Ok(ip.to_string())
   }
 
+  async fn send(&self, request: RequestBuilder) -> anyhow::Result<Response> {
+    send(request, &remove_url_scheme(&self.server), self.gp_params).await
+  }
+
   async fn check_hip(&self, client_ip: &str) -> anyhow::Result<bool> {
     let url = format!("{}/ssl-vpn/hipreportcheck.esp", self.server);
     let mut params = HashMap::new();
@@ -88,7 +92,7 @@ impl HipReporter<'_> {
     params.insert("md5", self.md5);
 
     let params = merge_cookie_params(self.cookie, &params)?;
-    let res = self.client.post(&url).form(&params).send().await?;
+    let res = self.send(self.client.post(&url).form(&params)).await?;
     let res_xml = res.error_for_status()?.text().await?;
 
     is_hip_needed(&res_xml)
@@ -115,7 +119,7 @@ impl HipReporter<'_> {
     params.insert("report", report);
 
     let params = merge_cookie_params(self.cookie, &params)?;
-    let res = self.client.post(&url).form(&params).send().await?;
+    let res = self.send(self.client.post(&url).form(&params)).await?;
     let res_xml = res.error_for_status()?.text().await?;
 
     info!("HIP check response: {}", redact_xml(res_xml.as_bytes()));
