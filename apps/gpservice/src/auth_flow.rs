@@ -1240,12 +1240,12 @@ mod tests {
 
   use gp_protocol::{
     AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, SecretBytes,
-    ServiceState, SessionWarning, TunnelOptions, VpnState,
+    ServiceState, SessionWarning, TunnelEngine, TunnelOptions, TunnelRekey, VpnState,
   };
   use gpapi::error::TokenErrorKind;
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
   use tokio::sync::mpsc;
-  use tunnel_types::{ConnectEnd, Engine};
+  use tunnel_types::{ConnectEnd, Engine, RekeyPolicy};
 
   use super::*;
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
@@ -2548,8 +2548,8 @@ mod tests {
       hip: true,
       gateway_ip: IpPreference::Ipv6,
       auto_extend_session: false,
-      engine: None,
-      rekey: None,
+      engine: Some(TunnelEngine::Native),
+      rekey: Some(TunnelRekey::Seconds(3600)),
     };
     let certificate = ClientCertificate::Pkcs11 {
       uri: "pkcs11:token=PIV;id=%01".to_string(),
@@ -2578,6 +2578,8 @@ mod tests {
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.local_hostname.as_deref(), Some("laptop"));
     assert_eq!(spec.gateway_ip_family, 6);
+    assert_eq!(spec.requested.engine, Some(Engine::Native));
+    assert_eq!(spec.requested.rekey, RekeyPolicy::every(3600));
     assert_eq!(spec.os.as_deref(), Some("linux"));
     assert_eq!(spec.os_version.as_deref(), Some("Fedora 44"));
     assert_eq!(

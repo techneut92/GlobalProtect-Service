@@ -13,7 +13,6 @@ use std::{
     unix::{ffi::OsStrExt, fs::MetadataExt},
   },
   path::{Path, PathBuf},
-  time::Duration,
 };
 
 use crate::{Engine, RekeyPolicy, host_port};
@@ -23,7 +22,6 @@ pub const PATH: &str = "/etc/gpservice/tunnel.conf";
 const DIRECTORIES: [&str; 2] = ["etc", "gpservice"];
 const NAME: &str = "tunnel.conf";
 const MAX_LEN: u64 = 4096;
-const REKEY_SECONDS: std::ops::RangeInclusive<u64> = 60..=86_400;
 
 /// Where the path of the file starts and who must own it: `/` and root, or a
 /// temporary tree in a test.
@@ -51,6 +49,13 @@ pub struct EngineSettings {
   pub rekey: Option<RekeyPolicy>,
   /// `native = off`.
   pub native_off: bool,
+}
+
+/// What the request of an attempt asks for; None leaves it to the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Requested {
+  pub engine: Option<Engine>,
+  pub rekey: Option<RekeyPolicy>,
 }
 
 /// What decided a part of a [`Choice`].
@@ -99,21 +104,22 @@ impl fmt::Display for Choice {
 impl EngineSettings {
   /// The choice for an attempt on `server`, an address as `host_port` reads
   /// it, whose request asked for `requested`.
-  pub fn choose(&self, server: &str, requested: Option<Engine>) -> Choice {
+  pub fn choose(&self, server: &str, requested: Requested) -> Choice {
     let listed = || {
       let host = host(server);
       self.gateways.as_ref().is_none_or(|gateways| gateways.contains(&host))
     };
-    let (engine, engine_from) = match (self.native_off, requested, self.engine) {
+    let (engine, engine_from) = match (self.native_off, requested.engine, self.engine) {
       (true, ..) => (Engine::Openconnect, Source::NativeOff),
       (false, Some(engine), _) => (engine, Source::Request),
       (false, None, Some(engine)) if listed() => (engine, Source::File),
       (false, None, Some(_)) => (Engine::default(), Source::NotListed),
       (false, None, None) => (Engine::default(), Source::Default),
     };
-    let (rekey, rekey_from) = match self.rekey {
-      Some(rekey) => (rekey, Source::File),
-      None => (RekeyPolicy::default(), Source::Default),
+    let (rekey, rekey_from) = match (requested.rekey, self.rekey) {
+      (Some(rekey), _) => (rekey, Source::Request),
+      (None, Some(rekey)) => (rekey, Source::File),
+      (None, None) => (RekeyPolicy::default(), Source::Default),
     };
     Choice {
       engine,
@@ -307,9 +313,8 @@ fn rekey(value: &str) -> Result<RekeyPolicy, &'static str> {
   let named = [RekeyPolicy::Openconnect, RekeyPolicy::Lifetime, RekeyPolicy::Off]
     .into_iter()
     .find(|policy| policy.to_string() == value);
-  let seconds = || value.parse().ok().filter(|seconds| REKEY_SECONDS.contains(seconds));
   named
-    .or_else(|| seconds().map(|seconds| RekeyPolicy::Interval(Duration::from_secs(seconds))))
+    .or_else(|| RekeyPolicy::every(value.parse().ok()?))
     .ok_or("rekey is openconnect, lifetime, off or a number of seconds from 60 to 86400")
 }
 
@@ -323,7 +328,10 @@ fn native_off(value: &str) -> Result<bool, &'static str> {
 
 #[cfg(test)]
 mod tests {
-  use std::os::unix::fs::{PermissionsExt, symlink};
+  use std::{
+    os::unix::fs::{PermissionsExt, symlink},
+    time::Duration,
+  };
 
   use tempfile::TempDir;
 
@@ -397,6 +405,10 @@ mod tests {
       engine: Some(Engine::Native),
       ..EngineSettings::default()
     }
+  }
+
+  fn requested(engine: Option<Engine>, rekey: Option<RekeyPolicy>) -> Requested {
+    Requested { engine, rekey }
   }
 
   #[test]
@@ -503,7 +515,7 @@ mod tests {
       let (settings, warned) = read(&Tree::with(format!("engine = native\ngateways = {list}")).anchor);
       assert_eq!(settings.gateways.as_deref().unwrap(), hosts, "{list}");
       assert_eq!(warned.len(), warnings, "{warned:?}");
-      let choice = settings.choose("vpn1.example.com", None);
+      let choice = settings.choose("vpn1.example.com", Requested::default());
       assert_eq!(
         (choice.engine, choice.engine_from),
         (Engine::Openconnect, Source::NotListed)
@@ -621,7 +633,7 @@ mod tests {
     };
     let nothing = EngineSettings::default;
     let (openconnect, native_engine) = (Engine::Openconnect, Engine::Native);
-    for (settings, requested, engine, from) in [
+    for (settings, asked, engine, from) in [
       (nothing(), None, Engine::default(), Source::Default),
       (nothing(), Some(native_engine), native_engine, Source::Request),
       (native(), None, native_engine, Source::File),
@@ -641,13 +653,15 @@ mod tests {
       ),
       (off(nothing()), None, openconnect, Source::NativeOff),
       (off(native()), None, openconnect, Source::NativeOff),
+      (off(nothing()), Some(native_engine), openconnect, Source::NativeOff),
       (off(native()), Some(native_engine), openconnect, Source::NativeOff),
+      (off(nothing()), Some(openconnect), openconnect, Source::NativeOff),
     ] {
-      let choice = settings.choose(GATEWAY, requested);
+      let choice = settings.choose(GATEWAY, requested(asked, None));
       assert_eq!(
         (choice.engine, choice.engine_from),
         (engine, from),
-        "{settings:?} {requested:?}"
+        "{settings:?} {asked:?}"
       );
       assert_eq!(
         (choice.rekey, choice.rekey_from),
@@ -657,23 +671,79 @@ mod tests {
   }
 
   #[test]
+  fn the_rekey_policy_of_the_request_goes_before_the_file_and_the_default() {
+    let (lifetime, off) = (RekeyPolicy::Lifetime, RekeyPolicy::Off);
+    for (file, asked, rekey, from) in [
+      (None, None, RekeyPolicy::Openconnect, Source::Default),
+      (Some(lifetime), None, lifetime, Source::File),
+      (None, Some(off), off, Source::Request),
+      (Some(lifetime), Some(off), off, Source::Request),
+      (
+        Some(lifetime),
+        Some(RekeyPolicy::Openconnect),
+        RekeyPolicy::Openconnect,
+        Source::Request,
+      ),
+    ] {
+      // The engine and its list of gateways say nothing about the policy.
+      for engine in [None, Some(Engine::Openconnect), Some(Engine::Native)] {
+        let settings = EngineSettings {
+          gateways: Some(vec!["vpn2.example.com".to_string()]),
+          rekey: file,
+          ..native()
+        };
+        let choice = settings.choose(GATEWAY, requested(engine, asked));
+        assert_eq!(
+          (choice.rekey, choice.rekey_from),
+          (rekey, from),
+          "{file:?} {asked:?} {engine:?}"
+        );
+      }
+    }
+  }
+
+  #[test]
   fn a_choice_reads_as_the_log_shows_it() {
     let rekey = EngineSettings {
       rekey: Some(RekeyPolicy::Lifetime),
       ..native()
     };
-    assert_eq!(
-      rekey.choose(GATEWAY, None).to_string(),
-      "native (from tunnel.conf), rekey lifetime (from tunnel.conf)"
-    );
-    assert_eq!(
-      native().choose(GATEWAY, None).to_string(),
-      "native (from tunnel.conf), rekey openconnect (from the default)"
-    );
-    assert_eq!(
-      EngineSettings::default().choose(GATEWAY, None).to_string(),
-      "openconnect (from the default)"
-    );
+    let off = EngineSettings {
+      native_off: true,
+      ..native()
+    };
+    let nothing = EngineSettings::default();
+    let asked = Some(Engine::Native);
+    for (settings, requested, text) in [
+      (
+        &rekey,
+        requested(None, None),
+        "native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
+      ),
+      (
+        &native(),
+        requested(None, None),
+        "native (from tunnel.conf), rekey openconnect (from the default)",
+      ),
+      (&nothing, requested(None, None), "openconnect (from the default)"),
+      (
+        &rekey,
+        requested(asked, None),
+        "native (from the request), rekey lifetime (from tunnel.conf)",
+      ),
+      (
+        &nothing,
+        requested(asked, RekeyPolicy::every(3600)),
+        "native (from the request), rekey 3600 (from the request)",
+      ),
+      (
+        &off,
+        requested(asked, Some(RekeyPolicy::Off)),
+        "openconnect (from native = off in tunnel.conf)",
+      ),
+    ] {
+      assert_eq!(settings.choose(GATEWAY, requested).to_string(), text);
+    }
   }
 
   #[test]

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use gp_protocol::{
   CertificateReason, Extension, Failure, FailureKind, IpPreference, Secret, SessionInfo, SessionWarning, TunnelAddress,
-  TunnelConfiguration, TunnelOptions, TunnelStatistics, TunnelTransport,
+  TunnelConfiguration, TunnelEngine, TunnelOptions, TunnelRekey, TunnelStatistics, TunnelTransport,
 };
 use gpapi::utils::pkcs11::TokenErrorKind;
 use log::{info, warn};
@@ -24,7 +24,7 @@ use openconnect::{
   VpnBuilder, VpnSessionInfo,
 };
 use tokio::sync::{mpsc, watch};
-use tunnel_types::settings_file::{self, Anchor, EngineSettings};
+use tunnel_types::settings_file::{self, Anchor, EngineSettings, Requested};
 use tunnel_types::{Engine, RekeyPolicy, host_port};
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
@@ -57,6 +57,8 @@ const RESUME_PIN_TRIES: u32 = 10;
 /// from `vetted` only.
 #[derive(Debug, Clone)]
 pub(crate) struct TunnelSpec {
+  /// What the sign-in request asks of the next two.
+  pub requested: Requested,
   /// Chosen once per attempt, as it starts.
   pub engine: Engine,
   /// For the native engine; openconnect has its own.
@@ -103,6 +105,7 @@ pub(crate) struct PortalSession {
 impl TunnelSpec {
   pub(crate) fn new(gateway: impl Into<String>, cookie: Secret, vetted: Vetted) -> Self {
     Self {
+      requested: Requested::default(),
       engine: Engine::default(),
       rekey: RekeyPolicy::default(),
       gateway: gateway.into(),
@@ -132,6 +135,13 @@ impl TunnelSpec {
 
   /// The tunnel options of a sign-in request.
   pub(crate) fn with_options(mut self, options: &TunnelOptions) -> Self {
+    self.requested = Requested {
+      engine: options.engine.map(|engine| match engine {
+        TunnelEngine::Openconnect => Engine::Openconnect,
+        TunnelEngine::Native => Engine::Native,
+      }),
+      rekey: options.rekey.map(rekey_policy),
+    };
     self.hip = options.hip;
     if options.reconnect_timeout_secs > 0 {
       self.reconnect_timeout = options.reconnect_timeout_secs;
@@ -145,6 +155,23 @@ impl TunnelSpec {
     self.dns_domains = options.dns_domains.clone();
     self.gateway_ip_family = ip_family(options.gateway_ip);
     self
+  }
+}
+
+fn rekey_policy(rekey: TunnelRekey) -> RekeyPolicy {
+  match rekey {
+    TunnelRekey::Openconnect => RekeyPolicy::Openconnect,
+    TunnelRekey::Lifetime => RekeyPolicy::Lifetime,
+    TunnelRekey::Off => RekeyPolicy::Off,
+    TunnelRekey::Seconds(seconds) => RekeyPolicy::every(seconds.into()).unwrap_or_else(|| {
+      warn!(
+        "The request asks for new tunnel keys every {seconds} seconds, which is not from {} to {}; using the \
+         openconnect policy",
+        RekeyPolicy::SECONDS.start(),
+        RekeyPolicy::SECONDS.end()
+      );
+      RekeyPolicy::Openconnect
+    }),
   }
 }
 
@@ -524,7 +551,7 @@ impl VpnTunnel {
     mut spec: TunnelSpec,
     events: mpsc::UnboundedSender<TunnelEvent>,
   ) -> Result<Arc<Run>, Failure> {
-    let choice = self.host.engine_settings().choose(&spec.gateway, None);
+    let choice = self.host.engine_settings().choose(&spec.gateway, spec.requested);
     info!("Attempt {attempt}: tunnel engine {choice}");
     (spec.engine, spec.rekey) = (choice.engine, choice.rekey);
     let engine = spec.engine;

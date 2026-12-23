@@ -151,6 +151,7 @@ fn adapted(name: &str, v5: &v5::ConnectAuthRequest, v6: &ConnectAuthRequest) {
   assert_eq!(tunnel.hip, args.hip(), "{name}");
   assert_eq!(tunnel.gateway_ip, IpPreference::Auto, "{name}");
   assert!(!tunnel.auto_extend_session, "{name}");
+  assert_eq!((tunnel.engine, tunnel.rekey), (None, None), "{name}");
 }
 
 /// Every v5 `ConnectAuth` adapts, but the certificate-only one, which is

@@ -808,8 +808,21 @@ fn settings_in(text: Option<&str>, mode: u32, owner_differs: bool) -> EngineSett
   })
 }
 
+/// The tunnel options of a request with this engine and this rekey policy.
+fn asking(engine: Option<TunnelEngine>, rekey: Option<TunnelRekey>) -> TunnelOptions {
+  TunnelOptions {
+    engine,
+    rekey,
+    ..fake::request().tunnel
+  }
+}
+
 /// The engine that an attempt with `settings` starts, and its rekey policy.
 fn started(settings: EngineSettings) -> (Engine, RekeyPolicy) {
+  started_with(settings, &asking(None, None))
+}
+
+fn started_with(settings: EngineSettings, options: &TunnelOptions) -> (Engine, RekeyPolicy) {
   let (openconnect, native) = (Arc::<FakeOpenconnect>::default(), Arc::<FakeOpenconnect>::default());
   let engines = Engines {
     openconnect: Arc::clone(&openconnect) as _,
@@ -818,7 +831,8 @@ fn started(settings: EngineSettings) -> (Engine, RekeyPolicy) {
   let host = Arc::new(FakeHost::new());
   *locked(&host.settings) = settings;
   let tunnel = VpnTunnel::with(Arc::new(engines), host);
-  let run = tunnel.launch(1, spec(), mpsc::unbounded_channel().0).unwrap();
+  let spec = spec().with_options(options);
+  let run = tunnel.launch(1, spec, mpsc::unbounded_channel().0).unwrap();
   if let Some(link) = &run.slot().link {
     link.disconnect();
   }
@@ -873,6 +887,92 @@ fn the_engine_follows_the_file() {
 }
 
 #[test]
+fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
+  let native = Some("engine = native\nrekey = lifetime\n");
+  let elsewhere = Some("engine = native\ngateways = other.example.com\nrekey = lifetime\n");
+  let off = Some("engine = native\nrekey = lifetime\nnative = off\n");
+  let (openconnect_engine, native_engine) = (Some(TunnelEngine::Openconnect), Some(TunnelEngine::Native));
+  let seconds = |seconds| Some(TunnelRekey::Seconds(seconds));
+  let every = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
+  for (text, engine, rekey, expected) in [
+    (None, None, None, (Engine::Openconnect, RekeyPolicy::Openconnect)),
+    (None, native_engine, None, (Engine::Native, RekeyPolicy::Openconnect)),
+    (
+      None,
+      native_engine,
+      Some(TunnelRekey::Off),
+      (Engine::Native, RekeyPolicy::Off),
+    ),
+    (native, None, None, (Engine::Native, RekeyPolicy::Lifetime)),
+    (native, native_engine, None, (Engine::Native, RekeyPolicy::Lifetime)),
+    (native, None, seconds(3600), (Engine::Native, every(3600))),
+    (
+      native,
+      None,
+      Some(TunnelRekey::Openconnect),
+      (Engine::Native, RekeyPolicy::Openconnect),
+    ),
+    (
+      native,
+      openconnect_engine,
+      None,
+      (Engine::Openconnect, RekeyPolicy::Lifetime),
+    ),
+    (elsewhere, None, None, (Engine::Openconnect, RekeyPolicy::Lifetime)),
+    (
+      elsewhere,
+      native_engine,
+      Some(TunnelRekey::Lifetime),
+      (Engine::Native, RekeyPolicy::Lifetime),
+    ),
+    (
+      off,
+      native_engine,
+      Some(TunnelRekey::Off),
+      (Engine::Openconnect, RekeyPolicy::Off),
+    ),
+    // The bounds of the file, and what is outside them does not go on to it.
+    (native, None, seconds(60), (Engine::Native, every(60))),
+    (native, None, seconds(86_400), (Engine::Native, every(86_400))),
+    (native, None, seconds(0), (Engine::Native, RekeyPolicy::Openconnect)),
+    (native, None, seconds(59), (Engine::Native, RekeyPolicy::Openconnect)),
+    (
+      native,
+      None,
+      seconds(86_401),
+      (Engine::Native, RekeyPolicy::Openconnect),
+    ),
+    (
+      native,
+      None,
+      seconds(u32::MAX),
+      (Engine::Native, RekeyPolicy::Openconnect),
+    ),
+  ] {
+    let started = started_with(settings_in(text, 0o644, false), &asking(engine, rekey));
+    assert_eq!(started, expected, "{text:?} {engine:?} {rekey:?}");
+  }
+}
+
+/// The value of the request is the key of its line in the log.
+#[test]
+fn a_rekey_interval_out_of_range_is_warned_about() {
+  keep_log();
+  for (seconds, warned) in [(86_390, false), (990_010, true), (17, true)] {
+    let options = asking(Some(TunnelEngine::Native), Some(TunnelRekey::Seconds(seconds)));
+    started_with(EngineSettings::default(), &options);
+    let expected = warned.then(|| {
+      format!(
+        "WARN The request asks for new tunnel keys every {seconds} seconds, which is not from 60 to 86400; using the \
+         openconnect policy"
+      )
+    });
+    let lines = logged(&format!("new tunnel keys every {seconds} seconds"));
+    assert_eq!(lines, Vec::from_iter(expected));
+  }
+}
+
+#[test]
 fn the_default_engine_is_the_one_released() {
   assert_eq!(started(EngineSettings::default()).0, Engine::Openconnect);
 }
@@ -891,23 +991,50 @@ fn a_tunnel_conf_not_owned_by_root_or_writable_by_others_is_ignored() {
 #[test]
 fn the_log_names_the_engine_and_where_it_comes_from() {
   keep_log();
-  for (attempt, text, expected) in [
-    (990_001, None, "openconnect (from the default)"),
+  let native = Some(TunnelEngine::Native);
+  for (attempt, text, options, expected) in [
+    (990_001, None, asking(None, None), "openconnect (from the default)"),
     (
       990_002,
       Some("engine = native\nrekey = lifetime\n"),
+      asking(None, None),
       "native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
+    ),
+    (
+      990_003,
+      Some("rekey = lifetime\n"),
+      asking(native, None),
+      "native (from the request), rekey lifetime (from tunnel.conf)",
+    ),
+    (
+      990_004,
+      Some("engine = native\n"),
+      asking(None, Some(TunnelRekey::Seconds(3600))),
+      "native (from tunnel.conf), rekey 3600 (from the request)",
+    ),
+    (
+      990_005,
+      Some("native = off\n"),
+      asking(native, Some(TunnelRekey::Off)),
+      "openconnect (from native = off in tunnel.conf)",
+    ),
+    (
+      990_006,
+      Some("engine = native\n"),
+      asking(Some(TunnelEngine::Openconnect), None),
+      "openconnect (from the request)",
     ),
   ] {
     let engine = Arc::new(FakeOpenconnect::default());
     let host = FakeHost::new();
     *locked(&host.settings) = settings_in(text, 0o644, false);
     let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
-    let run = tunnel.launch(attempt, spec(), mpsc::unbounded_channel().0).unwrap();
+    let spec = spec().with_options(&options);
+    let run = tunnel.launch(attempt, spec, mpsc::unbounded_channel().0).unwrap();
     if let Some(link) = &run.slot().link {
       link.disconnect();
     }
-    let name = if attempt == 990_001 { "openconnect" } else { "native" };
+    let name = expected.split_once(' ').unwrap().0;
     assert_eq!(
       logged(&format!("Attempt {attempt}: t"))[..2],
       [

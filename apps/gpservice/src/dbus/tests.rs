@@ -12,6 +12,7 @@ use gp_protocol::{
   AuthPrompt, ConnectedInfo, DisconnectReason, Extension, FailureKind, Gateway, PromptAnswer, RejectedField, Secret,
   ServiceState, SessionInfo, SessionWarning, TunnelAddress, TunnelTransport, VpnState,
 };
+use serde_json::json;
 use tokio::sync::Notify;
 use zbus::message::Message;
 use zbus::object_server::Interface as _;
@@ -822,6 +823,54 @@ fn v6_requests_are_checked_before_an_attempt_starts() {
     let refused = front.v6.probe(msg.header(), "[]".into()).await;
     assert!(matches!(refused, Err(V6Error::InvalidRequest(_))), "{refused:?}");
     assert_eq!(front.rig.machine.current().attempt, 0);
+  });
+}
+
+/// Never the default engine or policy in the place of the one asked for.
+#[test]
+fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
+  block_on(async {
+    let front = front(Some(UID));
+    let msg = call("ConnectAuth");
+    let with = |field: &str, value: serde_json::Value| {
+      let mut request = serde_json::to_value(fake::request()).unwrap();
+      request["tunnel"][field] = value;
+      request.to_string()
+    };
+    for (field, value) in [
+      ("engine", json!("wireguard")),
+      ("engine", json!("Native")),
+      ("engine", json!("")),
+      ("engine", json!(1)),
+      ("rekey", json!("soon")),
+      ("rekey", json!(3600)),
+      ("rekey", json!({"seconds": -60})),
+      ("rekey", json!({"seconds": 4_294_967_296_u64})),
+      ("rekey", json!({"minutes": 60})),
+    ] {
+      let refused = front.v6.connect_auth(msg.header(), with(field, value.clone())).await;
+      let Err(V6Error::InvalidRequest(said)) = refused else {
+        panic!("{field} {value}: {refused:?}");
+      };
+      assert!(said.starts_with("invalid ConnectAuthRequest: "), "{said}");
+      assert_eq!(front.rig.machine.current().attempt, 0, "{field} {value}");
+    }
+
+    let mut attempt = 0;
+    for (field, value) in [
+      ("engine", json!("openconnect")),
+      ("engine", json!("native")),
+      ("engine", json!(null)),
+      ("rekey", json!("lifetime")),
+      // Out of range, which costs the policy and not the connection.
+      ("rekey", json!({"seconds": 5})),
+    ] {
+      attempt += 1;
+      let taken = front.v6.connect_auth(msg.header(), with(field, value.clone())).await;
+      assert_eq!(taken.unwrap(), attempt, "{field} {value}");
+      front.rig.step(Step::Fail(FailureKind::PortalRejected));
+      settle().await;
+    }
   });
 }
 

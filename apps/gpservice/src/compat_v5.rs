@@ -516,6 +516,7 @@ pub(crate) mod tests {
         assert_eq!(converted.tunnel.reconnect_timeout_secs, 120);
         assert!(converted.tunnel.no_dtls && converted.tunnel.hip);
         assert_eq!(converted.tunnel.dns_domains, ["corp.example.com"]);
+        assert_eq!((converted.tunnel.engine, converted.tunnel.rekey), (None, None));
         assert_eq!(
           converted.tunnel.vpnc_script.as_deref(),
           Some("/usr/libexec/vpnc-script")
@@ -624,6 +625,7 @@ pub(crate) mod tests {
     assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip && !spec.no_xmlpost);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 0);
+    assert_eq!(spec.requested, Default::default(), "protocol 5 has no engine");
     assert_eq!(spec.host_id, None, "the cookie comes from a sign-in elsewhere");
     assert_eq!(spec.peer_cert_pin, None);
     assert_eq!(spec.portal, Default::default(), "the service does not extend it");
