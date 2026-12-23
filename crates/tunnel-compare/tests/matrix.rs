@@ -135,6 +135,36 @@ struct Intended {
 }
 
 const INTENDED: &[Intended] = &[
+  // §6.3: "The gateway did not answer {what} within 30 s" for "Failed
+  // select()" and what openconnect makes of it.
+  Intended {
+    scenarios: &["silent_at_handshake", "silent_at_getconfig", "silent_at_hip_check"],
+    what: &["last error line"],
+  },
+  // §6.3: openconnect names Basic authentication at a 401, whatever the
+  // gateway asked for.
+  Intended {
+    scenarios: &["unauthorized_at_a_reconnect"],
+    what: &["last error line"],
+  },
+  // §6.3: the engine names the pause, and nothing after a stop.
+  Intended {
+    scenarios: &[
+      "pause_at_handshake",
+      "pause_at_getconfig",
+      "pause_at_hip_check",
+      "disconnect_at_handshake",
+      "disconnect_at_getconfig",
+      "disconnect_at_hip_check",
+    ],
+    what: &["last error line"],
+  },
+  // §6.3: openconnect tries the check again on a new connection, for which no
+  // time is left, or which the pause or the stop fails at once.
+  Intended {
+    scenarios: &["silent_at_hip_check", "pause_at_hip_check", "disconnect_at_hip_check"],
+    what: &["events"],
+  },
   // §3.18, N6: no route to the private gateway on a full tunnel.
   Intended {
     scenarios: &[
@@ -255,7 +285,10 @@ fn unintended(scenario: &str, findings: Vec<(String, String)>) -> Vec<String> {
 fn a_listed_difference_has_to_show_and_covers_no_other() {
   let finding = |what: &str| (what.to_owned(), format!("{what}: 1, not 2"));
   let listed = ["requests", "events", "mtu", "INTERNAL_IP4_MTU", "last error line"];
-  let routes = INTENDED[0].what;
+  let routes = INTENDED
+    .iter()
+    .find(|intended| intended.what.contains(&"CISCO_SPLIT_INC"));
+  let routes = routes.unwrap().what;
   let all = || -> Vec<_> { listed.iter().chain(routes).map(|what| finding(what)).collect() };
   assert_eq!(unintended("nlb_on_tls", all()), [""; 0]);
   let mut more = all();
