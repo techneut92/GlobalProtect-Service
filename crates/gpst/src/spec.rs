@@ -14,7 +14,7 @@ use gpapi::utils::{
   redact::redact_pkcs11_pin,
 };
 use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, VerifyPolicy};
-use tunnel_types::RekeyPolicy;
+use tunnel_types::{RekeyPolicy, settings_file::TO_USE_OPENCONNECT};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -72,6 +72,9 @@ pub struct Spec {
   pub ip_family: IpFamily,
   pub rekey: RekeyPolicy,
   pub network: Network,
+  /// What the user can do about a gateway that the engine cannot serve. It
+  /// ends that line in the log and in `Tunnel::last_error_line`.
+  pub advice: &'static str,
 }
 
 pub enum ClientCert {
@@ -137,6 +140,7 @@ impl Spec {
       ip_family: IpFamily::System,
       rekey: RekeyPolicy::default(),
       network,
+      advice: TO_USE_OPENCONNECT,
     }
   }
 }
@@ -182,6 +186,7 @@ pub struct Checked {
   pub target: Target,
   /// The settings as the log shows them.
   pub settings: Vec<String>,
+  pub advice: &'static str,
 }
 
 impl Checked {
@@ -208,6 +213,7 @@ impl Checked {
       ip_family,
       rekey,
       network,
+      advice,
     } = spec;
     let has_nul = cookie.contains('\0');
     let cookie = Cookie::new(cookie);
@@ -267,6 +273,7 @@ impl Checked {
       identity: client_cert.map(source).transpose()?,
       hip,
       target,
+      advice,
     })
   }
 }

@@ -29,7 +29,7 @@ pub use tunnel_types::{
 };
 
 use driver::{Driver, OnConnected};
-use gpapi::utils::pkcs11::TokenErrorKind;
+use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use gpst_core::{Failure, Line};
 use identity::{NoIdentity, Refused, Source};
 use log::{debug, info, warn};
@@ -90,13 +90,14 @@ impl Tunnel {
       *present = Arc::clone(replaced);
     }
     let roots = hooks.roots.take().unwrap_or_else(system_roots);
+    let shared = Shared::new(checked.advice);
     Ok(Tunnel {
       checked,
       identity: identity.map(Arc::new),
       roots: roots.into(),
       hooks,
       refused: Refused::default(),
-      shared: Shared::default(),
+      shared,
     })
   }
 
@@ -254,6 +255,13 @@ impl Tunnel {
   /// the same PIN again, and a card locks after a few wrong ones.
   pub fn refused_pin(&self) -> Option<TokenErrorKind> {
     self.refused.refused().map(|pin| pin.kind)
+  }
+
+  /// Says that the token refused the PIN when something else gave it, such as
+  /// a login beside the tunnel. From now on the tunnel does not ask the token
+  /// either, and [`refused_pin`](Self::refused_pin) tells it.
+  pub fn refuse_pin(&self, error: &TokenError) {
+    self.refused.refuse_from(error);
   }
 
   /// The datagrams of ESP, of the attempt that runs or of the last one.

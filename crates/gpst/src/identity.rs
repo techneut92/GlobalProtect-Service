@@ -73,6 +73,16 @@ impl Turns {
   fn refuse(&self, pin: &RefusedPin) {
     *lock(&self.refused) = Some(pin.clone());
   }
+
+  /// Keeps `error` when it is a refusal of the PIN and the first one.
+  pub fn refuse_from(&self, error: &TokenError) {
+    if error.kind.is_pin() {
+      lock(&self.refused).get_or_insert_with(|| RefusedPin {
+        kind: error.kind,
+        text: redact_pkcs11_pin(&error.to_string()),
+      });
+    }
+  }
 }
 
 pub type Refused = Arc<Turns>;

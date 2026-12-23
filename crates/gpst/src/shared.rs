@@ -1,15 +1,18 @@
 //! What the getters of a [`Tunnel`](crate::Tunnel) read, and the way of a
 //! stop or a pause to the driver. No lock is held while a callback runs.
 
-use std::sync::{
-  Arc, Mutex, MutexGuard, PoisonError,
-  atomic::{AtomicBool, Ordering},
+use std::{
+  borrow::Cow,
+  sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+  },
 };
 
 use gpapi::utils::redact::redact_pkcs11_pin;
 use gpst_core::core::Counters;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tunnel_types::{Configuration, PeerCertRejection, Transport};
+use tunnel_types::{Configuration, PeerCertRejection, Transport, settings_file::TO_USE_OPENCONNECT};
 
 /// The most bytes of the last error line kept, as of openconnect's.
 const LAST_ERROR_MAX: usize = 1024;
@@ -23,8 +26,9 @@ pub enum Command {
 type Reconnected = Arc<dyn Fn() + Send + Sync>;
 type TransportChanged = Arc<dyn Fn(Transport) + Send + Sync>;
 
-#[derive(Default)]
 pub struct Shared {
+  /// Of the caller, see `Spec::advice`.
+  advice: &'static str,
   running: AtomicBool,
   commands: Mutex<Commands>,
   attempt: Mutex<Attempt>,
@@ -65,6 +69,26 @@ impl Drop for Running<'_> {
 }
 
 impl Shared {
+  pub fn new(advice: &'static str) -> Shared {
+    Shared {
+      advice,
+      running: AtomicBool::default(),
+      commands: Mutex::default(),
+      attempt: Mutex::default(),
+      counters: Mutex::default(),
+      on_reconnected: Mutex::default(),
+      on_transport: Mutex::default(),
+    }
+  }
+
+  /// `line` with the caller's advice, where the core ends it with the app's.
+  pub fn advised<'a>(&self, line: &'a str) -> Cow<'a, str> {
+    match line.strip_suffix(TO_USE_OPENCONNECT) {
+      Some(line) => Cow::Owned(format!("{line}{}", self.advice)),
+      None => Cow::Borrowed(line),
+    }
+  }
+
   /// Begins an attempt, unless one runs.
   pub fn begin(&self) -> Option<Running<'_>> {
     if self.running.swap(true, Ordering::AcqRel) {
@@ -192,7 +216,7 @@ mod tests {
 
   #[test]
   fn a_stop_holds_and_drops_every_later_pause() {
-    let shared = Shared::default();
+    let shared = Shared::new(TO_USE_OPENCONNECT);
     shared.pause();
     let running = shared.begin().unwrap();
     let mut commands = shared.commands().unwrap();
@@ -211,7 +235,7 @@ mod tests {
 
   #[test]
   fn one_attempt_runs_at_a_time_and_a_new_one_starts_afresh() {
-    let shared = Shared::default();
+    let shared = Shared::new(TO_USE_OPENCONNECT);
     let running = shared.begin().unwrap();
     assert!(shared.begin().is_none() && shared.is_running());
     shared.set_unsupported("TLS 1.0".into());
@@ -229,7 +253,7 @@ mod tests {
 
   #[test]
   fn the_last_error_line_is_cut_and_has_no_pin() {
-    let shared = Shared::default();
+    let shared = Shared::new(TO_USE_OPENCONNECT);
     shared.set_last_error("pkcs11:id=%01?pin-value=123456 failed");
     assert_eq!(
       shared.last_error().as_deref(),
@@ -241,7 +265,7 @@ mod tests {
 
   #[test]
   fn a_callback_may_replace_itself_and_read_the_state() {
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared::new(TO_USE_OPENCONNECT));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (inner, log) = (Arc::downgrade(&shared), Arc::clone(&seen));
     shared.set_on_transport_changed(Arc::new(move |transport| {

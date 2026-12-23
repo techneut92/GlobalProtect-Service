@@ -229,6 +229,25 @@ fn a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason() {
   }
 }
 
+/// The line of the core, and the one of the driver.
+#[test]
+fn the_advice_of_the_caller_ends_the_line_of_an_unsupported_gateway() {
+  for before_any_connection in [false, true] {
+    let gateway = gateway(Setup::tls_only(), |certificates, _| nothing_in_common(certificates));
+    let run = Run::start(&gateway, |spec, hooks| {
+      spec.advice = "Take the other one";
+      hooks.client_cert = before_any_connection.then(|| Token::with(false, |_| Ok(())).0);
+    });
+    let ended = run.ended();
+    let reason = ended.tunnel.unsupported().unwrap();
+    let line = format!("The native tunnel engine cannot serve this gateway: {reason}. Take the other one");
+    assert!(ended.has(Level::Warn, &line), "{:#?}", ended.lines);
+    assert!(!ended.lines.iter().any(|line| line.text.contains("in the app")));
+    assert_eq!(ended.tunnel.last_error_line(), Some(line));
+    assert_eq!(gateway.records().connections.is_empty(), before_any_connection);
+  }
+}
+
 #[test]
 fn a_gateway_that_worked_once_is_retried() {
   for on_a_token in [false, true] {
@@ -411,6 +430,45 @@ fn a_refused_pin_is_never_tried_again() {
   run.tunnel.pause();
   assert_eq!(run.ended().end, refused);
   assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// The login that extends a session gives the PIN itself, beside the tunnel.
+#[test]
+fn a_pin_refused_beside_the_tunnel_ends_its_next_handshake_without_a_signature() {
+  let error = |kind| TokenError::new(kind, "C_Login failed");
+  for (kind, end, refused, signatures) in [
+    (
+      TokenErrorKind::PinLocked,
+      ConnectEnd::Exited(-libc::EKEYREJECTED),
+      Some(TokenErrorKind::PinLocked),
+      1,
+    ),
+    // A token that failed can sign the next time: here for the reconnect and
+    // for the logout.
+    (TokenErrorKind::TokenError, ConnectEnd::Cancelled, None, 3),
+  ] {
+    let gateway = demanding(Setup::tls_only());
+    let (identity, calls) = Token::identity(|_| Ok(()));
+    let run = Run::start(&gateway, |_, hooks| {
+      hooks.client_cert = Some(identity);
+      hooks.limits = limits(quick);
+    });
+    run.up();
+    run.tunnel.refuse_pin(&error(kind));
+    // The first refusal counts.
+    run.tunnel.refuse_pin(&error(TokenErrorKind::TokenRemoved));
+    assert_eq!(run.tunnel.refused_pin(), refused);
+    let device = run.ping(&gateway, Duration::from_millis(1));
+    run.wait("ten answers", || (device.log().answers.len() >= 10).then_some(()));
+    run.tunnel.pause();
+    if refused.is_none() {
+      run.wait_line("Tunnel re-established");
+      run.tunnel.disconnect();
+    }
+    let ended = run.ended();
+    assert_eq!(ended.end, end, "{:#?}", ended.lines);
+    assert_eq!(calls.load(Ordering::SeqCst), signatures);
+  }
 }
 
 /// A HIP check whose handshake waits for the signer, beside the tunnel.
