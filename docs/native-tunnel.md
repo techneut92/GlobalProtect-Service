@@ -487,7 +487,7 @@ pub enum Network {
     Injected { fd: OwnedFd, script: Option<PathBuf> },      // one end of a socketpair instead of /dev/net/tun
 }
 
-// The surface of openconnect::Vpn (crates/openconnect/src/vpn.rs:130-259), plus two accessors.
+// The surface of openconnect::Vpn (crates/openconnect/src/vpn.rs:130-259), plus three accessors.
 impl Tunnel {
     pub fn new(spec: Spec) -> Result<Tunnel, SpecError>;
     pub fn connect(&self, on_connected: impl FnOnce(VpnSessionInfo) + Send + Sync + 'static) -> ConnectEnd;
@@ -501,6 +501,7 @@ impl Tunnel {
     pub fn last_error_line(&self) -> Option<String>;
     pub fn peer_cert_rejection(&self) -> Option<PeerCertRejection>;
     pub fn unsupported(&self) -> Option<String>;            // §4.7
+    pub fn refused_pin(&self) -> Option<TokenErrorKind>;    // §3.12
     pub fn esp_counters(&self) -> EspCounters;              // tests and diagnostics
 }
 
@@ -1142,6 +1143,7 @@ This ports `ssl_reconnect` (`oc/ssl.c:1308-1369`) and `do_reconnect` (`oc/gpst.c
 - The attempt ends with `PinRefused` (-EKEYREJECTED), at the first setup and at a reconnect, without another try. The line with the token's words stays the last error line (§6.6).
 - A background HIP check that meets it counts as out of reach, and the tunnel goes on until the next connection it needs.
 - **gpservice** builds a new link for each rebuild (`vpn_task.rs:946-1004`), and with it a new `Tunnel`, which would give the wrong PIN again. So it treats this end as final, as `TokenGone`: `Tunnel::refused_pin()`, not the code, tells it apart. The user reads that the PIN is wrong or that the card is locked, as after a refusal at the sign-in, and automatic mode gives the PIN to no other gateway.
+- **The rest of gpservice** opens the card with that PIN too, through a new identity of gpapi each time. So the client of the sign-in, the ticket, the extension and the `TunnelSpec` share one `RefusedPin` (`client_identity.rs`), which also asks the tunnel that runs. Once the PIN is refused, also by the card's answer to an extension, the ticket logs out without the certificate (§4.4), an extension fails with the PIN's failure before any request, and a tunnel that ends is not built again.
 
 ### 3.13 Pause
 
@@ -1631,7 +1633,17 @@ A URL with a user name or password in it is refused in every place, with a line 
 
 ### 4.1 What changes in gpservice
 
-The events (`attempt.rs:106-137`) and traits (`:212-234`) of `attempt.rs` do not change, and neither does `sleep_monitor.rs`. `attempt.rs` itself changes in one place, the entry it adds for a skipped gateway (`:1028-1031`, PR 12, §4.7). `gateway_sessions.rs` changes in one log line only (item 7). `auth_flow.rs`, `compat_v5.rs` and `gateway_pin.rs` change for the proxy only (PR 11c, §3.19), and `failure.rs`, `auth_flow.rs` and the protocol for the warning of §4.7 (PR 12). In `vpn_task.rs` and one new module:
+The events (`attempt.rs:106-137`) and traits (`:212-234`) of `attempt.rs` do not change, and neither does `sleep_monitor.rs`. `attempt.rs` itself changes in one place, the entry it adds for a skipped gateway (`:1028-1031`, PR 12, §4.7).
+
+PR 10 changes these files beside `vpn_task.rs`:
+
+- `auth_flow.rs`: a refused PIN ends the walk of automatic mode, and the `Client` of an attempt holds the `RefusedPin` (§3.12);
+- `client_identity.rs`: that `RefusedPin`;
+- `gateway_sessions.rs` and `session_runtime.rs`: the logout and the extension follow it, so both keep the `Client` and not its parameters; and the log line of item 7;
+- `failure.rs`: `refused_pin`, the failure of a refused PIN;
+- `guard.rs`: `contents` reads a checked copy, for the certificate files of the engine and of `compat_v5.rs`, which had a function of its own for it.
+
+Later, `auth_flow.rs`, `compat_v5.rs` and `gateway_pin.rs` change for the proxy (PR 11c, §3.19), and `failure.rs`, `auth_flow.rs` and the protocol for the warning of §4.7 (PR 12). In `vpn_task.rs` and one new module:
 
 1. **`TunnelSpec`** (`vpn_task.rs:54-82`) gains `engine: Engine` and `rekey: RekeyPolicy`, and with PR 11c `proxy: Option<Proxy>`. `TunnelSpec::new` sets the defaults (`Engine::default()`, `RekeyPolicy::Openconnect`, `None`), so `auth_flow.rs:421-458` and `compat_v5.rs:23-41` compile unchanged.
 2. **`Host`** (`vpn_task.rs:289-304`) gains `fn engine_settings(&self) -> EngineSettings`. `System` reads `/etc/gpservice/tunnel.conf` through `tunnel_types::settings_file` (§4.5); the test fakes return fixed settings.
@@ -1696,7 +1708,7 @@ Fields that do not reach the engine:
 - `no_xmlpost`, which matters only for the sign-in;
 - `portal`, which stays in gpservice.
 
-The L5 test `the_spec_reaches_the_chosen_engine` holds `vpn_builder` (`vpn_task.rs:153-179`) and this mapping to the same inputs.
+The L5 test `the_spec_reaches_the_chosen_engine` holds `vpn_builder` (`vpn_task.rs:153-179`) and this mapping to the same inputs, and the builders of both engines to the same default programs.
 
 ### 4.4 What gpservice relies on, and how the engine provides it
 
@@ -1723,6 +1735,7 @@ The L5 test `the_spec_reaches_the_chosen_engine` holds `vpn_builder` (`vpn_task.
 | After `Up` (`hand_over`) | never | on cancel and on every quit | on cancel and on every quit |
 | Pause | never | never | never |
 | The engine cannot serve the gateway (§4.7) | logs out, as after any setup that failed | not involved | never reached its main loop, so never logs out |
+| The smart card refused the PIN (§3.12), before `Up` | logs out without the certificate, also after a cancel; a gateway that demands one refuses that, and the session is left to expire | not involved: it does not report a refused PIN | logs out as above, without the certificate |
 
 **PKCS#11 in one process.** gpapi never finalises the module (`crates/gpapi/src/utils/pkcs11.rs:459-464`), so the sign-in, openconnect and the engine can share it. The engine builds its TLS configuration, and so its PKCS#11 session, at each `connect`. That is its counterpart of `gnutls_pkcs11_reinit` per attempt (`crates/openconnect/src/ffi/vpn.c:433-452`).
 
@@ -2458,7 +2471,7 @@ The existing `FakeLink` tests stay as they are. New tests:
 | Test | Asserts |
 |---|---|
 | `link_contract_openconnect`, `link_contract_native` | the contract of §8.4, once per engine, through `Link`, against gp-testgw on loopback with a socketpair tun and the recorder; the native one built by the test constructor of `native::Builder` (§4.1, item 5) |
-| `the_spec_reaches_the_chosen_engine` | `vpn_builder` and the native mapping get the expected inputs (§4.3) |
+| `the_spec_reaches_the_chosen_engine` | one table of specs, for both `vpn_builder` and the native mapping (§4.3), with the expected inputs written once. The vpnc-script and the HIP wrapper are also absent, and the wrapper empty: both engines then take the one that the openconnect crate finds, or fail with the same text |
 | `the_engine_follows_the_file` | table: file absent or present; `engine` and `gateways`; bad values; unknown keys; a host outside `gateways`; each without a value gives `Engine::default()` |
 | `the_default_engine_is_the_one_released` | one line, changed by PR 13 alone |
 | `a_tunnel_conf_not_owned_by_root_or_writable_by_others_is_ignored` | a temporary anchor with a fake owner, as `guard.rs` tests its anchor |
@@ -2471,6 +2484,8 @@ The existing `FakeLink` tests stay as they are. New tests:
 | `a_removed_smart_card_ends_the_native_reconnects_at_once` | a failing test signer and a `token_present` hook that says false (§2.8), with the `Host` fake's `token_present` false too: `SmartCardRemoved` without waiting for `reconnect_timeout` |
 | `a_refused_pin_reaches_the_card_once_in_an_attempt`, `a_pin_refused_while_the_tunnel_is_up_is_not_given_again` | a signer that counts its calls: the refused PIN reaches the card once over the whole attempt, at the first setup and at a reconnect, and the failure is the one of a wrong PIN |
 | `automatic_mode_gives_a_refused_pin_to_no_other_gateway` | the walk ends at the first gateway, with that failure |
+| `a_pin_refused_in_the_tunnel_is_given_to_the_card_no_more`, `a_logout_asks_the_card_unless_it_refused_the_pin`, `a_dropped_session_asks_the_card_unless_it_refused_the_pin` | a card in memory that counts its logins, as the client certificate of the request. After the tunnel's refusal it gets no PIN for the logout, for a chosen gateway, in automatic mode, after a cancel and for a ticket that is dropped, and the logout still goes out. The control: after another failure or a cancel the logout uses the certificate |
+| `an_extension_does_not_give_a_refused_pin_again`, `a_pin_refused_beside_the_link_ends_its_reconnects_too` | a refusal met by the tunnel that stays up, or by an extension: a later extension fails with the PIN's failure without a request, and the tunnel is not built again once it ends. The control: an extension before it uses the certificate |
 | `the_service_runs_the_native_engine_on_a_thread_of_its_own` | the attempt as gpservice starts it, on its multi-thread runtime, with a script and a HIP wrapper as processes, a resume and a disconnect |
 | `an_nlb_gateway_connects_on_the_native_engine` | the real engine, built by the test constructor, against gp-testgw's NLB mode: `Connected`, with the VIP in `ConnectedInfo` |
 | `the_proxy_reaches_the_sign_in_and_the_tunnel` (PR 11c) | the proxy of the file, for v6 and v5; a request's before the file's (PR 12); a bad `proxy` line fails the attempt before the sign-in; the reachability probe goes to the proxy; no route pin for a loopback proxy |
