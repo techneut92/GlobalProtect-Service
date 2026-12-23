@@ -167,9 +167,9 @@ fn the_features_are_read_without_starting_anything() {
 }
 
 /// The request that gp-protocol 1.7.0 wrote, without what this machine does
-/// not have.
+/// not have. The attempt gets as far as the closed port.
 #[test]
-fn a_1_7_client_connects() {
+fn a_request_of_a_1_7_client_starts_an_attempt() {
   runtime().block_on(async {
     let bus = PrivateBus::start();
     let service = Service::start(&bus, true).await;

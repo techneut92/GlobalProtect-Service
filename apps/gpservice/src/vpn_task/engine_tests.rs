@@ -15,7 +15,7 @@ use cryptoki::object::{Attribute, CertificateType, KeyType, ObjectClass};
 use cryptoki::session::UserType;
 use cryptoki::slot::Slot;
 use cryptoki::types::AuthPin;
-use gp_protocol::{ConnectedInfo, DisconnectReason, VpnState};
+use gp_protocol::{ConnectAuthRequest, ConnectedInfo, DisconnectReason, VpnState};
 use gp_testgw::certs::{HOST, pin};
 use gp_testgw::{Answer, CertKind, Certificates, Conns, Fault, Gateway, Nlb, Parts, RequestKind, Setup, nlb};
 use gpapi::testing::issue;
@@ -964,6 +964,33 @@ fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
   ] {
     let started = started_with(settings_in(text, 0o644, false), &asking(engine, rekey));
     assert_eq!(started, expected, "{text:?} {engine:?} {rekey:?}");
+  }
+}
+
+/// Such a client cannot ask for an engine, so it gets the one it always got.
+#[test]
+fn a_request_of_a_1_7_client_leaves_the_engine_to_the_file() {
+  let written = include_str!("../../testdata/v6_1_7_0.snapshot");
+  let mut sections = written.split("\n## ");
+  let request = sections.find_map(|section| section.strip_prefix("ConnectAuthRequest\n"));
+  let request: ConnectAuthRequest = serde_json::from_str(request.unwrap()).unwrap();
+  for (text, expected) in [
+    (None, (Engine::default(), RekeyPolicy::Openconnect)),
+    (
+      Some("engine = openconnect\n"),
+      (Engine::Openconnect, RekeyPolicy::Openconnect),
+    ),
+    (
+      Some("engine = native\nrekey = lifetime\n"),
+      (Engine::Native, RekeyPolicy::Lifetime),
+    ),
+    (
+      Some("engine = native\nnative = off\n"),
+      (Engine::Openconnect, RekeyPolicy::Openconnect),
+    ),
+  ] {
+    let started = started_with(settings_in(text, 0o644, false), &request.tunnel);
+    assert_eq!(started, expected, "{text:?}");
   }
 }
 
