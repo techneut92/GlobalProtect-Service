@@ -33,6 +33,10 @@ pub fn pair() -> io::Result<(TunSocket, TunSocket)> {
   let other = TunSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
   one.connect(other.local_addr()?)?;
   other.connect(one.local_addr()?)?;
+  for end in [&one, &other] {
+    // A sender does not wait for room there: what does not fit is lost.
+    socket2::SockRef::from(end).set_recv_buffer_size(1024 * 1024)?;
+  }
   Ok((one, other))
 }
 
@@ -201,6 +205,10 @@ fn send_pings(shared: &Shared, tun: &TunSocket, knobs: &DeviceKnobs) {
 fn receive_answers(shared: &Shared, tun: &TunSocket) {
   let mut buffer = vec![0; 65536];
   while !shared.stop.load(Ordering::Relaxed) {
+    #[cfg(windows)]
+    if crate::timed::wait_for_datagram(tun).is_err() {
+      continue;
+    }
     let Ok(len) = tun.recv(&mut buffer) else {
       continue;
     };

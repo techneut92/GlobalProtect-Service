@@ -1386,7 +1386,9 @@ on openconnect is refused, and nothing goes past the proxy:
   have its name as a subjectAltName and may not be that of a CA, and the tunnel
   gets no certificate to compare with behind a SOCKS5 proxy either.
 - **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
-  it runs on Windows too, as do the tests of `crates/gpst-core`.
+  it runs on Windows too, as do the tests of `crates/gpst-core`. `timed.rs` (new):
+  there it looks before it reads, since Windows can lose what comes just as the
+  time of a read ends.
 - **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
   sends fragments only once the path is found to be smaller, and what TCP tells
   of a path. In place of the vpnc-script, code of the process sets up the

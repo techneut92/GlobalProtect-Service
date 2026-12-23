@@ -5,7 +5,7 @@
 
 use std::{
   fmt, io,
-  io::{Read, Write},
+  io::Write,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
   sync::{
     Arc, Condvar, Mutex, MutexGuard,
@@ -22,6 +22,7 @@ use crate::{
   certs::{HOST, OTHER_HOST},
   http::{self, HttpRequest},
   shell::{Gateway, bound_socket, listening_socket},
+  timed,
 };
 
 /// How often the proxy looks for connections, datagrams and the time.
@@ -576,9 +577,9 @@ fn let_cut_end_a_read(stream: &TcpStream) {
 }
 
 /// Waits for bytes or the end, past the time limit of [`let_cut_end_a_read`].
-fn receive(mut stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
   loop {
-    match stream.read(buffer) {
+    match timed::read(stream, buffer) {
       Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::TimedOut => {}
       read => return read,
     }

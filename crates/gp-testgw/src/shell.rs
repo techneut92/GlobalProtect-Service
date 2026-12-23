@@ -31,6 +31,7 @@ use crate::{
   model::{Addresses, GatewayModel, Input, ListenerState, Output},
   records::Records,
   scenario::{Fault, Setup},
+  timed,
 };
 
 /// How long a thread waits for its socket before it looks at its commands
@@ -551,6 +552,10 @@ fn time(shared: &Arc<Shared>) {
 fn receive_datagrams(shared: &Shared, udp: Arc<UdpSocket>) {
   let mut buffer = vec![0; 65536];
   while !shared.stopped() && !shared.udp_closed.load(Ordering::Relaxed) {
+    #[cfg(windows)]
+    if timed::wait_for_datagram(&udp).is_err() {
+      continue;
+    }
     if let Ok((len, from)) = udp.recv_from(&mut buffer) {
       shared.handle_now(Input::Datagram {
         from,
@@ -586,19 +591,14 @@ fn serve(shared: &Shared, conn: usize, stream: TcpStream, commands: &Receiver<Co
 /// Reads and drops what comes until the client closes the connection, or
 /// fails it, or `until`; whether the client closed it. `None` when the
 /// gateway stops or the model closes the connection first.
-fn drain(
-  shared: &Shared,
-  mut stream: &TcpStream,
-  commands: &Receiver<Command>,
-  until: Option<Instant>,
-) -> Option<bool> {
+fn drain(shared: &Shared, stream: &TcpStream, commands: &Receiver<Command>, until: Option<Instant>) -> Option<bool> {
   let mut buffer = [0; 4096];
   loop {
     if shared.stopped() || matches!(commands.try_recv(), Ok(Command::Close)) {
       let _ = stream.shutdown(Shutdown::Both);
       return None;
     }
-    match stream.read(&mut buffer) {
+    match timed::read(stream, &mut buffer) {
       Ok(0) => return Some(true),
       Ok(_) => {}
       Err(error) if is_timeout(&error) => {
@@ -621,7 +621,7 @@ struct Polled(TcpStream);
 
 impl Read for Polled {
   fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-    self.0.read(buffer).map_err(|error| match error.kind() {
+    timed::read(&self.0, buffer).map_err(|error| match error.kind() {
       io::ErrorKind::TimedOut if cfg!(windows) => io::ErrorKind::WouldBlock.into(),
       _ => error,
     })
@@ -639,7 +639,7 @@ impl Write for Polled {
 }
 
 /// Reads the header of the ClientHello, reports it, and answers nothing.
-fn hold(shared: &Shared, conn: usize, mut stream: TcpStream, commands: &Receiver<Command>) {
+fn hold(shared: &Shared, conn: usize, stream: TcpStream, commands: &Receiver<Command>) {
   let mut header = [0; 5];
   let mut read = 0;
   while read < header.len() {
@@ -647,7 +647,7 @@ fn hold(shared: &Shared, conn: usize, mut stream: TcpStream, commands: &Receiver
       let _ = stream.shutdown(Shutdown::Both);
       return;
     }
-    match stream.read(&mut header[read..]) {
+    match timed::read(&stream, &mut header[read..]) {
       Ok(0) => break,
       Ok(len) => read += len,
       Err(error) if is_timeout(&error) => {}
