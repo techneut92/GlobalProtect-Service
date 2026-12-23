@@ -423,6 +423,12 @@ impl ResponseParser {
     if status == 0 {
       return Err(HttpError::Malformed("Failed to parse HTTP response".into()));
     }
+    // The error after it does not always name the status.
+    if !matches!(status, 100 | 200) {
+      let (minor, reason) = (parsed.version.unwrap_or(1), parsed.reason.unwrap_or_default());
+      let line = format!("Got HTTP response: HTTP/1.{minor} {status} {reason}");
+      lines.push(Line::info(line.trim_end()));
+    }
     let mut close = parsed.version == Some(0);
     let mut kind = BodyKind::ToClose;
     let mut location = None;
@@ -1189,6 +1195,35 @@ Content-Length: 1\r\n 2\r\n\r\nx";
     let response = parser.feed(chunked, &mut lines).unwrap().unwrap();
     assert_eq!(response.body, b"ok");
     assert_eq!(parser.surplus(), b"START");
+  }
+
+  #[test]
+  fn an_answer_that_is_not_200_logs_its_status_line() {
+    for (line, logged) in [
+      ("HTTP/1.1 200 OK", None),
+      ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK", None),
+      ("HTTP/1.1 403 Forbidden", Some("HTTP/1.1 403 Forbidden")),
+      ("HTTP/1.0 512 Custom error", Some("HTTP/1.0 512 Custom error")),
+      ("HTTP/1.1 502", Some("HTTP/1.1 502")),
+      ("HTTP/1.1 302 Found\tthere", Some("HTTP/1.1 302 Found\tthere")),
+    ] {
+      let mut lines = Vec::new();
+      let head = format!("{line}\r\nContent-Length: 0\r\n\r\n");
+      let answer = ResponseParser::new().feed(head.as_bytes(), &mut lines).unwrap();
+      assert!(answer.is_some(), "{line}");
+      let logged = logged.map(|line| Line::info(format!("Got HTTP response: {line}")));
+      assert_eq!(lines, Vec::from_iter(logged), "{line}");
+    }
+    // A control character never gets as far as the log.
+    for phrase in ["a\rb", "a\0b", "a\x1b[2Jb"] {
+      let mut lines = Vec::new();
+      let head = format!("HTTP/1.1 403 {phrase}\r\nContent-Length: 0\r\n\r\n");
+      assert!(
+        ResponseParser::new().feed(head.as_bytes(), &mut lines).is_err(),
+        "{phrase:?}"
+      );
+      assert_eq!(lines, [], "{phrase:?}");
+    }
   }
 
   fn response(status: u16, location: Option<&str>, body: &[u8]) -> Response {
