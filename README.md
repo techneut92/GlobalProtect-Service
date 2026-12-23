@@ -330,9 +330,10 @@ does not work with your gateway, you can go back to openconnect for now:
 - or use `gpclient connect --engine openconnect` on the command line.
 
 Then connect again, and please
-[report the gateway](https://github.com/techneut92/GlobalProtect-openconnect-dw/issues):
-once openconnect is gone, only `native` is left to connect with. While a
-connection runs on openconnect, the journal says so once, with what to change.
+[report what does not work](https://github.com/techneut92/GlobalProtect-Service/issues),
+without the name of your gateway: once openconnect is gone, only `native` is
+left to connect with. While a connection runs on openconnect, the journal says
+so once, with what to change.
 
 No package ships the file. The app shows the choice of the engine, and the one
 for `rekey`, when the installed backend has it.

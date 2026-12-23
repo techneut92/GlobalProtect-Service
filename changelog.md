@@ -47,7 +47,7 @@
   that still runs on it logs a warning that says how to change to `native`, and
   a newer GP Client can show that advice too. If `native` does not work with a
   gateway, please
-  [report it](https://github.com/techneut92/GlobalProtect-openconnect-dw/issues).
+  [report it](https://github.com/techneut92/GlobalProtect-Service/issues).
 
 ### Fixed
 
