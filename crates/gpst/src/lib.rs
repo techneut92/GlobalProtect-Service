@@ -27,9 +27,13 @@ use std::{fmt, sync::Arc, time::Duration, time::Instant};
 
 #[cfg(feature = "testing")]
 pub use gpst_core::Limits;
+#[cfg(windows)]
+pub use gpst_core::core::{ScriptReason, ScriptStatus};
 pub use gpst_core::{ClientOs, IpFamily, core::EspCounts as EspCounters};
 #[cfg(feature = "testing")]
 pub use hooks::TestHooks;
+#[cfg(windows)]
+pub use script::{Env, Setup};
 pub use spec::{ClientCert, HipWrapper, Network, Spec, SpecError};
 pub use tunnel_types::{
   Configuration, ConnectEnd, PeerCertRejection, Proxy, ProxyLogin, RekeyPolicy, Statistics, Transport, VpnSessionInfo,

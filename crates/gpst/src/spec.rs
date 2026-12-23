@@ -20,6 +20,8 @@ use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, Verif
 use tunnel_types::{Proxy, RekeyPolicy, settings_file::TO_USE_OPENCONNECT};
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+use crate::script::Setup;
 use crate::{
   hip::{Wrapper, shown},
   identity::Source,
@@ -112,11 +114,15 @@ pub struct HipWrapper {
 }
 
 /// What sets up the network: a vpnc-script.
+#[cfg(unix)]
 pub type Script = PathBuf;
+/// What sets up the network: code of this process.
+#[cfg(windows)]
+pub type Script = Arc<dyn Setup>;
 
 /// Where the tunnel's packets go.
 pub enum Network {
-  /// A tun device, which the vpnc-script sets up.
+  /// A tun device, which the vpnc-script sets up, or on Windows a `Setup`.
   Device {
     interface: Option<String>,
     script: Script,
@@ -340,6 +346,7 @@ fn target(network: Network) -> Result<(Target, Option<String>), SpecError> {
         }
       }
       without_nul("DNS domains", dns_domains.as_deref())?;
+      #[cfg(unix)]
       check_executable(&script)?;
       Ok((Target::Device { interface, script }, dns_domains))
     }
@@ -436,6 +443,7 @@ impl Settings {
   fn of(spec: &Spec) -> Settings {
     let or_not_set = |value: &Option<String>| value.clone().unwrap_or_else(|| "(not set)".to_owned());
     let flag = |value: bool| i32::from(value).to_string();
+    #[cfg(unix)]
     let script = match &spec.network {
       Network::Device { script, .. } => shown(script),
       Network::Script { program } => program.clone(),
@@ -459,6 +467,7 @@ impl Settings {
       ("OS", spec.client_os.name().to_owned()),
       ("CLIENT_VERSION", or_not_set(&spec.client_version)),
       ("HOST_ID", or_not_set(&spec.host_id)),
+      #[cfg(unix)]
       ("VPNC_SCRIPT", script),
       ("SCRIPT_TUN", flag(script_tun)),
       ("CSD_USER", spec.hip.as_ref().map_or(0, |hip| hip.uid).to_string()),
@@ -506,10 +515,20 @@ mod tests {
 
   use super::*;
 
-  fn device(script: &str) -> Network {
+  #[cfg(unix)]
+  fn script(path: &str) -> Script {
+    path.into()
+  }
+
+  #[cfg(windows)]
+  fn script(_path: &str) -> Script {
+    crate::script::tests::setup(|_, _| unreachable!("no attempt runs"))
+  }
+
+  fn device(path: &str) -> Network {
     Network::Device {
       interface: None,
-      script: script.into(),
+      script: script(path),
       dns_domains: None,
     }
   }
@@ -573,7 +592,7 @@ mod tests {
       spec.proxy = Some(proxy());
       spec.network = Network::Device {
         interface: Some("tun-15-letters!".into()),
-        script: "/bin/sh".into(),
+        script: script("/bin/sh"),
         dns_domains: Some("a.example,b.example".into()),
       };
     });
@@ -653,26 +672,27 @@ mod tests {
       refused(|spec| spec.user_agent = "PAN\r\nX-Header: 1".into()),
       "The user agent contains a control character"
     );
-    // Windows has no such right.
     #[cfg(unix)]
-    assert_eq!(
-      refused(|spec| spec.network = device("/etc/passwd")),
-      "/etc/passwd is not executable"
-    );
-    let directory = std::env::temp_dir();
-    let directory = refused(|spec| spec.network = device(directory.to_str().unwrap()));
-    assert!(directory.contains("not executable"), "{directory}");
+    {
+      assert_eq!(
+        refused(|spec| spec.network = device("/etc/passwd")),
+        "/etc/passwd is not executable"
+      );
+      let directory = std::env::temp_dir();
+      let directory = refused(|spec| spec.network = device(directory.to_str().unwrap()));
+      assert!(directory.contains("not executable"), "{directory}");
+      // A command line is no file, so it can only fail when it runs.
+      assert!(check(|spec| spec.network = device("/usr/share/vpnc-script --flag")).is_ok());
+    }
     let long = refused(|spec| {
       spec.network = Network::Device {
         interface: Some("x".repeat(NAME_SIZE)),
-        script: "/bin/sh".into(),
+        script: script("/bin/sh"),
         dns_domains: None,
       }
     });
     let most = if cfg!(windows) { 127 } else { 15 };
     assert_eq!(long, format!("The interface name is longer than {most} bytes"));
-    // A command line is no file, so it can only fail when it runs.
-    assert!(check(|spec| spec.network = device("/usr/share/vpnc-script --flag")).is_ok());
     for pin in [
       "pin-sha256:AAAA",
       "sha256:x",
@@ -712,5 +732,7 @@ mod tests {
     }
     let lines = check(|_| ()).unwrap().settings;
     assert!(!lines.iter().any(|line| line.starts_with("PROXY")), "{lines:#?}");
+    let script = lines.iter().any(|line| line.starts_with("VPNC_SCRIPT"));
+    assert_eq!(script, cfg!(unix), "{lines:#?}");
   }
 }

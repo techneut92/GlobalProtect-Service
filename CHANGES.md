@@ -1389,9 +1389,10 @@ on openconnect is refused, and nothing goes past the proxy:
   it runs on Windows too, as do the tests of `crates/gpst-core`.
 - **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
   sends fragments only once the path is found to be smaller, and what TCP tells
-  of a path. There is no tun adapter, no
-  script and no HIP check there yet. The date in the log line about a client
-  certificate comes from the crate itself, on every system.
+  of a path. In place of the vpnc-script, code of the process sets up the
+  network there: whoever makes the tunnel gives it a `Setup`. There is no such
+  code, no tun adapter and no HIP check yet. The date in the log line about a
+  client certificate comes from the crate itself, on every system.
 - **`crates/gpst-windows`** (new) is for the network of Windows. `plan.rs` reads
   from the environment of the vpnc-script what to set for a tunnel: the address,
   the MTU, the routes, the DNS servers and the domains. `route.rs` chooses the way
