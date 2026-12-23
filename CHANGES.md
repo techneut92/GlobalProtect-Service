@@ -1824,7 +1824,8 @@ minute before the gateway's `<timeout>`, is called `gateway`. It was called
   warning and the default, so the same policy.
 - **Workspace:** gp-protocol by the commit with `TunnelRekey::Gateway`. A request
   with the old name is refused, as one with any name that the backend does not
-  know.
+  know. By that commit a proxy is for the native engine only. Nothing changes
+  here yet, as a request with a proxy is refused until pull request 11c.
 - **`apps/gpservice`:** `ConnectedInfo.advised_engine`, new in that commit, stays
   empty.
 - **The log lines** of `crates/gpst-core`, `crates/gpst`, gpservice and gpclient
