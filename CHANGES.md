@@ -1767,6 +1767,9 @@ gpclient does what it did:
   openconnect, and `Tunnel::refuse_pin`, for a PIN refused beside the tunnel. The
   vpnc-script runs in a process group of its own, as with openconnect, so that a
   Ctrl-C in gpclient's terminal does not stop it halfway.
+- **`crates/gpapi/src/clap/mod.rs`:** the suggestion of `--ignore-tls-errors` or
+  `--fix-openssl` no longer repeats the command line, which can hold a password
+  or a PIN.
 - **`crates/tunnel-types`:** `settings_file::Source::CommandLine`.
 - **`crates/openconnect`:** `vpnc_script` and `csd_wrapper`, the lookup and the
   check of both programs, which `VpnBuilder`, gpservice and gpclient share.

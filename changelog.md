@@ -42,6 +42,10 @@
   report no longer makes the rest of the report fail.
 - **An error about a damaged key file could quote a line of the key.** It no
   longer does.
+- **After a refused server certificate `gpclient` and `gpauth` printed their
+  whole command line,** with the value of `--key-password` and the PIN in a
+  `pkcs11:` URI, and also when they suggested `--fix-openssl`. They now print
+  only the option to add.
 
 ## [1.7.1] - 2026-12-22
 

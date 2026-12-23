@@ -36,6 +36,10 @@ use crate::cli;
 /// Longer than anything here takes, on a machine that is busy too.
 const LONG: Duration = Duration::from_secs(60);
 
+/// Secrets in the arguments of a client.
+const KEY_PASSWORD: &str = "S3cr3t-passphrase";
+const PIN: &str = "97531864";
+
 /// Waits until `found` gives something, or panics with what `explain` gives.
 fn wait<T>(what: &str, explain: impl Fn() -> String, mut found: impl FnMut() -> Option<T>) -> T {
   let deadline = Instant::now() + LONG;
@@ -48,16 +52,16 @@ fn wait<T>(what: &str, explain: impl Fn() -> String, mut found: impl FnMut() -> 
   }
 }
 
-/// Not a test: the client of the others, which start it. Its lock file and
-/// its `tunnel.conf` are in `GPCLIENT_TEST_ROOT`.
+/// Not a test: the client of the others, which start it with its arguments
+/// after `--`. Its lock file and its `tunnel.conf` are in `GPCLIENT_TEST_ROOT`.
 #[test]
 #[ignore = "the client of other tests, which start it"]
 fn the_client() {
   let Some(root) = env::var_os("GPCLIENT_TEST_ROOT").map(PathBuf::from) else {
     return;
   };
-  let args = env::var("GPCLIENT_TEST_ARGS").unwrap();
-  let args = ["gpclient"].into_iter().chain(args.lines()).map(OsString::from);
+  let args = env::args_os().skip_while(|arg| arg != "--").skip(1);
+  let args = [OsString::from("gpclient")].into_iter().chain(args);
   let files = files_in(&root);
   let runtime = tokio::runtime::Runtime::new().unwrap();
   runtime.block_on(cli::run_with(args, &files));
@@ -162,9 +166,10 @@ impl Client {
         "--exact",
         "--nocapture",
         "connect::engine_tests::the_client",
+        "--",
       ])
+      .args(all)
       .env("GPCLIENT_TEST_ROOT", root.path())
-      .env("GPCLIENT_TEST_ARGS", all.join("\n"))
       .stdin(Stdio::piped())
       .stdout(output.try_clone().unwrap())
       .stderr(output)
@@ -208,7 +213,7 @@ impl Client {
     };
     let output = self.read("output");
     assert!(!self.root.path().join("gpclient.lock").exists(), "{output}");
-    for secret in ["secret", "0123456789abcdef"] {
+    for secret in ["secret", "0123456789abcdef", KEY_PASSWORD, PIN] {
       assert!(!output.contains(secret), "{output}");
     }
     Ended { status, output }
@@ -383,13 +388,16 @@ fn a_refused_certificate_is_an_error_and_another_end_is_none_on_both_engines() {
       scope.spawn(move || {
         let gateway = gateway(move |conn| acceptor(if refused && conn >= 2 { &unknown } else { &own }));
         let url = format!("https://localhost:{}", gateway.port());
-        let client = Client::start(&url, &["--engine", engine], None, Some(ca));
+        // Without a certificate these two have no effect.
+        let key = format!("pkcs11:id=%01?pin-value={PIN}");
+        let args = ["--engine", engine, "--key-password", KEY_PASSWORD, "--sslkey", &key];
+        let client = Client::start(&url, &args, None, Some(ca));
         if refused {
           let ended = client.ended();
           assert_eq!(ended.status.code(), Some(1), "{}", ended.output);
           let line = format!("the TLS certificate of {url} failed verification");
           assert!(ended.output.contains(&line), "{}", ended.output);
-          assert!(ended.output.contains("--ignore-tls-errors"), "{}", ended.output);
+          assert!(ended.output.contains(" --ignore-tls-errors ...\n"), "{}", ended.output);
           assert_eq!(gateway.records().configs.len(), 0);
           return;
         }
