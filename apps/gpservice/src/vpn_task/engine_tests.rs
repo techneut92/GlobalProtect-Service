@@ -456,87 +456,281 @@ fn link_contract_native() {
   link_contract(|gateway| native_link(gateway, &pinned(gateway)));
 }
 
-/// Everything an engine is told, once for each.
+/// What a spec says, written once for both engines.
+#[derive(Default)]
+struct Told {
+  user_agent: Option<&'static str>,
+  os: Option<(&'static str, ClientOs)>,
+  os_version: Option<&'static str>,
+  client_version: Option<&'static str>,
+  host_id: Option<&'static str>,
+  peer_cert_pin: Option<&'static str>,
+  ignore_tls_errors: bool,
+  /// The certificate's URI, the key's, and the PIN beside them.
+  token: Option<(&'static str, &'static str, &'static str)>,
+  /// `None` for the one of the system.
+  script: Option<&'static str>,
+  hip: bool,
+  /// `None` and an empty one for the one of the system.
+  wrapper: Option<&'static str>,
+  /// `None` for what a spec starts with.
+  reconnect_timeout: Option<u32>,
+  mtu: u32,
+  dpd: u32,
+  disable_ipv6: bool,
+  no_dtls: bool,
+  ip_family: Option<(u8, IpFamily)>,
+  /// As the caller gives them, and as the script gets them.
+  dns_domains: (&'static [&'static str], Option<&'static str>),
+  rekey: RekeyPolicy,
+  /// These two have no meaning for the native engine.
+  local_hostname: Option<&'static str>,
+  no_xmlpost: bool,
+}
+
+impl Told {
+  fn spec(&self) -> TunnelSpec {
+    let own = |text: Option<&str>| text.map(str::to_string);
+    let on_token = |uri: &str| Credential::Pkcs11(uri.to_string());
+    let mut spec = spec();
+    spec.user_agent = own(self.user_agent);
+    spec.os = own(self.os.map(|(os, _)| os));
+    spec.os_version = own(self.os_version);
+    spec.client_version = own(self.client_version);
+    spec.host_id = own(self.host_id);
+    spec.peer_cert_pin = own(self.peer_cert_pin);
+    spec.vetted.ignore_tls_errors = self.ignore_tls_errors;
+    spec.vetted.certificate = self.token.map(|(cert, ..)| on_token(cert));
+    spec.vetted.sslkey = self.token.map(|(_, key, _)| on_token(key));
+    spec.key_password = self.token.map(|(.., pin)| Secret::new(pin));
+    spec.vetted.vpnc_script = own(self.script);
+    spec.hip = self.hip;
+    spec.vetted.csd_wrapper = own(self.wrapper);
+    spec.reconnect_timeout = self.reconnect_timeout.unwrap_or(spec.reconnect_timeout);
+    spec.mtu = self.mtu;
+    spec.dpd_interval = self.dpd;
+    spec.disable_ipv6 = self.disable_ipv6;
+    spec.no_dtls = self.no_dtls;
+    spec.gateway_ip_family = self.ip_family.map_or(0, |(family, _)| family);
+    spec.dns_domains = self.dns_domains.0.iter().map(|domain| domain.to_string()).collect();
+    spec.rekey = self.rekey;
+    spec.local_hostname = own(self.local_hostname);
+    spec.no_xmlpost = self.no_xmlpost;
+    spec
+  }
+
+  fn for_openconnect(&self) -> VpnBuilder {
+    let own = |text: Option<&str>| text.map(str::to_string);
+    Vpn::builder("gw.example.com", "authcookie=x&user=alice")
+      .user_agent(own(self.user_agent))
+      .os(own(self.os.map(|(os, _)| os)))
+      .os_version(own(self.os_version))
+      .client_version(own(self.client_version))
+      .host_id(own(self.host_id))
+      .peer_cert_pin(own(self.peer_cert_pin))
+      .ignore_tls_errors(self.ignore_tls_errors)
+      .certificate(own(self.token.map(|(cert, ..)| cert)))
+      .sslkey(own(self.token.map(|(_, key, _)| key)))
+      .key_password(own(self.token.map(|(.., pin)| pin)))
+      .script(own(self.script))
+      .hip(self.hip)
+      .csd_uid(4242)
+      .csd_wrapper(own(self.wrapper))
+      .reconnect_timeout(self.reconnect_timeout.unwrap_or(300))
+      .mtu(self.mtu)
+      .dpd_interval(self.dpd)
+      .disable_ipv6(self.disable_ipv6)
+      .no_dtls(self.no_dtls)
+      .gateway_ip_family(self.ip_family.map_or(0, |(family, _)| family))
+      .dns_domains(own(self.dns_domains.1))
+      .local_hostname(own(self.local_hostname))
+      .no_xmlpost(self.no_xmlpost)
+  }
+
+  /// The programs as the openconnect crate finds them, or its error.
+  fn programs(&self) -> Result<(&'static str, Option<&'static str>), &'static str> {
+    let script = self.script.or_else(openconnect::find_vpnc_script);
+    let given = self.wrapper.filter(|wrapper| !wrapper.is_empty());
+    let wrapper = given.or_else(openconnect::find_csd_wrapper);
+    match (script, self.hip.then_some(wrapper)) {
+      (None, _) => Err("Failed to find vpnc-script"),
+      (_, Some(None)) => Err("Failed to find csd wrapper"),
+      (Some(script), wrapper) => Ok((script, wrapper.flatten())),
+    }
+  }
+
+  fn check_native(&self, mapped: Spec, (script, wrapper): (&str, Option<&str>)) {
+    assert_eq!(mapped.server, "gw.example.com");
+    assert_eq!(mapped.cookie, "authcookie=x&user=alice");
+    assert_eq!(mapped.user_agent, self.user_agent.unwrap_or_default());
+    assert_eq!(mapped.client_os, self.os.map_or(ClientOs::Linux, |(_, os)| os));
+    assert_eq!(mapped.os_version.as_deref(), self.os_version);
+    assert_eq!(mapped.client_version.as_deref(), self.client_version);
+    assert_eq!(mapped.host_id.as_deref(), self.host_id);
+    assert_eq!(mapped.peer_cert_pin.as_deref(), self.peer_cert_pin);
+    assert_eq!(mapped.ignore_tls_errors, self.ignore_tls_errors);
+    let token = mapped.client_cert.as_ref().map(|cert| match cert {
+      ClientCert::Pkcs11 {
+        uri,
+        key_uri: Some(key),
+        pin: Some(pin),
+        uid: 4242,
+      } => (uri.as_str(), key.as_str(), pin.as_str()),
+      _ => panic!("not the token's"),
+    });
+    assert_eq!(token, self.token);
+    let hip = mapped.hip.as_ref().map(|hip| (hip.program.as_path(), hip.uid));
+    assert_eq!(hip, wrapper.map(|wrapper| (Path::new(wrapper), 4242)));
+    assert_eq!(mapped.hip_interval, Duration::ZERO, "the hour of openconnect");
+    let timeout = self.reconnect_timeout.unwrap_or(300);
+    assert_eq!(mapped.reconnect_timeout, Duration::from_secs(timeout.into()));
+    assert_eq!((mapped.mtu, mapped.dpd), (self.mtu, self.dpd));
+    assert_eq!((mapped.disable_ipv6, mapped.no_esp), (self.disable_ipv6, self.no_dtls));
+    assert_eq!(
+      mapped.ip_family,
+      self.ip_family.map_or(IpFamily::System, |(_, family)| family)
+    );
+    assert_eq!(mapped.rekey, self.rekey);
+    let Network::Device {
+      interface,
+      script: mapped_script,
+      dns_domains,
+    } = mapped.network
+    else {
+      panic!("no tun device");
+    };
+    assert_eq!((interface, mapped_script.as_path()), (None, Path::new(script)));
+    assert_eq!(dns_domains.as_deref(), self.dns_domains.1);
+  }
+}
+
+/// Everything an engine is told, the same for both.
 #[test]
 fn the_spec_reaches_the_chosen_engine() {
-  let mut full = spec();
-  full.user_agent = Some("PAN GlobalProtect".into());
-  full.os = Some("win".into());
-  full.os_version = Some("Microsoft Windows 10 Pro, 64-bit".into());
-  full.client_version = Some("6.3.3-650".into());
-  full.reconnect_timeout = 120;
-  full.mtu = 1300;
-  full.disable_ipv6 = true;
-  full.no_dtls = true;
-  full.dpd_interval = 30;
-  full.dns_domains = vec!["corp.example.com".into(), "-bad".into(), "lab.example.com".into()];
-  full.gateway_ip_family = 6;
-  full.peer_cert_pin = Some("pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
-  full.host_id = Some("host-1".into());
-  full.hip = true;
-  full.vetted.csd_wrapper = Some("/bin/true".into());
-  full.rekey = RekeyPolicy::Interval(Duration::from_secs(600));
-  let mapped = native::gpst_spec(&full).unwrap();
-  assert_eq!(mapped.server, "gw.example.com");
-  assert_eq!(mapped.cookie, "authcookie=x&user=alice");
-  assert_eq!(mapped.user_agent, "PAN GlobalProtect");
-  assert_eq!(mapped.client_os, ClientOs::Windows);
-  assert_eq!(mapped.os_version, full.os_version);
-  assert_eq!(mapped.client_version, full.client_version);
-  assert_eq!(mapped.host_id, full.host_id);
-  assert_eq!(mapped.peer_cert_pin, full.peer_cert_pin);
-  assert!(mapped.client_cert.is_none() && !mapped.ignore_tls_errors);
-  let hip = mapped.hip.unwrap();
-  assert_eq!((hip.program.as_path(), hip.uid), (Path::new("/bin/true"), 4242));
-  assert_eq!(mapped.hip_interval, Duration::ZERO, "the hour of openconnect");
-  assert_eq!(mapped.reconnect_timeout, Duration::from_secs(120));
-  assert_eq!((mapped.mtu, mapped.dpd), (1300, 30));
-  assert!(mapped.disable_ipv6 && mapped.no_esp);
-  assert_eq!(mapped.ip_family, IpFamily::V6);
-  assert_eq!(mapped.rekey, RekeyPolicy::Interval(Duration::from_secs(600)));
-  let Network::Device {
-    interface,
-    script,
-    dns_domains,
-  } = mapped.network
-  else {
-    panic!("no tun device");
-  };
-  assert_eq!((interface, script.as_path()), (None, Path::new("/bin/sh")));
-  assert_eq!(dns_domains.as_deref(), Some("corp.example.com,lab.example.com"));
+  let sh = Some("/bin/sh");
+  let native = Native::to(&Gateway::start(Setup::tls_only()), |_, _| ());
+  for (name, told) in [
+    (
+      "bare",
+      Told {
+        script: sh,
+        ..Told::default()
+      },
+    ),
+    (
+      "full",
+      Told {
+        user_agent: Some("PAN GlobalProtect"),
+        os: Some(("win", ClientOs::Windows)),
+        os_version: Some("Microsoft Windows 10 Pro, 64-bit"),
+        client_version: Some("6.3.3-650"),
+        host_id: Some("host-1"),
+        peer_cert_pin: Some("pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ignore_tls_errors: false,
+        token: Some(("pkcs11:token=card;object=me", "pkcs11:token=card;object=key", "5678")),
+        script: sh,
+        hip: true,
+        wrapper: Some("/bin/true"),
+        reconnect_timeout: Some(120),
+        mtu: 1300,
+        dpd: 30,
+        disable_ipv6: true,
+        no_dtls: true,
+        ip_family: Some((6, IpFamily::V6)),
+        dns_domains: (
+          &["corp.example.com", "-bad", "lab.example.com"],
+          Some("corp.example.com,lab.example.com"),
+        ),
+        rekey: RekeyPolicy::Interval(Duration::from_secs(600)),
+        local_hostname: Some("laptop"),
+        no_xmlpost: true,
+      },
+    ),
+    (
+      "any certificate, over IPv4",
+      Told {
+        os: Some(("mac-intel", ClientOs::Mac)),
+        ignore_tls_errors: true,
+        script: sh,
+        ip_family: Some((4, IpFamily::V4)),
+        ..Told::default()
+      },
+    ),
+    (
+      "the system's script",
+      Told {
+        os: Some(("linux", ClientOs::Linux)),
+        ..Told::default()
+      },
+    ),
+    (
+      "the system's wrapper",
+      Told {
+        script: sh,
+        hip: true,
+        ..Told::default()
+      },
+    ),
+    (
+      "an empty wrapper",
+      Told {
+        script: sh,
+        hip: true,
+        wrapper: Some(""),
+        ..Told::default()
+      },
+    ),
+    (
+      "a wrapper without HIP",
+      Told {
+        script: sh,
+        wrapper: Some("/bin/true"),
+        ..Told::default()
+      },
+    ),
+    (
+      "both of the system",
+      Told {
+        hip: true,
+        ..Told::default()
+      },
+    ),
+  ] {
+    let mut spec = told.spec();
+    assert!(vpn_builder(&spec) == told.for_openconnect(), "{name}");
+    match (native::gpst_spec(&spec), told.programs()) {
+      (Ok(mapped), Ok(programs)) => told.check_native(mapped, programs),
+      (mapped, programs) => assert_eq!(mapped.err().as_deref(), programs.err(), "{name}"),
+    }
+    // Both take the whole of it, bounds and all, or say the same.
+    spec.vetted.uid = uzers::get_current_uid();
+    let refused = [Library.build(&spec), native.build(&spec)].map(Result::err);
+    assert_eq!(refused[0].as_deref(), told.programs().err(), "{name}");
+    assert_eq!(refused[0], refused[1], "{name}");
+  }
+}
 
-  full.vetted.ignore_tls_errors = true;
-  assert!(native::gpst_spec(&full).unwrap().ignore_tls_errors);
-
-  let bare = native::gpst_spec(&TunnelSpec { hip: false, ..spec() }).unwrap();
-  assert_eq!((bare.user_agent.as_str(), bare.client_os), ("", ClientOs::Linux));
-  assert!(bare.os_version.is_none() && bare.client_version.is_none() && bare.hip.is_none());
-  assert_eq!(bare.reconnect_timeout, Duration::from_secs(300));
-  assert_eq!((bare.mtu, bare.dpd, bare.ip_family), (0, 0, IpFamily::System));
-  assert_eq!(bare.rekey, RekeyPolicy::Openconnect);
-
-  let os = |os: &str| {
-    native::gpst_spec(&TunnelSpec {
-      os: Some(os.into()),
-      ..spec()
-    })
-  };
-  assert_eq!(os("mac-intel").unwrap().client_os, ClientOs::Mac);
-  assert_eq!(os("linux").unwrap().client_os, ClientOs::Linux);
-  assert!(os("beos").is_err());
-  let family = native::gpst_spec(&TunnelSpec {
+#[test]
+fn a_spec_that_no_engine_can_take_is_refused() {
+  let family = TunnelSpec {
     gateway_ip_family: 5,
     ..spec()
-  });
-  assert!(family.is_err());
-
-  // The engine itself takes the whole of it, bounds and all.
+  };
+  let agent = TunnelSpec {
+    user_agent: Some("agent\0".into()),
+    ..spec()
+  };
   let native = Native::to(&Gateway::start(Setup::tls_only()), |_, _| ());
-  full.vetted.uid = uzers::get_current_uid();
-  assert_eq!(native.build(&full).err(), None);
-  full.user_agent = Some("agent\0".into());
-  let refused = native.build(&full).err().unwrap();
-  assert!(refused.contains("user agent"), "{refused}");
+  for (spec, said) in [(family, "IP family is 5"), (agent, "user agent")] {
+    for refused in [Library.build(&spec), native.build(&spec)].map(Result::err) {
+      assert!(refused.as_ref().is_some_and(|text| text.contains(said)), "{refused:?}");
+    }
+  }
+  let os = TunnelSpec {
+    os: Some("beos".into()),
+    ..spec()
+  };
+  assert!(native::gpst_spec(&os).is_err());
 }
 
 /// As openconnect takes them: the PIN of a URI first, else the key password.

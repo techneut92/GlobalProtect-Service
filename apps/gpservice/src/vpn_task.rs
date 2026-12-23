@@ -2251,59 +2251,6 @@ mod tests {
   }
 
   #[test]
-  fn the_spec_reaches_openconnect_with_its_pin_host_id_and_ip_family() {
-    let mut spec = spec();
-    spec.user_agent = Some("PAN GlobalProtect".into());
-    spec.os = Some("win".into());
-    spec.os_version = Some("Microsoft Windows 10 Pro, 64-bit".into());
-    spec.client_version = Some("6.3.3-650".into());
-    spec.key_password = Some(Secret::new("hunter2"));
-    spec.hip = false;
-    spec.reconnect_timeout = 120;
-    spec.mtu = 1300;
-    spec.disable_ipv6 = true;
-    spec.no_dtls = true;
-    spec.local_hostname = Some("laptop".into());
-    spec.dpd_interval = 30;
-    spec.no_xmlpost = true;
-    spec.dns_domains = vec!["corp.example.com".into(), "-bad".into(), "lab.example.com".into()];
-    spec.gateway_ip_family = 6;
-    spec.peer_cert_pin = Some(PIN.into());
-    spec.host_id = Some("host-1".into());
-    let expected = Vpn::builder("gw.example.com", "authcookie=x&user=alice")
-      .script("/bin/sh".to_string())
-      .user_agent("PAN GlobalProtect".to_string())
-      .os("win".to_string())
-      .os_version("Microsoft Windows 10 Pro, 64-bit".to_string())
-      .client_version("6.3.3-650".to_string())
-      .key_password("hunter2".to_string())
-      .csd_uid(4242)
-      .reconnect_timeout(120)
-      .mtu(1300)
-      .disable_ipv6(true)
-      .no_dtls(true)
-      .local_hostname("laptop".to_string())
-      .dpd_interval(30)
-      .no_xmlpost(true)
-      .dns_domains("corp.example.com,lab.example.com".to_string())
-      .gateway_ip_family(6)
-      .peer_cert_pin(Some(PIN.to_string()))
-      .host_id("host-1".to_string());
-    assert!(vpn_builder(&spec) == expected);
-    assert!(vpn_builder(&spec) != expected.ignore_tls_errors(true));
-    assert!(Library.build(&spec).is_ok());
-
-    spec.vetted.ignore_tls_errors = true;
-    let ignoring = vpn_builder(&spec);
-    spec.vetted.ignore_tls_errors = false;
-    assert!(ignoring == vpn_builder(&spec).ignore_tls_errors(true));
-
-    spec.user_agent = Some("agent\0".into());
-    let refused = Library.build(&spec).err().unwrap();
-    assert!(refused.contains("user agent"), "{refused}");
-  }
-
-  #[test]
   fn protocol_6_tunnel_options_become_openconnect_settings() {
     let mut options = fake::request().tunnel;
     options.mtu = 1300;
