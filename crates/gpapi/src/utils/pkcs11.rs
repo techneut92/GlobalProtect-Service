@@ -55,6 +55,7 @@ pub use fake::TestCard;
 
 /// Library directories searched for a PKCS#11 module, across common distros
 /// (Fedora/openSUSE multilib, Debian/Ubuntu/Arch multiarch, Alpine, /usr/local).
+#[cfg(not(windows))]
 const MODULE_DIRS: &[&str] = &[
   "/usr/lib64/pkcs11",
   "/usr/lib/pkcs11",
@@ -72,6 +73,7 @@ const MODULE_DIRS: &[&str] = &[
 /// resort: it aggregates *every* registered token including the system trust
 /// store, whose tokens can't satisfy a client-cert login and would derail slot
 /// selection when the URI names no token. Overridable via `GP_PKCS11_MODULE`.
+#[cfg(not(windows))]
 const MODULE_NAMES: &[&str] = &[
   "opensc-pkcs11.so", // PIV smart cards incl. YubiKey
   "libykcs11.so.2",   // YubiKey native PIV
@@ -323,6 +325,7 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
 }
 
 /// Locate a `name` (or any of `names`) under the known module directories.
+#[cfg(not(windows))]
 fn find_module_file(names: &[&str]) -> Option<String> {
   for name in names {
     for dir in MODULE_DIRS {
@@ -338,6 +341,7 @@ fn find_module_file(names: &[&str]) -> Option<String> {
 /// Resolve the PKCS#11 module: explicit `GP_PKCS11_MODULE` wins (an absolute
 /// path is used as-is, a bare filename is resolved against the search dirs),
 /// otherwise auto-detect a known module.
+#[cfg(not(windows))]
 fn module_path() -> Result<String> {
   if let Ok(m) = std::env::var("GP_PKCS11_MODULE") {
     if m.is_empty() {
@@ -358,6 +362,25 @@ fn module_path() -> Result<String> {
        GP_PKCS11_MODULE to your module path (e.g. libsofthsm2.so)"
     )
   })
+}
+
+/// The module that `GP_PKCS11_MODULE` names by its full path. A module is code
+/// that we run, and Windows looks for any other name in folders that every user
+/// can write: `/usr/lib` is one on the current drive.
+#[cfg(windows)]
+fn module_path() -> Result<String> {
+  full_path(std::env::var("GP_PKCS11_MODULE").unwrap_or_default())
+}
+
+#[cfg(windows)]
+fn full_path(module: String) -> Result<String> {
+  if std::path::Path::new(&module).is_absolute() {
+    Ok(module)
+  } else {
+    Err(anyhow!(
+      "no PKCS#11 module: GP_PKCS11_MODULE has to name one by its full path, with the drive"
+    ))
+  }
 }
 
 /// Is the token addressed by `cert_uri` currently present in a reader?
@@ -795,6 +818,24 @@ mod tests {
 
   use super::*;
 
+  #[cfg(windows)]
+  #[test]
+  fn a_module_is_only_taken_by_its_full_path() {
+    let given = |module: &str| full_path(module.into()).ok();
+    for module in [r"C:\Program Files\Card\module.dll", "C:/Program Files/Card/module.dll"] {
+      assert_eq!(given(module).as_deref(), Some(module));
+    }
+    for module in [
+      "",
+      "module.dll",
+      r"\usr\lib\module.dll",
+      "/usr/lib/module.dll",
+      r"C:module.dll",
+      r"bin\module.dll",
+    ] {
+      assert_eq!(given(module), None, "{module}");
+    }
+  }
   #[test]
   fn a_sign_in_without_a_certificate_offers_none() {
     let config = build_client_config_without_certificate(true).unwrap();

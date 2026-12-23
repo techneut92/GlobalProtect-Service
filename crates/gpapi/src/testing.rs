@@ -207,6 +207,7 @@ mod tests {
   }
 
   /// Three tests whose client is the sign-in's.
+  #[cfg(any(target_os = "linux", windows))]
   const OF_THE_SIGN_IN: [&str; 3] = [
     "gp_params::tests::a_preconfigured_rustls_client_reports_the_server_certificate",
     "gp_params::tests::a_tls_handshake_that_gets_no_answer_times_out",

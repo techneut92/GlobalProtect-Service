@@ -8,12 +8,16 @@ use openssl::{
   x509::X509,
 };
 use pem::{Pem, parse_many};
+#[cfg(not(windows))]
 use reqwest::Identity;
 
 use super::pkcs11::issued;
 #[cfg(any(test, windows))]
 use {
-  openssl::error::ErrorStack,
+  openssl::{
+    ec::{EcGroup, EcKey},
+    error::ErrorStack,
+  },
   rustls::{
     crypto::ring::sign::any_supported_type,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -66,6 +70,9 @@ impl fmt::Debug for ClientCertificateData {
 /// Create an identity object from a certificate and key
 /// The file is expected to be the PKCS#8 PEM or PKCS#12 format
 /// When using a PKCS#12 file, the key is NOT required, but a passphrase is required
+///
+/// Not on Windows: reqwest would leave the key in the user's key store there.
+#[cfg(not(windows))]
 pub fn create_identity(cert: &str, key: Option<&str>, passphrase: Option<&str>) -> anyhow::Result<Identity> {
   // PKCS#11 (smart-card / YubiKey PIV) client certs cannot be expressed as a
   // reqwest native-tls Identity (no key material to read). The openconnect tunnel
@@ -95,6 +102,7 @@ pub(crate) fn read_files(cert: &str, key: Option<&str>) -> anyhow::Result<(Vec<u
 
 /// The same identity from bytes: a PEM certificate with its key in the same
 /// bytes or in `key`, or a PKCS#12 archive. Decided by content, not by name.
+#[cfg(not(windows))]
 pub fn create_identity_from_bytes(
   cert: &[u8],
   key: Option<&[u8]>,
@@ -137,7 +145,7 @@ impl OpenSslIdentity {
       .chain(&self.chain)
       .map(|certificate| Ok(CertificateDer::from(certificate.to_der()?)))
       .collect::<Result<_, ErrorStack>>()?;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.private_key_to_pkcs8()?));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(with_public_key(&self.key)?));
     let key = any_supported_type(&key).map_err(|_| {
       anyhow!(
         "The private key is of a kind that cannot sign in here: use RSA with 2048 to 4096 bits, P-256, P-384 or Ed25519"
@@ -147,7 +155,23 @@ impl OpenSslIdentity {
   }
 }
 
-/// The identity in the bytes that [`create_identity_from_bytes`] takes, which
+/// `key` in PKCS#8. The public key of an elliptic curve is always in it, as a
+/// whole point: a file may leave it out or have it compressed, OpenSSL writes
+/// it as it was read, and rustls takes neither.
+#[cfg(any(test, windows))]
+fn with_public_key(key: &PKey<Private>) -> Result<Vec<u8>, ErrorStack> {
+  let Ok(read) = key.ec_key() else {
+    return key.private_key_to_pkcs8();
+  };
+  let Some(curve) = read.group().curve_name() else {
+    return key.private_key_to_pkcs8();
+  };
+  let group = EcGroup::from_curve_name(curve)?;
+  let whole = EcKey::from_private_components(&group, read.private_key(), read.public_key())?;
+  PKey::from_ec_key(whole)?.private_key_to_pkcs8()
+}
+
+/// The identity in the bytes that `create_identity_from_bytes` takes, which
 /// signs in with the same one.
 pub fn openssl_identity(cert: &[u8], key: Option<&[u8]>, password: Option<&str>) -> anyhow::Result<OpenSslIdentity> {
   if is_pem(cert) {
@@ -252,7 +276,8 @@ mod tests {
   };
 
   use openssl::{
-    ec::{EcGroup, EcKey},
+    bn::BigNumContext,
+    ec::PointConversionForm,
     nid::Nid,
     rsa::Rsa,
     ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion},
@@ -267,6 +292,15 @@ mod tests {
     test_support::{SignedIn, logged, only, serve_client_auth},
     testing::{Issued, issue, issue_for},
   };
+
+  /// Without the import into the key store of the user, which nothing takes back.
+  #[cfg(windows)]
+  fn create_identity(cert: &str, key: Option<&str>, password: Option<&str>) -> anyhow::Result<OpenSslIdentity> {
+    let (cert, key) = read_files(cert, key)?;
+    openssl_identity(&cert, key.as_deref(), password)
+  }
+  #[cfg(windows)]
+  use super::openssl_identity as create_identity_from_bytes;
 
   fn pkcs12_der(password: &str) -> Vec<u8> {
     use openssl::{asn1::Asn1Time, hash::MessageDigest, pkcs12::Pkcs12, rsa::Rsa, x509::X509, x509::X509Name};
@@ -481,6 +515,38 @@ mod tests {
       ec(Nid::SECP384R1),
       PKey::generate_ed25519().unwrap(),
     ]
+  }
+
+  #[test]
+  fn rustls_gets_a_key_whose_file_has_no_public_key_or_a_short_one() {
+    for (curve, size, oid) in [
+      (
+        Nid::X9_62_PRIME256V1,
+        32,
+        &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07][..],
+      ),
+      (Nid::SECP384R1, 48, &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22][..]),
+    ] {
+      let chain = chain(ec(curve));
+      let key = chain.leaf.key.ec_key().unwrap();
+      let mut context = BigNumContext::new().unwrap();
+      let short = key
+        .public_key()
+        .to_bytes(key.group(), PointConversionForm::COMPRESSED, &mut context)
+        .unwrap();
+      let field = |tag: u8, content: &[u8]| [&[tag, u8::try_from(content.len()).unwrap()], content].concat();
+      let private = field(0x04, &key.private_key().to_vec_padded(size).unwrap());
+      let without = [field(0x02, &[1]), private, field(0xa0, oid)].concat();
+      let compressed = [without.clone(), field(0xa1, &field(0x03, &[&[0], &short[..]].concat()))].concat();
+      for content in [without, compressed] {
+        let read = PKey::private_key_from_der(&field(0x30, &content)).unwrap();
+        let file = read.private_key_to_pem_pkcs8().unwrap();
+        let identity = openssl_identity(&chain.certificates(), Some(&file), None).unwrap();
+        let der = PrivateKeyDer::Pkcs8(identity.key.private_key_to_pkcs8().unwrap().into());
+        assert!(any_supported_type(&der).is_err(), "as it was read");
+        identity.certified_key().unwrap();
+      }
+    }
   }
 
   #[test]
