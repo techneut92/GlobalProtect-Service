@@ -1668,14 +1668,17 @@ the engine yet:
   environment of an engine run may hold its cookie or a key.
 - **`crates/gp-testgw`:** the codec of its ESP also builds the GPST frames, so
   a test can put another one in its place, and the device can send pings that
-  grow byte by byte. The outage of `outage_right_after_a_rekey` ends between
-  two SYNs of the kernel for either client.
+  grow byte by byte. `loss_90_percent` has the default dead peer detection, and
+  the outage of `outage_right_after_a_rekey` ends between two SYNs of the
+  kernel for either client, so neither depends on the phase of openconnect's
+  clock. Its baseline of both is recorded again.
 - **`crates/gpst`:** the default OS version of a request is openconnect's name
   of the platform, `linux` and not `Linux`.
 - **`crates/gpst-core`:** a fallback reports TLS once TLS carries the tunnel;
   one that finds no gateway keeps the reason of the fallback as the last error
   line; a pause before the tunnel was up says so there; a `<lifetime>` out of
-  range gives no end of the login; and an answer logs its status line.
+  range gives no end of the login; and an answer logs its status line, of
+  several `100 Continue` only the first.
 
 ### Third-party components
 
