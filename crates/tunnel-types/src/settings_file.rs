@@ -2,48 +2,21 @@
 //! from it (design §4.5, §4.6). It logs nothing: the caller gets the warnings,
 //! which name a line and what it may hold, never what it holds.
 
-use std::{
-  ffi::CString,
-  fmt,
-  fs::{self, File, Metadata},
-  io::{self, ErrorKind, Read},
-  net::IpAddr,
-  os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::{ffi::OsStrExt, fs::MetadataExt},
-  },
-  path::{Path, PathBuf},
+use std::{fmt, net::IpAddr};
+
+pub use crate::trusted_file::Anchor;
+use crate::{
+  Engine, InvalidProxy, Proxy, RekeyPolicy, host_port, proxy_credentials,
+  trusted_file::{self, Access},
 };
 
-use crate::{Engine, RekeyPolicy, host_port};
-
 pub const PATH: &str = "/etc/gpservice/tunnel.conf";
+const NAME: &str = "tunnel.conf";
 
 /// What a user can do about a gateway that the native engine cannot serve.
 /// The app's choice goes before the file's `engine`, so it comes first here.
 pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app, or set engine = \
                                       openconnect in /etc/gpservice/tunnel.conf if the app makes no choice";
-
-const DIRECTORIES: [&str; 2] = ["etc", "gpservice"];
-const NAME: &str = "tunnel.conf";
-const MAX_LEN: u64 = 4096;
-
-/// Where the path of the file starts and who must own it: `/` and root, or a
-/// temporary tree in a test.
-#[derive(Debug, Clone)]
-pub struct Anchor {
-  pub root: PathBuf,
-  pub owner: u32,
-}
-
-impl Anchor {
-  pub fn system() -> Anchor {
-    Anchor {
-      root: PathBuf::from("/"),
-      owner: 0,
-    }
-  }
-}
 
 /// What the file says; the default is what a machine without one has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -148,116 +121,90 @@ fn host(server: &str) -> String {
   }
 }
 
-/// The settings in the file and what to warn about. A file that is not
-/// trusted gives no setting at all; one that is not there gives no warning.
+/// The settings of the engines in the file and what to warn about. A file that
+/// is not trusted gives no setting at all; one that is not there gives no
+/// warning.
 pub fn read(anchor: &Anchor) -> (EngineSettings, Vec<String>) {
   match contents(anchor) {
-    Ok(Some(text)) => parse(&String::from_utf8_lossy(&text)),
-    Ok(None) => (EngineSettings::default(), Vec::new()),
-    Err(why) => {
-      let warning = format!("Ignoring {PATH}: {why}. None of its settings count, native = off included");
-      (EngineSettings::default(), vec![warning])
+    Ok(text) => parse(&text),
+    Err(warning) => (EngineSettings::default(), vec![warning]),
+  }
+}
+
+/// The text of the file, empty when it is not there. `Err` is the warning
+/// about one that is not trusted.
+fn contents(anchor: &Anchor) -> Result<String, String> {
+  match trusted_file::in_directory(anchor, NAME, Access::ReadableByAll) {
+    // Some editors start a file with a byte order mark, which would hide a
+    // proxy on the first line.
+    Ok(text) => Ok(text.map_or_else(String::new, |text| {
+      let text = String::from_utf8_lossy(&text);
+      text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()
+    })),
+    Err(why) => Err(format!(
+      "Ignoring {PATH}: {why}. None of its settings count, native = off included"
+    )),
+  }
+}
+
+/// The proxy of the file, with the login in [`proxy_credentials::PATH`], and
+/// what to warn about. An attempt reads it before its sign-in, which goes
+/// through the proxy as well, and fails with the text of an `Err`: without the
+/// proxy its traffic would go where the administrator did not want it. A file
+/// that is not trusted names no proxy, as it gives no other setting.
+pub fn read_proxy(anchor: &Anchor) -> Result<(Option<Proxy>, Vec<String>), String> {
+  let text = match contents(anchor) {
+    Ok(text) => text,
+    Err(warning) => return Ok((None, vec![warning])),
+  };
+  let proxy = proxy(&text).map_err(|why| format!("Cannot use the proxy in {PATH}: {why}"))?;
+  let proxy = proxy
+    .map(|proxy| proxy_credentials::sign_in(proxy, anchor))
+    .transpose()?;
+  Ok((proxy, Vec::new()))
+}
+
+/// Fails while the file names a proxy, for a program that cannot use it yet.
+/// `Ok` holds what to warn about.
+pub fn refuse_proxy(anchor: &Anchor) -> Result<Vec<String>, String> {
+  match read_proxy(anchor)? {
+    (Some(_), _) => Err(format!(
+      "Cannot use the proxy in {PATH}: this version cannot connect through one yet"
+    )),
+    (None, warnings) => Ok(warnings),
+  }
+}
+
+/// The proxy in `text`: of its last `proxy` line, as with every setting. One
+/// bad line spoils it, and so does one that starts like the setting and is not
+/// it.
+fn proxy(text: &str) -> Result<Option<Proxy>, String> {
+  const NAME: &str = "proxy";
+  let mut proxy = None;
+  for line in text.lines().map(str::trim_start) {
+    if !line
+      .get(..NAME.len())
+      .is_some_and(|start| start.eq_ignore_ascii_case(NAME))
+    {
+      continue;
     }
+    let value = line
+      .split_once('=')
+      .filter(|(key, _)| key.trim_end().len() == NAME.len())
+      .map(|(_, value)| value)
+      .ok_or("the line is not \"proxy = http://host:port\" or \"proxy = socks5://host:port\"")?;
+    // In a URL a # is a mistake to name, not the start of a comment.
+    let comment = value
+      .match_indices('#')
+      .map(|(at, _)| at)
+      .find(|&at| value[..at].ends_with(char::is_whitespace));
+    let url = value[..comment.unwrap_or(value.len())].trim();
+    proxy = Some(Proxy::parse(url).map_err(|why| match why {
+      InvalidProxy::LoginInUrl => format!("{why} but into {}", proxy_credentials::PATH),
+      why => why.to_string(),
+    })?);
   }
-}
-
-fn contents(anchor: &Anchor) -> Result<Option<Vec<u8>>, String> {
-  match open(anchor)? {
-    Some(file) => trusted_contents(&file, anchor.owner, || ()).map(Some),
-    None => Ok(None),
-  }
-}
-
-/// Opens the file through its directories, each trusted before the next step
-/// is taken from it.
-fn open(anchor: &Anchor) -> Result<Option<File>, String> {
-  let absent = |err: &io::Error| matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
-  let path = anchor.root.join(PATH.trim_start_matches('/'));
-  if fs::symlink_metadata(path).is_err_and(|err| absent(&err)) {
-    return Ok(None);
-  }
-  let mut shown = PathBuf::from("/");
-  let mut directory = match File::open(&anchor.root) {
-    Ok(root) => root,
-    Err(err) => return Err(format!("cannot open {}: {err}", shown.display())),
-  };
-  trusted(&metadata(&directory)?, anchor.owner).map_err(|why| format!("{} {why}", shown.display()))?;
-  for name in DIRECTORIES {
-    shown.push(name);
-    let Some(next) = open_in(&directory, name, libc::O_DIRECTORY, &shown)? else {
-      return Ok(None);
-    };
-    trusted(&metadata(&next)?, anchor.owner).map_err(|why| format!("{} {why}", shown.display()))?;
-    directory = next;
-  }
-  // O_NONBLOCK: a FIFO would wait for its other end.
-  open_in(&directory, NAME, libc::O_NONBLOCK, Path::new("it"))
-}
-
-/// None when `name` is not there.
-fn open_in(directory: &File, name: &str, flags: libc::c_int, shown: &Path) -> Result<Option<File>, String> {
-  let shown = shown.display();
-  let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY;
-  let path = CString::new(Path::new(name).as_os_str().as_bytes()).map_err(|err| err.to_string())?;
-  // SAFETY: both arguments live through the call.
-  let fd = unsafe { libc::openat(directory.as_raw_fd(), path.as_ptr(), flags) };
-  if fd >= 0 {
-    // SAFETY: openat just returned this descriptor, and nothing else has it.
-    return Ok(Some(unsafe { File::from_raw_fd(fd) }));
-  }
-  let err = io::Error::last_os_error();
-  match err.raw_os_error() {
-    Some(libc::ENOENT) => Ok(None),
-    Some(libc::ELOOP) => Err(format!("{shown} is a symbolic link")),
-    // What O_DIRECTORY makes of a symbolic link as well.
-    Some(libc::ENOTDIR) => Err(format!("{shown} is not a directory of its own")),
-    _ => Err(format!("cannot open {shown}: {err}")),
-  }
-}
-
-fn metadata(file: &File) -> Result<Metadata, String> {
-  file.metadata().map_err(|err| format!("cannot look at it: {err}"))
-}
-
-fn trusted(meta: &Metadata, owner: u32) -> Result<(), &'static str> {
-  if meta.uid() != owner {
-    return Err("is not owned by root");
-  }
-  if meta.mode() & 0o022 != 0 {
-    return Err("is writable by group or others");
-  }
-  Ok(())
-}
-
-/// The bytes of a file that is regular, trusted, at most [`MAX_LEN`] long and
-/// stays as it is until they are read. `meanwhile` runs before the read, for a
-/// test.
-fn trusted_contents(file: &File, owner: u32, meanwhile: impl FnOnce()) -> Result<Vec<u8>, String> {
-  let before = metadata(file)?;
-  if !before.is_file() {
-    return Err("it is not a regular file".to_string());
-  }
-  trusted(&before, owner).map_err(|why| format!("it {why}"))?;
-  if before.len() > MAX_LEN {
-    return Err(format!("it is larger than {MAX_LEN} bytes"));
-  }
-  meanwhile();
-  let mut text = Vec::new();
-  file
-    .take(MAX_LEN + 1)
-    .read_to_end(&mut text)
-    .map_err(|err| format!("cannot read it: {err}"))?;
-  let after = metadata(file)?;
-  let state = |meta: &Metadata| {
-    (
-      (meta.len(), meta.uid(), meta.mode()),
-      (meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()),
-    )
-  };
-  if state(&before) != state(&after) || text.len() as u64 != before.len() {
-    return Err("it changed while it was read".to_string());
-  }
-  Ok(text)
+  Ok(proxy)
 }
 
 /// The settings in `text` and a warning for each line that does not count.
@@ -291,7 +238,9 @@ fn parse(text: &str) -> (EngineSettings, Vec<String>) {
       }
       "rekey" => rekey(value).map(|rekey| settings.rekey = Some(rekey)),
       "native" => native_off(value).map(|off| settings.native_off = off),
-      _ => Err("the settings are engine, gateways, rekey and native"),
+      // For `read_proxy`.
+      "proxy" => Ok(()),
+      _ => Err("the settings are engine, gateways, rekey, proxy and native"),
     };
     match taken {
       Ok(()) if seen.iter().any(|earlier| earlier == key) => warn("this setting was there before; this one counts"),
@@ -337,13 +286,20 @@ fn native_off(value: &str) -> Result<bool, &'static str> {
 #[cfg(test)]
 mod tests {
   use std::{
-    os::unix::fs::{PermissionsExt, symlink},
+    ffi::CString,
+    fs::{self, File},
+    os::unix::{
+      ffi::OsStrExt,
+      fs::{MetadataExt, PermissionsExt, symlink},
+    },
+    path::{Path, PathBuf},
     time::Duration,
   };
 
   use tempfile::TempDir;
 
   use super::*;
+  use crate::ProxyKind;
 
   const GATEWAY: &str = "https://VPN1.example.com:4443/ssl-vpn";
 
@@ -398,6 +354,21 @@ mod tests {
       let (why, rest) = why.split_once(". ").unwrap();
       assert_eq!(rest, "None of its settings count, native = off included");
       why.to_string()
+    }
+  }
+
+  const PROXY: &str = "proxy = http://proxy.example.com:3128";
+
+  impl Tree {
+    fn credentials(&self) -> PathBuf {
+      self.path("etc/gpservice/proxy-credentials")
+    }
+
+    /// The same machine with a login for its proxy.
+    fn signed_in(self) -> Tree {
+      fs::write(self.credentials(), "username = alice\npassword = hunter2\n").unwrap();
+      chmod(&self.credentials(), 0o600);
+      self
     }
   }
 
@@ -495,7 +466,6 @@ mod tests {
       "engine: native",
       "hunter2",
       "= hunter2",
-      "proxy = http://alice:hunter2@proxy.example.com",
       "rekey = 59",
       "rekey = 86401",
       "rekey = -60",
@@ -522,6 +492,170 @@ mod tests {
     let (settings, warnings) = read(&Tree::with(b"# caf\xe9\nrekey = \xe9\nnative = off\n").anchor);
     assert!(settings.native_off && settings.rekey.is_none());
     assert_eq!(warnings.len(), 1);
+  }
+
+  #[test]
+  fn the_proxy_line_is_read_as_a_url() {
+    let machine = |text: &str| read_proxy(&Tree::with(text).anchor);
+    let none = Ok((None, Vec::new()));
+    assert_eq!(read_proxy(&Tree::new().anchor), none);
+    for text in [
+      "",
+      "engine = native",
+      "#proxy = http://p:1",
+      "  # proxy = x",
+      "http = proxy",
+    ] {
+      assert_eq!(machine(text), none, "{text}");
+    }
+    for (text, url) in [
+      (PROXY, "http://proxy.example.com:3128"),
+      (
+        "engine = native\r\n\t Proxy=socks5://[2001:db8::7]:1080\t# the office\r\nrekey = off",
+        "socks5://[2001:db8::7]:1080",
+      ),
+      (
+        "PROXY = http://Proxy.example.com:3128 #",
+        "http://Proxy.example.com:3128",
+      ),
+      ("\u{feff}proxy = http://p:1\nengine = native", "http://p:1"),
+      // As with every setting, the last line counts.
+      ("proxy = http://a:1\nproxy = socks5://b:2", "socks5://b:2"),
+    ] {
+      let (proxy, warnings) = machine(text).unwrap();
+      let proxy = proxy.unwrap_or_else(|| panic!("{text}"));
+      assert_eq!((proxy.to_string().as_str(), proxy.login()), (url, None), "{text}");
+      assert_eq!(warnings, [""; 0]);
+      let (settings, warnings) = read(&Tree::with(text).anchor);
+      assert_eq!(settings.engine.is_some(), text.contains("engine"));
+      assert_eq!(warnings.len(), text.matches("\nproxy").count(), "{warnings:?}");
+    }
+    let socks5 = Tree::with("proxy = socks5://p:1").signed_in();
+    let (proxy, _) = read_proxy(&socks5.anchor).unwrap();
+    assert_eq!(proxy.unwrap().kind(), ProxyKind::Socks5);
+  }
+
+  /// Unlike every other setting: without it the traffic would go past the
+  /// proxy.
+  #[test]
+  fn a_bad_proxy_line_is_an_error_that_does_not_repeat_it() {
+    const SCHEME: &str = "it does not start with http:// or socks5://";
+    const PORT: &str = "its host has to be followed by a port from 1 to 65535 and nothing else";
+    const HOST: &str = "its host is not a name, an IPv4 address or an IPv6 address in brackets";
+    const LOGIN: &str = "a user name and password do not go into the URL but into /etc/gpservice/proxy-credentials";
+    const LINE: &str = "the line is not \"proxy = http://host:port\" or \"proxy = socks5://host:port\"";
+    for (bad, why) in [
+      ("proxy = http://alice:hunter2@proxy.example.com:3128", LOGIN),
+      ("proxy = http://alice:hunter2#1@proxy.example.com:3128", LOGIN),
+      ("proxy = http://alice:3128#hunter2", PORT),
+      ("proxy =", SCHEME),
+      ("proxy = # http://proxy.example.com:3128", SCHEME),
+      ("proxy = off", SCHEME),
+      ("proxy = proxy.example.com:3128", SCHEME),
+      ("proxy = HTTP://proxy.example.com:3128", SCHEME),
+      ("proxy = https://proxy.example.com:3128", SCHEME),
+      ("proxy = \"http://proxy.example.com:3128\"", SCHEME),
+      ("proxy = = http://proxy.example.com:3128", SCHEME),
+      ("proxy = http://proxy.example.com", PORT),
+      ("proxy = http://proxy.example.com:3128/", PORT),
+      ("proxy = http://a:1 http://b:1", PORT),
+      ("proxy = http://a b:1", HOST),
+      ("proxy = http://proxy.example.com\0:3128", HOST),
+      ("proxy http://proxy.example.com:3128", LINE),
+      ("proxy: http://proxy.example.com:3128", LINE),
+      ("proxy", LINE),
+      ("proxy\0= http://proxy.example.com:3128", LINE),
+      ("proxy-url = http://proxy.example.com:3128", LINE),
+    ] {
+      let why = format!("Cannot use the proxy in /etc/gpservice/tunnel.conf: {why}");
+      // Neither a good line nor a login that is there makes up for it.
+      for text in [
+        bad.to_owned(),
+        format!("{bad}\n{PROXY}"),
+        format!("{PROXY}\n{bad}\nengine = native"),
+      ] {
+        for tree in [Tree::with(&text), Tree::with(&text).signed_in()] {
+          assert_eq!(read_proxy(&tree.anchor), Err(why.clone()), "{text:?}");
+        }
+      }
+      assert!(!why.contains("hunter2") && !why.contains("example.com"), "{why}");
+    }
+    let spoiled = Tree::with(b"proxy = http://caf\xe9:3128");
+    assert!(read_proxy(&spoiled.anchor).unwrap_err().ends_with(HOST));
+  }
+
+  #[test]
+  fn the_login_of_the_proxy_comes_from_a_file_that_only_root_can_read() {
+    let tree = Tree::with(PROXY).signed_in();
+    let login = |tree: &Tree| {
+      let (proxy, warnings) = read_proxy(&tree.anchor)?;
+      assert_eq!(warnings, [""; 0]);
+      let login = proxy.unwrap().login().cloned();
+      Ok::<_, String>(login.map(|login| (login.username().to_owned(), login.password().to_owned())))
+    };
+    let alice = Ok(Some(("alice".to_owned(), "hunter2".to_owned())));
+    assert_eq!(login(&tree), alice);
+
+    let refused = |tree: &Tree, why: &str| {
+      let error = format!("Cannot use /etc/gpservice/proxy-credentials: {why}");
+      assert_eq!(login(tree), Err(error));
+    };
+    // The mode that tunnel.conf itself may have.
+    for mode in [0o644, 0o640, 0o604] {
+      chmod(&tree.credentials(), mode);
+      refused(&tree, "it is open to group or others, which mode 600 changes");
+    }
+    chmod(&tree.credentials(), 0o620);
+    refused(&tree, "it is writable by group or others");
+    chmod(&tree.credentials(), 0o600);
+    assert_eq!(login(&tree), alice);
+
+    for text in ["username = alice\nhunter2\n".to_owned(), "#".repeat(4097)] {
+      fs::write(tree.credentials(), &text).unwrap();
+      let why = login(&tree).unwrap_err();
+      assert!(
+        why.starts_with("Cannot use /etc/gpservice/proxy-credentials: "),
+        "{why}"
+      );
+      assert!(!why.contains("hunter2"), "{why}");
+    }
+    fs::rename(tree.credentials(), tree.path("elsewhere")).unwrap();
+    symlink(tree.path("elsewhere"), tree.credentials()).unwrap();
+    refused(&tree, "it is a symbolic link");
+    fs::remove_file(tree.credentials()).unwrap();
+    assert_eq!(login(&tree), Ok(None), "a proxy that asks for no login");
+
+    // Without a proxy nobody looks at the login.
+    let tree = Tree::with("engine = native").signed_in();
+    chmod(&tree.credentials(), 0o666);
+    assert_eq!(read_proxy(&tree.anchor), Ok((None, Vec::new())));
+  }
+
+  /// Not in every case what an administrator wants, but what §4.5 decides: the
+  /// file could be anybody's.
+  #[test]
+  fn a_file_that_is_not_trusted_names_no_proxy() {
+    let tree = Tree::with(PROXY).signed_in();
+    assert!(read_proxy(&tree.anchor).unwrap().0.is_some(), "the same file, trusted");
+    chmod(&tree.file(), 0o664);
+    let warning = "Ignoring /etc/gpservice/tunnel.conf: it is writable by group or others. None of its settings \
+                   count, native = off included";
+    assert_eq!(read_proxy(&tree.anchor), Ok((None, vec![warning.to_owned()])));
+  }
+
+  #[test]
+  fn a_program_without_proxies_refuses_a_machine_with_one() {
+    let refused = |text: &str| refuse_proxy(&Tree::with(text).anchor).unwrap_err();
+    assert_eq!(
+      refused(PROXY),
+      "Cannot use the proxy in /etc/gpservice/tunnel.conf: this version cannot connect through one yet"
+    );
+    assert!(refused("proxy = off").contains("it does not start with"));
+    assert_eq!(refuse_proxy(&Tree::new().anchor), Ok(Vec::new()));
+    assert_eq!(refuse_proxy(&Tree::with("engine = native").anchor), Ok(Vec::new()));
+    let tree = Tree::with(PROXY);
+    chmod(&tree.file(), 0o666);
+    assert_eq!(refuse_proxy(&tree.anchor).unwrap().len(), 1);
   }
 
   #[test]
@@ -577,7 +711,7 @@ mod tests {
     assert_eq!(other.refused(), "/ is not owned by root");
     let file = File::open(tree.file()).unwrap();
     assert_eq!(
-      trusted_contents(&file, tree.anchor.owner + 1, || ()).unwrap_err(),
+      trusted_file::contents(&file, &[tree.anchor.owner + 1], Access::ReadableByAll, || ()).unwrap_err(),
       "it is not owned by root"
     );
   }
@@ -617,12 +751,17 @@ mod tests {
   }
 
   #[test]
-  fn a_file_that_changes_while_it_is_read_gives_no_setting() {
+  fn a_file_that_changes_while_it_is_read_is_not_used() {
     let text = "engine = native\n";
     let changed = |change: &dyn Fn(&Path)| {
-      let tree = Tree::with(text);
-      let file = File::open(tree.file()).unwrap();
-      trusted_contents(&file, tree.anchor.owner, || change(&tree.file()))
+      let read = [Access::ReadableByAll, Access::OwnerOnly].map(|access| {
+        let tree = Tree::with(text);
+        chmod(&tree.file(), 0o600);
+        let file = File::open(tree.file()).unwrap();
+        trusted_file::contents(&file, &[tree.anchor.owner], access, || change(&tree.file())).map(|text| text.to_vec())
+      });
+      assert_eq!(read[0], read[1]);
+      read[0].clone()
     };
     assert_eq!(changed(&|_| ()).unwrap(), text.as_bytes());
     let append = |path: &Path, more: &str| {
