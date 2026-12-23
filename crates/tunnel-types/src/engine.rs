@@ -1,10 +1,12 @@
 use std::{fmt, ops::RangeInclusive, time::Duration};
 
-/// The tunnel engine an attempt runs on.
+/// The tunnel engine an attempt runs on. The default is the native one where
+/// it exists, on Linux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Engine {
-  #[default]
+  #[cfg_attr(not(target_os = "linux"), default)]
   Openconnect,
+  #[cfg_attr(target_os = "linux", default)]
   Native,
 }
 
@@ -59,6 +61,13 @@ impl fmt::Display for RekeyPolicy {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_default_is_the_engine_that_the_system_has() {
+    let native = cfg!(target_os = "linux");
+    let expected = if native { Engine::Native } else { Engine::Openconnect };
+    assert_eq!(Engine::default(), expected);
+  }
 
   #[test]
   fn a_policy_reads_as_in_tunnel_conf() {

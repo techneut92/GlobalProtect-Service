@@ -14,7 +14,7 @@ use log::warn;
 use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{
   Engine,
-  settings_file::{self, Choice, Requested, Source},
+  settings_file::{self, Advice, Choice, Requested, Source},
 };
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
@@ -67,6 +67,13 @@ impl ConnectHandler<'_> {
       choice.engine_from = Source::CommandLine;
     }
     choice
+  }
+
+  /// The advice for `choice`, once: a connect whose cached cookie gives no
+  /// tunnel makes a second one.
+  pub(super) fn new_advice(&self, choice: &Choice) -> Option<Advice> {
+    let advice = choice.advice()?;
+    (!self.advised.replace(true)).then_some(advice)
   }
 
   pub(super) fn native_tunnel(

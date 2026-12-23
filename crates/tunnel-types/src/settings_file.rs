@@ -13,6 +13,9 @@ use crate::{
 pub const PATH: &str = "/etc/gpservice/tunnel.conf";
 const NAME: &str = "tunnel.conf";
 
+/// Where to report what the native engine cannot do.
+const ISSUES: &str = concat!(env!("CARGO_PKG_HOMEPAGE"), "/issues");
+
 /// What a user can do about a gateway that the native engine cannot serve.
 /// The app's choice goes before the file's `engine`, so it comes first here.
 pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app, or set engine = \
@@ -69,6 +72,64 @@ pub struct Choice {
   pub engine_from: Source,
   pub rekey: RekeyPolicy,
   pub rekey_from: Source,
+  /// The file gives this gateway openconnect, also when a request decided.
+  file_has_openconnect: bool,
+}
+
+/// How an attempt that runs on openconnect can get the native engine. Its
+/// `Display` is the line for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advice {
+  ChooseInApp,
+  LeaveOutOption,
+  /// Without the option the file would give the same engine.
+  LeaveOutOptionAndRemoveLine,
+  RemoveLine,
+  /// `native = off` goes before everything a user can choose.
+  NativeOff,
+}
+
+impl Advice {
+  /// The engine to advise to a client: none when its user cannot get it.
+  pub fn engine(self) -> Option<Engine> {
+    (self != Advice::NativeOff).then_some(Engine::Native)
+  }
+}
+
+impl fmt::Display for Advice {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("openconnect will be removed soon as a tunnel engine. ")?;
+    let to_change = "To change to the native engine,";
+    match self {
+      Advice::ChooseInApp => write!(f, "{to_change} choose it in the app"),
+      Advice::LeaveOutOption => write!(f, "{to_change} leave out --engine openconnect"),
+      Advice::LeaveOutOptionAndRemoveLine => write!(
+        f,
+        "{to_change} leave out --engine openconnect and remove engine = openconnect from {PATH}"
+      ),
+      Advice::RemoveLine => write!(f, "{to_change} remove engine = openconnect from {PATH}"),
+      Advice::NativeOff => write!(f, "The line native = off in {PATH} keeps this machine on it"),
+    }?;
+    write!(f, ". If the native engine does not work, report it at {ISSUES}")
+  }
+}
+
+impl Choice {
+  /// The advice for an attempt with this choice, the same for every program.
+  /// None on the native engine, and on a system that has only openconnect.
+  pub fn advice(&self) -> Option<Advice> {
+    if self.engine == Engine::Native || Engine::default() == Engine::Openconnect {
+      return None;
+    }
+    match self.engine_from {
+      Source::Request => Some(Advice::ChooseInApp),
+      Source::CommandLine if self.file_has_openconnect => Some(Advice::LeaveOutOptionAndRemoveLine),
+      Source::CommandLine => Some(Advice::LeaveOutOption),
+      Source::File => Some(Advice::RemoveLine),
+      Source::NativeOff => Some(Advice::NativeOff),
+      Source::Default | Source::NotListed => None,
+    }
+  }
 }
 
 impl fmt::Display for Choice {
@@ -86,14 +147,12 @@ impl EngineSettings {
   /// The choice for an attempt on `server`, an address as `host_port` reads
   /// it, whose request asked for `requested`.
   pub fn choose(&self, server: &str, requested: Requested) -> Choice {
-    let listed = || {
-      let host = host(server);
-      self.gateways.as_ref().is_none_or(|gateways| gateways.contains(&host))
-    };
+    let host = host(server);
+    let listed = self.gateways.as_ref().is_none_or(|gateways| gateways.contains(&host));
     let (engine, engine_from) = match (self.native_off, requested.engine, self.engine) {
       (true, ..) => (Engine::Openconnect, Source::NativeOff),
       (false, Some(engine), _) => (engine, Source::Request),
-      (false, None, Some(engine)) if listed() => (engine, Source::File),
+      (false, None, Some(engine)) if listed => (engine, Source::File),
       (false, None, Some(_)) => (Engine::default(), Source::NotListed),
       (false, None, None) => (Engine::default(), Source::Default),
     };
@@ -107,6 +166,7 @@ impl EngineSettings {
       engine_from,
       rekey,
       rekey_from,
+      file_has_openconnect: listed && self.engine == Some(Engine::Openconnect),
     }
   }
 }
@@ -406,7 +466,7 @@ mod tests {
 
   #[test]
   fn every_setting_is_read() {
-    let text = "# Tunnel engine: openconnect (default) or native.\r\n\
+    let text = "# Tunnel engine: native (default) or openconnect.\r\n\
       engine = native\n\n\
       \t Gateways=  vpn1.example.com   https://VPN2.example.com:8443/ [2001:db8:0::1]:443 vpn3.example.com. # two\n\
       rekey = 7200\nnative = allowed";
@@ -688,13 +748,13 @@ mod tests {
       ("*", &[], 2),
       ("", &[], 1),
     ] {
-      let (settings, warned) = read(&Tree::with(format!("engine = native\ngateways = {list}")).anchor);
+      let (settings, warned) = read(&Tree::with(format!("engine = openconnect\ngateways = {list}")).anchor);
       assert_eq!(settings.gateways.as_deref().unwrap(), hosts, "{list}");
       assert_eq!(warned.len(), warnings, "{warned:?}");
       let choice = settings.choose("vpn1.example.com", Requested::default());
       assert_eq!(
         (choice.engine, choice.engine_from),
-        (Engine::Openconnect, Source::NotListed)
+        (Engine::default(), Source::NotListed)
       );
     }
   }
@@ -802,30 +862,45 @@ mod tests {
 
   #[test]
   fn the_kill_switch_goes_before_a_request_the_file_and_the_default() {
-    let listed = |hosts: &[&str]| EngineSettings {
-      gateways: Some(hosts.iter().map(|host| host.to_string()).collect()),
-      ..native()
+    let (openconnect, native_engine) = (Engine::Openconnect, Engine::Native);
+    let file = |engine| EngineSettings {
+      engine: Some(engine),
+      ..EngineSettings::default()
+    };
+    let listed = |engine, host: &str| EngineSettings {
+      gateways: Some(vec![host.to_string()]),
+      ..file(engine)
     };
     let off = |settings| EngineSettings {
       native_off: true,
       ..settings
     };
     let nothing = EngineSettings::default;
-    let (openconnect, native_engine) = (Engine::Openconnect, Engine::Native);
+    let (here, elsewhere) = ("vpn1.example.com", "vpn2.example.com");
     for (settings, asked, engine, from) in [
       (nothing(), None, Engine::default(), Source::Default),
       (nothing(), Some(native_engine), native_engine, Source::Request),
-      (native(), None, native_engine, Source::File),
-      (native(), Some(openconnect), openconnect, Source::Request),
-      (listed(&["vpn1.example.com"]), None, native_engine, Source::File),
+      (nothing(), Some(openconnect), openconnect, Source::Request),
+      (file(native_engine), None, native_engine, Source::File),
+      (file(openconnect), None, openconnect, Source::File),
+      (file(native_engine), Some(openconnect), openconnect, Source::Request),
+      (file(openconnect), Some(native_engine), native_engine, Source::Request),
+      (listed(native_engine, here), None, native_engine, Source::File),
+      (listed(openconnect, here), None, openconnect, Source::File),
       (
-        listed(&["vpn2.example.com"]),
+        listed(native_engine, elsewhere),
         None,
         Engine::default(),
         Source::NotListed,
       ),
       (
-        listed(&["vpn2.example.com"]),
+        listed(openconnect, elsewhere),
+        None,
+        Engine::default(),
+        Source::NotListed,
+      ),
+      (
+        listed(openconnect, elsewhere),
         Some(native_engine),
         native_engine,
         Source::Request,
@@ -881,6 +956,7 @@ mod tests {
     }
   }
 
+  #[cfg(target_os = "linux")]
   #[test]
   fn a_choice_reads_as_the_log_shows_it() {
     let rekey = EngineSettings {
@@ -891,7 +967,7 @@ mod tests {
       native_off: true,
       ..native()
     };
-    let nothing = EngineSettings::default();
+    let (nothing, openconnect) = (EngineSettings::default(), settings("engine = openconnect"));
     let asked = Some(Engine::Native);
     for (settings, requested, text) in [
       (
@@ -904,7 +980,17 @@ mod tests {
         requested(None, None),
         "native (from tunnel.conf), rekey gateway (from the default)",
       ),
-      (&nothing, requested(None, None), "openconnect (from the default)"),
+      (
+        &nothing,
+        requested(None, None),
+        "native (from the default), rekey gateway (from the default)",
+      ),
+      (&openconnect, requested(None, None), "openconnect (from tunnel.conf)"),
+      (
+        &rekey,
+        requested(Some(Engine::Openconnect), None),
+        "openconnect (from the request)",
+      ),
       (
         &rekey,
         requested(asked, None),
@@ -929,6 +1015,139 @@ mod tests {
       choice.to_string(),
       "native (from the command line), rekey gateway (from the default)"
     );
+  }
+
+  /// What an attempt gets on a machine with `text` as its file, when the app or
+  /// the command line asks for `asked`.
+  #[cfg(target_os = "linux")]
+  fn chosen(text: Option<&str>, asked: Option<Engine>, command_line: bool) -> Choice {
+    let settings = text.map_or_else(EngineSettings::default, |text| read(&Tree::with(text).anchor).0);
+    let mut choice = settings.choose(GATEWAY, requested(asked, None));
+    if command_line && choice.engine_from == Source::Request {
+      choice.engine_from = Source::CommandLine;
+    }
+    choice
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn every_way_to_openconnect_has_its_advice() {
+    for way in crate::testing::ways("vpn1.example.com") {
+      for (command_line, warnings) in [(false, &way.in_gpservice), (true, &way.in_gpclient)] {
+        let choice = chosen(way.file.as_deref(), way.asked, command_line);
+        let shown = format!("{:?} {:?} {choice}", way.file, way.asked);
+        assert_eq!(choice.engine, way.engine, "{shown}");
+        let advice = choice.advice();
+        assert_eq!(
+          Vec::from_iter(advice.map(|advice| advice.to_string())),
+          *warnings,
+          "{shown}"
+        );
+        assert_eq!(advice.and_then(Advice::engine), way.advised, "{shown}");
+      }
+    }
+  }
+
+  /// Whatever the file and the request say, whoever does what the advice says
+  /// gets the native engine.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn who_follows_the_advice_gets_the_native_engine() {
+    let line = "engine = openconnect\n";
+    let engines = [None, Some(Engine::Openconnect), Some(Engine::Native)];
+    let mut given = Vec::new();
+    for engine in [
+      "",
+      line,
+      "engine = native\n",
+      "engine = openconnect\nENGINE = openconnect\n",
+    ] {
+      for gateways in [
+        "",
+        "gateways = vpn1.example.com\n",
+        "gateways = vpn2.example.com\n",
+        "gateways =\n",
+      ] {
+        for native in ["", "native = allowed\n", "native = off\n"] {
+          for (asked, command_line) in engines.into_iter().flat_map(|asked| [(asked, false), (asked, true)]) {
+            let text = format!("{engine}{gateways}{native}");
+            let choice = chosen(Some(&text), asked, command_line);
+            let shown = format!("{text:?} {choice}");
+            let Some(advice) = choice.advice() else {
+              assert_eq!(choice.engine, Engine::Native, "{shown}");
+              continue;
+            };
+            assert_eq!(choice.engine, Engine::Openconnect, "{shown}");
+            given.push(advice);
+            let without_line = text.to_lowercase().replace(line, "");
+            let (text, asked) = match advice {
+              Advice::ChooseInApp => (text.clone(), Some(Engine::Native)),
+              Advice::LeaveOutOption => (text.clone(), None),
+              Advice::LeaveOutOptionAndRemoveLine => {
+                // Neither does it alone.
+                assert_eq!(chosen(Some(&text), None, true).engine, Engine::Openconnect, "{shown}");
+                assert_eq!(
+                  chosen(Some(&without_line), asked, true).engine,
+                  Engine::Openconnect,
+                  "{shown}"
+                );
+                (without_line, None)
+              }
+              Advice::RemoveLine => (without_line, asked),
+              Advice::NativeOff => (text.replace("native = off", ""), Some(Engine::Native)),
+            };
+            assert_eq!(
+              chosen(Some(&text), asked, command_line).engine,
+              Engine::Native,
+              "{shown}"
+            );
+          }
+        }
+      }
+    }
+    for advice in [
+      Advice::ChooseInApp,
+      Advice::LeaveOutOption,
+      Advice::LeaveOutOptionAndRemoveLine,
+      Advice::RemoveLine,
+      Advice::NativeOff,
+    ] {
+      assert!(given.contains(&advice), "{advice:?}");
+    }
+  }
+
+  /// What the state of a connection says: the choice in the app is enough.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn a_client_is_advised_only_what_its_choice_changes() {
+    for way in crate::testing::ways("vpn1.example.com") {
+      let choice = chosen(way.file.as_deref(), way.asked, false);
+      let native = chosen(way.file.as_deref(), Some(Engine::Native), false).engine;
+      let helps = choice.engine == Engine::Openconnect && native == Engine::Native;
+      let advised = choice.advice().and_then(Advice::engine);
+      assert_eq!(
+        advised,
+        helps.then_some(Engine::Native),
+        "{:?} {:?}",
+        way.file,
+        way.asked
+      );
+    }
+  }
+
+  #[cfg(not(target_os = "linux"))]
+  #[test]
+  fn a_system_that_has_only_openconnect_gets_no_advice() {
+    for settings in [
+      EngineSettings::default(),
+      settings("engine = openconnect"),
+      settings("native = off"),
+    ] {
+      for asked in [None, Some(Engine::Openconnect)] {
+        let choice = settings.choose(GATEWAY, requested(asked, None));
+        assert_eq!((choice.engine, choice.advice()), (Engine::Openconnect, None));
+      }
+    }
   }
 
   #[test]

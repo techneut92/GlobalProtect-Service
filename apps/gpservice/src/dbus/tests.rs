@@ -12,7 +12,7 @@ use futures::StreamExt;
 use gp_protocol::v5;
 use gp_protocol::{
   AuthPrompt, ConnectedInfo, DisconnectReason, Extension, FailureKind, Gateway, PromptAnswer, RejectedField, Secret,
-  ServiceState, SessionInfo, SessionWarning, TunnelAddress, TunnelTransport, VpnState,
+  ServiceState, SessionInfo, SessionWarning, TunnelAddress, TunnelEngine, TunnelTransport, VpnState,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -1530,7 +1530,8 @@ fn tunnel_up() -> TunnelEvent {
   TunnelEvent::Up(Box::new(TunnelUp {
     tunnel,
     transport: TunnelTransport::Esp,
-    engine: up.engine,
+    engine: TunnelEngine::Openconnect,
+    advised_engine: Some(TunnelEngine::Native),
     session: Some(SessionInfo {
       expires_at: Some(1_700_000_000),
       lifetime_warning: Some(SessionWarning {

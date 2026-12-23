@@ -41,5 +41,6 @@ gpapi = { path = "../../crates/gpapi", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gp-testgw = { path = "../../crates/gp-testgw" }
+tunnel-types = { path = "../../crates/tunnel-types", features = ["testing"] }
 libc = "0.2"
 openssl.workspace = true

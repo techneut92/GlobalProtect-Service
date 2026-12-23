@@ -1,0 +1,94 @@
+//! For the tests of the programs that choose an engine.
+
+use crate::Engine;
+
+/// A way to end on an engine, on Linux, with what an attempt then has to say.
+pub struct Way {
+  /// The text of `tunnel.conf`, if there is one.
+  pub file: Option<String>,
+  /// What the app or `--engine` asks for.
+  pub asked: Option<Engine>,
+  pub engine: Engine,
+  /// The warnings about it that gpservice logs.
+  pub in_gpservice: Vec<String>,
+  /// The same for gpclient.
+  pub in_gpclient: Vec<String>,
+  /// The engine that the state advises to a client.
+  pub advised: Option<Engine>,
+}
+
+/// Every way to end on an engine, for the gateway `host`.
+pub fn ways(host: &str) -> Vec<Way> {
+  use Engine::{Native, Openconnect};
+
+  const IN_THE_APP: &str = "To change to the native engine, choose it in the app";
+  const OPTION: &str = "To change to the native engine, leave out --engine openconnect";
+  const OPTION_AND_LINE: &str = "To change to the native engine, leave out --engine openconnect and remove engine = \
+                                 openconnect from /etc/gpservice/tunnel.conf";
+  const LINE: &str = "To change to the native engine, remove engine = openconnect from /etc/gpservice/tunnel.conf";
+  const OFF: &str = "The line native = off in /etc/gpservice/tunnel.conf keeps this machine on it";
+
+  let nothing = (Native, None, None);
+  let asked = (Openconnect, Some([IN_THE_APP, OPTION]), Some(Native));
+  let asked_twice = (Openconnect, Some([IN_THE_APP, OPTION_AND_LINE]), Some(Native));
+  let in_the_file = (Openconnect, Some([LINE, LINE]), Some(Native));
+  let off = (Openconnect, Some([OFF, OFF]), None);
+  let ways = [
+    (None, None, nothing),
+    (None, Some(Native), nothing),
+    (None, Some(Openconnect), asked),
+    (Some("engine = native"), None, nothing),
+    (Some("engine = native"), Some(Openconnect), asked),
+    (Some("engine = openconnect"), None, in_the_file),
+    (Some("engine = openconnect"), Some(Native), nothing),
+    (Some("engine = openconnect"), Some(Openconnect), asked_twice),
+    (Some("engine = openconnect\ngateways = HOST"), None, in_the_file),
+    (
+      Some("engine = openconnect\ngateways = HOST"),
+      Some(Openconnect),
+      asked_twice,
+    ),
+    (
+      Some("engine = openconnect\ngateways = other.example.com"),
+      None,
+      nothing,
+    ),
+    (
+      Some("engine = openconnect\ngateways = other.example.com"),
+      Some(Openconnect),
+      asked,
+    ),
+    (Some("engine = openconnect\ngateways ="), None, nothing),
+    (Some("engine = native\ngateways = other.example.com"), None, nothing),
+    (Some("engine = quantum"), None, nothing),
+    (Some("native = off"), None, off),
+    (Some("native = off"), Some(Native), off),
+    (Some("native = off"), Some(Openconnect), off),
+    (Some("engine = native\nnative = off"), None, off),
+    (Some("engine = openconnect\nnative = off"), None, off),
+    (
+      Some("engine = openconnect\ngateways = other.example.com\nnative = off"),
+      None,
+      off,
+    ),
+  ];
+  let warnings = |step: Option<&str>| {
+    let warning = step.map(|step| {
+      format!(
+        "openconnect will be removed soon as a tunnel engine. {step}. If the native engine does not work, report it \
+         at {}/issues",
+        env!("CARGO_PKG_HOMEPAGE")
+      )
+    });
+    Vec::from_iter(warning)
+  };
+  let ways = ways.into_iter().map(|(file, asked, (engine, steps, advised))| Way {
+    file: file.map(|text: &str| text.replace("HOST", host)),
+    asked,
+    engine,
+    in_gpservice: warnings(steps.map(|[step, _]| step)),
+    in_gpclient: warnings(steps.map(|[_, step]| step)),
+    advised,
+  });
+  ways.collect()
+}

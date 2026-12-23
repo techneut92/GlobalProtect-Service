@@ -29,6 +29,7 @@ use gpapi::{
 };
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
 use tempfile::TempDir;
+use tunnel_types::testing::ways;
 
 use super::*;
 use crate::cli;
@@ -254,8 +255,19 @@ fn gateway(make: impl Fn(usize) -> SslAcceptorBuilder + Send + Sync + 'static) -
 
 #[test]
 fn either_engine_carries_the_tunnel_until_a_signal_and_logs_out() {
-  let cases: [(&[&str], Option<&str>, &str, libc::c_int); 5] = [
-    (&[], None, "openconnect (from the default)", libc::SIGINT),
+  let cases: [(&[&str], Option<&str>, &str, libc::c_int); 6] = [
+    (
+      &[],
+      None,
+      "native (from the default), rekey gateway (from the default)",
+      libc::SIGINT,
+    ),
+    (
+      &[],
+      Some("engine = openconnect\ngateways = 127.0.0.1"),
+      "openconnect (from tunnel.conf)",
+      libc::SIGINT,
+    ),
     (
       &["--engine", "openconnect"],
       Some("engine = native"),
@@ -303,6 +315,8 @@ fn either_engine_carries_the_tunnel_until_a_signal_and_logs_out() {
         assert_eq!(chosen, [choice], "{}", ended.output);
         let native = ended.output.contains("ENGINE: native");
         assert_eq!(native, choice.starts_with("native"), "{}", ended.output);
+        let advice = ended.output.matches("openconnect will be removed soon").count();
+        assert_eq!(advice, usize::from(!native), "{}", ended.output);
         wait("the end of the program", String::new, || {
           (!Path::new(&format!("/proc/{program}")).exists()).then_some(())
         });
@@ -622,22 +636,22 @@ fn the_engine_follows_the_option_then_the_file_then_the_default() {
   use tunnel_types::settings_file::Source;
 
   for (option, settings, engine, from) in [
-    (None, None, Openconnect, Source::Default),
-    (None, Some("rekey = off"), Openconnect, Source::Default),
-    (None, Some("engine = native"), Native, Source::File),
+    (None, None, Native, Source::Default),
+    (None, Some("rekey = off"), Native, Source::Default),
+    (None, Some("engine = openconnect"), Openconnect, Source::File),
     (
       None,
-      Some("engine = native\ngateways = vpn.example.com"),
-      Native,
+      Some("engine = openconnect\ngateways = vpn.example.com"),
+      Openconnect,
       Source::File,
     ),
     (
       None,
-      Some("engine = native\ngateways = other.example.com"),
-      Openconnect,
+      Some("engine = openconnect\ngateways = other.example.com"),
+      Native,
       Source::NotListed,
     ),
-    (None, Some("engine = quantum"), Openconnect, Source::Default),
+    (None, Some("engine = quantum"), Native, Source::Default),
     (Some("native"), None, Native, Source::CommandLine),
     (
       Some("native"),
@@ -659,20 +673,9 @@ fn the_engine_follows_the_option_then_the_file_then_the_default() {
       Source::NativeOff,
     ),
   ] {
-    let (root, files) = own_files();
-    if let Some(settings) = settings {
-      write_settings(root.path(), settings);
-    }
-    let option = option.map_or(vec![], |engine| vec!["--engine", engine]);
-    let args = tests::connect_args(&[&option[..], &["portal.example.com"]].concat()).unwrap();
-    let verbose = InfoLevelVerbosity::new(0, 0);
-    let shared_args = SharedArgs {
-      fix_openssl: false,
-      ignore_tls_errors: false,
-      verbose: &verbose,
-    };
-    let handler = ConnectHandler::new(&args, &shared_args, &files);
-    let choice = handler.choose_engine("https://vpn.example.com:4443");
+    let choice = with_engine(option, settings, |handler| {
+      handler.choose_engine("https://vpn.example.com:4443")
+    });
     assert_eq!(
       (choice.engine, choice.engine_from),
       (engine, from),
@@ -680,4 +683,40 @@ fn the_engine_follows_the_option_then_the_file_then_the_default() {
     );
   }
   assert!(tests::connect_args(&["--engine", "quantum", "portal.example.com"]).is_err());
+}
+
+/// What `with` gives for a handler with `option` as its `--engine`, on a
+/// machine with `settings` as its `tunnel.conf`.
+fn with_engine<T>(option: Option<&str>, settings: Option<&str>, with: impl FnOnce(&ConnectHandler) -> T) -> T {
+  let (root, files) = own_files();
+  if let Some(settings) = settings {
+    write_settings(root.path(), settings);
+  }
+  let option = option.map_or(vec![], |engine| vec!["--engine", engine]);
+  let args = tests::connect_args(&[&option[..], &["portal.example.com"]].concat()).unwrap();
+  let verbose = InfoLevelVerbosity::new(0, 0);
+  let shared_args = SharedArgs {
+    fix_openssl: false,
+    ignore_tls_errors: false,
+    verbose: &verbose,
+  };
+  with(&ConnectHandler::new(&args, &shared_args, &files))
+}
+
+/// Not again for the second tunnel of the same connect.
+#[test]
+fn a_connect_on_openconnect_gets_its_advice_once() {
+  for way in ways("vpn.example.com") {
+    let option = way.asked.map(|engine| engine.to_string());
+    let (engine, warnings) = with_engine(option.as_deref(), way.file.as_deref(), |handler| {
+      let choice = handler.choose_engine("https://vpn.example.com:4443");
+      let advice = [(); 2].into_iter().filter_map(|()| handler.new_advice(&choice));
+      (
+        choice.engine,
+        advice.map(|advice| advice.to_string()).collect::<Vec<_>>(),
+      )
+    });
+    assert_eq!(engine, way.engine, "{:?} {option:?}", way.file);
+    assert_eq!(warnings, way.in_gpclient, "{:?} {option:?}", way.file);
+  }
 }

@@ -108,7 +108,7 @@ pub(crate) struct ConnectArgs {
   #[arg(
     long,
     value_enum,
-    help = "The tunnel engine to use. If not specified, /etc/gpservice/tunnel.conf decides, or else it is openconnect"
+    help = "The tunnel engine to use. If not specified, /etc/gpservice/tunnel.conf decides, or else it is native. Deprecated: openconnect, which will be removed soon"
   )]
   engine: Option<native::EngineArg>,
 
@@ -262,6 +262,9 @@ pub(crate) struct ConnectHandler<'a> {
   latest_key_password: RefCell<Option<String>>,
   password_from_stdin: RefCell<Option<String>>,
   cookie_from_stdin: RefCell<Option<String>>,
+  /// The advice to change to another engine is in the log.
+  #[cfg(target_os = "linux")]
+  advised: std::cell::Cell<bool>,
 }
 
 impl<'a> ConnectHandler<'a> {
@@ -273,6 +276,8 @@ impl<'a> ConnectHandler<'a> {
       latest_key_password: Default::default(),
       password_from_stdin: Default::default(),
       cookie_from_stdin: Default::default(),
+      #[cfg(target_os = "linux")]
+      advised: Default::default(),
     }
   }
 
@@ -778,6 +783,9 @@ impl<'a> ConnectHandler<'a> {
     {
       let choice = self.choose_engine(gateway);
       info!("Tunnel engine {choice}");
+      if let Some(advice) = self.new_advice(&choice) {
+        warn!("{advice}");
+      }
       if choice.engine == Engine::Native {
         let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
         return Ok(Tunnel::Native(tunnel.into()));

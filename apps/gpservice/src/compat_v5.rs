@@ -345,8 +345,8 @@ pub(crate) mod tests {
         unsupported: Some("no cipher suite in common".to_string()),
       }],
       sign_in: SignInUse::Interactive,
-      engine: Some(TunnelEngine::Native),
-      advised_engine: None,
+      engine: Some(TunnelEngine::Openconnect),
+      advised_engine: Some(TunnelEngine::Native),
     }
   }
 

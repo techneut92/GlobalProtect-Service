@@ -24,7 +24,7 @@ use openconnect::{
   VpnBuilder, VpnSessionInfo,
 };
 use tokio::sync::{mpsc, watch};
-use tunnel_types::settings_file::{self, Anchor, EngineSettings, Requested};
+use tunnel_types::settings_file::{self, Advice, Anchor, EngineSettings, Requested};
 use tunnel_types::{Engine, RekeyPolicy, host_port};
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
@@ -503,6 +503,9 @@ struct Hub {
   /// The latest tunnel, which a resume reconnects.
   current: Mutex<Option<Arc<Run>>>,
   ids: AtomicU64,
+  /// The latest attempt whose log has the advice to change to another engine.
+  /// Automatic mode starts a tunnel for each gateway it tries.
+  advised: AtomicU64,
 }
 
 impl Hub {
@@ -556,6 +559,12 @@ impl VpnTunnel {
   ) -> Result<Arc<Run>, Failure> {
     let choice = self.host.engine_settings().choose(&spec.gateway, spec.requested);
     info!("Attempt {attempt}: tunnel engine {choice}");
+    let advice = choice.advice();
+    if let Some(advice) = advice
+      && self.hub.advised.swap(attempt, Ordering::SeqCst) != attempt
+    {
+      warn!("Attempt {attempt}: {advice}");
+    }
     (spec.engine, spec.rekey) = (choice.engine, choice.rekey);
     let engine = spec.engine;
     let link = self.openconnect.build(&spec).map_err(|err| {
@@ -566,6 +575,7 @@ impl VpnTunnel {
       id: self.hub.ids.fetch_add(1, Ordering::SeqCst) + 1,
       attempt,
       engine,
+      advised_engine: advice.and_then(Advice::engine),
       server: spec.gateway.clone(),
       portal: spec.portal.clone(),
       host: Arc::clone(&self.host),
@@ -664,6 +674,8 @@ struct Run {
   id: u64,
   attempt: u64,
   engine: Engine,
+  /// What the user should choose in the place of `engine`.
+  advised_engine: Option<Engine>,
   server: String,
   portal: PortalSession,
   host: Arc<dyn Host>,
@@ -761,6 +773,7 @@ impl Run {
       tunnel,
       transport: tunnel_transport(link.transport()),
       engine: tunnel_engine(self.engine),
+      advised_engine: self.advised_engine.map(tunnel_engine),
       session,
     })));
   }
@@ -793,6 +806,7 @@ impl Run {
       tunnel,
       transport: tunnel_transport(transport),
       engine: tunnel_engine(self.engine),
+      advised_engine: self.advised_engine.map(tunnel_engine),
       session: None,
     })));
   }
@@ -1686,15 +1700,20 @@ mod tests {
     pub(super) sessions: SharedLog,
   }
 
+  /// Either engine is the same fake, for what does not depend on the engine.
   fn rig() -> Rig {
-    rig_with(Arc::new(FakeOpenconnect::default()))
+    let either = Arc::new(FakeOpenconnect::default());
+    rig_of(Arc::clone(&either) as _, either)
   }
 
   /// With `native` for the native engine.
   pub(super) fn rig_with(native: Arc<dyn Openconnect>) -> Rig {
+    rig_of(native, Arc::default())
+  }
+
+  fn rig_of(native: Arc<dyn Openconnect>, openconnect: Arc<FakeOpenconnect>) -> Rig {
     let sessions = SharedLog::default();
     let (auth, steps) = FakeAuth::new(Arc::clone(&sessions));
-    let openconnect = Arc::new(FakeOpenconnect::default());
     let host = Arc::new(FakeHost::new());
     let engines = Engines {
       openconnect: Arc::clone(&openconnect) as _,

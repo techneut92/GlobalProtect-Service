@@ -2714,19 +2714,20 @@ mod tests {
     host: Arc<FakeHost>,
   }
 
+  /// Either engine is the same fake, for what does not depend on the engine.
   fn joined() -> Joined {
-    joined_to(Arc::new(FakeOpenconnect::default()))
+    let either = Arc::new(FakeOpenconnect::default());
+    joined_to(Arc::clone(&either) as _, either)
   }
 
   /// With `tunnel.conf` choosing the native engine, which `native` is.
   fn joined_on(native: Arc<dyn Openconnect>) -> Joined {
-    let joined = joined_to(native);
+    let joined = joined_to(native, Arc::default());
     choose(&joined.host, Engine::Native);
     joined
   }
 
-  fn joined_to(native: Arc<dyn Openconnect>) -> Joined {
-    let openconnect = Arc::new(FakeOpenconnect::default());
+  fn joined_to(native: Arc<dyn Openconnect>, openconnect: Arc<FakeOpenconnect>) -> Joined {
     let host = Arc::new(FakeHost::new());
     let engines = Engines {
       openconnect: Arc::clone(&openconnect) as _,

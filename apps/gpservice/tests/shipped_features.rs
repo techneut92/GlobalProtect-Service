@@ -3,10 +3,11 @@
 use std::path::Path;
 use std::process::Command;
 
-const TEST_FEATURES: [&str; 3] = [
+const TEST_FEATURES: [&str; 4] = [
   r#"openconnect feature "testing""#,
   r#"gpapi feature "test-support""#,
   r#"gpst feature "testing""#,
+  r#"tunnel-types feature "testing""#,
 ];
 
 /// The crates and features of a normal build, from `cargo tree` with `args`.
@@ -36,6 +37,7 @@ fn the_shipped_crates_have_no_test_features() {
     "openconnect v",
     "gpst v",
     "gpapi v",
+    "tunnel-types v",
   ] {
     assert!(shipped.contains(name), "{name} is not in the tree");
   }
@@ -45,8 +47,8 @@ fn the_shipped_crates_have_no_test_features() {
 }
 
 /// The names above are the ones cargo prints: tunnel-compare turns
-/// openconnect's testing on, gp-testgw gpapi's test-support, and gpst's own
-/// tests its testing.
+/// openconnect's testing on, gp-testgw gpapi's test-support, gpst's own tests
+/// its testing, and gpservice's tests that of tunnel-types.
 #[test]
 fn a_build_of_every_member_shows_every_test_feature() {
   let workspace = edges("all", &["--workspace"]);
