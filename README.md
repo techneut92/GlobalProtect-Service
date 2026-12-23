@@ -338,7 +338,7 @@ gateways = vpn1.example.com vpn2.example.com
 | --- | --- |
 | `engine` | `openconnect` (default) or `native` |
 | `gateways` | The hosts that `engine` is for; other gateways use the default engine |
-| `rekey` | When `native` renews the tunnel's keys: `openconnect` (default, as openconnect does), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
+| `rekey` | When `native` renews the tunnel's keys: `gateway` (default, a minute before the gateway's interval is over), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
 | `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine`, the app or `--engine` says |
 
 - **Which setting wins:** `native = off`, then what the identity chooses in the

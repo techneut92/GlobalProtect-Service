@@ -1513,8 +1513,8 @@ Pull request 6c of `docs/native-tunnel.md`. Nothing in gpservice uses it yet:
   before the old transport closes, so the gap of a rekey is one round of its
   requests. If the old transport fails during that script, the rekey goes on
   without it, on the connection that is prepared.
-  `CoreConfig::rekey` takes effect: as openconnect, a minute before the
-  session's `<lifetime>`, at a fixed interval, or off. Under each of them the
+  `CoreConfig::rekey` takes effect: at the gateway's interval, a minute before
+  the session's `<lifetime>`, at a fixed interval, or off. Under each of them the
   core rekeys before the ESP sequence numbers run out. Each configuration and
   each rekey has a log line with the policy and the reason. `HipConfig` gives
   the time between HIP checks. The device comes up with the last
@@ -1728,7 +1728,7 @@ proxy. The default stays openconnect:
 - **`crates/tunnel-types`:** `settings_file` takes the engine and the rekey
   policy a request asks for, which go before those of the file.
 - **`apps/gpservice/src/vpn_task.rs`:** both come from the sign-in request. A
-  rekey interval out of range gives a warning and the openconnect policy. The
+  rekey interval out of range gives a warning and the `gateway` policy. The
   failure of an engine that cannot serve a gateway has the reason in a field of
   its own, redacted like the detail.
 - **`apps/gpservice/src/attempt.rs`:** `Connected` and `Reconnecting` name the
@@ -1812,6 +1812,25 @@ names now works for the sign-in, which failed on it before:
   so, as they would go past it.
 - **`crates/gpapi/src/testing/proxy.rs`** (new): a proxy for tests that leads to
   a server of the test, under a name that only the proxy knows.
+
+## 2026-12-23 - The name of the rekey policy (#86)
+
+Pull request 12b of `docs/native-tunnel.md`. The default policy, a rekey a
+minute before the gateway's `<timeout>`, is called `gateway`. It was called
+`openconnect`, in no release. When the engine rekeys does not change:
+
+- **`crates/tunnel-types`:** `RekeyPolicy::Gateway`, and `rekey = gateway` in
+  `tunnel.conf`. `rekey = openconnect` is an unknown value, which gives a
+  warning and the default, so the same policy.
+- **Workspace:** gp-protocol by the commit with `TunnelRekey::Gateway`. A request
+  with the old name is refused, as one with any name that the backend does not
+  know.
+- **`apps/gpservice`:** `ConnectedInfo.advised_engine`, new in that commit, stays
+  empty.
+- **The log lines** of `crates/gpst-core`, `crates/gpst`, gpservice and gpclient
+  have the new name.
+- **`crates/gp-testgw`, `crates/tunnel-compare`:** the row `rekey_policy_gateway`,
+  with its baseline renamed and its measures as they were recorded.
 
 ### Third-party components
 
