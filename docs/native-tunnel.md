@@ -1538,7 +1538,7 @@ The rest is the same in both. Every refusal is -EIO, so it ends a first setup an
 | Phase | Place | Password |
 |---|---|---|
 | 1 | `proxy` in `tunnel.conf` (§4.5), for gpservice and gpclient; `gpclient connect --proxy URL` goes first | `/etc/gpservice/proxy-credentials` (`username = ...`, `password = ...`), owned by root and closed to group and others; for `--proxy`, a file named with `--proxy-credentials PATH`, owned by the caller or root |
-| 2 | `TunnelOptions.proxy` in gp-protocol 1.8.0 and a field in the GUI (§4.8); a request's proxy goes before the file's | `Secret` in the protocol, the keyring in the GUI |
+| 2 | `Target.proxy` in gp-protocol 1.8.0, so that the GUI's probe of the portal goes through it as well as the sign-in and the tunnel, and a field in the GUI (§4.8); a request's proxy goes before the file's | `Secret` in the protocol, the keyring in the GUI |
 
 A URL with a user name or password in it is refused in every place, with a line that points to the credentials file and does not repeat the URL. §7.5 has the rules for the password.
 
@@ -1805,8 +1805,8 @@ pub struct TunnelOptions {
     /* the 1.7.0 fields */
     #[serde(default)] pub engine: Option<TunnelEngine>,   // None: the backend decides (§4.6)
     #[serde(default)] pub rekey: Option<TunnelRekey>,     // None: the file's, if any (§4.6)
-    #[serde(default)] pub proxy: Option<ProxyOptions>,    // None: the file's, if any (§3.19)
 }
+pub struct Target { /* the 1.7.0 fields */ #[serde(default)] pub proxy: Option<ProxyOptions> }   // None: the file's, if any (§3.19)
 pub struct ConnectedInfo { /* the 1.7.0 fields */ #[serde(default)] pub engine: Option<TunnelEngine> }
 pub struct Failure { /* the 1.7.0 fields */ #[serde(default)] pub unsupported: Option<String> }   // §4.7
 pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsupported: Option<String> }   // §4.7
@@ -1814,8 +1814,8 @@ pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsuppo
 
 **Compatibility.** `PROTOCOL_MIN` and `PROTOCOL_MAX` stay 6.
 
-- On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because `TunnelOptions` has no `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
-- In source it breaks struct-literal construction of `TunnelOptions`, `ConnectedInfo`, `Failure` and `SkippedGateway`. So the backend's pin (`Cargo.toml:20`, `gp-protocol = "=1.7.0"`) and the GUI's pin move to `=1.8.0` together, and each construction site gets the field.
+- On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because no type has `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
+- In source it breaks struct-literal construction of `Target`, `TunnelOptions`, `ConnectedInfo`, `Failure` and `SkippedGateway`. So the backend's pin (`Cargo.toml:20`, `gp-protocol = "=1.7.0"`) and the GUI's pin move to `=1.8.0` together, and each construction site gets the field.
 
 **The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine` and both `unsupported` fields. A request's proxy goes before the file's, and so does its rekey policy. `Seconds` outside 60 to 86400 is warned about and gives the `openconnect` policy, as in the file (§4.5).
 
