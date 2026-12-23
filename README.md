@@ -435,6 +435,7 @@ change notices).
 | [gpauth](./apps/gpauth) | [GPL-3.0](./apps/gpauth/LICENSE) |
 | [gpapi](./crates/gpapi) | [MIT](./crates/gpapi/LICENSE) |
 | [common](./crates/common) · [auth](./crates/auth) · [openconnect](./crates/openconnect) · [tunnel-types](./crates/tunnel-types) · [gp-testgw](./crates/gp-testgw) | GPL-3.0 ([common](./crates/common/LICENSE), [auth](./crates/auth/LICENSE), [openconnect](./crates/openconnect/LICENSE), [tunnel-types](./crates/tunnel-types/LICENSE), [gp-testgw](./crates/gp-testgw/LICENSE)) |
+| [gpst](./crates/gpst) | [GPL-3.0](./crates/gpst/LICENSE) |
 | [gpst-core](./crates/gpst-core) | [GPL-3.0](./crates/gpst-core/LICENSE), except [`src/esp/lzo.rs`](./crates/gpst-core/src/esp/lzo.rs), a port of FFmpeg's LZO decoder: LGPL-2.1-or-later |
 | OpenConnect, built into the backend from `crates/openconnect/deps/openconnect` | [LGPL-2.1](./crates/openconnect/deps/openconnect/COPYING.LGPL) |
 | libxml2, built into the release packages from `crates/openconnect/deps/libxml2` | [MIT](./crates/openconnect/deps/libxml2/Copyright) |
