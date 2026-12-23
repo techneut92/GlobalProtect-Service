@@ -244,6 +244,12 @@ impl Service2 {
     (gp_protocol::v5::PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX)
   }
 
+  /// What this backend can do within its protocol version.
+  #[zbus(property(emits_changed_signal = "const"))]
+  pub(crate) fn features(&self) -> Vec<&'static str> {
+    vec![gp_protocol::features::TUNNEL_ENGINE]
+  }
+
   #[zbus(property(emits_changed_signal = "const"))]
   pub(crate) fn version(&self) -> String {
     VERSION.to_string()

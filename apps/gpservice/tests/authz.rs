@@ -46,6 +46,7 @@ fn table() -> BTreeMap<(&'static str, &'static str), Expect> {
     ((V6, "State"), Reply),
     ((V6, "Statistics"), Reply),
     ((V6, "VpncScripts"), Reply),
+    ((V6, "Features"), Property),
     ((V6, "ProtocolRange"), Property),
     ((V6, "Version"), Property),
     ((V6, "StateChanged"), Signal),
