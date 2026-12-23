@@ -1115,6 +1115,7 @@ dependencies = [
  "tunnel-types",
  "urlencoding",
  "uzers",
+ "windows-sys 0.101.0",
  "zbus",
  "zbus_polkit",
 ]

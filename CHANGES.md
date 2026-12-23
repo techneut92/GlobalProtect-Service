@@ -1460,7 +1460,8 @@ on openconnect is refused, and nothing goes past the proxy:
   (`gpservice --protocol` prints `6 6`), but nothing can call it there yet. It
   refuses a request that names a vpnc-script or the engine openconnect there
   (`windows/files.rs`, new), and changes no route and no DNS
-  (`windows/gateway_pin.rs`, new).
+  (`windows/gateway_pin.rs`, new). `windows/identity.rs` (new) tells which user
+  is at the other end of a named pipe, and refuses one that hides it.
 - **`apps/gpclient`:** builds on Windows with one command, `hip`
   (`src/windows`), which prints the report of the machine. The template of the
   report for other systems, whose Windows part is made up, is not in a build for

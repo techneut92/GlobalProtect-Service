@@ -19,6 +19,9 @@ mod failure;
 mod gateway_pin;
 mod gateway_sessions;
 mod guard;
+#[cfg(windows)]
+#[path = "windows/identity.rs"]
+mod identity;
 #[cfg(unix)]
 mod library;
 mod native;
