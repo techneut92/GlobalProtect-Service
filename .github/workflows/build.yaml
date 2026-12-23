@@ -143,6 +143,7 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-rc.N of version $version"
             exit 1
           fi
+          scripts/release-sources.sh "$GITHUB_REF_NAME"
         fi
         make tarball
 
