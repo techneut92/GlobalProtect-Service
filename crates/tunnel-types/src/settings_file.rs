@@ -72,6 +72,8 @@ pub enum Source {
   File,
   NativeOff,
   Request,
+  /// The request, in the words of a program that takes it as arguments.
+  CommandLine,
 }
 
 impl fmt::Display for Source {
@@ -82,6 +84,7 @@ impl fmt::Display for Source {
       Source::File => "tunnel.conf",
       Source::NativeOff => "native = off in tunnel.conf",
       Source::Request => "the request",
+      Source::CommandLine => "the command line",
     })
   }
 }
@@ -761,6 +764,12 @@ mod tests {
     ] {
       assert_eq!(settings.choose(GATEWAY, requested).to_string(), text);
     }
+    let mut choice = nothing.choose(GATEWAY, requested(asked, None));
+    choice.engine_from = Source::CommandLine;
+    assert_eq!(
+      choice.to_string(),
+      "native (from the command line), rekey openconnect (from the default)"
+    );
   }
 
   #[test]
