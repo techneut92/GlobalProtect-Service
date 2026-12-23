@@ -598,7 +598,7 @@ impl Core {
   fn esp_up(&mut self) {
     if let Plane::Esp(esp) = &mut self.plane {
       // DPD alone: openconnect has no keepalive on ESP.
-      esp.state = State::Up(Keepalive::new(esp.applied.settings.dpd, 0, self.now));
+      esp.state = State::Up(Keepalive::new(esp.applied.settings.dpd, Duration::ZERO, self.now));
       esp.stopped = None;
     }
     self.out.line(Line::info("ESP session established with server"));

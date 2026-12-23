@@ -24,12 +24,22 @@ pub enum Due {
 /// (`oc/mainloop.c:476-520`) for one transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keepalive {
-  /// Whole seconds, as `dpd / 2` is openconnect's integer division.
-  dpd: u32,
-  keepalive: u32,
+  dpd: Duration,
+  keepalive: Duration,
   last_rx: Time,
   last_tx: Time,
   last_dpd: Time,
+}
+
+/// The wait before a question is asked again: openconnect's `dpd / 2`, an
+/// integer division, and at least 1 s. An interval below 1 s, which only a
+/// test has, is halved as it is.
+fn half(dpd: Duration) -> Duration {
+  if dpd < Duration::from_secs(1) {
+    dpd / 2
+  } else {
+    Duration::from_secs((dpd.as_secs() / 2).max(1))
+  }
 }
 
 /// The time just after `time`, for a rule that applies from later than it.
@@ -44,7 +54,7 @@ fn secs(seconds: u32) -> Duration {
 impl Keepalive {
   /// The timers of a transport that came up at `now`. An interval of 0
   /// turns its timer off.
-  pub fn new(dpd: u32, keepalive: u32, now: Time) -> Keepalive {
+  pub fn new(dpd: Duration, keepalive: Duration, now: Time) -> Keepalive {
     Keepalive {
       dpd,
       keepalive,
@@ -69,23 +79,23 @@ impl Keepalive {
   /// When the peer counts as dead, unless something comes: later than two
   /// intervals after the last packet, so not at that very time.
   fn dead(&self) -> Option<Time> {
-    (self.dpd > 0).then(|| just_after(self.last_rx.after(secs(self.dpd).saturating_mul(2))))
+    (!self.dpd.is_zero()).then(|| just_after(self.last_rx.after(self.dpd.saturating_mul(2))))
   }
 
   /// When the next question goes out: an interval after the last packet, and
-  /// half an interval, at least 1 s, after a question without an answer.
+  /// [`half`] an interval after a question without an answer.
   fn question(&self) -> Option<Time> {
-    (self.dpd > 0).then(|| {
+    (!self.dpd.is_zero()).then(|| {
       if self.last_dpd > self.last_rx {
-        self.last_dpd.after(secs((self.dpd / 2).max(1)))
+        self.last_dpd.after(half(self.dpd))
       } else {
-        self.last_rx.after(secs(self.dpd))
+        self.last_rx.after(self.dpd)
       }
     })
   }
 
   fn keepalive(&self) -> Option<Time> {
-    (self.keepalive > 0).then(|| self.last_tx.after(secs(self.keepalive)))
+    (!self.keepalive.is_zero()).then(|| self.last_tx.after(self.keepalive))
   }
 
   /// What is due at `now`. With `data_waits`, data goes out in this step
@@ -257,8 +267,8 @@ mod tests {
   }
 
   /// Every deadline up to the dead peer, with what it brought.
-  fn silence(dpd: u32) -> Vec<(u64, Due)> {
-    let mut timers = Keepalive::new(dpd, 0, START);
+  fn silence(dpd: Duration) -> Vec<(u64, Due)> {
+    let mut timers = Keepalive::new(dpd, Duration::ZERO, START);
     let mut seen = Vec::new();
     loop {
       let now = timers.deadline().unwrap();
@@ -267,7 +277,7 @@ mod tests {
       if due == Due::DeadPeer {
         assert_eq!(
           now.since(START),
-          secs(dpd) * 2 + Duration::from_nanos(1),
+          dpd * 2 + Duration::from_nanos(1),
           "later than two intervals"
         );
         return seen;
@@ -279,7 +289,7 @@ mod tests {
   #[test]
   fn a_silent_peer_is_asked_after_an_interval_and_then_each_half_in_whole_seconds() {
     assert_eq!(
-      silence(10),
+      silence(secs(10)),
       [
         (10_000, Due::Dpd),
         (15_000, Due::Dpd),
@@ -288,7 +298,7 @@ mod tests {
       ]
     );
     assert_eq!(
-      silence(3),
+      silence(secs(3)),
       [
         (3_000, Due::Dpd),
         (4_000, Due::Dpd),
@@ -299,7 +309,7 @@ mod tests {
       "3 / 2 is 1"
     );
     assert_eq!(
-      silence(2),
+      silence(secs(2)),
       [
         (2_000, Due::Dpd),
         (3_000, Due::Dpd),
@@ -307,11 +317,16 @@ mod tests {
         (4_000, Due::DeadPeer),
       ]
     );
+    assert_eq!(
+      silence(Duration::from_millis(200)),
+      [(200, Due::Dpd), (300, Due::Dpd), (400, Due::Dpd), (400, Due::DeadPeer),],
+      "below 1 s, half of it"
+    );
   }
 
   #[test]
   fn an_answer_restarts_dead_peer_detection() {
-    let mut timers = Keepalive::new(10, 0, START);
+    let mut timers = Keepalive::new(secs(10), Duration::ZERO, START);
     assert_eq!(timers.poll(at(9_999), false), Due::Nothing);
     assert_eq!(timers.poll(at(10_000), false), Due::Dpd);
     timers.received(at(10_040));
@@ -324,7 +339,7 @@ mod tests {
 
   #[test]
   fn a_keepalive_follows_silence_on_this_side_unless_data_waits() {
-    let mut timers = Keepalive::new(0, 10, START);
+    let mut timers = Keepalive::new(Duration::ZERO, secs(10), START);
     assert_eq!(timers.deadline(), Some(at(10_000)));
     assert_eq!(timers.poll(at(9_999), false), Due::Nothing);
     assert_eq!(timers.poll(at(10_000), true), Due::Nothing);
@@ -337,12 +352,12 @@ mod tests {
 
   #[test]
   fn the_deadline_is_the_earliest_timer_and_none_without_intervals() {
-    let mut timers = Keepalive::new(10, 10, START);
+    let mut timers = Keepalive::new(secs(10), secs(10), START);
     timers.sent(at(4_000));
     assert_eq!(timers.deadline(), Some(at(10_000)));
     timers.received(at(9_000));
     assert_eq!(timers.deadline(), Some(at(14_000)));
-    let mut off = Keepalive::new(0, 0, START);
+    let mut off = Keepalive::new(Duration::ZERO, Duration::ZERO, START);
     assert_eq!(off.deadline(), None);
     assert_eq!(off.poll(at(1_000_000), false), Due::Nothing);
   }
@@ -487,7 +502,7 @@ mod tests {
 
   #[test]
   fn extreme_times_do_not_overflow() {
-    let mut timers = Keepalive::new(u32::MAX, u32::MAX, Time(Duration::MAX));
+    let mut timers = Keepalive::new(Duration::MAX, Duration::MAX, Time(Duration::MAX));
     assert_eq!(timers.deadline(), Some(Time(Duration::MAX)));
     assert_eq!(timers.poll(Time(Duration::MAX), false), Due::DeadPeer);
     let mut backoff = Backoff::new(Duration::MAX, &Limits::OPENCONNECT);

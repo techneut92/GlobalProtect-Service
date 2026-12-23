@@ -16,7 +16,7 @@ use gpapi::{
   testing::{Issued, issue, issue_for},
   utils::pkcs11::{TokenError, TokenErrorKind},
 };
-use gpst::{ConnectEnd, Transport};
+use gpst::{ConnectEnd, Limits, Transport};
 use log::Level;
 use openssl::{
   pkey::PKey,
@@ -475,7 +475,7 @@ fn a_cancel_during_a_blocking_signature_ends_within_1_s() {
 }
 
 /// A tunnel over TLS that ends with `line`, while the signer waits.
-fn a_reconnect_waits_for_the_signer(fault: Fault, line: &str, dpd: u32) {
+fn a_reconnect_waits_for_the_signer(fault: Fault, line: &str, change: impl FnOnce(&mut Limits)) {
   let gateway = demanding(Setup::tls_only().fault(fault));
   let gate = Arc::new(Gate::default());
   let (identity, _) = Token::identity({
@@ -486,10 +486,12 @@ fn a_reconnect_waits_for_the_signer(fault: Fault, line: &str, dpd: u32) {
       Ok(())
     }
   });
-  let run = Run::start(&gateway, |spec, hooks| {
-    spec.dpd = dpd;
+  let run = Run::start(&gateway, |_, hooks| {
     hooks.client_cert = Some(identity);
-    hooks.limits = limits(quick);
+    hooks.limits = limits(|limits| {
+      quick(limits);
+      change(limits);
+    });
   });
   run.wait_line(line);
   run.wait("the signature begins", || (gate.holds() == 1).then_some(()));
@@ -511,16 +513,18 @@ const SOON: At = At::Config(1, Duration::from_millis(100));
 #[test]
 fn a_slow_signer_delays_only_the_reconnect() {
   let line = "Read error on SSL session: the gateway closed the connection";
-  a_reconnect_waits_for_the_signer(Fault::CloseTunnel { at: SOON }, line, 0);
+  a_reconnect_waits_for_the_signer(Fault::CloseTunnel { at: SOON }, line, |_| {});
 }
 
 #[test]
-#[ignore = "real time: a dead peer shows after 4 s"]
 fn a_slow_signer_during_a_dead_peer_delays_only_the_reconnect() {
-  // Past the 4 s, or the answers it held back show a living peer.
-  let until = At::Config(1, Duration::from_secs(5));
+  // The peer counts as dead two intervals after its last packet. An outage
+  // that ends before that would show a living one.
+  let until = At::Config(1, Duration::from_millis(1500));
   let line = "GPST Dead Peer Detection detected dead peer!";
-  a_reconnect_waits_for_the_signer(Fault::Outage { from: SOON, until }, line, 2);
+  a_reconnect_waits_for_the_signer(Fault::Outage { from: SOON, until }, line, |limits| {
+    limits.dpd = Duration::from_millis(200);
+  });
 }
 
 /// The same as with the gate above, on a clock.

@@ -82,6 +82,7 @@ impl Core {
       user_mtu: self.config.mtu,
       path,
       dpd: self.config.dpd,
+      default_dpd: self.config.limits.dpd,
     };
     let peer = addr.to_string();
     let context = Context {

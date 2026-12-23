@@ -6,6 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use gpst_core::{
+  Limits,
   codec::xml::{Context, getconfig_answer},
   esp::PathInfo,
   script_env,
@@ -97,6 +98,7 @@ fn settings_and_environments_equal_openconnects() {
       user_mtu: expected.user_mtu,
       path: PathInfo::default(),
       dpd: None,
+      default_dpd: Limits::OPENCONNECT.dpd,
     };
     let applied = settings::apply(&mut Attempt::default(), config, &inputs, &mut lines).unwrap();
     let configuration = applied.settings.configuration("(script)", Some(PEER));

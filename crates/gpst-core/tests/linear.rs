@@ -12,7 +12,7 @@ use std::{hint::black_box, iter::once, net::SocketAddr, time::Duration};
 
 use gp_testgw::nlb;
 use gpst_core::{
-  Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Packet, Rng, RngError, TaskId, Time,
+  Action, Bytes, ConnId, Cookie, Core, CoreConfig, Event, Input, Limits, Packet, Rng, RngError, TaskId, Time,
   codec::{
     gpst,
     http::{MAX_BODY, MAX_HEAD, ResponseParser},
@@ -352,6 +352,7 @@ fn apply(root: &Element) {
     user_mtu: None,
     path: PathInfo::default(),
     dpd: None,
+    default_dpd: Limits::OPENCONNECT.dpd,
   };
   let settings = settings::apply(&mut Attempt::default(), config, &inputs, lines)
     .unwrap()

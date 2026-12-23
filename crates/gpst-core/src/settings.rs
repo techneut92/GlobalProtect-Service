@@ -12,7 +12,10 @@
   clippy::arithmetic_side_effects
 )]
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+  net::{IpAddr, SocketAddr},
+  time::Duration,
+};
 
 use tunnel_types::{
   Configuration,
@@ -27,9 +30,6 @@ use crate::{
   },
   esp::{EspKeys, PathInfo, mtu},
 };
-
-/// DPD and keepalive without a forced value (`oc/gpst.c:788-790`).
-pub const DEFAULT_DPD: u32 = 10;
 
 /// The settings of one configuration, as openconnect installs them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,9 +58,8 @@ pub struct Settings {
   pub lifetime_notify_message: Option<String>,
   /// `<timeout>`, the rekey interval in seconds.
   pub timeout: Option<i32>,
-  /// Seconds.
-  pub dpd: u32,
-  pub keepalive: u32,
+  pub dpd: Duration,
+  pub keepalive: Duration,
 }
 
 impl Settings {
@@ -247,6 +246,8 @@ pub struct Inputs {
   pub path: PathInfo,
   /// The forced DPD interval in seconds; None or 0 when not forced.
   pub dpd: Option<u32>,
+  /// DPD and keepalive when not forced (`oc/gpst.c:788-790`).
+  pub default_dpd: Duration,
 }
 
 /// A configuration that applied.
@@ -303,9 +304,8 @@ pub fn apply(
     return Err(Failure::Invalid);
   }
   let dpd = match inputs.dpd {
-    Some(0) | None => DEFAULT_DPD,
-    Some(1) => 2,
-    Some(forced) => forced,
+    Some(0) | None => inputs.default_dpd,
+    Some(forced) => Duration::from_secs(u64::from(forced.max(2))),
   };
   let mut settings = Settings {
     addr,
@@ -434,7 +434,7 @@ pub fn apply(
 mod tests {
   use super::*;
   use crate::{
-    Level,
+    Level, Limits,
     codec::{
       nlb,
       xml::{Context, getconfig_answer},
@@ -464,6 +464,7 @@ mod tests {
         mss: Some(1460),
       },
       dpd: None,
+      default_dpd: Limits::OPENCONNECT.dpd,
     }
   }
 
@@ -660,6 +661,17 @@ mod tests {
     for (forced, dpd) in [(None, 10), (Some(0), 10), (Some(1), 2), (Some(2), 2), (Some(30), 30)] {
       let with = Inputs {
         dpd: forced,
+        ..inputs()
+      };
+      let settings = apply_to(&mut Attempt::default(), ADDRESS, &with).0.unwrap().settings;
+      let dpd = Duration::from_secs(dpd);
+      assert_eq!((settings.dpd, settings.keepalive), (dpd, dpd), "{forced:?}");
+    }
+    let default_dpd = Duration::from_millis(200);
+    for (forced, dpd) in [(None, default_dpd), (Some(3), Duration::from_secs(3))] {
+      let with = Inputs {
+        dpd: forced,
+        default_dpd,
         ..inputs()
       };
       let settings = apply_to(&mut Attempt::default(), ADDRESS, &with).0.unwrap().settings;

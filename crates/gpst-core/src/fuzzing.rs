@@ -16,7 +16,7 @@ use tunnel_types::{
 };
 
 use crate::{
-  Cookie, Level, Packet,
+  Cookie, Level, Limits, Packet,
   codec::{
     gpst::{self, Frame, FrameDecoder},
     http::{HttpError, MAX_BODY, Response, ResponseParser},
@@ -364,6 +364,7 @@ pub fn gateway_xml(data: &[u8]) {
         user_mtu: None,
         path: PathInfo::default(),
         dpd: None,
+        default_dpd: Limits::OPENCONNECT.dpd,
       };
       let mut attempt = Attempt::default();
       if let Ok(applied) = settings::apply(&mut attempt, config.clone(), &inputs, &mut lines) {
