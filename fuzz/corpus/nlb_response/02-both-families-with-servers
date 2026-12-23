@@ -1,0 +1,1 @@
+<ip-address>10.107.0.108</ip-address><in-tunnel-gw-ip>10.107.0.1</in-tunnel-gw-ip><ipv6-address>fd00:107::108</ipv6-address><in-tunnel-gw-ipv6>fd00:107::1</in-tunnel-gw-ipv6><dns><member>10.0.0.53</member></dns><wins-v6><member>fd00::54</member></wins-v6>

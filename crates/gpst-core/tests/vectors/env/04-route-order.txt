@@ -1,0 +1,63 @@
+# The settings and the tun program's environment openconnect gives for getconfig/04-route-order.xml.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+user-mtu none
+
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 1400
+included-route 10.0.0.0/16
+included-route 10.50.0.0/16
+included-route 10.40.0.0/32
+included-route 0.0.0.0/0
+included-route 192.168.2.0/24
+included-route 192.168.1.77/32
+included-route 172.16.0.0/12
+included-route 10.0.0.0/8
+excluded-route 192.168.1.0/24
+excluded-route 172.16.0.0/16
+truncated false
+
+env CISCO_CSTP_OPTIONS=split-include=10.50.0.0/16\nsplit-exclude=192.168.1.0/24\nsplit-exclude=172.16.9.9/16\nsplit-include=10.40.0.0\nsplit-include=0.0.0.0/0\nsplit-include=192.168.2.0/255.255.255.0\nsplit-include=192.168.1.77/32\nsplit-include=172.16.0.0/12\nsplit-include=10.1.2.3/8\nnetmask=255.255.0.0\nipaddr=10.0.0.2
+env CISCO_SPLIT_EXC=2
+env CISCO_SPLIT_EXC_0_ADDR=192.168.1.0
+env CISCO_SPLIT_EXC_0_MASK=255.255.255.0
+env CISCO_SPLIT_EXC_0_MASKLEN=24
+env CISCO_SPLIT_EXC_1_ADDR=172.16.0.0
+env CISCO_SPLIT_EXC_1_MASK=255.255.0.0
+env CISCO_SPLIT_EXC_1_MASKLEN=16
+env CISCO_SPLIT_INC=7
+env CISCO_SPLIT_INC_0_ADDR=10.50.0.0
+env CISCO_SPLIT_INC_0_MASK=255.255.0.0
+env CISCO_SPLIT_INC_0_MASKLEN=16
+env CISCO_SPLIT_INC_1_ADDR=10.40.0.0
+env CISCO_SPLIT_INC_1_MASK=255.255.255.255
+env CISCO_SPLIT_INC_1_MASKLEN=32
+env CISCO_SPLIT_INC_2_ADDR=0.0.0.0
+env CISCO_SPLIT_INC_2_MASK=0.0.0.0
+env CISCO_SPLIT_INC_2_MASKLEN=0
+env CISCO_SPLIT_INC_3_ADDR=192.168.2.0
+env CISCO_SPLIT_INC_3_MASK=255.255.255.0
+env CISCO_SPLIT_INC_3_MASKLEN=24
+env CISCO_SPLIT_INC_4_ADDR=192.168.1.77
+env CISCO_SPLIT_INC_4_MASK=255.255.255.255
+env CISCO_SPLIT_INC_4_MASKLEN=32
+env CISCO_SPLIT_INC_5_ADDR=172.16.0.0
+env CISCO_SPLIT_INC_5_MASK=255.240.0.0
+env CISCO_SPLIT_INC_5_MASKLEN=12
+env CISCO_SPLIT_INC_6_ADDR=10.0.0.0
+env CISCO_SPLIT_INC_6_MASK=255.0.0.0
+env CISCO_SPLIT_INC_6_MASKLEN=8
+env GP_DNS_DOMAINS=
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=1400
+env INTERNAL_IP4_NETADDR=10.0.0.0
+env INTERNAL_IP4_NETMASK=255.255.0.0
+env INTERNAL_IP4_NETMASKLEN=16
+env LOG_LEVEL=3
+env VPNFD={fd}
+env VPNGATEWAY=127.0.0.1
+env VPNPID={pid}

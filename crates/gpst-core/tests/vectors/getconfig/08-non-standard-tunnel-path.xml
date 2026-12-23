@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<response status="success">
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn?tunnel=2</ssl-tunnel-url>
+  <gw-address>10.99.0.1</gw-address>
+  <ip-address>10.0.0.2</ip-address>
+  <netmask>255.255.255.255</netmask>
+  <mtu>1400</mtu>
+  <ipsec>
+    <udp-port>4501</udp-port>
+    <ipsec-mode>esp-tunnel</ipsec-mode>
+    <enc-algo>aes-128-gcm</enc-algo>
+    <c2s-spi>0x1a2b3c4d</c2s-spi>
+    <s2c-spi>0x5e6f7a8b</s2c-spi>
+    <ekey-s2c>
+      <bits>160</bits>
+      <val>ffeeddccbbaa99887766554433221100a1a2a3a4</val>
+    </ekey-s2c>
+    <ekey-c2s>
+      <bits>160</bits>
+      <val>00112233445566778899aabbccddeeffb1b2b3b4</val>
+    </ekey-c2s>
+  </ipsec>
+</response>

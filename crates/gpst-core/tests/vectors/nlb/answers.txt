@@ -1,0 +1,284 @@
+# What one read of a tunnel GET's answer gave, and what openconnect makes of it, as in responses.txt.
+# A line `difference` names the points of design §3.18 where the engine does otherwise.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-122-gbe45bef948f3, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+gw-address 10.99.0.1
+dns 10.0.0.53
+
+case ipv4
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case ipv4-with-a-line-end
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL\r\n
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case text-behind-start-tunnel
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL and more\r\n
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case start-tunnel-right-behind-the-addresses
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case other-text-before-start-tunnel
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf  and more                                         START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case both-families
+ip 10.0.0.2
+ipv6 fd00::2
+access-route 10.1.0.0/16
+access-route fd00:1::/64
+answer 110 10.107.0.108   10.107.0.1                                                                     fd00:107::108                          fd00:107::1                            START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=present cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+log-info NLB: add an access route for NLB private ip: fd00:107::1.
+new-ip 10.107.0.108
+new-ipv6 fd00:107::108
+dns 10.0.0.53
+route fd00:107::1/128
+route 10.107.0.1/32
+route fd00:1::/64
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case both-families-with-a-line-end
+ip 10.0.0.2
+ipv6 fd00::2
+access-route 10.1.0.0/16
+access-route fd00:1::/64
+answer 110 10.107.0.108   10.107.0.1                                                                     fd00:107::108                          fd00:107::1                            START_TUNNEL\n
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=present cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+log-info NLB: add an access route for NLB private ip: fd00:107::1.
+new-ip 10.107.0.108
+new-ipv6 fd00:107::108
+dns 10.0.0.53
+route fd00:107::1/128
+route 10.107.0.1/32
+route fd00:1::/64
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case a-full-tunnel
+difference N6
+ip 10.0.0.2
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+esp-target 10.107.0.1
+
+case both-families-for-ipv4-alone
+difference N6
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1                                                                     fd00:107::108                          fd00:107::1                            START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=present cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+log-info NLB: add an access route for NLB private ip: fd00:107::1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route fd00:107::1/128
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case ipv4-for-both-families
+ip 10.0.0.2
+ipv6 fd00::2
+access-route 10.1.0.0/16
+access-route fd00:1::/64
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+new-ipv6 fd00::2
+dns 10.0.0.53
+route 10.107.0.1/32
+route fd00:1::/64
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case a-frame-behind-ipv4
+difference N13
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL\x1a+<M\x08\x00\x00\x00
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case a-frame-behind-both-families
+difference N13
+ip 10.0.0.2
+ipv6 fd00::2
+access-route 10.1.0.0/16
+access-route fd00:1::/64
+answer 110 10.107.0.108   10.107.0.1                                                                     fd00:107::108                          fd00:107::1                            START_TUNNEL\x1a+<M\x08\x00\x00\x00
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+new-ipv6 fd00::2
+dns 10.0.0.53
+route 10.107.0.1/32
+route fd00:1::/64
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case text-behind-both-families
+difference N13
+ip 10.0.0.2
+ipv6 fd00::2
+access-route 10.1.0.0/16
+access-route fd00:1::/64
+answer 110 10.107.0.108   10.107.0.1                                                                     fd00:107::108                          fd00:107::1                            START_TUNNEL more
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+new-ipv6 fd00::2
+dns 10.0.0.53
+route 10.107.0.1/32
+route fd00:1::/64
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case start-tunnel-behind-a-line-end
+difference N13
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf \nSTART_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=10.107.0.108 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 10.107.0.108
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case a-vip-of-zeros
+difference N8
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 0.0.0.0        10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: vip=0.0.0.0 inner_gw=10.107.0.1 ipv6=absent cert_hash=missing
+log-info NLB: add an access route for NLB private ip: 10.107.0.1.
+new-ip 0.0.0.0
+dns 10.0.0.53
+route 10.107.0.1/32
+route 10.1.0.0/16
+esp-target 10.107.0.1
+
+case no-start-tunnel
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf 
+result refused
+
+case a-vip-that-is-no-address
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.256   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result refused
+
+case an-ipv6-vip-that-is-no-address
+difference N13
+ip 10.0.0.2
+ipv6 fd00::2
+access-route 10.1.0.0/16
+access-route fd00:1::/64
+answer 110 10.107.0.108   10.107.0.1                                                                     fd00:107:::08                          fd00:107::1                            START_TUNNEL
+result refused
+
+case spaces-before-the-vip
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110    10.107.0.10810.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result refused
+
+case another-number
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 111 10.107.0.108   10.107.0.1     c057fc7f7c6b74f9ac68b639bb056732404cbacf START_TUNNEL
+result refused
+
+case cut-in-the-gateway
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer 110 10.107.0.108   10START_TUNNEL
+result refused
+
+case start-tunnel-alone
+difference N4
+ip 10.0.0.2
+access-route 10.1.0.0/16
+answer START_TUNNEL
+result accepted
+log-info NLB SSL tunnel response: START_TUNNEL len=12
+new-ip 10.99.0.1
+dns 10.0.0.53
+route 10.1.0.0/16
+esp-target 10.99.0.1

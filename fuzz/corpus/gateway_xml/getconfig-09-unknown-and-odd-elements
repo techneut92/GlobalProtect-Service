@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<response status="success">
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
+  <ip-address>10.0.0.2</ip-address>
+  <netmask>255.255.255.255</netmask>
+  <mtu>1400</mtu>
+  <timeout>abc</timeout>
+  <lifetime>12x</lifetime>
+  <user_expires>1767225600</user_expires>
+  <quarantine>yes</quarantine>
+  <connected-gw-ip>192.0.2.1</connected-gw-ip>
+  <valid-period>3600</valid-period>
+  <default-gateway>10.0.0.1</default-gateway>
+  <in-tunnel-gw-cert-chksum>0123</in-tunnel-gw-cert-chksum>
+  <no-direct-access-to-local-network>no</no-direct-access-to-local-network>
+  <client-ipv6-tag>x</client-ipv6-tag>
+  <something-else>y</something-else>
+</response>

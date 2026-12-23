@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<response status="success">
+  <ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url>
+  <ip-address>10.0.0.2</ip-address>
+  <netmask>255.255.0.0</netmask>
+  <mtu>1400</mtu>
+  <access-routes>
+    <member>10.1.2.3/8</member>
+    <member>172.16.0.0/12</member>
+    <member>192.168.1.77/32</member>
+    <member>192.168.2.0/255.255.255.0</member>
+    <member>0.0.0.0/0</member>
+    <member>10.40.0.0</member>
+  </access-routes>
+  <exclude-access-routes>
+    <member>172.16.9.9/16</member>
+    <member>192.168.1.0/24</member>
+  </exclude-access-routes>
+  <access-routes>
+    <member>10.50.0.0/16</member>
+  </access-routes>
+</response>

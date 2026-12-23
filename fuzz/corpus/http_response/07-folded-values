@@ -1,0 +1,7 @@
+HTTP/1.1 302 Found
+Set-Cookie: SESSID=ab
+ cd; Path=/
+Location: https://gw.example.com/a
+	b
+Content-Length: 0
+

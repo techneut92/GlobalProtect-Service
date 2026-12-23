@@ -1,0 +1,6 @@
+HTTP/1.1 200 OK
+some text without colon
+X-Foo : bar
+Content-Length: 2
+
+ok
