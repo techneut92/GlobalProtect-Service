@@ -1395,7 +1395,8 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`crates/gpst-windows`** (new) is for the network of Windows. `plan.rs` reads
   from the environment of the vpnc-script what to set for a tunnel: the address,
   the MTU, the routes, the DNS servers and the domains. `route.rs` chooses the way
-  to the gateway outside the tunnel. Nothing sets it yet.
+  to the gateway outside the tunnel, and `dns.rs` gives the values of the DNS
+  settings and of the rules for names. Nothing sets them yet.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,

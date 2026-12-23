@@ -1,0 +1,191 @@
+//! The DNS settings of a tunnel: the values for the adapter, and those of the
+//! rules in the Name Resolution Policy Table.
+
+#![deny(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::indexing_slicing,
+  clippy::arithmetic_side_effects
+)]
+
+use std::{collections::BTreeSet, net::IpAddr};
+
+use crate::plan::Plan;
+
+/// `Version` of a rule, as [MS-GPNRPT] has it.
+pub const RULE_VERSION: u32 = 1;
+/// `ConfigOptions` of a rule: only `GenericDNSServers` counts.
+pub const RULE_OPTIONS: u32 = 8;
+
+/// More names do not work in one rule. Windows does not document it; Tailscale
+/// found it.
+const NAMES_IN_A_RULE: usize = 50;
+/// A bound on what a gateway can have us write.
+const RULES: usize = 8;
+
+/// A rule: a key of the registry with these values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+  pub key: String,
+  /// `Name`: domains with a dot in front, or a dot alone for every name.
+  pub names: Vec<String>,
+  /// `GenericDNSServers`, separated by semicolons.
+  pub servers: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dns {
+  /// The servers of the adapter for each family, separated by commas. Empty
+  /// where only some names go into the tunnel: Windows could ask them any name.
+  pub servers_v4: String,
+  pub servers_v6: String,
+  /// The search list of the adapter, separated by commas.
+  pub search: String,
+  pub rules: Vec<Rule>,
+  /// How many domains no rule had room for, for the log.
+  pub left_out: usize,
+}
+
+/// The keys of all rules that we can have made. A rule outlives a crash and a
+/// restart, so these are fixed, and what is under them is ours to delete.
+pub fn rule_keys() -> impl Iterator<Item = String> {
+  (0..RULES).map(|index| format!("{{F2F10E2E-10AE-499C-B76C-5E4D585DDD8{index}}}"))
+}
+
+fn joined<'a>(servers: impl Iterator<Item = &'a IpAddr>, separator: &str) -> String {
+  servers.map(IpAddr::to_string).collect::<Vec<_>>().join(separator)
+}
+
+impl Dns {
+  /// None when the DNS of the machine stays as it is.
+  pub fn of(plan: &Plan) -> Option<Dns> {
+    if plan.servers.is_empty() {
+      return None;
+    }
+    let names: BTreeSet<String> = match &plan.scope {
+      None => BTreeSet::from([".".to_owned()]),
+      Some(scope) => scope
+        .iter()
+        .chain(&plan.search)
+        .map(|name| format!(".{name}"))
+        .collect(),
+    };
+    let names: Vec<String> = names.into_iter().collect();
+    let servers = joined(plan.servers.iter(), ";");
+    let rules: Vec<Rule> = names
+      .chunks(NAMES_IN_A_RULE)
+      .zip(rule_keys())
+      .map(|(names, key)| Rule {
+        key,
+        names: names.to_vec(),
+        servers: servers.clone(),
+      })
+      .collect();
+    let of_the_adapter = |v6: bool| {
+      let servers = plan.servers.iter().filter(|server| server.is_ipv6() == v6);
+      joined(servers.filter(|_| plan.scope.is_none()), ",")
+    };
+    Some(Dns {
+      servers_v4: of_the_adapter(false),
+      servers_v6: of_the_adapter(true),
+      search: plan.search.join(","),
+      rules,
+      left_out: names.len().saturating_sub(NAMES_IN_A_RULE * RULES),
+    })
+  }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+  use super::*;
+
+  /// The DNS settings with `servers` and the domains of the gateway and the user.
+  fn dns(servers: &str, search: &str, scope: Option<&str>) -> Option<Dns> {
+    let env = [
+      ("VPNGATEWAY", "192.0.2.10"),
+      ("INTERNAL_IP4_MTU", "1400"),
+      ("INTERNAL_IP4_ADDRESS", "10.0.0.2"),
+      ("INTERNAL_IP4_DNS", servers),
+      ("CISCO_DEF_DOMAIN", search),
+      ("GP_DNS_DOMAINS", scope.unwrap_or_default()),
+    ];
+    let env = env.map(|(name, value)| (name.to_owned(), Some(value.to_owned())));
+    Dns::of(&Plan::read(&env).unwrap())
+  }
+
+  #[test]
+  fn without_servers_the_dns_of_the_machine_stays() {
+    assert_eq!(dns("", "example.com", None), None);
+    assert_eq!(dns("", "example.com", Some("corp.example.com")), None);
+    assert_eq!(dns("0.0.0.0", "", None), None);
+  }
+
+  #[test]
+  fn every_name_goes_to_the_servers_when_the_user_chose_none() {
+    let four = "10.0.0.53 fd00::53 10.0.0.54 fd00::54";
+    assert_eq!(
+      dns(four, "corp.example.com example.com", None),
+      Some(Dns {
+        servers_v4: "10.0.0.53,10.0.0.54".into(),
+        servers_v6: "fd00::53,fd00::54".into(),
+        search: "corp.example.com,example.com".into(),
+        rules: vec![Rule {
+          key: "{F2F10E2E-10AE-499C-B76C-5E4D585DDD80}".into(),
+          names: vec![".".into()],
+          servers: "10.0.0.53;fd00::53;10.0.0.54;fd00::54".into(),
+        }],
+        left_out: 0,
+      })
+    );
+    let one = dns("fd00::53", "", None).unwrap();
+    assert_eq!((one.servers_v4.as_str(), one.servers_v6.as_str()), ("", "fd00::53"));
+    assert_eq!(one.rules[0].servers, "fd00::53");
+  }
+
+  #[test]
+  fn chosen_domains_and_those_of_the_gateway_get_a_rule_and_the_adapter_no_servers() {
+    assert_eq!(
+      dns("10.0.0.53 fd00::53", "example.com", Some("a.example,Example.com")),
+      Some(Dns {
+        servers_v4: String::new(),
+        servers_v6: String::new(),
+        search: "example.com".into(),
+        rules: vec![Rule {
+          key: "{F2F10E2E-10AE-499C-B76C-5E4D585DDD80}".into(),
+          names: vec![".a.example".into(), ".example.com".into()],
+          servers: "10.0.0.53;fd00::53".into(),
+        }],
+        left_out: 0,
+      })
+    );
+  }
+
+  #[test]
+  fn a_choice_without_a_usable_domain_does_not_come_to_mean_every_name() {
+    let none = dns("10.0.0.53", "", Some("~.")).unwrap();
+    assert_eq!((none.servers_v4.as_str(), none.rules.len()), ("", 0));
+    let gateway = dns("10.0.0.53", "example.com .", Some("~.")).unwrap();
+    assert_eq!(gateway.rules.len(), 1);
+    assert_eq!(gateway.rules[0].names, [".example.com"]);
+  }
+
+  #[test]
+  fn many_domains_are_spread_over_a_fixed_set_of_rules() {
+    let many = |number: usize| {
+      let domains: Vec<String> = (0..number).map(|index| format!("d{index}.example")).collect();
+      let dns = dns("10.0.0.53", "", Some(&domains.join(","))).unwrap();
+      let sizes: Vec<usize> = dns.rules.iter().map(|rule| rule.names.len()).collect();
+      (sizes, dns.left_out, dns.rules)
+    };
+    assert_eq!(many(50).0, [50]);
+    let (sizes, left_out, rules) = many(51);
+    assert_eq!((sizes, left_out), (vec![50, 1], 0));
+    assert_ne!(rules[0].key, rules[1].key);
+    let (sizes, left_out, rules) = many(403);
+    assert_eq!((sizes, left_out), (vec![50; 8], 3));
+    let keys: Vec<String> = rules.into_iter().map(|rule| rule.key).collect();
+    assert_eq!(keys, rule_keys().collect::<Vec<_>>(), "all are found again");
+  }
+}

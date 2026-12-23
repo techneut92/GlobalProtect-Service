@@ -6,8 +6,8 @@
 
 - **The first parts build and pass their tests on Windows.** Nothing can connect
   there yet.
-- **The routes of a tunnel on Windows are worked out** from what the gateway
-  sends. Nothing sets them yet.
+- **The routes and DNS settings of a tunnel on Windows are worked out** from what
+  the gateway sends. Nothing sets them yet.
 
 ## [1.8.0] - 2026-12-24
 
