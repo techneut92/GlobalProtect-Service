@@ -1659,7 +1659,8 @@ the engine yet:
 - **`crates/tunnel-compare`:** the engine as a client. `tests/matrix.rs` runs
   each row of the scenario matrix with openconnect and then with the engine,
   and holds the engine to the rules of §8.6 beside that run and the recorded
-  baseline; every difference that the design lists is named and has to show.
+  baseline; every difference that the design lists is named with its value and
+  has to show, and three runs with a fault show that the judges find it.
   `tests/interop.rs` has ESP and GPST frames both ways per suite,
   `tests/parity.rs` generated getconfig documents and the lines that the watch
   script reads, and `tests/throughput.rs` both clients on one harness. All but
