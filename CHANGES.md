@@ -1394,6 +1394,8 @@ on openconnect is refused, and nothing goes past the proxy:
   code, no tun adapter and no HIP check yet. The date in the log line about a
   client certificate comes from the crate itself, on every system.
   `tests/leaks.rs` runs on Windows too, where it counts handles and threads.
+  A test in `tests/l3` closes the device before its packet can be answered, on
+  every system.
 - **`crates/gpst-windows`** (new) is for the network of Windows. `plan.rs` reads
   from the environment of the vpnc-script what to set for a tunnel: the address,
   the MTU, the routes, the DNS servers and the domains. `route.rs` chooses the way

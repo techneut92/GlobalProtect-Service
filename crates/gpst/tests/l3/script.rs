@@ -18,14 +18,16 @@ use std::{
   time::Duration,
 };
 
-use gp_testgw::{Answer, At, Conns, Device, Fault, Gateway, RequestKind, Setup, Suite, scenario::DeviceKnobs};
+use gp_testgw::{
+  Answer, Conns, Device, Fault, Gateway, RequestKind, Setup, Suite, device::pair, scenario::DeviceKnobs,
+};
 use gpst::{ConnectEnd, Network, Transport, Tunnel};
 use log::Level;
 
 use crate::{
   load,
   mini::{Mini, flood},
-  support::{Run, Script, Seen, limits, wait},
+  support::{Run, Script, Seen, client, limits, wait},
 };
 
 /// What `env -0` wrote, less what the shell sets itself.
@@ -419,18 +421,14 @@ fn a_program_that_ends_under_traffic_ends_the_attempt_as_a_program() {
 
 #[test]
 fn a_device_whose_other_end_is_closed_ends_the_attempt() {
-  let at = |millis| At::Config(1, Duration::from_millis(millis));
-  let gateway = Gateway::start(Setup::tls_only().strict().fault(Fault::Outage {
-    from: at(500),
-    until: at(1500),
-  }));
-  let mut run = Run::start(&gateway, |_, _| ());
-  run.up();
-  // A ping whose answer finds nobody: the gateway holds it back until then.
-  thread::sleep(Duration::from_millis(600));
-  run.device.send(&gp_testgw::device::ping(0).packet()).unwrap();
-  run.device = UnixDatagram::unbound().unwrap();
-  let ended = run.ended();
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let (spec, hooks, device) = client(&gateway, gateway.port());
+  // A ping whose answer finds nobody. Only that shows the end of the device, so
+  // it is closed before the tunnel is up and the ping can be answered.
+  device.send(&gp_testgw::device::ping(0).packet()).unwrap();
+  drop(device);
+  let ended = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), pair().unwrap().0).ended();
   assert_eq!(ended.end, ConnectEnd::Exited(1), "{:#?}", ended.lines);
+  assert!(ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
   assert_eq!(gateway.records().count(RequestKind::Logout), 1);
 }
