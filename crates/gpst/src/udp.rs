@@ -51,8 +51,13 @@ impl Udp {
       debug!(target: "gpst", "Cannot send UDP from {local}, the HTTPS connection's address: {error}");
     }
     #[cfg(windows)]
-    if let Err(error) = crate::winsock::never_fragment(&socket, remote.is_ipv6()) {
-      debug!(target: "gpst", "ESP can leave in fragments: {error}");
+    {
+      if let Err(error) = crate::winsock::never_fragment(&socket, remote.is_ipv6()) {
+        debug!(target: "gpst", "ESP can leave in fragments: {error}");
+      }
+      if let Err(error) = crate::winsock::ignore_time_exceeded(&socket) {
+        debug!(target: "gpst", "A datagram lost on the way can show as an error: {error}");
+      }
     }
     socket.set_nonblocking(true)?;
     socket.connect(&remote.into())?;
@@ -73,7 +78,7 @@ impl Udp {
       return Err(io::ErrorKind::WouldBlock.into());
     }
     // Asked of the kernel: tokio refuses until it has polled the socket once.
-    match SockRef::from(&self.socket).send(datagram.data()) {
+    match self.give(datagram.data()) {
       Ok(_) => Ok(()),
       Err(error) => match waits(&error) {
         Some(no_buffers) => {
@@ -84,6 +89,29 @@ impl Udp {
         }
         None => Err(error),
       },
+    }
+  }
+
+  #[cfg(not(windows))]
+  fn give(&self, datagram: &[u8]) -> io::Result<usize> {
+    SockRef::from(&self.socket).send(datagram)
+  }
+
+  /// Once the path is found to be smaller than the datagrams of the tunnel,
+  /// they leave in fragments: else none of the large ones would leave again,
+  /// while the small ones keep ESP alive.
+  #[cfg(windows)]
+  fn give(&self, datagram: &[u8]) -> io::Result<usize> {
+    use crate::winsock;
+
+    let socket = SockRef::from(&self.socket);
+    match socket.send(datagram) {
+      Err(error) if winsock::too_long(&error) => {
+        winsock::fragment(&*socket, self.socket.local_addr()?.is_ipv6())?;
+        debug!(target: "gpst", "ESP leaves in fragments from now on: the path is smaller than {} bytes", datagram.len());
+        socket.send(datagram)
+      }
+      sent => sent,
     }
   }
 
@@ -127,6 +155,8 @@ impl Udp {
       }
       #[cfg(windows)]
       Err(error) if crate::winsock::cut_short(&error) => Some(Ok(Packet::new(&self.buffer))),
+      #[cfg(windows)]
+      Err(error) if crate::winsock::time_exceeded(&error) => self.receive(),
       Err(error) => Some(Err(error)),
     }
   }
@@ -236,6 +266,23 @@ mod tests {
     });
   }
 
+  /// Loopback has no path to outgrow, so the limit of UDP itself stands for it:
+  /// the system refuses both with the same error.
+  #[cfg(windows)]
+  #[test]
+  fn a_datagram_that_is_too_long_lets_the_next_ones_leave_in_fragments() {
+    block_on(async {
+      let gateway = gateway();
+      let mut udp = Udp::open(UdpGen(1), None, gateway.local_addr().unwrap(), 48_000).unwrap();
+      let whole = |udp: &Udp| crate::winsock::leaves_whole(&udp.socket, false);
+      assert_eq!(whole(&udp), Some(true));
+      let refused = udp.send(Packet::new(&[0; 65_508])).unwrap_err();
+      assert!(crate::winsock::too_long(&refused), "{refused:?}");
+      assert_eq!(whole(&udp), Some(false));
+      udp.send(Packet::new(&[1; 1400])).unwrap();
+      assert_eq!(gateway.recv(&mut [0; 2000]).unwrap(), 1400);
+    });
+  }
   #[test]
   fn a_datagram_without_room_waits_and_a_second_one_does_not() {
     block_on(async {

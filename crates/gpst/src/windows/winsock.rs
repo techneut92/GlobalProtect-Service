@@ -5,8 +5,9 @@ use std::{io, net::SocketAddr, os::windows::io::AsRawSocket, ptr::null_mut};
 use gpst_core::esp::PathInfo;
 use tokio::net::TcpStream;
 use windows_sys::Win32::Networking::WinSock::{
-  IP_MTU, IP_MTU_DISCOVER, IP_PMTUDISC_DO, IPPROTO_IP, IPPROTO_IPV6, IPV6_MTU, IPV6_MTU_DISCOVER, SIO_TCP_INFO, SOCKET,
-  TCP_INFO_v0, WSAEMSGSIZE, WSAIoctl, getsockopt, setsockopt,
+  IP_MTU, IP_MTU_DISCOVER, IP_PMTUDISC_DO, IP_PMTUDISC_DONT, IPPROTO_IP, IPPROTO_IPV6, IPV6_MTU, IPV6_MTU_DISCOVER,
+  PMTUD_STATE, SIO_TCP_INFO, SIO_UDP_NETRESET, SOCKET, TCP_INFO_v0, WSAEMSGSIZE, WSAENETRESET, WSAIoctl, getsockopt,
+  setsockopt,
 };
 
 fn socket(of: &impl AsRawSocket) -> SOCKET {
@@ -55,9 +56,20 @@ fn tcp_info(stream: &TcpStream) -> Option<TCP_INFO_v0> {
   }
 }
 
-/// Lets each datagram leave whole or not at all, as Linux does unasked.
+/// Lets each datagram leave whole. One that is larger than the path fails with
+/// an error that [`too_long`] knows.
 pub fn never_fragment(udp: &impl AsRawSocket, v6: bool) -> io::Result<()> {
-  let state = IP_PMTUDISC_DO as u32;
+  discover(udp, v6, IP_PMTUDISC_DO)
+}
+
+/// Lets a datagram that is larger than the path leave in fragments. Linux does
+/// so by itself once it knows the path.
+pub fn fragment(udp: &impl AsRawSocket, v6: bool) -> io::Result<()> {
+  discover(udp, v6, IP_PMTUDISC_DONT)
+}
+
+fn discover(udp: &impl AsRawSocket, v6: bool, state: PMTUD_STATE) -> io::Result<()> {
+  let state = state as u32;
   let (level, name) = if v6 {
     (IPPROTO_IPV6, IPV6_MTU_DISCOVER)
   } else {
@@ -78,6 +90,53 @@ pub fn never_fragment(udp: &impl AsRawSocket, v6: bool) -> io::Result<()> {
   } else {
     Err(io::Error::last_os_error())
   }
+}
+
+/// Whether datagrams leave whole or not at all.
+#[cfg(test)]
+pub fn leaves_whole(udp: &impl AsRawSocket, v6: bool) -> Option<bool> {
+  let (level, name) = if v6 {
+    (IPPROTO_IPV6, IPV6_MTU_DISCOVER)
+  } else {
+    (IPPROTO_IP, IP_MTU_DISCOVER)
+  };
+  number(socket(udp), level, name).map(|state| state == IP_PMTUDISC_DO as u32)
+}
+/// Keeps the news of a datagram whose time to live ran out on the way from the
+/// socket, as Linux does. It says nothing of the gateway.
+pub fn ignore_time_exceeded(udp: &impl AsRawSocket) -> io::Result<()> {
+  let report = 0u32;
+  let mut written = 0u32;
+  // SAFETY: the call reads the number and writes how much it returned: nothing.
+  let result = unsafe {
+    WSAIoctl(
+      socket(udp),
+      SIO_UDP_NETRESET,
+      (&raw const report).cast(),
+      size_of::<u32>() as u32,
+      null_mut(),
+      0,
+      &raw mut written,
+      null_mut(),
+      None,
+    )
+  };
+  if result == 0 {
+    Ok(())
+  } else {
+    Err(io::Error::last_os_error())
+  }
+}
+
+/// Whether a receive failed only with the news that [`ignore_time_exceeded`]
+/// turns off.
+pub fn time_exceeded(error: &io::Error) -> bool {
+  error.raw_os_error() == Some(WSAENETRESET)
+}
+
+/// Whether a send failed since the datagram is larger than the path.
+pub fn too_long(error: &io::Error) -> bool {
+  error.raw_os_error() == Some(WSAEMSGSIZE)
 }
 
 /// Whether a datagram was larger than the buffer, which then has its first
@@ -107,18 +166,22 @@ mod tests {
   }
 
   #[test]
-  fn no_datagram_is_cut_into_fragments() {
-    for (address, level, name) in [
-      ("127.0.0.1:0", IPPROTO_IP, IP_MTU_DISCOVER),
-      ("[::1]:0", IPPROTO_IPV6, IPV6_MTU_DISCOVER),
-    ] {
+  fn the_news_of_a_lost_datagram_can_be_turned_off() {
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+      ignore_time_exceeded(&UdpSocket::bind(address).unwrap()).unwrap();
+    }
+    assert!(time_exceeded(&io::Error::from_raw_os_error(WSAENETRESET)));
+    assert!(!time_exceeded(&io::Error::from_raw_os_error(WSAEMSGSIZE)));
+  }
+
+  #[test]
+  fn datagrams_leave_whole_until_told_otherwise() {
+    for (address, v6) in [("127.0.0.1:0", false), ("[::1]:0", true)] {
       let udp = UdpSocket::bind(address).unwrap();
-      never_fragment(&udp, address.starts_with('[')).unwrap();
-      assert_eq!(
-        number(socket(&udp), level, name),
-        Some(IP_PMTUDISC_DO as u32),
-        "{address}"
-      );
+      never_fragment(&udp, v6).unwrap();
+      assert_eq!(leaves_whole(&udp, v6), Some(true), "{address}");
+      fragment(&udp, v6).unwrap();
+      assert_eq!(leaves_whole(&udp, v6), Some(false), "{address}");
     }
   }
 }
