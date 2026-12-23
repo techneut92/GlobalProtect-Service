@@ -118,6 +118,7 @@ fn secrets_never_reach_the_log() {
         spec.client_cert = Some(ClientCert::Pkcs11 {
           uri: uri.clone(),
           key_uri: Some(uri.clone()),
+          pin: Some(PIN.to_owned()),
           uid: 0,
         });
         // An error of each kind, beside the tunnel.

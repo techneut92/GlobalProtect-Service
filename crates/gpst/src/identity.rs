@@ -47,8 +47,35 @@ pub enum Source {
 pub type OpenToken = Arc<dyn Fn() -> anyhow::Result<Arc<dyn ResolvesClientCert>> + Send + Sync>;
 /// Whether the token is there. It can block.
 pub type Present = Arc<dyn Fn() -> bool + Send + Sync>;
-/// The token's words when it refused the PIN, for all that share it.
-pub type Refused = Arc<Mutex<Option<String>>>;
+
+/// What all that ask one token share. They take turns, so of two at once only
+/// one gives a wrong PIN, and nothing asks the token again that refused it.
+#[derive(Debug, Default)]
+pub struct Turns {
+  /// Held for as long as the token takes.
+  turn: Mutex<()>,
+  refused: Mutex<Option<RefusedPin>>,
+}
+
+/// How the token refused the PIN, and its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPin {
+  pub kind: TokenErrorKind,
+  pub text: String,
+}
+
+impl Turns {
+  /// Never waits for the token.
+  pub fn refused(&self) -> Option<RefusedPin> {
+    lock(&self.refused).clone()
+  }
+
+  fn refuse(&self, pin: &RefusedPin) {
+    *lock(&self.refused) = Some(pin.clone());
+  }
+}
+
+pub type Refused = Arc<Turns>;
 
 pub enum Identity {
   File(OpenSslIdentity),
@@ -68,8 +95,7 @@ pub struct Token {
 pub enum NoIdentity {
   /// The token is absent.
   Gone(String),
-  /// The token refused the PIN.
-  PinRefused(String),
+  PinRefused(RefusedPin),
   /// Nothing here signs with such a key (design §4.7).
   Unsupported(String),
   Failed(String),
@@ -81,16 +107,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Source {
   /// Opens the identity, with the lines to log. It can block for as long as
-  /// a token takes. A card locks after a few wrong PINs, so once `refused`
-  /// holds the token's words nothing asks it again.
+  /// a token takes, and asks no token again that refused the PIN.
   pub fn open(&self, refused: &Refused) -> Result<(Identity, Vec<Line>), NoIdentity> {
-    let mut asked = lock(refused);
-    if let Some(text) = &*asked {
-      return Err(NoIdentity::PinRefused(text.clone()));
+    let _turn = lock(&refused.turn);
+    if let Some(pin) = refused.refused() {
+      return Err(NoIdentity::PinRefused(pin));
     }
     let opened = self.open_once(refused);
-    if let Err(NoIdentity::PinRefused(text)) = &opened {
-      *asked = Some(text.clone());
+    if let Err(NoIdentity::PinRefused(pin)) = &opened {
+      refused.refuse(pin);
     }
     opened
   }
@@ -165,7 +190,7 @@ fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
   };
   match token.unsupported_algorithm() {
     Some(algorithm) => cannot_sign(algorithm),
-    None if is_pin(token.kind) => NoIdentity::PinRefused(text),
+    None if is_pin(token.kind) => NoIdentity::PinRefused(RefusedPin { kind: token.kind, text }),
     None if !present() => NoIdentity::Gone(text),
     None => NoIdentity::Failed(text),
   }
@@ -263,7 +288,7 @@ pub enum Outcome {
   /// The key signs with none of the schemes the gateway accepts.
   NoScheme,
   Failed(String),
-  PinRefused(String),
+  PinRefused(RefusedPin),
 }
 
 impl Watch {
@@ -282,14 +307,13 @@ impl Watch {
     *lock(&self.outcome) = outcome;
   }
 
-  /// Signs with `sign`, unless the token refused the PIN before. The lock is
-  /// held meanwhile, so that of two handshakes at once only one gives a wrong
-  /// PIN.
+  /// Signs with `sign`, unless the token refused the PIN before.
   fn sign(&self, sign: impl FnOnce() -> Result<Vec<u8>, Error>) -> Result<Vec<u8>, Error> {
-    let mut refused = lock(&self.refused);
-    if let Some(text) = &*refused {
-      self.set(Outcome::PinRefused(text.clone()));
-      return Err(Error::General(text.clone()));
+    let _turn = lock(&self.refused.turn);
+    if let Some(pin) = self.refused.refused() {
+      let error = Error::General(pin.text.clone());
+      self.set(Outcome::PinRefused(pin));
+      return Err(error);
     }
     sign().inspect_err(|error| {
       let token = match error {
@@ -297,12 +321,14 @@ impl Watch {
         _ => None,
       };
       let text = redact_pkcs11_pin(&token.map_or_else(|| error.to_string(), TokenError::to_string));
-      if token.is_some_and(|token| is_pin(token.kind)) {
-        *refused = Some(text.clone());
-        self.set(Outcome::PinRefused(text));
-      } else {
-        self.set(Outcome::Failed(text));
-      }
+      self.set(match token {
+        Some(token) if is_pin(token.kind) => {
+          let pin = RefusedPin { kind: token.kind, text };
+          self.refused.refuse(&pin);
+          Outcome::PinRefused(pin)
+        }
+        _ => Outcome::Failed(text),
+      });
     })
   }
 }
@@ -480,14 +506,22 @@ mod tests {
 
     let watch = Watch::new(Arc::clone(&refused));
     watch
-      .sign(|| Err(token_error(TokenErrorKind::TokenRemoved)))
+      .sign(|| {
+        assert_eq!(refused.refused(), None, "told while the token signs");
+        Err(token_error(TokenErrorKind::TokenRemoved))
+      })
       .unwrap_err();
     assert!(matches!(watch.outcome(), Outcome::Failed(_)));
     watch.sign(|| Ok(vec![1])).unwrap();
     watch
       .sign(|| Err(token_error(TokenErrorKind::PinIncorrect)))
       .unwrap_err();
-    let told = Outcome::PinRefused("Incorrect PIN: C_Login failed".into());
+    let told = RefusedPin {
+      kind: TokenErrorKind::PinIncorrect,
+      text: "Incorrect PIN: C_Login failed".into(),
+    };
+    assert_eq!(refused.refused().as_ref(), Some(&told));
+    let told = Outcome::PinRefused(told);
     assert_eq!(watch.outcome(), told);
 
     let next = Watch::new(refused);
@@ -524,7 +558,10 @@ mod tests {
       let error = move || anyhow::Error::new(TokenError::new(kind, "C_Login failed")).context("Opening it failed");
       let (source, asked) = closed(error, false);
       let refused = Refused::default();
-      let told = NoIdentity::PinRefused(format!("{:#}", error()));
+      let told = NoIdentity::PinRefused(RefusedPin {
+        kind,
+        text: format!("{:#}", error()),
+      });
       assert_eq!(not_opened(&source, &refused), told);
       assert_eq!(not_opened(&source, &refused), told);
       assert_eq!(asked.load(Ordering::Relaxed), 1, "{kind:?}");

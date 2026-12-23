@@ -344,10 +344,11 @@ fn a_pin_refused_while_the_token_opens_is_never_tried_again() {
   type Failing = fn() -> TokenError;
   let refused: Failing = || TokenError::new(TokenErrorKind::PinIncorrect, "C_Login failed");
   let broken: Failing = || TokenError::new(TokenErrorKind::TokenError, "C_Login failed");
-  for (error, end, asks) in [
-    (refused, ConnectEnd::Exited(-libc::EKEYREJECTED), 1),
+  let pin = Some(TokenErrorKind::PinIncorrect);
+  for (error, end, pin, asks) in [
+    (refused, ConnectEnd::Exited(-libc::EKEYREJECTED), pin, 1),
     // This one can work the next time.
-    (broken, CODE_INVALID, 2),
+    (broken, CODE_INVALID, None, 2),
   ] {
     let gateway = Gateway::start(Setup::tls_only());
     let asked = Arc::<AtomicUsize>::default();
@@ -365,6 +366,7 @@ fn a_pin_refused_while_the_token_opens_is_never_tried_again() {
     assert_eq!(first.tunnel.last_error_line(), Some(line.clone()));
     let second = Run::again(first.tunnel, device).ended();
     assert_eq!((second.end, second.tunnel.last_error_line()), (end, Some(line)));
+    assert_eq!(second.tunnel.refused_pin(), pin);
     assert_eq!(asked.load(Ordering::SeqCst), asks);
     assert!(gateway.records().connections.is_empty());
   }
@@ -383,6 +385,7 @@ fn a_refused_pin_is_never_tried_again() {
   assert_eq!(ended.end, refused);
   let line = ended.tunnel.last_error_line().unwrap();
   assert!(line.contains("Incorrect PIN"), "{line}");
+  assert_eq!(ended.tunnel.refused_pin(), Some(TokenErrorKind::PinIncorrect));
   assert_eq!(Run::again(ended.tunnel, device).ended().end, refused);
   assert_eq!(calls.load(Ordering::SeqCst), 1);
   assert_eq!(gateway.records().connections.len(), 1);
@@ -398,11 +401,13 @@ fn a_refused_pin_is_never_tried_again() {
     hooks.limits = limits(quick);
   });
   run.up();
+  assert_eq!(run.tunnel.refused_pin(), None);
   // The second check, whose handshake the token does not sign.
   wait("two checks", || {
     gateway.wait_for_connections(3, Duration::ZERO).then_some(())
   });
   run.carries(Transport::Tls);
+  assert_eq!(run.tunnel.refused_pin(), Some(TokenErrorKind::PinIncorrect));
   run.tunnel.pause();
   assert_eq!(run.ended().end, refused);
   assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -436,6 +441,7 @@ fn a_handshake_that_blocks_in_the_signer_does_not_stop_the_tunnel() {
     let device = run.ping(&gateway, Duration::from_millis(1));
     run.wait("200 answers", || (device.log().answers.len() >= 200).then_some(()));
     assert_eq!(gate.holds(), 1, "the signature is not done");
+    assert_eq!(run.tunnel.refused_pin(), None, "told without waiting for the token");
     let connections = gateway.records().connections.len();
     assert_eq!(gateway.records().requests_on(connections - 1), []);
 

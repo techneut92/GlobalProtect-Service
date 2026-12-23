@@ -29,6 +29,7 @@ pub use tunnel_types::{
 };
 
 use driver::{Driver, OnConnected};
+use gpapi::utils::pkcs11::TokenErrorKind;
 use gpst_core::{Failure, Line};
 use identity::{NoIdentity, Refused, Source};
 use log::{debug, info, warn};
@@ -173,7 +174,7 @@ impl Tunnel {
         return self.fail(line, &Failure::NotSupported(reason));
       }
       NoIdentity::Gone(text) => (Failure::TokenGone, text),
-      NoIdentity::PinRefused(text) => (Failure::PinRefused, text),
+      NoIdentity::PinRefused(pin) => (Failure::PinRefused, pin.text),
       NoIdentity::Failed(text) => (Failure::Invalid, text),
     };
     self.fail(Line::error(format!("Loading certificate failed: {text}")), &failure)
@@ -246,6 +247,13 @@ impl Tunnel {
   /// attempt ends in another way.
   pub fn unsupported(&self) -> Option<String> {
     self.shared.unsupported()
+  }
+
+  /// How the token refused the PIN, once it has: every attempt of this tunnel
+  /// that needs the token then ends for it. A new tunnel would give the token
+  /// the same PIN again, and a card locks after a few wrong ones.
+  pub fn refused_pin(&self) -> Option<TokenErrorKind> {
+    self.refused.refused().map(|pin| pin.kind)
   }
 
   /// The datagrams of ESP, of the attempt that runs or of the last one.

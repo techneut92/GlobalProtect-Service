@@ -75,10 +75,11 @@ pub struct Spec {
 }
 
 pub enum ClientCert {
-  /// On a token. The URI may carry the PIN.
+  /// On a token. The URI may carry the PIN; `pin` goes before it.
   Pkcs11 {
     uri: String,
     key_uri: Option<String>,
+    pin: Option<String>,
     /// Whose login the token gets, see gpapi's `client_cert_resolver`.
     uid: u32,
   },
@@ -272,9 +273,10 @@ impl Checked {
 
 fn source(cert: ClientCert) -> Result<Source, SpecError> {
   Ok(match cert {
-    ClientCert::Pkcs11 { uri, key_uri, uid } => {
+    ClientCert::Pkcs11 { uri, key_uri, pin, uid } => {
       let uri = Zeroizing::new(uri);
       let key_uri = key_uri.map(Zeroizing::new);
+      let pin = pin.map(Zeroizing::new);
       without_nul("client certificate", Some(&uri))?;
       without_nul("client key", key_uri.as_ref().map(|uri| uri.as_str()))?;
       let present = {
@@ -283,7 +285,8 @@ fn source(cert: ClientCert) -> Result<Source, SpecError> {
       };
       let open = Arc::new(move || {
         let key_uri = key_uri.as_ref().map(|uri| uri.as_str());
-        client_cert_resolver(&uri, key_uri, None, uid)
+        let pin = pin.as_ref().map(|pin| pin.as_str());
+        client_cert_resolver(&uri, key_uri, pin, uid)
       });
       Source::Token { open, present }
     }
@@ -634,6 +637,7 @@ mod tests {
       spec.client_cert = Some(ClientCert::Pkcs11 {
         uri: "pkcs11:id=%01?pin-value=123456".into(),
         key_uri: Some("pkcs11:id=%02?pin-value=123456".into()),
+        pin: Some("123456".into()),
         uid: 0,
       });
     });

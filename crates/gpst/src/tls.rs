@@ -368,7 +368,7 @@ impl Handshake {
     }
     if let Some((watch, present)) = &self.signer {
       match watch.outcome() {
-        Outcome::PinRefused(text) => return ConnError::PinRefused(text),
+        Outcome::PinRefused(pin) => return ConnError::PinRefused(pin.text),
         Outcome::Failed(text) => {
           return if present() {
             ConnError::Tls(text)
