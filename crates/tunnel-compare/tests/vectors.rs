@@ -54,7 +54,8 @@ fn every_baseline_is_from_the_openconnect_of_this_tree() {
   let stale = stale(recordings);
   assert!(
     stale.is_empty(),
-    "not from {}: {stale:#?}\nrecord them again: RECORD_BASELINE=1 cargo test -p tunnel-compare --test matrix -- --ignored",
+    "not from {}: {stale:#?}\nrecord them again: RECORD_BASELINE=1 cargo test -p tunnel-compare --test matrix -- \
+     --ignored openconnect_",
     openconnect_id()
   );
 }
