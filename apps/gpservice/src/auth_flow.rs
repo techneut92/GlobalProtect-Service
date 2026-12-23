@@ -1615,10 +1615,10 @@ mod tests {
     )
   }
 
-  /// The address of a port nothing listens on.
+  /// The address of a port nothing listens on. The system hands this one to
+  /// nobody, where one that a test gives back soon belongs to another test.
   fn closed() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+    "http://127.0.0.1:1".to_string()
   }
 
   /// The certificate and key the TLS gateway presents, and the
