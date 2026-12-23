@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpapi::utils::{
-  pkcs11::{TokenError, TokenErrorKind, client_cert_resolver, protocol_versions},
+  pkcs11::{TokenError, TokenErrorKind, protocol_versions},
   redact::redact_pkcs11_pin,
   request::{OpenSslIdentity, openssl_identity},
 };
@@ -31,10 +31,8 @@ const EXPIRES_SOON: i64 = 60 * 86_400;
 /// Where the client certificate comes from. The secrets in it are cleared on
 /// drop.
 pub enum Source {
-  Pkcs11 {
-    uri: Zeroizing<String>,
-    key_uri: Option<Zeroizing<String>>,
-    uid: u32,
+  Token {
+    open: OpenToken,
     present: Present,
   },
   File {
@@ -42,14 +40,11 @@ pub enum Source {
     key: Option<Zeroizing<Vec<u8>>>,
     password: Option<Zeroizing<String>>,
   },
-  /// A signer of a test, and whether its token is there.
-  #[cfg_attr(not(feature = "testing"), allow(dead_code))]
-  Signer {
-    resolver: Arc<dyn ResolvesClientCert>,
-    present: Present,
-  },
 }
 
+/// Logs in to the token and finds the identity on it. An error of the token
+/// carries a [`TokenError`].
+pub type OpenToken = Arc<dyn Fn() -> anyhow::Result<Arc<dyn ResolvesClientCert>> + Send + Sync>;
 /// Whether the token is there. It can block.
 pub type Present = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The token's words when it refused the PIN, for all that share it.
@@ -102,14 +97,8 @@ impl Source {
 
   fn open_once(&self, refused: &Refused) -> Result<(Identity, Vec<Line>), NoIdentity> {
     let identity = match self {
-      Source::Pkcs11 {
-        uri,
-        key_uri,
-        uid,
-        present,
-      } => {
-        let key_uri = key_uri.as_ref().map(|uri| uri.as_str());
-        let resolver = client_cert_resolver(uri, key_uri, None, *uid).map_err(|error| no_token(&error, present))?;
+      Source::Token { open, present } => {
+        let resolver = open().map_err(|error| no_token(&error, present))?;
         Identity::Token(Token::new(resolver, present, refused)?)
       }
       Source::File { cert, key, password } => {
@@ -119,7 +108,6 @@ impl Source {
         file_key_signs(identity.key.id())?;
         Identity::File(identity)
       }
-      Source::Signer { resolver, present } => Identity::Token(Token::new(Arc::clone(resolver), present, refused)?),
     };
     let lines = identity.certificate().map(|cert| lines(&cert)).unwrap_or_default();
     Ok((identity, lines))
@@ -391,6 +379,8 @@ impl Signer for WatchedSigner {
 
 #[cfg(test)]
 mod tests {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
   use gpapi::testing::{Issued, issue, issue_for};
   use gpst_core::Level;
   use openssl::{dsa::Dsa, pkey::PKey};
@@ -503,5 +493,69 @@ mod tests {
     let next = Watch::new(refused);
     next.sign(|| panic!("the token was asked again")).unwrap_err();
     assert_eq!(next.outcome(), told);
+  }
+
+  /// A token that never opens, and how often it was asked.
+  fn closed(error: impl Fn() -> anyhow::Error + Send + Sync + 'static, there: bool) -> (Source, Arc<AtomicUsize>) {
+    let asked = Arc::<AtomicUsize>::default();
+    let count = Arc::clone(&asked);
+    let source = Source::Token {
+      open: Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        Err(error())
+      }),
+      present: Arc::new(move || there),
+    };
+    (source, asked)
+  }
+
+  #[test]
+  fn a_pin_refused_while_the_token_opens_is_not_given_again() {
+    let not_opened = |source: &Source, refused: &Refused| match source.open(refused) {
+      Ok(_) => panic!("it opened"),
+      Err(error) => error,
+    };
+    for kind in [
+      TokenErrorKind::PinIncorrect,
+      TokenErrorKind::PinLocked,
+      TokenErrorKind::PinRejected,
+    ] {
+      // The kind counts below other errors too, and without the token.
+      let error = move || anyhow::Error::new(TokenError::new(kind, "C_Login failed")).context("Opening it failed");
+      let (source, asked) = closed(error, false);
+      let refused = Refused::default();
+      let told = NoIdentity::PinRefused(format!("{:#}", error()));
+      assert_eq!(not_opened(&source, &refused), told);
+      assert_eq!(not_opened(&source, &refused), told);
+      assert_eq!(asked.load(Ordering::Relaxed), 1, "{kind:?}");
+      // Nor for a signature.
+      let watch = Watch::new(Arc::clone(&refused));
+      watch.sign(|| panic!("the token was asked again")).unwrap_err();
+      assert!(matches!(watch.outcome(), Outcome::PinRefused(_)));
+    }
+
+    // Any other failure can be over by the next attempt.
+    type Failing = fn() -> anyhow::Error;
+    let removed: Failing = || TokenError::new(TokenErrorKind::TokenRemoved, "C_Login failed").into();
+    let broken: Failing = || TokenError::new(TokenErrorKind::TokenError, "C_Login failed").into();
+    let other: Failing = || anyhow::anyhow!("no certificate at pkcs11:token=t?pin-value=1234");
+    let gone = |text: &str| NoIdentity::Gone(text.to_owned());
+    let failed = |text: &str| NoIdentity::Failed(text.to_owned());
+    for (error, there, told) in [
+      (removed, false, gone("The smart card was removed: C_Login failed")),
+      (removed, true, failed("The smart card was removed: C_Login failed")),
+      (broken, true, failed("The smart card could not be read: C_Login failed")),
+      (
+        other,
+        true,
+        failed("no certificate at pkcs11:token=t?pin-value=[**********]"),
+      ),
+    ] {
+      let (source, asked) = closed(error, there);
+      let refused = Refused::default();
+      assert_eq!(not_opened(&source, &refused), told);
+      assert_eq!(not_opened(&source, &refused), told);
+      assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
   }
 }

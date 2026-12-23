@@ -214,16 +214,15 @@ impl<'a> Driver<'a> {
       Wake::TunRoom => {
         let flushed = self.tun.as_mut().map(Tun::flush);
         if let Some(Err(error)) = flushed {
-          self.tun_failed(&error);
+          let gone = self.tun_gone(&error);
+          self.tell(gone);
         }
       }
       // The next `wait` reads the tun again.
       Wake::ConnectionRoom => {}
       Wake::ProgramEnded => {
-        self.tun = None;
-        // Its group is still to be ended, see `finish`.
-        self.program_ended = true;
-        self.tell(Input::TunProgramExited);
+        let exited = self.program_exited();
+        self.tell(exited);
       }
     }
     false
@@ -258,7 +257,8 @@ impl<'a> Driver<'a> {
         Ok(Some(packet)) => self.tell(Input::Tun(packet)),
         Ok(None) => return false,
         Err(error) => {
-          self.tun_failed(&error);
+          let gone = self.tun_gone(&error);
+          self.tell(gone);
           return false;
         }
       }
@@ -266,11 +266,23 @@ impl<'a> Driver<'a> {
     true
   }
 
-  fn tun_failed(&mut self, error: &dyn std::fmt::Display) {
+  /// Lets go of a tun that `error` says is gone, and gives what the core is
+  /// told of it. The end of a program often shows here first.
+  fn tun_gone(&mut self, error: &io::Error) -> Input {
+    if let Target::Program(_) = self.target {
+      return self.program_exited();
+    }
     self.tun = None;
-    self.tell(Input::TunFailed {
+    Input::TunFailed {
       error: error.to_string(),
-    });
+    }
+  }
+
+  fn program_exited(&mut self) -> Input {
+    self.tun = None;
+    // Its group is still to be ended, see `finish`.
+    self.program_ended = true;
+    Input::TunProgramExited
   }
 
   /// Hands `input` to the core, and does all it then asks for, in order.
@@ -363,9 +375,7 @@ impl<'a> Driver<'a> {
       }
       Action::WriteTun(packet) => {
         if let Some(Err(error)) = self.tun.as_mut().map(|tun| tun.write(packet)) {
-          self.tun = None;
-          let error = error.to_string();
-          return Some(Input::TunFailed { error });
+          return Some(self.tun_gone(&error));
         }
       }
       Action::RunScript { task, reason, env } => return self.run_script(task, reason, env),

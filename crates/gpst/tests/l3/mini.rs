@@ -182,8 +182,13 @@ pub fn number_of(packet: &[u8]) -> u64 {
 /// Sends numbered packets over TLS until the client closes the connection,
 /// and counts them in `sent`.
 pub fn flood(size: usize, sent: Arc<AtomicU64>) -> impl FnOnce(&mut Tls) + Send + 'static {
+  burst(u64::MAX, size, sent)
+}
+
+/// The same, but no more than `packets`.
+pub fn burst(packets: u64, size: usize, sent: Arc<AtomicU64>) -> impl FnOnce(&mut Tls) + Send + 'static {
   move |tls| {
-    loop {
+    while sent.load(Ordering::SeqCst) < packets {
       let packet = numbered(sent.load(Ordering::SeqCst), size);
       match tls.write_all(&frame::data(&packet)) {
         Ok(()) => sent.fetch_add(1, Ordering::SeqCst),
@@ -194,5 +199,6 @@ pub fn flood(size: usize, sent: Arc<AtomicU64>) -> impl FnOnce(&mut Tls) + Send 
         }
       };
     }
+    while let Ok(1..) = tls.read(&mut [0; 4096]) {}
   }
 }

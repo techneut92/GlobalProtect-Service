@@ -13,7 +13,7 @@ use std::{
   time::Duration,
 };
 
-use gpst_core::Packet;
+use gpst_core::{Packet, esp::mtu::PACKET_MAX};
 use log::{debug, warn};
 use tokio::io::{Interest, unix::AsyncFd};
 
@@ -71,33 +71,35 @@ impl Tun {
     })
   }
 
-  /// The most bytes of a packet that is read.
+  /// The most bytes of a packet that is read. The gateway names the MTU, so
+  /// it alone does not size the buffer. A read of 0 bytes would never block.
   pub fn set_mtu(&mut self, mtu: usize) {
-    self.buffer.resize(mtu, 0);
+    self.buffer.resize(mtu.clamp(1, PACKET_MAX), 0);
   }
 
   pub async fn readable(&self) {
     drop(self.fd.ready(READABLE).await);
   }
 
-  /// The next packet, or None when no more is here. An error means that the
-  /// device is gone.
+  /// The next packet, or None when no more is here. A program can send an
+  /// empty one, with others behind it. An error means that the device is
+  /// gone.
   pub fn read(&mut self) -> io::Result<Option<Packet>> {
-    // SAFETY: the buffer has room for `len` bytes.
-    let read = unsafe { libc::read(self.fd.as_raw_fd(), self.buffer.as_mut_ptr().cast(), self.buffer.len()) };
-    match usize::try_from(read) {
-      Ok(read @ 1..) => return Ok(Some(Packet::new(&self.buffer[..read]))),
-      // An empty packet, which no device takes either.
-      Ok(0) => {}
-      Err(_) => {
-        let error = io::Error::last_os_error();
-        if gone(&error) {
-          return Err(error);
-        }
-        if error.kind() != io::ErrorKind::WouldBlock {
-          debug!(target: "gpst", "Reading the tun device failed: {error}");
-        }
+    // Twice, since an error that is told once has packets behind it as well.
+    for _ in 0..2 {
+      // SAFETY: the buffer has room for `len` bytes.
+      let read = unsafe { libc::read(self.fd.as_raw_fd(), self.buffer.as_mut_ptr().cast(), self.buffer.len()) };
+      if let Ok(read) = usize::try_from(read) {
+        return Ok(Some(Packet::new(&self.buffer[..read])));
       }
+      let error = io::Error::last_os_error();
+      if gone(&error) {
+        return Err(error);
+      }
+      if error.kind() == io::ErrorKind::WouldBlock {
+        break;
+      }
+      debug!(target: "gpst", "Reading the tun device failed: {error}");
     }
     // Lets `readable` wait for what comes next.
     for interest in [Interest::READABLE, Interest::ERROR] {
@@ -231,6 +233,68 @@ mod tests {
       tun.readable().await;
       assert_eq!(tun.read().unwrap().unwrap().data(), b"pack");
       assert!(tun.read().unwrap().is_none());
+    });
+  }
+
+  #[test]
+  fn an_mtu_beyond_any_packet_takes_no_more_memory() {
+    block_on(async {
+      let (mut tun, device) = pair();
+      for (mtu, len) in [
+        (0, 1),
+        (9000, 9000),
+        (65_535, 65_535),
+        (65_536, 65_535),
+        (i32::MAX as usize, 65_535),
+        (usize::MAX, 65_535),
+      ] {
+        tun.set_mtu(mtu);
+        assert_eq!(tun.buffer.len(), len);
+      }
+      assert!(tun.buffer.capacity() < 2 * PACKET_MAX);
+      device.send(&[7; 60_000]).unwrap();
+      tun.readable().await;
+      assert_eq!(tun.read().unwrap().unwrap().data(), [7; 60_000]);
+    });
+  }
+
+  /// Reads until nothing more is here, as the driver does.
+  fn read_all(tun: &mut Tun) -> Vec<Vec<u8>> {
+    let packets = std::iter::from_fn(|| tun.read().unwrap());
+    packets.map(|packet| packet.to_vec()).collect()
+  }
+
+  #[test]
+  fn an_empty_packet_hides_none_behind_it() {
+    block_on(async {
+      let (mut tun, device) = pair();
+      for packet in [&b""[..], b"", b"first", b"", b"second"] {
+        device.send(packet).unwrap();
+      }
+      tun.readable().await;
+      let seen = read_all(&mut tun);
+      assert_eq!(seen, [&b""[..], b"", b"first", b"", b"second"]);
+      // And it waits for the next one again.
+      let wait = tokio::time::timeout(Duration::from_millis(1), tun.readable());
+      assert!(wait.await.is_err());
+      device.send(b"third").unwrap();
+      tun.readable().await;
+      assert_eq!(read_all(&mut tun), [b"third"]);
+    });
+  }
+
+  #[test]
+  fn an_error_that_is_told_once_hides_no_packet() {
+    block_on(async {
+      let (mut tun, device) = pair();
+      let elsewhere = tempfile::tempdir().unwrap();
+      let elsewhere = elsewhere.path().join("socket");
+      let _other = UnixDatagram::bind(&elsewhere).unwrap();
+      device.send(b"packet").unwrap();
+      // For the tun its peer has reset the connection.
+      device.connect(&elsewhere).unwrap();
+      tun.readable().await;
+      assert_eq!(read_all(&mut tun), [b"packet"]);
     });
   }
 

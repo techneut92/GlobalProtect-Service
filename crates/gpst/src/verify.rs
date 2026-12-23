@@ -1,12 +1,13 @@
 //! The gateway's certificate: the TLS library's own check first, and after a
 //! failure the one verdict of gpst-core (design §3.16).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gpst_core::{
   VerifyPolicy,
   verify::{Acceptance, CertError, Facts, Rejection, decide},
 };
+use log::warn;
 use openssl::{
   sha::sha256,
   ssl::{SslRef, SslVerifyMode},
@@ -29,6 +30,14 @@ pub struct Verdict(Mutex<Option<Result<Acceptance, Rejection>>>);
 impl Verdict {
   pub fn get(&self) -> Option<Result<Acceptance, Rejection>> {
     self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+  }
+
+  /// Why it passed, once the handshake is done. That stands for every later
+  /// handshake with the same certificate, see [`watch`].
+  pub fn accepted(&self) -> Acceptance {
+    let accepted = self.get().and_then(Result::ok).unwrap_or(Acceptance::WebPki);
+    self.set(Ok(accepted.clone()));
+    accepted
   }
 
   fn set(&self, verdict: Result<Acceptance, Rejection>) {
@@ -148,18 +157,29 @@ fn webpki_error(error: &Error) -> CertError {
 }
 
 /// Makes `ssl` ask for the same verdict. OpenSSL calls back for each error of
-/// a chain; the first one gives the reason, and the verdict holds for all.
+/// a chain, and for each certificate without one; the first error gives the
+/// reason, and the verdict holds for all.
+///
+/// A renegotiation asks again. As with openconnect (`oc/gnutls.c:2143-2158`)
+/// the gateway then has to show the very same certificate, which is not
+/// judged a second time, and no policy accepts another one.
 pub fn watch(ssl: &mut SslRef, policy: VerifyPolicy, verdict: Arc<Verdict>) {
+  let first = OnceLock::<X509>::new();
   ssl.set_verify_callback(SslVerifyMode::PEER, move |valid, context| {
+    let shown = context.chain().and_then(|chain| chain.get(0));
+    if let Some(shown) = shown
+      && shown != first.get_or_init(|| shown.to_owned())
+    {
+      warn!(target: "gpst", "Server presented different cert on rehandshake");
+      return false;
+    }
     if valid {
       return true;
     }
     if let Some(verdict) = verdict.get() {
       return verdict.is_ok();
     }
-    let chain = context.chain().and_then(|chain| chain.get(0));
-    let certificate = chain.or_else(|| context.current_cert());
-    let judged = judge(&policy, certificate, openssl_error(context.error()));
+    let judged = judge(&policy, shown, openssl_error(context.error()));
     let accepted = judged.is_ok();
     verdict.set(judged);
     accepted

@@ -43,11 +43,10 @@ fn each_defect_of_a_certificate_has_its_reason_and_its_exceptions() {
       let shown = pin(&gateway.certificates().get(kind).cert);
       let failed = format!("Server certificate verify failed: {reason}");
       let other = pin(&gateway.certificates().valid.cert);
-      for (expected, change) in [(None, None), (None, Some(other))] {
+      for change in [None, Some(other)] {
         let run = start(&gateway, on_a_token, |spec| spec.peer_cert_pin = change);
         let ended = run.ended();
         assert_eq!(ended.end, ConnectEnd::PeerCertRejected);
-        assert_eq!(expected, None::<()>);
         let line = format!("Rejecting the server certificate {shown}: {reason}");
         assert!(
           ended.has(Level::Info, &failed) && ended.has(Level::Warn, &line),

@@ -1,12 +1,17 @@
 //! The contract of a tunnel towards its owner.
 
-use std::time::{Duration, Instant};
+use std::{
+  fs,
+  time::{Duration, Instant},
+};
 
-use gp_testgw::{Answer, At, ConfigTemplate, Conns, Fault, Gateway, RequestKind, Setup, Suite, certs::HOST};
+use gp_testgw::{
+  Answer, At, ConfigTemplate, Conns, Fault, Gateway, RequestKind, Setup, Suite, certs::HOST, device::ping, icmp::Echo,
+};
 use gpst::{ConnectEnd, Transport, Tunnel};
 use log::Level;
 
-use crate::support::{Run, Script, Seen, limits};
+use crate::support::{LONG, Run, Script, Seen, client, limits};
 
 fn setup(suite: Option<Suite>) -> Setup {
   suite.map_or_else(Setup::tls_only, Setup::esp).strict()
@@ -202,6 +207,105 @@ fn statistics_count_tun_packets_and_bytes() {
     assert_eq!(statistics.rx_bytes, sent * size as u64);
     run.disconnect();
   }
+}
+
+/// As openconnect counts them: at the read, whatever becomes of them.
+#[test]
+fn statistics_count_a_packet_that_never_leaves() {
+  const QUEUE: u64 = 32;
+  // After the pause nothing carries: no probe is answered, or no getconfig.
+  let probes = Fault::ProbesUnanswered {
+    from: At::START,
+    first_answered: true,
+  };
+  let getconfig = Fault::Answer {
+    request: RequestKind::Getconfig,
+    connections: Conns::LATER,
+    opening_only: false,
+    times: None,
+    answer: Answer::Silent,
+  };
+  for (suite, silent, transport) in [
+    (Some(Suite::Aes128Gcm16), probes, Transport::Esp),
+    (None, getconfig, Transport::Tls),
+  ] {
+    let gateway = Gateway::start(setup(suite).fault(silent));
+    let run = Run::start(&gateway, |_, _| ());
+    run.carries(transport);
+    run.tunnel.pause();
+    run.wait_line("Resuming after a pause");
+    let counted = || {
+      let statistics = run.tunnel.statistics().unwrap();
+      (statistics.tx_packets, statistics.tx_bytes)
+    };
+    assert_eq!(counted(), (0, 0));
+
+    run.device.set_write_timeout(Some(LONG)).unwrap();
+    for number in 0..QUEUE {
+      run.device.send(&ping(number).packet()).unwrap();
+    }
+    run.wait("the driver reads them", || (counted().0 == QUEUE).then_some(()));
+    assert_eq!(counted().1, QUEUE * ping(0).packet().len() as u64);
+    run.disconnect();
+    assert_eq!(gateway.records().data().count(), 0, "{suite:?}: one has left");
+  }
+}
+
+#[test]
+fn an_empty_packet_from_the_device_hides_none_behind_it() {
+  for suite in [Some(Suite::Aes128Gcm16), None] {
+    let gateway = Gateway::start(setup(suite));
+    let (spec, hooks, device) = client(&gateway, gateway.port());
+    device.send(b"").unwrap();
+    device.send(&ping(0).packet()).unwrap();
+    device.set_read_timeout(Some(LONG)).unwrap();
+    let run = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device);
+    // Again once the tunnel is up and the driver has read all there was.
+    for number in 0..3 {
+      let mut answer = [0; 2048];
+      let len = run.device.recv(&mut answer).unwrap();
+      assert_eq!(Echo::parse(&answer[..len]), Some(ping(number).reply()));
+      let statistics = run.tunnel.statistics().unwrap();
+      assert_eq!(statistics.tx_packets, number + 1, "an empty one does not count");
+      run.device.send(b"").unwrap();
+      run.device.send(&ping(number + 1).packet()).unwrap();
+    }
+    run.disconnect();
+  }
+}
+
+/// The most memory this process has had, in KiB.
+fn most_memory() -> u64 {
+  let status = fs::read_to_string("/proc/self/status").unwrap();
+  let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
+  line.trim().trim_end_matches(" kB").parse().unwrap()
+}
+
+#[test]
+fn an_mtu_beyond_any_packet_costs_no_memory_and_carries() {
+  for (suite, transport) in [(Some(Suite::Aes256CbcSha256), Transport::Esp), (None, Transport::Tls)] {
+    let gateway = Gateway::start(setup(suite).config(|config| ConfigTemplate {
+      mtu: Some(i32::MAX.to_string()),
+      ..config
+    }));
+    let run = Run::start(&gateway, |_, _| ());
+    run.carries(transport);
+    run.device.set_read_timeout(Some(LONG)).unwrap();
+    // More than the buffers for an MTU of 1500 take.
+    for size in [0, 9000] {
+      let request = Echo {
+        payload: vec![7; size],
+        ..ping(0)
+      };
+      run.device.send(&request.packet()).unwrap();
+      let mut answer = vec![0; 1 << 16];
+      let len = run.device.recv(&mut answer).unwrap();
+      assert_eq!(Echo::parse(&answer[..len]), Some(request.reply()));
+    }
+    run.disconnect();
+  }
+  let most = most_memory();
+  assert!(most < 1 << 20, "{most} KiB");
 }
 
 /// The driver holds 64 KiB for a connection that takes nothing, and leaves

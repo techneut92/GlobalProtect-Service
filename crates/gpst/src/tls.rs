@@ -356,10 +356,7 @@ impl Handshake {
     Done {
       // One without a readable key is no known key later, see `verify`.
       spki: self.session.peer_spki().unwrap_or_default(),
-      accepted: match self.verdict.get() {
-        Some(Ok(accepted)) => accepted,
-        _ => Acceptance::WebPki,
-      },
+      accepted: self.verdict.accepted(),
       session: self.session,
     }
   }

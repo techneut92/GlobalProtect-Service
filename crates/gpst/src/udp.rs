@@ -205,7 +205,15 @@ mod tests {
   fn the_buffer_takes_what_openconnect_reads() {
     block_on(async {
       let remote = "127.0.0.1:9".parse().unwrap();
-      for (mtu, len) in [(1400, 2153), (1792, 2153), (1793, 2154), (9000, 9361)] {
+      // The core counts the send buffer with a limit.
+      for (mtu, len) in [
+        (1400, 2153),
+        (1792, 2153),
+        (1793, 2154),
+        (9000, 9361),
+        (65_280, 65_640),
+        (i32::MAX as usize / 32, 65_640),
+      ] {
         let udp = Udp::open(UdpGen(1), None, remote, mtu * 32).unwrap();
         assert_eq!(udp.buffer.len(), len, "{mtu}");
       }

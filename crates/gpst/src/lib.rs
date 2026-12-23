@@ -78,14 +78,15 @@ impl Tunnel {
       checked.core.limits = limits;
     }
     let mut identity = checked.identity.take();
-    if let (Some(replaced), Some(Source::Pkcs11 { present, .. })) = (&hooks.token_present, &mut identity) {
-      *present = Arc::clone(replaced);
+    if let Some(resolver) = hooks.client_cert.take() {
+      hooks.open_token = Some(Arc::new(move || Ok(Arc::clone(&resolver))));
     }
-    if let Some(resolver) = &hooks.client_cert {
-      identity = Some(Source::Signer {
-        resolver: Arc::clone(resolver),
-        present: hooks.token_present.clone().unwrap_or_else(|| Arc::new(|| true)),
-      });
+    if let Some(open) = hooks.open_token.take() {
+      let present = Arc::new(|| true);
+      identity = Some(Source::Token { open, present });
+    }
+    if let (Some(replaced), Some(Source::Token { present, .. })) = (&hooks.token_present, &mut identity) {
+      *present = Arc::clone(replaced);
     }
     let roots = hooks.roots.take().unwrap_or_else(system_roots);
     Ok(Tunnel {

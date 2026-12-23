@@ -46,9 +46,19 @@ impl Wrapper {
     })
   }
 
+  /// A shell changes the directory and becomes the wrapper. A spawn returns
+  /// only after its exec, and on this thread nothing may wait for the file
+  /// system of a user's home directory or of the wrapper: it can hang, also
+  /// for want of this very tunnel.
   fn command(&self, args: &[String], app_version: &str) -> Command {
-    let mut command = Command::new(&self.program);
+    let mut command = Command::new("/bin/sh");
     command
+      .arg("-c")
+      .arg(match self.changes_to {
+        Some(_) => r#"cd -- "${HOME:?}" && exec "$0" "$@""#,
+        None => r#"exec "$0" "$@""#,
+      })
+      .arg(&self.program)
       .args(args)
       .env("APP_VERSION", app_version)
       .stdout(Stdio::piped())
@@ -58,7 +68,6 @@ impl Wrapper {
         .uid(self.uid)
         .gid(self.gid)
         .env("HOME", home)
-        .current_dir(home)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     }
@@ -218,11 +227,13 @@ pub mod tests {
   fn run(body: &str, args: &[&str]) -> Result<String, HipError> {
     let dir = tempfile::tempdir().unwrap();
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    run_it(&wrapper(&dir, body), &args)
+  }
+
+  fn run_it(wrapper: &Wrapper, args: &[String]) -> Result<String, HipError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-    let result = runtime.unwrap().block_on(async {
-      let (_keep, stop) = oneshot::channel();
-      wrapper(&dir, body).run(&args, "6.3.0-33", LIMIT, stop).await
-    });
+    let (_keep, stop) = oneshot::channel();
+    let result = runtime.unwrap().block_on(wrapper.run(args, "6.3.0-33", LIMIT, stop));
     result.unwrap().map(|report| String::from_utf8(report.0).unwrap())
   }
 
@@ -244,16 +255,35 @@ pub mod tests {
     // It never ends by itself.
     assert_eq!(run("yes", &[]), Err(HipError::TooBig));
 
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let dir = tempfile::tempdir().unwrap();
     let missing = Wrapper {
       program: "/nonexistent/wrapper".into(),
-      uid: 0,
-      gid: 0,
-      changes_to: None,
+      ..wrapper(&dir, "")
     };
-    let (_keep, stop) = oneshot::channel();
-    let result = runtime.unwrap().block_on(missing.run(&[], "1", LIMIT, stop));
-    assert!(matches!(result, Some(Err(HipError::NotStarted(_)))));
+    assert_eq!(run_it(&missing, &[]), Err(HipError::Exited(127)), "as of the shell");
+    // No command line can carry a NUL, so this does not even start.
+    let result = run("echo report", &["a\0b"]);
+    assert!(matches!(result, Err(HipError::NotStarted(_))), "{result:?}");
+  }
+
+  #[test]
+  fn it_starts_in_the_home_directory_of_its_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("a home; exit 9");
+    fs::create_dir(&home).unwrap();
+    let mut wrapper = wrapper(&dir, "echo \"$HOME\"; pwd; echo \"$#:$1:$2\"; cat");
+    wrapper.changes_to = Some(home.clone());
+    let home = home.display();
+    let args = ["$(exit 9)".to_owned(), "a  b".to_owned()];
+    let report = run_it(&wrapper, &args).unwrap();
+    assert_eq!(report, format!("{home}\n{home}\n2:$(exit 9):a  b\n"));
+
+    // Without it nothing runs, as with openconnect.
+    for home in ["/nonexistent/home", ""] {
+      wrapper.changes_to = Some(home.into());
+      let result = run_it(&wrapper, &[]);
+      assert!(matches!(result, Err(HipError::Exited(1..))), "{home}: {result:?}");
+    }
   }
 
   #[test]
@@ -342,10 +372,7 @@ pub mod tests {
       "-c".to_owned(),
       "id -u; id -G; echo $HOME; pwd; ls /proc/$$/fd | wc -l".to_owned(),
     ];
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-    let (_keep, stop) = oneshot::channel();
-    let report = runtime.unwrap().block_on(wrapper.run(&args, "1", LIMIT, stop));
-    let report = String::from_utf8(report.unwrap().unwrap().0).unwrap();
+    let report = run_it(&wrapper, &args).unwrap();
     assert_eq!(report, format!("65534\n{}\n/\n/\n3\n", user.primary_group_id()));
   }
 }

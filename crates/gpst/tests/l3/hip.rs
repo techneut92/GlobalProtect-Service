@@ -1,7 +1,12 @@
 //! The HIP wrapper of an attempt (design §7.4). What it runs with is tested
 //! in `hip.rs` of the crate.
 
-use std::{path::Path, time::Duration};
+use std::{
+  fs::File,
+  os::fd::AsRawFd as _,
+  path::Path,
+  time::{Duration, Instant},
+};
 
 use gp_testgw::{Fault, Gateway, RequestKind, Setup, Suite, records::Carrier};
 use gpst::{ConnectEnd, Transport};
@@ -147,6 +152,70 @@ fn a_slow_wrapper_does_not_stop_the_tunnel() {
       usize::from(transport == Transport::Tls)
     );
     run.disconnect();
+  }
+}
+
+/// Holds up whoever opens a file, as a file system does that hangs: a lease,
+/// which the kernel would take back after 45 s.
+struct Hang(File);
+
+impl Hang {
+  fn on(path: &Path) -> Hang {
+    // Of the kernel's, which the libc crate leaves out.
+    const F_SETSIG: libc::c_int = 10;
+    let hang = Hang(File::open(path).unwrap());
+    // Told by a signal that does nothing by default, instead of SIGIO.
+    assert_eq!(hang.control(F_SETSIG, libc::SIGURG), 0);
+    // There is none while the wrapper runs.
+    wait("the lease", || {
+      (hang.control(libc::F_SETLEASE, libc::F_WRLCK) == 0).then_some(())
+    });
+    hang
+  }
+
+  fn control(&self, command: libc::c_int, argument: libc::c_int) -> libc::c_int {
+    // SAFETY: these commands take a number, for a descriptor of ours.
+    unsafe { libc::fcntl(self.0.as_raw_fd(), command, argument) }
+  }
+
+  fn holds_someone(&self) -> bool {
+    self.control(libc::F_GETLEASE, 0) != libc::F_WRLCK
+  }
+}
+
+#[test]
+fn a_wrapper_whose_start_hangs_does_not_stop_the_tunnel() {
+  for (setup, transport) in [
+    (Setup::esp(Suite::Aes128Gcm16), Transport::Esp),
+    (Setup::tls_only(), Transport::Tls),
+  ] {
+    let gateway = asked_for_a_report(setup);
+    let wrapper = Script::new(&format!("echo '{REPORT}'"));
+    let run = Run::start(&gateway, |spec, _| {
+      spec.hip = Some(wrapper.hip());
+      spec.hip_interval = Duration::from_millis(100);
+    });
+    run.carries(transport);
+    let hang = Hang::on(&wrapper.path);
+    run.wait("its start", || hang.holds_someone().then_some(()));
+    let before = gateway.records().count(RequestKind::HipReport);
+    let device = run.ping(&gateway, Duration::from_millis(1));
+    run.wait("200 answers", || (device.log().answers.len() >= 200).then_some(()));
+    assert_eq!(gateway.records().count(RequestKind::HipReport), before);
+    drop(hang);
+    run.wait("its report", || {
+      (gateway.records().count(RequestKind::HipReport) > before).then_some(())
+    });
+    assert_eq!(device.stop().other, 0);
+
+    // One that hangs is ended as any other.
+    let hang = Hang::on(&wrapper.path);
+    run.wait("its start", || hang.holds_someone().then_some(()));
+    let start = Instant::now();
+    let ended = run.disconnect();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(!ended.lines.iter().any(|line| line.text.contains("has not ended yet")));
   }
 }
 

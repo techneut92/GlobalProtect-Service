@@ -9,7 +9,10 @@ use std::{
   time::Duration,
 };
 
-use gpapi::utils::{pkcs11::token_present, redact::redact_pkcs11_pin};
+use gpapi::utils::{
+  pkcs11::{client_cert_resolver, token_present},
+  redact::redact_pkcs11_pin,
+};
 use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, VerifyPolicy};
 use tunnel_types::RekeyPolicy;
 use zeroize::Zeroizing;
@@ -268,12 +271,11 @@ fn source(cert: ClientCert) -> Result<Source, SpecError> {
         let uri = uri.clone();
         Arc::new(move || token_present(&uri))
       };
-      Source::Pkcs11 {
-        uri,
-        key_uri,
-        uid,
-        present,
-      }
+      let open = Arc::new(move || {
+        let key_uri = key_uri.as_ref().map(|uri| uri.as_str());
+        client_cert_resolver(&uri, key_uri, None, uid)
+      });
+      Source::Token { open, present }
     }
     ClientCert::File { cert, key, password } => Source::File {
       cert: Zeroizing::new(cert),

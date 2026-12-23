@@ -10,7 +10,7 @@ use openssl::{
   pkcs12::Pkcs12,
   pkey::{PKey, Private},
   rsa::Rsa,
-  ssl::{Ssl, SslAcceptor, SslAcceptorBuilder, SslVerifyMode},
+  ssl::{Ssl, SslAcceptor, SslAcceptorBuilder, SslOptions, SslVerifyMode},
   stack::Stack,
 };
 use rustls::{
@@ -323,6 +323,38 @@ unsafe extern "C" {
   fn SSL_renegotiate(ssl: *mut std::ffi::c_void) -> std::ffi::c_int;
 }
 
+/// Has the gateway ask for another handshake, and runs it. `meanwhile` runs
+/// after each step of the client.
+fn renegotiate(
+  session: &mut TlsSession,
+  gateway: &mut Gateway,
+  mut meanwhile: impl FnMut(&mut TlsSession),
+) -> Result<(), Over> {
+  // SAFETY: an `SslRef` is the session itself, and nothing else uses it.
+  let asked = unsafe { SSL_renegotiate(std::ptr::from_ref(gateway.stream.ssl()).cast_mut().cast()) };
+  assert_eq!(asked, 1);
+  gateway.done = None;
+  let mut to_client = gateway.step(&[]);
+  let mut plain = Vec::new();
+  let mut end = Ok(());
+  while !to_client.is_empty() && end.is_ok() {
+    end = session.receive(&to_client, &mut plain);
+    meanwhile(session);
+    let mut out = Vec::new();
+    session.take_output(&mut out);
+    to_client = gateway.step(&out);
+  }
+  assert!(plain.is_empty());
+  end
+}
+
+/// The gateway's last message of its latest handshake.
+fn finished(gateway: &Gateway) -> Vec<u8> {
+  let mut message = [0; 64];
+  let len = gateway.stream.ssl().finished(&mut message);
+  message[..len].to_vec()
+}
+
 #[test]
 fn a_renegotiation_is_answered_on_openssl_and_refused_on_rustls() {
   let ca = issue("CA", (-1, 30), None, true);
@@ -330,36 +362,20 @@ fn a_renegotiation_is_answered_on_openssl_and_refused_on_rustls() {
   for (answered, tls) in [true, false].into_iter().zip(both(&ca)) {
     let mut gateway = Gateway::new(&acceptor(&gateway, Some(SslVersion::TLS1_2)).build());
     let mut session = shake(&tls, main_policy(), &mut gateway).unwrap().session;
-    let finished = |gateway: &Gateway| {
-      let mut message = [0; 64];
-      let len = gateway.stream.ssl().finished(&mut message);
-      message[..len].to_vec()
-    };
     let first = finished(&gateway);
-
-    // SAFETY: an `SslRef` is the session itself, and nothing else uses it.
-    let asked = unsafe { SSL_renegotiate(std::ptr::from_ref(gateway.stream.ssl()).cast_mut().cast()) };
-    assert_eq!(asked, 1);
-    gateway.done = None;
-    let mut to_client = gateway.step(&[]);
-    let mut plain = Vec::new();
     let mut sent = Vec::new();
-    let mut end = Ok(());
-    while !to_client.is_empty() && end.is_ok() {
-      end = session.receive(&to_client, &mut plain);
+    let end = renegotiate(&mut session, &mut gateway, |session| {
       // A packet sent meanwhile waits for the end of it, and is not lost.
       if sent.last() != Some(&6) {
         sent.push(session.send(b"packet").unwrap());
       }
-      let mut out = Vec::new();
-      session.take_output(&mut out);
-      to_client = gateway.step(&out);
-    }
+    });
     assert_eq!(finished(&gateway) != first, answered);
     if answered {
       assert_eq!(end, Ok(()));
       assert!(sent.starts_with(&[0]) && sent.ends_with(&[6]), "{sent:?}");
       assert_eq!(gateway.plain, b"packet");
+      let mut plain = Vec::new();
       session.receive(&gateway.send(b"answer"), &mut plain).unwrap();
       assert_eq!(plain, b"answer");
     } else {
@@ -367,6 +383,100 @@ fn a_renegotiation_is_answered_on_openssl_and_refused_on_rustls() {
       let refused = "received fatal alert: HandshakeFailure".to_owned();
       assert_eq!((end, &sent[..]), (Err(Over::Failed(refused)), &[6][..]));
     }
+  }
+}
+
+/// A gateway that shows `first`, and `then` from its second handshake on,
+/// each with the issuer that comes with it.
+fn switching(first: (&Issued, Option<&Issued>), then: (&Issued, Option<&Issued>)) -> SslAcceptor {
+  let of = |(leaf, issuer): (&Issued, Option<&Issued>)| {
+    let mut acceptor = acceptor(leaf, Some(SslVersion::TLS1_2));
+    if let Some(issuer) = issuer {
+      acceptor.add_extra_chain_cert(issuer.cert.clone()).unwrap();
+    }
+    acceptor
+  };
+  let then = of(then).build();
+  let handshakes = std::sync::atomic::AtomicUsize::new(0);
+  let mut first = of(first);
+  // A resumed session would show no certificate at all.
+  first.set_options(SslOptions::NO_SESSION_RESUMPTION_ON_RENEGOTIATION);
+  first.set_servername_callback(move |session, _| {
+    if handshakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+      session.set_ssl_context(then.context()).unwrap();
+    }
+    Ok(())
+  });
+  first.build()
+}
+
+#[test]
+fn a_renegotiation_with_another_certificate_ends_the_session_whatever_the_policy() {
+  let ca = issue("CA", (-1, 30), None, true);
+  let issuing = issue("issuing CA", (-1, 30), Some(&ca), true);
+  let valid = issue(HOST, (-1, 30), Some(&issuing), false);
+  let renewed = issue_for(valid.key.clone(), HOST, (-1, 60), Some(&ca), false);
+  let unknown = issue(HOST, (-1, 30), None, false);
+  let another = issue(HOST, (-1, 30), None, false);
+  let hash = spki_sha256(&unknown.cert).unwrap();
+  let pinned = VerifyPolicy::Main {
+    ignore_errors: false,
+    pin: Some(pin(&hash)),
+  };
+  let ignoring = VerifyPolicy::Main {
+    ignore_errors: true,
+    pin: None,
+  };
+  let with_issuer = (&valid, Some(&issuing));
+  let known = VerifyPolicy::KnownKey(hash);
+  let tls = Tls::new(None, &roots(&ca)).unwrap();
+  for (case, policy, first, then, goes_on) in [
+    ("pinned, the same", &pinned, (&unknown, None), (&unknown, None), true),
+    ("pinned, another", &pinned, (&unknown, None), (&another, None), false),
+    ("pinned, a valid one", &pinned, (&unknown, None), with_issuer, false),
+    ("known, the same", &known, (&unknown, None), (&unknown, None), true),
+    ("known, another", &known, (&unknown, None), (&another, None), false),
+    (
+      "ignoring, the same",
+      &ignoring,
+      (&unknown, None),
+      (&unknown, None),
+      true,
+    ),
+    (
+      "ignoring, another",
+      &ignoring,
+      (&unknown, None),
+      (&another, None),
+      false,
+    ),
+    ("valid, the same", &main_policy(), with_issuer, with_issuer, true),
+    // The same certificate is not judged again.
+    ("valid, no issuer", &main_policy(), with_issuer, (&valid, None), true),
+    ("valid, renewed", &main_policy(), with_issuer, (&renewed, None), false),
+    ("valid, another", &main_policy(), with_issuer, (&another, None), false),
+  ] {
+    let mut gateway = Gateway::new(&switching(first, then));
+    let done = shake(&tls, policy.clone(), &mut gateway).unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert_eq!(done.accepted == Acceptance::WebPki, case.starts_with("valid"), "{case}");
+    let mut session = done.session;
+    let end = renegotiate(&mut session, &mut gateway, |_| ());
+    // The gateway did switch, and showed it.
+    assert!(!gateway.stream.ssl().session_reused(), "{case}");
+    let now = gateway.stream.ssl().certificate().unwrap().to_der().unwrap();
+    assert_eq!(now, then.0.cert.to_der().unwrap(), "{case}");
+    if !goes_on {
+      let refused = "certificate verify failed".to_owned();
+      assert_eq!(end, Err(Over::Failed(refused)), "{case}");
+      assert!(session.send(b"packet").is_err(), "{case}");
+      continue;
+    }
+    assert_eq!((end, gateway.done.clone()), (Ok(()), Some(Ok(()))), "{case}");
+    assert_eq!(session.send(b"packet"), Ok(6), "{case}");
+    let mut out = Vec::new();
+    session.take_output(&mut out);
+    gateway.step(&out);
+    assert_eq!(gateway.plain, b"packet", "{case}");
   }
 }
 

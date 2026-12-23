@@ -2,6 +2,7 @@
 //! carries.
 
 use std::{
+  fs,
   io::Read as _,
   net::SocketAddr,
   os::unix::net::UnixDatagram,
@@ -17,7 +18,7 @@ use gp_testgw::Suite;
 use gpst::{Network, Spec, TestHooks, Transport, Tunnel};
 
 use crate::{
-  mini::{Esp, Mini, flood, number_of, numbered},
+  mini::{Esp, Mini, burst, flood, number_of, numbered},
   signer::Token,
   support::{COOKIE, LONG, Run, Script, wait},
 };
@@ -38,18 +39,20 @@ pub fn client(gateway: &Mini) -> (Spec, TestHooks, UnixDatagram) {
   (spec, hooks, theirs)
 }
 
-/// What comes before the device is up waits in the socket, but for 64 KiB.
-#[test]
-fn a_flood_waits_in_the_socket_until_the_device_is_up() {
-  const SIZE: usize = 1000;
-  let sent = Arc::new(AtomicU64::new(0));
-  let gateway = Mini::start(None, flood(SIZE, Arc::clone(&sent)));
+/// An attempt whose device is not up until its script finds `go`, and the
+/// script.
+fn held_back(gateway: &Mini) -> (Run, Script) {
   let script = Script::new("[ $reason != connect ] || while [ ! -e \"$DIR/go\" ]; do sleep 0.01; done");
-  let (mut spec, hooks, device) = client(&gateway);
+  let (mut spec, hooks, device) = client(gateway);
   script.beside(&mut spec.network);
   let run = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device);
+  run.device.set_read_timeout(Some(LONG)).unwrap();
+  (run, script)
+}
 
-  // The gateway can send no more: the client has stopped reading.
+/// Waits until `sent` stands still, and gives it. Nothing has reached the
+/// device by then.
+fn stands_still(run: &Run, sent: &AtomicU64) -> u64 {
   let (mut last, mut since) = (0, Instant::now());
   run.wait("the flood stops", || {
     let now = sent.load(Ordering::SeqCst);
@@ -59,21 +62,70 @@ fn a_flood_waits_in_the_socket_until_the_device_is_up() {
     (last > 0 && since.elapsed() > Duration::from_millis(200)).then_some(())
   });
   assert_eq!(run.tunnel.statistics().unwrap().rx_packets, 0);
+  last
+}
 
+/// The bytes that wait in the client's socket to `port` of this machine.
+fn unread(port: u16) -> usize {
+  let table = fs::read_to_string("/proc/self/net/tcp").unwrap();
+  let to = format!("0100007F:{port:04X}");
+  let sockets = table.lines().map(|line| line.split_whitespace().collect::<Vec<_>>());
+  let mut sockets = sockets.filter(|fields| fields.get(2) == Some(&to.as_str()));
+  let socket = sockets.next().expect("the client is connected");
+  let (_, unread) = socket[4].split_once(':').unwrap();
+  usize::from_str_radix(unread, 16).unwrap()
+}
+
+/// What comes before the device is up waits in the socket, but for 64 KiB.
+#[test]
+fn a_flood_waits_in_the_socket_until_the_device_is_up() {
+  const SIZE: usize = 1000;
+  let sent = Arc::new(AtomicU64::new(0));
+  let gateway = Mini::start(None, flood(SIZE, Arc::clone(&sent)));
+  let (run, script) = held_back(&gateway);
+  // The gateway can send no more: the client has stopped reading.
+  let last = stands_still(&run, &sent);
   script.touch("go");
-  run.device.set_read_timeout(Some(LONG)).unwrap();
+  // It goes on, for as long as the device takes it. The device is slower,
+  // so packets are lost, but none comes twice or before its turn.
   let mut packet = [0; 2 * SIZE];
-  // Nothing that waited is lost or out of order.
-  for expected in 0..64 {
+  let mut next = 0;
+  wait("the flood goes on", || {
+    let len = run.device.recv(&mut packet).unwrap();
+    let number = number_of(&packet[..len]);
+    assert!(len == SIZE && number >= next, "{number} after {next}");
+    next = number + 1;
+    (next > last + 1000).then_some(())
+  });
+  assert_eq!(run.tunnel.transport(), Some(Transport::Tls));
+  run.disconnect();
+  gateway.stop();
+}
+
+/// A slow device queues 32 packets, so none of these has to be lost,
+/// however few the socketpair takes.
+#[test]
+fn nothing_that_came_before_the_device_was_up_is_lost() {
+  const SIZE: usize = 15_900;
+  const PACKETS: u64 = 32;
+  let sent = Arc::new(AtomicU64::new(0));
+  let gateway = Mini::start(None, burst(PACKETS, SIZE, Arc::clone(&sent)));
+  let (run, script) = held_back(&gateway);
+  stands_still(&run, &sent);
+  let waiting = unread(gateway.port);
+  assert!(waiting > 0, "all of it was read");
+  script.touch("go");
+  let mut packet = vec![0; 2 * SIZE];
+  for expected in 0..PACKETS {
     let len = run.device.recv(&mut packet).unwrap();
     assert_eq!((len, number_of(&packet[..len])), (SIZE, expected));
   }
-  // And the flood goes on, for as long as the device takes it.
-  wait("the flood goes on", || {
-    let _ = run.device.recv(&mut packet);
-    (sent.load(Ordering::SeqCst) > last + 1000).then_some(())
+  let statistics = run.wait("the count of all", || {
+    let statistics = run.tunnel.statistics().unwrap();
+    (statistics.rx_packets >= PACKETS).then_some(statistics)
   });
-  assert_eq!(run.tunnel.transport(), Some(Transport::Tls));
+  let counted = (statistics.rx_packets, statistics.rx_bytes);
+  assert_eq!(counted, (PACKETS, PACKETS * SIZE as u64));
   run.disconnect();
   gateway.stop();
 }

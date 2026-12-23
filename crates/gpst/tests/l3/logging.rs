@@ -1,42 +1,138 @@
 //! The lines of an attempt (design §6).
 
-use std::time::Duration;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use gp_testgw::{
   Answer, At, ConfigTemplate, Conns, Fault, Gateway, Nlb, RequestKind, Setup, Suite,
-  esp::{EspCodec as _, OpensslEsp, Sa},
+  esp::{EspCodec as _, OpensslEsp},
+  records::Records,
 };
-use gpst::{ConnectEnd, Transport};
+use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
+use gpst::{ClientCert, ConnectEnd, Transport};
 use log::Level;
+use rustls::{Error, OtherError};
 
 use crate::{
+  logs::Line,
+  signer::{Token, demanding},
   support::{Run, Script, limits, quick},
   udp::{ping_of, sealing},
 };
 
-/// The forms in which a line could carry a key.
-fn forms(key: &[u8]) -> Vec<String> {
-  if key.is_empty() {
-    return Vec::new();
-  }
-  let hex = key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-  let numbers = key[..4].iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
-  vec![hex.to_uppercase(), hex, numbers, openssl::base64::encode_block(key)]
+/// A secret, and the forms in which a line could carry it.
+struct Secret {
+  name: &'static str,
+  forms: Vec<String>,
 }
+
+fn encoded(bytes: &[u8]) -> Vec<String> {
+  let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+  let numbers = bytes.iter().take(4).map(u8::to_string).collect::<Vec<_>>().join(", ");
+  vec![hex.to_uppercase(), hex, numbers, openssl::base64::encode_block(bytes)]
+}
+
+fn key(name: &'static str, key: &[u8]) -> Secret {
+  assert!(key.len() >= 16, "{name}");
+  let forms = encoded(key);
+  Secret { name, forms }
+}
+
+/// A text shows as it is, with its control characters made spaces or
+/// escaped, and as it stood in the XML.
+fn text(name: &'static str, text: &str) -> Secret {
+  let shown = text.trim_matches(['\0', ' ', '\n']);
+  assert!(shown.len() >= 8, "{name}");
+  let xml = shown.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+  let mut forms = encoded(text.as_bytes());
+  for shown in [shown, &xml] {
+    let spaces = shown.replace(|c: char| c.is_control(), " ");
+    forms.extend([shown.to_owned(), spaces, shown.escape_debug().to_string()]);
+  }
+  Secret { name, forms }
+}
+
+/// The name of the secret that `line` carries.
+fn carried(line: &str, secrets: &[Secret]) -> Option<&'static str> {
+  let found = |secret: &&Secret| secret.forms.iter().any(|form| line.contains(form.as_str()));
+  secrets.iter().find(found).map(|secret| secret.name)
+}
+
+fn secrets_of(records: &Records) -> Vec<Secret> {
+  let mut secrets = vec![
+    text("cookie", "0123456789abcdef0123456789abcdef"),
+    text("persistent cookie", "fedcba9876543210fedcba9876543210"),
+    text("HIP report", "very private"),
+    text("PIN", PIN),
+  ];
+  for config in &records.configs {
+    for sa in config.c2s.iter().chain(&config.s2c) {
+      secrets.push(key("ESP key", &sa.enc_key));
+      if !sa.mac_key.is_empty() {
+        secrets.push(key("ESP MAC key", &sa.mac_key));
+      }
+    }
+    if let Some(nlb) = &config.nlb {
+      secrets.push(key("hs-key", &nlb.hs_key));
+      secrets.push(text("enc-hs-key", &nlb.enc_hs_key));
+      secrets.push(text("tunnel-opaque", &nlb.tunnel_opaque));
+      let plaintexts = nlb.tunnel_info.iter();
+      secrets.extend(plaintexts.map(|info| text("tunnel info", str::from_utf8(info).unwrap())));
+    }
+  }
+  secrets
+}
+
+const PIN: &str = "48151623";
 
 #[test]
 fn secrets_never_reach_the_log() {
-  for setup in [
-    Setup::esp(Suite::Aes256CbcSha256),
-    Setup::esp(Suite::Aes128Gcm16).nlb(Nlb::default()),
-    Setup::tls_only(),
+  const ALWAYS: [&str; 4] = ["cookie", "persistent cookie", "HIP report", "PIN"];
+  let uri = format!("pkcs11:token=t;object=o?pin-value={PIN}");
+  for (setup, on_a_token, names) in [
+    (
+      Setup::esp(Suite::Aes256CbcSha256),
+      false,
+      &["ESP key", "ESP MAC key"][..],
+    ),
+    (
+      Setup::esp(Suite::Aes128Gcm16).nlb(Nlb::default()),
+      false,
+      &["ESP key", "hs-key", "enc-hs-key", "tunnel-opaque", "tunnel info"],
+    ),
+    (Setup::tls_only(), false, &[]),
+    (Setup::tls_only(), true, &[]),
   ] {
-    let gateway = Gateway::start(setup.strict().fault(Fault::HipReportNeeded));
+    let setup = setup.strict().fault(Fault::HipReportNeeded);
+    let gateway = if on_a_token {
+      demanding(setup)
+    } else {
+      Gateway::start(setup)
+    };
     let wrapper = Script::new("echo '<hip-report>very private</hip-report>'");
     let run = Run::start(&gateway, |spec, hooks| {
       spec.hip = Some(wrapper.hip());
       spec.hip_interval = Duration::from_millis(100);
       hooks.limits = limits(quick);
+      if on_a_token {
+        // The hook takes the place of the token, which no module is asked for.
+        spec.client_cert = Some(ClientCert::Pkcs11 {
+          uri: uri.clone(),
+          key_uri: Some(uri.clone()),
+          uid: 0,
+        });
+        // An error of each kind, beside the tunnel.
+        let error = format!("nothing at {uri}");
+        let (identity, _) = Token::identity(move |call| match call {
+          1 => Err(Error::General(error.clone())),
+          2 => {
+            let error = TokenError::new(TokenErrorKind::TokenError, error.as_str());
+            Err(Error::Other(OtherError(Arc::new(error))))
+          }
+          _ => Ok(()),
+        });
+        hooks.client_cert = Some(identity);
+        hooks.token_present = Some(Arc::new(|| true));
+      }
     });
     run.up();
     let device = run.ping(&gateway, Duration::from_millis(5));
@@ -49,26 +145,28 @@ fn secrets_never_reach_the_log() {
     });
     drop(device);
     let ended = run.disconnect();
-    let keys = |sa: &Sa| [forms(&sa.enc_key), forms(&sa.mac_key)].concat();
-    let records = gateway.stop();
-    let mut secrets = vec![
-      "0123456789abcdef0123456789abcdef".to_owned(),
-      "fedcba9876543210fedcba9876543210".to_owned(),
-      "very private".to_owned(),
-    ];
-    for config in &records.configs {
-      secrets.extend(config.c2s.iter().chain(&config.s2c).flat_map(keys));
+    let secrets = secrets_of(&gateway.stop());
+
+    // Each is there to be found, in each form.
+    let found = secrets.iter().map(|secret| secret.name).collect::<BTreeSet<_>>();
+    assert_eq!(found, ALWAYS.iter().chain(names).copied().collect());
+    for secret in &secrets {
+      for form in &secret.forms {
+        let line = format!("Got {form} there");
+        assert!(carried(&line, &secrets).is_some(), "{}: {line}", secret.name);
+      }
     }
-    // Every level was kept.
+    // Every level was kept, and the errors with the PIN.
     assert!(ended.lines.iter().any(|line| line.level >= Level::Debug));
+    let redacted = |line: &&Line| line.text.contains("nothing at pkcs11:token=t;object=o?pin-value=[");
+    let redacted = ended.lines.iter().filter(redacted).count();
+    assert_eq!(redacted, if on_a_token { 2 } else { 0 }, "{:#?}", ended.lines);
     for line in &ended.lines {
-      let found = secrets.iter().find(|secret| line.text.contains(secret.as_str()));
-      assert_eq!(found, None, "{}", line.text);
-      assert!(
-        !line.text.contains(|c: char| c.is_control() && c != '\t'),
-        "{:?}",
-        line.text
-      );
+      assert_eq!(carried(&line.text, &secrets), None, "{}", line.text);
+      // rustls breaks its own lines.
+      let ours = line.target.starts_with("gpst");
+      let broken = line.text.contains(|c: char| c.is_control() && c != '\t');
+      assert!(!ours || !broken, "{line:?}");
     }
   }
 }

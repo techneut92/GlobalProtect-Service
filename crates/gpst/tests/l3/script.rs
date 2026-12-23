@@ -6,15 +6,23 @@ use std::{
   fs,
   os::{fd::FromRawFd as _, unix::net::UnixDatagram},
   path::Path,
+  sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
   thread,
   time::Duration,
 };
 
 use gp_testgw::{Answer, Conns, Device, Fault, Gateway, RequestKind, Setup, Suite, scenario::DeviceKnobs};
-use gpst::{ConnectEnd, Network, Transport};
+use gpst::{ConnectEnd, Network, Transport, Tunnel};
 use log::Level;
 
-use crate::support::{Run, Script, Seen, limits, wait};
+use crate::{
+  load,
+  mini::{Mini, flood},
+  support::{Run, Script, Seen, limits, wait},
+};
 
 /// What `env -0` wrote, less what the shell sets itself.
 fn environment(text: &str) -> BTreeMap<String, String> {
@@ -199,6 +207,15 @@ fn the_program() {
   });
 }
 
+/// The command that starts [`the_program`] with `directory`.
+fn the_program_in(directory: &str) -> String {
+  let me = std::env::current_exe().unwrap();
+  format!(
+    "GPST_TEST_PROGRAM='{directory}' exec '{}' --ignored --exact script::the_program",
+    me.display()
+  )
+}
+
 #[test]
 fn a_script_tun_gets_the_packets_and_the_environment() {
   for ends_itself in [false, true] {
@@ -206,11 +223,7 @@ fn a_script_tun_gets_the_packets_and_the_environment() {
     let files = Script::new("");
     let directory = files.dir.path().display().to_string();
     let far = UnixDatagram::bind(files.dir.path().join("test")).unwrap();
-    let me = std::env::current_exe().unwrap();
-    let program = format!(
-      "GPST_TEST_PROGRAM='{directory}' exec '{}' --ignored --exact script::the_program",
-      me.display()
-    );
+    let program = the_program_in(&directory);
     let run = Run::start(&gateway, |spec, _| spec.network = Network::Script { program });
     assert_eq!(run.up().tun_iface.as_deref(), Some("(script)"));
     wait("the program", || far.connect(files.dir.path().join("program")).ok());
@@ -250,6 +263,57 @@ fn a_script_tun_gets_the_packets_and_the_environment() {
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the program still runs");
     assert!(!ended.lines.iter().any(|line| line.text.contains("vpnc-script")));
     assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+  }
+}
+
+/// Its socket often shows the end of a program before the program does.
+#[test]
+fn a_program_that_ends_under_traffic_ends_the_attempt_as_a_program() {
+  for reads in [true, false] {
+    let gateway = Mini::start(None, flood(1000, Arc::default()));
+    let files = Script::new("");
+    let directory = files.dir.path().display().to_string();
+    let far = UnixDatagram::bind(files.dir.path().join("test")).unwrap();
+    let (mut spec, hooks, device) = load::client(&gateway);
+    let program = if reads {
+      the_program_in(&directory)
+    } else {
+      // The packets for it wait in the queue of the driver.
+      format!("echo $$ > '{directory}/starts'; exec sleep 60")
+    };
+    spec.network = Network::Script { program };
+    let run = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device);
+    run.up();
+    // Takes what the program hands on, for as long as it does.
+    far.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
+    let over = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&over);
+    let taker = thread::spawn(move || {
+      while !done.load(Ordering::Relaxed) {
+        if let Ok(len) = far.recv(&mut [0; 2000]) {
+          assert_eq!(len, 1000);
+          count.fetch_add(1, Ordering::Relaxed);
+        }
+      }
+    });
+    run.wait("the flood", || {
+      let received = run.tunnel.statistics()?.rx_packets;
+      (received > 1000 && (taken.load(Ordering::Relaxed) > 100) == reads).then_some(())
+    });
+    let pid = files.read("starts").trim().parse::<libc::pid_t>().unwrap();
+    // SAFETY: the program this test has started, which its driver has not
+    // waited for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let ended = run.ended();
+    over.store(true, Ordering::Relaxed);
+    taker.join().unwrap();
+    assert_eq!(ended.end, ConnectEnd::Exited(-libc::EPIPE), "{:#?}", ended.lines);
+    assert_eq!(ended.tunnel.last_error_line().as_deref(), Some("Tunnel script exited"));
+    assert!(!ended.lines.iter().any(|line| line.text.contains("tun device")));
+    assert!(!Path::new(&format!("/proc/{pid}")).exists(), "nobody has waited for it");
+    gateway.stop();
   }
 }
 

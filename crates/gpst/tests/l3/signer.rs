@@ -30,7 +30,7 @@ use rustls::{
   sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
 };
 
-use crate::support::{CODE_IO, Run, Script, Seen, limits, quick, wait};
+use crate::support::{CODE_INVALID, CODE_IO, Run, Script, Seen, limits, quick, wait};
 
 /// What a token does before its signature number `n`, counted from 0.
 type Before = Arc<dyn Fn(usize) -> Result<(), Error> + Send + Sync>;
@@ -296,11 +296,16 @@ fn a_client_key_without_a_scheme_says_so() {
 
 #[test]
 fn a_vanished_token_ends_the_attempt_at_once() {
-  for (there, first, end) in [
-    (false, true, ConnectEnd::Exited(-libc::ENODEV)),
-    (false, false, ConnectEnd::Exited(-libc::ENODEV)),
-    (true, true, CODE_IO),
-    (true, false, ConnectEnd::Cancelled),
+  let gone = ConnectEnd::Exited(-libc::ENODEV);
+  let is_gone = "SSL connection failure: the smart card is gone";
+  let does_not_sign = "SSL connection failure: unexpected error: the token does not answer";
+  let no_connection = "Failed to open HTTPS connection to gateway.gp-testgw.test";
+  for (there, first, end, reason, last) in [
+    (false, true, gone, is_gone, is_gone),
+    (false, false, gone, is_gone, is_gone),
+    (true, true, CODE_IO, does_not_sign, no_connection),
+    // It keeps trying until the user ends it.
+    (true, false, ConnectEnd::Cancelled, does_not_sign, no_connection),
   ] {
     let gateway = demanding(Setup::tls_only());
     let (identity, calls) = Token::identity(move |call| if call == 0 && !first { Ok(()) } else { Err(failed()) });
@@ -313,27 +318,55 @@ fn a_vanished_token_ends_the_attempt_at_once() {
       run.up();
       run.tunnel.pause();
     }
-    if there && !first {
-      // It keeps trying.
+    let tries = there && !first;
+    if tries {
       wait("the third signature", || {
         (calls.load(Ordering::SeqCst) >= 3).then_some(())
       });
       assert!(!run.logged("Reconnect failed"));
-      run.disconnect();
-      continue;
+      run.tunnel.disconnect();
     }
     let ended = run.ended();
     assert_eq!(ended.end, end, "there: {there}, first setup: {first}");
-    // After a tunnel the logout tries as well.
-    assert_eq!(calls.load(Ordering::SeqCst), if first { 1 } else { 3 });
-    assert!(
-      ended
-        .tunnel
-        .last_error_line()
-        .unwrap()
-        .starts_with("SSL connection failure: ")
-        || there
-    );
+    if !tries {
+      // After a tunnel the logout tries as well.
+      assert_eq!(calls.load(Ordering::SeqCst), if first { 1 } else { 3 });
+    }
+    assert!(ended.has(Level::Warn, reason), "{:#?}", ended.lines);
+    assert_eq!(ended.tunnel.last_error_line().as_deref(), Some(last));
+  }
+}
+
+/// A card locks after a few wrong PINs, and the login comes before any
+/// signature.
+#[test]
+fn a_pin_refused_while_the_token_opens_is_never_tried_again() {
+  type Failing = fn() -> TokenError;
+  let refused: Failing = || TokenError::new(TokenErrorKind::PinIncorrect, "C_Login failed");
+  let broken: Failing = || TokenError::new(TokenErrorKind::TokenError, "C_Login failed");
+  for (error, end, asks) in [
+    (refused, ConnectEnd::Exited(-libc::EKEYREJECTED), 1),
+    // This one can work the next time.
+    (broken, CODE_INVALID, 2),
+  ] {
+    let gateway = Gateway::start(Setup::tls_only());
+    let asked = Arc::<AtomicUsize>::default();
+    let run = Run::start(&gateway, |_, hooks| {
+      let asked = Arc::clone(&asked);
+      hooks.open_token = Some(Arc::new(move || {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Err(error().into())
+      }));
+    });
+    let device = run.device.try_clone().unwrap();
+    let first = run.ended();
+    assert_eq!(first.end, end);
+    let line = format!("Loading certificate failed: {}", error());
+    assert_eq!(first.tunnel.last_error_line(), Some(line.clone()));
+    let second = Run::again(first.tunnel, device).ended();
+    assert_eq!((second.end, second.tunnel.last_error_line()), (end, Some(line)));
+    assert_eq!(asked.load(Ordering::SeqCst), asks);
+    assert!(gateway.records().connections.is_empty());
   }
 }
 
