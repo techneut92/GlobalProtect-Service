@@ -1778,6 +1778,40 @@ gpclient does what it did:
 - **`crates/gp-testgw`:** `Setup::sign_in`, the answers to a prelogin and a
   login.
 
+## 2026-12-23 - The sign-in through a proxy (#86)
+
+Pull request 11c-1 of `docs/native-tunnel.md`: what the sign-in needs for an
+HTTP or SOCKS5 proxy. gpservice and gpclient do not use it yet, and without a
+proxy no request of any program changes. A SOCKS proxy that the environment
+names now works for the sign-in, which failed on it before:
+
+- **`crates/tunnel-types/src/proxy.rs`** (new): `Proxy`, the one parser of a
+  proxy's URL, and `ProxyLogin`, whose password is zeroized on drop. No `Debug`
+  and no error shows a user name, a password or a URL that was refused.
+- **`crates/tunnel-types/src/proxy_credentials.rs`** (new): the reader of
+  `/etc/gpservice/proxy-credentials` and of a file that the user names.
+- **`crates/tunnel-types/src/trusted_file.rs`** (new): the trust checks of
+  `tunnel.conf`, moved out of `settings_file.rs` and shared with it.
+- **`crates/tunnel-types/src/settings_file.rs`:** the `proxy` line. A bad one is
+  an error, and not a warning.
+- **`crates/gpapi/src/gp_params.rs`:** `GpParams` has a proxy, and every client
+  goes through it, in place of the one that the environment names. The proxy
+  looks the names up. reqwest gets its `socks` feature, which adds no crate.
+- **`crates/gpapi/src/gateway/login.rs`:** with a proxy the gateway's address is
+  not looked up here.
+- **`crates/gpapi/src/gateway/session.rs`:** the session extension takes the
+  proxy of the login for its second request, whose client is another one.
+- **`crates/gpapi/src/error/proxy.rs`** (new): `ProxyError`, for a proxy that
+  cannot be reached, refuses or wants a password, or does not connect. gpservice
+  reports it as a network failure, and gpclient keeps a saved cookie after it.
+- **`apps/gpauth`:** `--proxy` and `--proxy-credentials`, for the prelogin that
+  gpauth makes itself.
+- **`apps/gpservice/src/auth_flow.rs`, `apps/gpclient/src/connect.rs`:** while
+  `tunnel.conf` names a proxy, an attempt and a probe fail with a line that says
+  so, as they would go past it.
+- **`crates/gpapi/src/testing/proxy.rs`** (new): a proxy for tests that leads to
+  a server of the test, under a name that only the proxy knows.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
