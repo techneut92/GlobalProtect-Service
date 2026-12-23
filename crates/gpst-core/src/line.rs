@@ -54,6 +54,12 @@ impl Line {
     ))
   }
 
+  /// Why a pause ended the first setup (design §6.3): without it the user
+  /// would read whatever error came before.
+  pub fn paused_first() -> Line {
+    Line::error("The tunnel was paused before it was up")
+  }
+
   fn new(level: Level, text: impl Into<String>, cause: bool) -> Line {
     let mut text = text.into();
     if text.contains(ends_or_hides) {

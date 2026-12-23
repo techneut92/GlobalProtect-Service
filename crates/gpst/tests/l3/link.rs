@@ -131,9 +131,10 @@ fn a_stop_or_a_pause_reaches_every_wait_of_the_first_setup() {
     Fault::silent_at(RequestKind::HipCheck),
     Fault::silent_at(RequestKind::TunnelGet),
   ] {
-    for (command, end) in [
-      (Tunnel::disconnect as Command, ConnectEnd::Cancelled),
-      (Tunnel::pause, ConnectEnd::Exited(-libc::EINTR)),
+    let paused = "The tunnel was paused before it was up";
+    for (command, end, line) in [
+      (Tunnel::disconnect as Command, ConnectEnd::Cancelled, None),
+      (Tunnel::pause, ConnectEnd::Exited(-libc::EINTR), Some(paused)),
     ] {
       let gateway = Gateway::start(Setup::tls_only().fault(silence.clone()));
       let run = Run::start(&gateway, |_, hooks| {
@@ -147,6 +148,9 @@ fn a_stop_or_a_pause_reaches_every_wait_of_the_first_setup() {
       let ended = run.ended();
       assert_eq!(ended.end, end, "{silence:?}");
       assert!(start.elapsed() < Duration::from_secs(1), "{silence:?}");
+      if let Some(line) = line {
+        assert_eq!(ended.tunnel.last_error_line().as_deref(), Some(line), "{silence:?}");
+      }
       assert_eq!(ended.tunnel.statistics(), None);
     }
   }

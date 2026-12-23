@@ -158,7 +158,10 @@ impl Core {
   pub(super) fn pause(&mut self) {
     match self.phase {
       Phase::Idle | Phase::Quitting(_) | Phase::Ended => {}
-      Phase::FirstSetup => self.first_setup_failed(Failure::Interrupted),
+      Phase::FirstSetup => {
+        self.out.line(Line::paused_first());
+        self.first_setup_failed(Failure::Interrupted);
+      }
       Phase::Running | Phase::Reconnecting(_) => {
         self.stop_setup();
         self.main.abort(&mut self.out);

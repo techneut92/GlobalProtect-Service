@@ -139,7 +139,7 @@ impl Tunnel {
     let opened = tokio::select! {
       opened = settings => opened.unwrap_or_else(|error| Err(NoIdentity::Failed(error.to_string()))),
       command = commands.recv() => return match command {
-        Some(Command::Pause) => ended(&Failure::Interrupted),
+        Some(Command::Pause) => self.fail(Line::paused_first(), &Failure::Interrupted),
         Some(Command::Cancel) | None => ConnectEnd::Cancelled,
       },
     };

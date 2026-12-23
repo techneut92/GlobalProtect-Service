@@ -101,11 +101,19 @@ fn silence_at_any_stage_ends_the_first_setup_after_30_s_without_a_logout() {
 
 #[test]
 fn a_cancel_or_a_pause_at_any_stage_ends_the_first_setup_at_once() {
-  for (input, failure, cancelled) in [
-    (Input::Cancel, None, true),
-    (Input::Pause, Some(Failure::Interrupted), false),
+  for (input, failure, cancelled, line) in [
+    (Input::Cancel, None, true, None),
+    (
+      Input::Pause,
+      Some(Failure::Interrupted),
+      false,
+      Some("The tunnel was paused before it was up"),
+    ),
   ] {
     for (what, mut rig, conn) in stages() {
+      // An error that ended nothing.
+      let before = rig.last_error().map(str::to_owned);
+      assert_eq!(before.is_some(), what != "the configuration request", "at {what}");
       rig.input(input.clone());
       rig.closes(conn);
       rig.quiet();
@@ -116,6 +124,7 @@ fn a_cancel_or_a_pause_at_any_stage_ends_the_first_setup_at_once() {
         ..End::default()
       };
       assert_eq!(rig.ended(), &end, "at {what}");
+      assert_eq!(rig.last_error(), line.or(before.as_deref()), "at {what}");
       assert_eq!(rig.events, []);
     }
   }
