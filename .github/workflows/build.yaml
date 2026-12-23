@@ -102,6 +102,7 @@ jobs:
         packaging/tests/scriptlets.sh
         packaging/tests/release-notes.sh
         packaging/tests/versions.sh
+        packaging/tests/tunnel-watch.py
         packaging/tests/gpservice.sh target/debug/gpservice
 
   tarball:
