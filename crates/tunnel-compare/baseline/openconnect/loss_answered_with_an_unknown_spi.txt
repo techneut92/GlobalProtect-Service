@@ -1,0 +1,5 @@
+# Design §8.5, row loss_answered_with_an_unknown_spi: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-33-g64e8c17687ec, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+loss_answered_with_an_unknown_spi seed 1: gap_rtt 2.65 s, gap_up 0.05 s, first_answer 0.13 s, time_to_tls -, time_back_to_esp -, lost 382 (0 outside the window), answers 197, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+loss_answered_with_an_unknown_spi seed 2: gap_rtt 1.90 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 373 (0 outside the window), answers 206, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+loss_answered_with_an_unknown_spi seed 3: gap_rtt 2.00 s, gap_up 0.10 s, first_answer 0.10 s, time_to_tls 10.10 s, time_back_to_esp -, lost 179 (0 outside the window), answers 419, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 1, end running, load 3 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
