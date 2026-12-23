@@ -30,15 +30,12 @@ use rustls::{OtherError, SignatureAlgorithm, SignatureScheme};
 use super::openconnect_fake::*;
 use super::tests::{Rig, rig_with, runtime, spec};
 use super::*;
-use crate::attempt::fake;
+use crate::attempt::{Request, fake};
 use crate::guard;
 
 /// A cookie as gpapi builds it, no secret of anyone.
 const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=&portal=portal.example.com&\
                       user=jdoe&domain=EXAMPLE&preferred-ip=&preferred-ipv6=&computer=host";
-/// What the engine logs for a gateway it cannot serve.
-const CANNOT_SERVE: &str = "The native tunnel engine cannot serve this gateway: no cipher suite in common. To connect, \
-                            choose the openconnect engine (engine = openconnect in /etc/gpservice/tunnel.conf)";
 /// Longer than anything here takes, on a busy machine too.
 const LONG: Duration = Duration::from_secs(30);
 
@@ -249,8 +246,15 @@ fn native_rig(native: Arc<dyn Openconnect>) -> Rig {
 
 /// Ends as an attempt that the engine cannot serve.
 pub(crate) fn cannot_serve(link: &FakeLink) {
-  *locked(&link.unsupported) = Some("no cipher suite in common".to_string());
-  *locked(&link.error_line) = Some(CANNOT_SERVE.to_string());
+  cannot_serve_for(link, "no cipher suite in common");
+}
+
+pub(crate) fn cannot_serve_for(link: &FakeLink, reason: &str) {
+  *locked(&link.unsupported) = Some(reason.to_string());
+  *locked(&link.error_line) = Some(format!(
+    "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine (engine \
+     = openconnect in /etc/gpservice/tunnel.conf)"
+  ));
   link.act(Act::End(ConnectEnd::Exited(-libc::EOPNOTSUPP)));
 }
 
@@ -1070,6 +1074,91 @@ fn a_reconnect_keeps_the_engine_of_its_attempt() {
   });
 }
 
+/// The engine of every state of attempt `attempt` that has one, with the
+/// name of the state.
+fn engines_shown(rig: &Rig, attempt: u64) -> Vec<(String, Option<TunnelEngine>)> {
+  let states = rig.machine.history().into_iter();
+  states
+    .filter(|state| state.attempt == attempt)
+    .filter_map(|state| {
+      let kind = fake::kind(&state.state);
+      match state.state {
+        VpnState::Connected { info } | VpnState::Reconnecting { info, .. } => Some((kind, info.engine)),
+        _ => None,
+      }
+    })
+    .collect()
+}
+
+#[test]
+fn every_state_of_a_connection_names_the_engine_that_runs() {
+  runtime().block_on(async {
+    for (file, request, runs) in [
+      (None, None, TunnelEngine::Openconnect),
+      (None, Some(TunnelEngine::Native), TunnelEngine::Native),
+      (Some(Engine::Native), None, TunnelEngine::Native),
+      (
+        Some(Engine::Native),
+        Some(TunnelEngine::Openconnect),
+        TunnelEngine::Openconnect,
+      ),
+    ] {
+      let native = Arc::new(FakeOpenconnect::default());
+      let rig = rig_with(Arc::clone(&native) as _);
+      if let Some(engine) = file {
+        choose(&rig.host, engine);
+      }
+      let mut input = fake::input(false);
+      let Request::SignIn(sign_in) = &mut input.request else {
+        unreachable!();
+      };
+      sign_in.tunnel.engine = request;
+      rig.begin(input);
+      let engine = match runs {
+        TunnelEngine::Openconnect => &rig.openconnect,
+        TunnelEngine::Native => &native,
+      };
+      let first = engine.link(0).await;
+      first.act(Act::Up(session_from_openconnect("tun0")));
+      rig.reaches("connected").await;
+      // An in-place reconnect, another transport, then a rebuild, all with
+      // another engine in the file.
+      choose(&rig.host, Engine::Native);
+      rig.resumer.resume().await;
+      rig.reaches("reconnecting").await;
+      first.act(Act::Reconnected);
+      rig.reaches("connected").await;
+      first.act(Act::Transport(Transport::Esp));
+      until("the transport was not shown", || {
+        rig.info().transport == TunnelTransport::Esp
+      })
+      .await;
+      choose(&rig.host, Engine::Openconnect);
+      first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+      let second = engine.link(1).await;
+      rig.reaches("reconnecting").await;
+      second.act(Act::Up(session_from_openconnect("tun0")));
+      rig.reaches("connected").await;
+      rig.end().await;
+
+      let shown = engines_shown(&rig, 1);
+      assert!(shown.iter().all(|(_, engine)| *engine == Some(runs)), "{shown:?}");
+      let kinds: Vec<&str> = shown.iter().map(|(kind, _)| kind.as_str()).collect();
+      assert_eq!(
+        kinds,
+        [
+          "connected",
+          "reconnecting",
+          "connected",
+          "connected",
+          "reconnecting",
+          "connected"
+        ]
+      );
+    }
+  });
+}
+
 #[test]
 fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
   runtime().block_on(async {
@@ -1089,6 +1178,7 @@ fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
     );
     let failure = failure_of(reason);
     assert_eq!(failure.kind, FailureKind::TunnelFailed);
+    assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
     assert!(
       failure.detail.contains("no cipher suite in common"),
       "{}",
@@ -1519,6 +1609,38 @@ fn a_failure_of_either_engine_maps_to_the_same_failure() {
     }
     assert_eq!(shown[0].server, shown[1].server);
   }
+}
+
+#[test]
+fn only_an_end_for_something_unsupported_has_a_reason() {
+  let shown = |unsupported: Option<&str>, refused_pin, end| {
+    let link = FakeLink::default();
+    *locked(&link.unsupported) = unsupported.map(str::to_string);
+    *locked(&link.refused_pin) = refused_pin;
+    ended_failure(end, &link, "gw.example.com")
+  };
+  let reason = Some("no cipher suite in common");
+  let not_served = ConnectEnd::Exited(-libc::EOPNOTSUPP);
+  let failure = shown(reason, None, not_served);
+  assert_eq!(failure.kind, FailureKind::TunnelFailed);
+  assert_eq!(failure.unsupported.as_deref(), reason);
+  for (unsupported, refused_pin, end) in [
+    (None, None, not_served),
+    (None, None, ConnectEnd::Exited(-libc::EIO)),
+    (reason, Some(TokenErrorKind::PinLocked), not_served),
+    (reason, None, ConnectEnd::PeerCertRejected),
+    (reason, None, ConnectEnd::Cancelled),
+  ] {
+    let failure = shown(unsupported, refused_pin, end);
+    assert_eq!(failure.unsupported, None, "{unsupported:?} {refused_pin:?} {end:?}");
+  }
+
+  // As the detail beside it: no secret, one line, a bounded length.
+  let hostile = format!("authcookie=0451-SECRET&user=jdoe\r\nX: \0{}", "é".repeat(600));
+  let reason = shown(Some(&hostile), None, not_served).unsupported.unwrap();
+  assert!(!reason.contains("0451") && !reason.contains("jdoe"), "{reason}");
+  assert!(!reason.contains(char::is_control), "{reason:?}");
+  assert_eq!(reason.chars().count(), 512);
 }
 
 #[test]

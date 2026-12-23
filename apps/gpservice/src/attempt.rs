@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use gp_protocol::{
   AuthCredential, AuthPrompt, AuthStep, ConnectAuthRequest, ConnectedInfo, DisconnectReason, Extension, Failure,
   FailureKind, Gateway, GatewayTry, PromptAnswer, SavedSignIn, Secret, ServiceState, SessionInfo, SignInUse,
-  SkipReason, SkippedGateway, TunnelConfiguration, TunnelStatistics, TunnelTransport, VpnState,
+  SkipReason, SkippedGateway, TunnelConfiguration, TunnelEngine, TunnelStatistics, TunnelTransport, VpnState,
 };
 use log::{info, warn};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -117,6 +117,7 @@ pub(crate) enum TunnelEvent {
 pub(crate) struct TunnelUp {
   pub tunnel: TunnelConfiguration,
   pub transport: TunnelTransport,
+  pub engine: TunnelEngine,
   pub session: Option<SessionInfo>,
 }
 
@@ -1015,6 +1016,7 @@ where
       Early::Failed(failure) => {
         attempt.clear_run();
         let failed = signed.gateway.clone();
+        let unsupported = failure.unsupported.clone();
         let next = tokio::select! {
           biased;
           () = attempt.token.cancelled() => return attempt.ended_by(),
@@ -1028,7 +1030,7 @@ where
         skipped.push(SkippedGateway {
           gateway: failed,
           reason: SkipReason::TunnelFailed,
-          unsupported: None,
+          unsupported,
         });
       }
     }
@@ -1103,7 +1105,7 @@ where
       transport: up.transport,
       skipped,
       sign_in: if issued { SignInUse::Issued } else { sign_in },
-      engine: None,
+      engine: Some(up.engine),
     },
     session: auth.up(&session, up.session),
     extension: Extension::None,
@@ -1131,6 +1133,7 @@ where
           reconnecting = false;
           shown.info.tunnel = up.tunnel;
           shown.info.transport = up.transport;
+          shown.info.engine = Some(up.engine);
           shown.session = auth.up(&session, up.session).or(shown.session.take());
           attempt.set(shown.connected());
         }
@@ -1546,6 +1549,7 @@ pub(crate) mod fake {
         truncated: false,
       },
       transport: TunnelTransport::Esp,
+      engine: TunnelEngine::Native,
       session: Some(SessionInfo {
         expires_at: Some(UP_EXPIRES_AT),
         ..session(0)
@@ -2447,7 +2451,19 @@ mod tests {
           }
         }
         10 => {
-          rig.tunnel(up(if random.below(2) == 0 { "tun0" } else { "tun1" }));
+          let event = up(if random.below(2) == 0 { "tun0" } else { "tun1" });
+          let TunnelEvent::Up(mut up) = event else {
+            unreachable!();
+          };
+          if random.below(2) == 0 {
+            up.engine = TunnelEngine::Openconnect;
+          }
+          let engine = up.engine;
+          rig.tunnel(TunnelEvent::Up(up));
+          settle().await;
+          if let VpnState::Connected { info } = rig.machine.current().state {
+            assert_eq!(info.engine, Some(engine), "seed {seed}");
+          }
         }
         11 => {
           rig.tunnel(TunnelEvent::Reconnecting {
@@ -2549,6 +2565,12 @@ mod tests {
       let json = serde_json::to_string(state).unwrap();
       for sentinel in SECRET_SENTINELS.iter().chain([&SAML_SENTINEL]) {
         assert!(!json.contains(sentinel), "seed {seed}: {json}");
+      }
+    }
+    // Every state with a tunnel names its engine.
+    for state in &history {
+      if let VpnState::Connected { info } | VpnState::Reconnecting { info, .. } = &state.state {
+        assert!(info.engine.is_some(), "seed {seed}: {state:?}");
       }
     }
     // 6. Connected is sent again only with a changed info.

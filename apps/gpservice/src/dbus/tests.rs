@@ -1361,6 +1361,7 @@ fn tunnel_up() -> TunnelEvent {
   TunnelEvent::Up(Box::new(TunnelUp {
     tunnel,
     transport: TunnelTransport::Esp,
+    engine: up.engine,
     session: Some(SessionInfo {
       expires_at: Some(1_700_000_000),
       lifetime_warning: Some(SessionWarning {

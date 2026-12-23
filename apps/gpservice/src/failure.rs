@@ -16,6 +16,9 @@ use gpapi::utils::redact::redact_secrets;
 
 /// The longest `detail` sent, in characters.
 const MAX_DETAIL: usize = 512;
+/// The longest gateway address, and the longest reason, in front of an advice
+/// that has to fit in [`MAX_DETAIL`] as well.
+const MAX_NAMED: usize = 160;
 
 /// `error` as a [`Failure`] about `server`.
 pub(crate) fn failure(error: &anyhow::Error, server: Option<&str>) -> Failure {
@@ -40,6 +43,31 @@ pub(crate) fn of(kind: FailureKind, detail: &str, server: Option<&str>) -> Failu
 /// The smart card refused the PIN, which it does not get again.
 pub(crate) fn refused_pin(refused: TokenErrorKind, server: &str) -> Failure {
   of(token_kind(refused), "The smart card refused the PIN", Some(server))
+}
+
+/// A failure of `kind` whose detail starts with what to do about the gateway
+/// at `address`, which the engine cannot serve for `reason`. The limit cuts
+/// `rest` only.
+pub(crate) fn cannot_serve(
+  kind: FailureKind,
+  (address, reason): (&str, &str),
+  rest: &str,
+  server: Option<&str>,
+) -> Failure {
+  let text = format!(
+    "The native tunnel engine cannot serve {}: {}. To connect, choose the openconnect engine (engine = openconnect \
+     in {}). {}",
+    cut(shown(address), MAX_NAMED),
+    cut(shown(reason), MAX_NAMED),
+    tunnel_types::settings_file::PATH,
+    shown(rest),
+  );
+  Failure {
+    kind,
+    detail: cut(text, MAX_DETAIL),
+    server: server.map(str::to_owned),
+    unsupported: Some(detail(reason)),
+  }
 }
 
 /// What failed, from the most specific error in the chain: a smart card, the
@@ -163,14 +191,21 @@ fn answered(source: &(dyn StdError + 'static)) -> Option<FailureKind> {
 /// `text` without secrets, user names and control characters, at most
 /// [`MAX_DETAIL`] characters. The redaction is the one of the logs.
 pub(crate) fn detail(text: &str) -> String {
-  let mut out = redact_secrets(text)
+  cut(shown(text), MAX_DETAIL)
+}
+
+fn shown(text: &str) -> String {
+  redact_secrets(text)
     .chars()
     .map(|c| if c.is_control() { ' ' } else { c })
-    .collect::<String>();
-  if out.chars().count() > MAX_DETAIL {
-    out = out.chars().take(MAX_DETAIL - 3).collect::<String>() + "...";
+    .collect()
+}
+
+fn cut(text: String, limit: usize) -> String {
+  if text.chars().count() <= limit {
+    return text;
   }
-  out
+  text.chars().take(limit - 3).collect::<String>() + "..."
 }
 
 #[cfg(test)]
@@ -333,6 +368,55 @@ mod tests {
   }
 
   #[test]
+  fn what_the_engine_cannot_serve_comes_before_what_the_limit_cuts() {
+    let kind = || FailureKind::AllGatewaysFailed { count: 2 };
+    let failure = cannot_serve(
+      kind(),
+      ("gw1.example.com", "no cipher suite in common"),
+      "No gateway",
+      Some("p"),
+    );
+    assert_eq!(
+      (failure.kind, failure.server.as_deref(), failure.unsupported.as_deref()),
+      (kind(), Some("p"), Some("no cipher suite in common"))
+    );
+    assert_eq!(
+      failure.detail,
+      "The native tunnel engine cannot serve gw1.example.com: no cipher suite in common. To connect, choose the \
+       openconnect engine (engine = openconnect in /etc/gpservice/tunnel.conf). No gateway"
+    );
+
+    let advice = ". To connect, choose the openconnect engine (engine = openconnect in /etc/gpservice/tunnel.conf). ";
+    let canaries = ["cookie-ABCDEF", "hunter2-pw"];
+    let long = "é".repeat(4 * MAX_DETAIL);
+    for text in [
+      long.clone(),
+      format!("authcookie=cookie-ABCDEF\r\nX: \0{long}"),
+      format!("password='hunter2-pw {long}"),
+      format!("{} password='hunter2-pw' {long}", "x".repeat(MAX_NAMED - 19)),
+      format!("{{\"passwd\":\"hunter2-pw {long}"),
+    ] {
+      for (address, reason, rest) in [
+        (&*text, "reason", "rest"),
+        ("gw", &*text, "rest"),
+        ("gw", "reason", &*text),
+        (&*text, &*text, &*text),
+      ] {
+        let failure = cannot_serve(kind(), (address, reason), rest, None);
+        let detail = &failure.detail;
+        assert!(detail.contains(advice), "{detail}");
+        assert!(detail.chars().count() <= MAX_DETAIL, "{detail}");
+        let unsupported = failure.unsupported.unwrap();
+        assert_eq!(unsupported, super::detail(reason));
+        for shown in [detail, &unsupported] {
+          assert!(!shown.contains(char::is_control), "{shown:?}");
+          assert!(canaries.iter().all(|canary| !shown.contains(canary)), "{shown}");
+        }
+      }
+    }
+  }
+
+  #[test]
   fn a_failure_keeps_the_chain_redacted() {
     let error = anyhow!("Gateway login error: authcookie=cookie-ABCDEF").context("gateway login failed");
     let failure = failure(&error, Some("gw.example.com"));
@@ -340,5 +424,6 @@ mod tests {
     assert_eq!(failure.server.as_deref(), Some("gw.example.com"));
     assert!(failure.detail.starts_with("gateway login failed: Gateway login error"));
     assert!(!failure.detail.contains("cookie-ABCDEF"), "{}", failure.detail);
+    assert_eq!(failure.unsupported, None);
   }
 }

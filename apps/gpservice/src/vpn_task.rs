@@ -562,6 +562,7 @@ impl VpnTunnel {
     let run = Arc::new(Run {
       id: self.hub.ids.fetch_add(1, Ordering::SeqCst) + 1,
       attempt,
+      engine,
       server: spec.gateway.clone(),
       portal: spec.portal.clone(),
       host: Arc::clone(&self.host),
@@ -659,6 +660,7 @@ struct Slot {
 struct Run {
   id: u64,
   attempt: u64,
+  engine: Engine,
   server: String,
   portal: PortalSession,
   host: Arc<dyn Host>,
@@ -755,6 +757,7 @@ impl Run {
     self.emit(TunnelEvent::Up(Box::new(TunnelUp {
       tunnel,
       transport: tunnel_transport(link.transport()),
+      engine: tunnel_engine(self.engine),
       session,
     })));
   }
@@ -786,6 +789,7 @@ impl Run {
     self.emit(TunnelEvent::Up(Box::new(TunnelUp {
       tunnel,
       transport: tunnel_transport(transport),
+      engine: tunnel_engine(self.engine),
       session: None,
     })));
   }
@@ -1149,10 +1153,13 @@ fn ended_failure(end: ConnectEnd, link: &dyn Link, server: &str) -> Failure {
       failure::of(FailureKind::ServerCertificate { reason }, &detail, Some(server))
     }
     ConnectEnd::Cancelled => tunnel_failed(&line.unwrap_or_else(|| "The tunnel was cancelled".into()), server),
-    ConnectEnd::Exited(code) => tunnel_failed(
-      &line.unwrap_or_else(|| format!("The tunnel ended with code {code}")),
-      server,
-    ),
+    ConnectEnd::Exited(code) => Failure {
+      unsupported: link.unsupported().map(|reason| failure::detail(&reason)),
+      ..tunnel_failed(
+        &line.unwrap_or_else(|| format!("The tunnel ended with code {code}")),
+        server,
+      )
+    },
   }
 }
 
@@ -1163,6 +1170,13 @@ fn certificate_reason(problem: CertificateProblem) -> CertificateReason {
     CertificateProblem::NotYetValid => CertificateReason::NotYetValid,
     CertificateProblem::HostnameMismatch => CertificateReason::HostnameMismatch,
     CertificateProblem::Invalid => CertificateReason::Invalid,
+  }
+}
+
+fn tunnel_engine(engine: Engine) -> TunnelEngine {
+  match engine {
+    Engine::Openconnect => TunnelEngine::Openconnect,
+    Engine::Native => TunnelEngine::Native,
   }
 }
 

@@ -12,7 +12,7 @@ use gp_protocol::{
   AuthCredential, AuthPromptKind, AuthStep, ClientCertificate, ClientOs, ConnectAuthRequest, ConnectedInfo,
   DisconnectReason, Extension, Failure, FailureKind, Gateway, GatewayMode, GatewayTry, IpPreference, ServiceState,
   SessionInfo, SessionWarning, SignInUse, SkipReason, SkippedGateway, SsoMode, TunnelAddress, TunnelConfiguration,
-  TunnelTransport, VpnState,
+  TunnelEngine, TunnelTransport, VpnState,
 };
 use gpservice::compat_v5::{self, Unadaptable};
 use gpservice::{Credential, Vetted};
@@ -238,11 +238,11 @@ fn connected_info(session: Option<SessionInfo>) -> ConnectedInfo {
     transport: TunnelTransport::Esp,
     skipped: vec![SkippedGateway {
       gateway: wire(1),
-      reason: SkipReason::Unreachable,
-      unsupported: None,
+      reason: SkipReason::TunnelFailed,
+      unsupported: Some("no cipher suite in common".to_string()),
     }],
     sign_in: SignInUse::Interactive,
-    engine: None,
+    engine: Some(TunnelEngine::Native),
   }
 }
 
@@ -252,7 +252,7 @@ fn every_state() -> Vec<VpnState> {
     kind: FailureKind::Network,
     detail: "unreachable".to_string(),
     server: Some("vpn.example.com".to_string()),
-    unsupported: None,
+    unsupported: Some("no cipher suite in common".to_string()),
   };
   let reasons = [
     DisconnectReason::Idle,

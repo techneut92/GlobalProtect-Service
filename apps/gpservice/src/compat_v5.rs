@@ -290,7 +290,7 @@ pub(crate) mod tests {
 
   use gp_protocol::{
     AuthStep, Extension, SessionInfo, SessionWarning, SignInUse, SkipReason, SkippedGateway, TunnelAddress,
-    TunnelConfiguration, TunnelTransport,
+    TunnelConfiguration, TunnelEngine, TunnelTransport,
   };
 
   use super::*;
@@ -342,10 +342,10 @@ pub(crate) mod tests {
       skipped: vec![SkippedGateway {
         gateway: wire(1),
         reason: SkipReason::Unreachable,
-        unsupported: None,
+        unsupported: Some("no cipher suite in common".to_string()),
       }],
       sign_in: SignInUse::Interactive,
-      engine: None,
+      engine: Some(TunnelEngine::Native),
     }
   }
 

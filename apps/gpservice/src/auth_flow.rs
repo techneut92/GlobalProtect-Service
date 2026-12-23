@@ -547,7 +547,7 @@ impl AuthFlow for GatewayAuth {
       walk.skipped.push(SkippedGateway {
         gateway,
         reason: SkipReason::TunnelFailed,
-        unsupported: None,
+        unsupported: failure.unsupported.clone(),
       });
       let reported = walk.skipped.len();
       let flow = Flow {
@@ -639,7 +639,8 @@ fn can_authenticate_gateway(credential: &Credential) -> bool {
 }
 
 /// The failure of automatic mode once no gateway is left, naming every
-/// gateway it skipped and why.
+/// gateway it skipped and why. What the engine cannot serve goes first, since
+/// only that tells the user what to do.
 fn all_failed(server: &str, skipped: &[SkippedGateway], last: Option<Failure>) -> Failure {
   let gateways = skipped
     .iter()
@@ -654,13 +655,18 @@ fn all_failed(server: &str, skipped: &[SkippedGateway], last: Option<Failure>) -
     .collect::<Vec<_>>()
     .join(", ");
   let last = last.map_or_else(|| "none".to_string(), |last| last.detail);
-  failure::of(
-    FailureKind::AllGatewaysFailed {
-      count: u32::try_from(skipped.len()).unwrap_or(u32::MAX),
-    },
-    &format!("No gateway could be used: {gateways}. The last error: {last}"),
-    Some(server),
-  )
+  let kind = FailureKind::AllGatewaysFailed {
+    count: u32::try_from(skipped.len()).unwrap_or(u32::MAX),
+  };
+  let text = format!("No gateway could be used: {gateways}. The last error: {last}");
+  let unserved = skipped.iter().rev().find_map(|skipped| {
+    let reason = skipped.unsupported.as_deref()?;
+    Some((skipped.gateway.address.as_str(), reason))
+  });
+  match unserved {
+    Some(unserved) => failure::cannot_serve(kind, unserved, &text, Some(server)),
+    None => failure::of(kind, &text, Some(server)),
+  }
 }
 
 fn wire(gateway: &Gateway) -> WireGateway {
@@ -1250,7 +1256,9 @@ mod tests {
   use super::*;
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
   use crate::attempt::{AttemptFlags, Machine, TunnelEnd, TunnelEvent};
-  use crate::vpn_task::engine_tests::{Card, Native, cannot_serve, choose, demanding, keep_log, logged};
+  use crate::vpn_task::engine_tests::{
+    Card, Native, cannot_serve, cannot_serve_for, choose, demanding, keep_log, logged,
+  };
   use crate::vpn_task::openconnect_fake::{Act, FakeHost, FakeLink, FakeOpenconnect, session_from_openconnect};
   use crate::vpn_task::{Engines, Openconnect, VpnTunnel};
 
@@ -2015,6 +2023,7 @@ mod tests {
         .unwrap();
       let failure = rig.failure().await;
       assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
+      assert_eq!(failure.unsupported, None);
       let listed = format!("{} (unreachable), {} (sign-in rejected)", unreachable, refusing.url);
       assert!(failure.detail.contains(&listed), "{}", failure.detail);
       assert!(refusing.seen(GATEWAY_PRELOGIN).is_empty(), "v5 asks no gateway sign-in");
@@ -2038,6 +2047,7 @@ mod tests {
 
       let failure = rig.failure().await;
       assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
+      assert_eq!(failure.unsupported, None);
       let listed = format!("{} (unreachable), {} (tunnel failed)", unreachable, last.url);
       assert!(failure.detail.contains(&listed), "{}", failure.detail);
       assert!(failure.detail.contains("openconnect ended"), "{}", failure.detail);
@@ -2818,6 +2828,7 @@ mod tests {
       cannot_serve(&link);
       let failure = joined.rig.failure().await;
       assert_eq!(failure.kind, FailureKind::TunnelFailed);
+      assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
       for told in [
         "no cipher suite in common",
         "engine = openconnect in /etc/gpservice/tunnel.conf",
@@ -2839,16 +2850,64 @@ mod tests {
       let joined = joined_on(Arc::clone(&native) as _);
       let request = sign_in(&portal.url, GatewayMode::Auto);
       joined.rig.machine.begin(input(request, false)).unwrap();
-      for at in 0..2 {
+      for (at, reason) in ["no common TLS version", "no cipher suite in common"]
+        .into_iter()
+        .enumerate()
+      {
         let link = native.link(at).await;
-        cannot_serve(&link);
+        cannot_serve_for(&link, reason);
       }
       let failure = joined.rig.failure().await;
       assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
-      for told in ["no cipher suite in common", "choose the openconnect engine"] {
-        assert!(failure.detail.contains(told), "{}", failure.detail);
-      }
+      assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
+      let (first, second) = (&first.url, &second.url);
+      let told = format!(
+        "The native tunnel engine cannot serve {second}: no cipher suite in common. To connect, choose the openconnect \
+         engine (engine = openconnect in /etc/gpservice/tunnel.conf). No gateway could be used: {first} (tunnel \
+         failed), {second} (tunnel failed)."
+      );
+      assert!(failure.detail.starts_with(&told), "{}", failure.detail);
       assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
+    });
+  }
+
+  /// The last failure is another one, which says nothing about the engine.
+  #[test]
+  fn automatic_mode_keeps_the_reason_when_a_later_gateway_fails() {
+    runtime().block_on(async {
+      for last in ["tunnel failed", "unreachable", "sign-in rejected"] {
+        let (first, failing) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+        let refusing = Server::start(|_, _| Answer::Refused);
+        let second = match last {
+          "tunnel failed" => failing.url.clone(),
+          "unreachable" => closed(),
+          _ => refusing.url.clone(),
+        };
+        let portal = portal(&[&first.url, &second]);
+        let native = Arc::new(FakeOpenconnect::default());
+        let joined = joined_on(Arc::clone(&native) as _);
+        let request = sign_in(&portal.url, GatewayMode::Auto);
+        joined.rig.machine.begin(input(request, true)).unwrap();
+        let link = native.link(0).await;
+        cannot_serve(&link);
+        if last == "tunnel failed" {
+          let link = native.link(1).await;
+          link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+        }
+        let failure = joined.rig.failure().await;
+        assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
+        assert_eq!(
+          failure.unsupported.as_deref(),
+          Some("no cipher suite in common"),
+          "{last}"
+        );
+        let first = &first.url;
+        let served = format!("The native tunnel engine cannot serve {first}: no cipher suite in common. To connect");
+        assert!(failure.detail.starts_with(&served), "{}", failure.detail);
+        let listed = format!("{first} (tunnel failed), {second} ({last})");
+        assert!(failure.detail.contains(&listed), "{}", failure.detail);
+        assert_eq!(joined.openconnect.built(), 0);
+      }
     });
   }
 
@@ -2857,7 +2916,8 @@ mod tests {
     keep_log();
     runtime().block_on(async {
       let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
-      let portal = portal(&[&first.url, &second.url]);
+      let unreachable = closed();
+      let portal = portal(&[&first.url, &unreachable, &second.url]);
       let native = Arc::new(FakeOpenconnect::default());
       let joined = joined_on(Arc::clone(&native) as _);
       let request = sign_in(&portal.url, GatewayMode::Auto);
@@ -2874,8 +2934,28 @@ mod tests {
         unreachable!();
       };
       assert_eq!(info.gateway.address, second.url);
-      let skipped: Vec<_> = info.skipped.iter().map(|skipped| skipped.reason).collect();
-      assert_eq!(skipped, [SkipReason::TunnelFailed]);
+      let skipped: Vec<_> = info
+        .skipped
+        .iter()
+        .map(|skipped| {
+          (
+            skipped.gateway.address.as_str(),
+            skipped.reason,
+            skipped.unsupported.as_deref(),
+          )
+        })
+        .collect();
+      assert_eq!(
+        skipped,
+        [
+          (
+            first.url.as_str(),
+            SkipReason::TunnelFailed,
+            Some("no cipher suite in common")
+          ),
+          (unreachable.as_str(), SkipReason::Unreachable, None)
+        ]
+      );
       let told = logged(&format!("Automatic mode: the tunnel to {} failed", first.url));
       assert!(told[0].contains("no cipher suite in common"), "{told:?}");
       joined.disconnect().await;
