@@ -857,6 +857,8 @@ fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
       ("engine", json!("")),
       ("engine", json!(1)),
       ("rekey", json!("soon")),
+      // The name of an engine, never of a policy.
+      ("rekey", json!("openconnect")),
       ("rekey", json!(3600)),
       ("rekey", json!({"seconds": -60})),
       ("rekey", json!({"seconds": 4_294_967_296_u64})),
