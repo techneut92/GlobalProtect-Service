@@ -93,6 +93,9 @@ pub const PROXY_ROWS: &[&str] = &[
   "proxy_esp",
 ];
 
+/// The dead peer detection of a client that nobody told another (`oc/gpst.c`).
+const DPD: u32 = 10;
+
 /// The seeds of the loss rows.
 const LOSS_SEEDS: [u64; 3] = [1, 2, 3];
 
@@ -139,6 +142,11 @@ fn loss(from: At, rate: f64) -> Fault {
 
 fn with_hip(mut scenario: Scenario, seconds: u32) -> Scenario {
   scenario.client.hip_interval = Some(seconds);
+  scenario
+}
+
+fn with_dpd(mut scenario: Scenario, seconds: u32) -> Scenario {
+  scenario.client.dpd = seconds;
   scenario
 }
 
@@ -246,9 +254,16 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
         &LOSS_SEEDS,
       ),
     ],
+    // With the 3 s of dead peer detection of the other rows, a silence of 2 to
+    // 3 s makes openconnect, which counts whole seconds, send a probe or not
+    // by the fraction of the second at which the run began. That moves every
+    // later probe to another number, and seed 1 to the other verdict.
     "loss_90_percent" => vec![with_seeds(
       with_window(
-        scenario(row, 55, esp().config(rekey(18)).fault(loss(each_config(2, 6), 0.9))),
+        with_dpd(
+          scenario(row, 55, esp().config(rekey(18)).fault(loss(each_config(2, 6), 0.9))),
+          DPD,
+        ),
         At::Config(2, secs(6)),
         None,
       ),
