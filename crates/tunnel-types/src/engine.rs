@@ -23,6 +23,16 @@ pub enum RekeyPolicy {
 }
 
 /// As `tunnel.conf` writes it.
+impl fmt::Display for Engine {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Engine::Openconnect => "openconnect",
+      Engine::Native => "native",
+    })
+  }
+}
+
+/// As `tunnel.conf` writes it.
 impl fmt::Display for RekeyPolicy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {

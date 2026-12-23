@@ -3288,6 +3288,7 @@ name = "tunnel-types"
 version = "1.7.1"
 dependencies = [
  "libc",
+ "tempfile",
 ]
 
 [[package]]
