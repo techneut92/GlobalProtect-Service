@@ -1764,7 +1764,9 @@ gpclient does what it did:
   interface against gp-testgw. It runs in a network namespace of its own only,
   which the `test` job of `build.yaml` gives it.
 - **`crates/gpst`:** `Spec::advice`, the caller's words on how to choose
-  openconnect, and `Tunnel::refuse_pin`, for a PIN refused beside the tunnel.
+  openconnect, and `Tunnel::refuse_pin`, for a PIN refused beside the tunnel. The
+  vpnc-script runs in a process group of its own, as with openconnect, so that a
+  Ctrl-C in gpclient's terminal does not stop it halfway.
 - **`crates/tunnel-types`:** `settings_file::Source::CommandLine`.
 - **`crates/openconnect`:** `vpnc_script` and `csd_wrapper`, the lookup and the
   check of both programs, which `VpnBuilder`, gpservice and gpclient share.

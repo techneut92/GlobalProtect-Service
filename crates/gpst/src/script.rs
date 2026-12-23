@@ -45,10 +45,11 @@ fn shell(command: &OsStr, env: &Env) -> Command {
 }
 
 /// Runs `script` until it ends: nothing stops a script, as it changes the
-/// network step by step.
+/// network step by step. A Ctrl-C in a terminal goes to the whole process group
+/// of gpclient, so the script has one of its own.
 pub async fn run(script: &OsStr, reason: ScriptReason, mut env: Env, slow: Duration) -> ScriptStatus {
   env.push(("reason".to_owned(), Some(reason.name().to_owned())));
-  let child = shell(script, &env).spawn();
+  let child = shell(script, &env).process_group(0).spawn();
   let ended = match child {
     Ok(mut child) => tokio::select! {
       ended = child.wait() => ended,
@@ -169,6 +170,12 @@ mod tests {
     assert_eq!(run_one("/nonexistent/script", Env::new()), ScriptStatus::Exited(127));
     let nul = vec![("VPNGATEWAY".to_owned(), Some("a\0b".to_owned()))];
     assert!(matches!(run_one("exit 0", nul), ScriptStatus::NotStarted(_)));
+  }
+
+  #[test]
+  fn it_leads_a_process_group_of_its_own() {
+    let script = "[ $(cut -d ' ' -f 5 /proc/$$/stat) = $$ ]";
+    assert_eq!(run_one(script, Env::new()), ScriptStatus::Exited(0));
   }
 
   #[test]

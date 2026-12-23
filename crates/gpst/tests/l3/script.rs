@@ -4,8 +4,12 @@
 use std::{
   collections::BTreeMap,
   fs,
-  os::{fd::FromRawFd as _, unix::net::UnixDatagram},
+  os::{
+    fd::FromRawFd as _,
+    unix::{net::UnixDatagram, process::CommandExt as _},
+  },
   path::Path,
+  process::{Command, Stdio},
   sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -141,6 +145,93 @@ fn a_cancel_waits_for_the_script_that_runs() {
   assert_eq!(slow.count(), 1);
   assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
   assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+}
+
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn count_interrupt(_: libc::c_int) {
+  INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Not a test: the client of the next one, which starts it. An interrupt
+/// disconnects it, as it does gpclient. Its script is slow while there is a
+/// file `hold-<reason>` in `GPST_TEST_CLIENT`.
+#[test]
+#[ignore = "the client of another test, which starts it"]
+fn the_client() {
+  let Some(directory) = std::env::var_os("GPST_TEST_CLIENT") else {
+    return;
+  };
+  let handler = count_interrupt as extern "C" fn(libc::c_int);
+  // SAFETY: the handler only adds to an atomic.
+  let before = unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
+  assert_ne!(before, libc::SIG_ERR);
+  let script = Script::new(&format!(
+    "cd '{}' || exit 1\n\
+     cut -d ' ' -f 5 /proc/$$/stat >> groups\n\
+     echo \"begin $reason\" >> log\n\
+     while [ -e \"hold-$reason\" ]; do sleep 0.01; done\n\
+     echo \"end $reason\" >> log",
+    Path::new(&directory).display()
+  ));
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
+  run.wait("an interrupt", || {
+    (INTERRUPTS.load(Ordering::Relaxed) > 0).then_some(())
+  });
+  let ended = run.disconnect();
+  assert!(
+    !ended.lines.iter().any(|line| line.text.contains("vpnc-script")),
+    "{:#?}",
+    ended.lines
+  );
+  wait("the second interrupt", || {
+    (INTERRUPTS.load(Ordering::Relaxed) == 2).then_some(())
+  });
+  assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+}
+
+/// A Ctrl-C in a terminal is an interrupt for each process of the group.
+#[test]
+fn an_interrupt_of_the_clients_group_stops_no_script() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = |name: &str| directory.path().join(name);
+  let read = |name: &str| fs::read_to_string(path(name)).unwrap_or_default();
+  for reason in ["connect", "disconnect"] {
+    fs::write(path(&format!("hold-{reason}")), "").unwrap();
+  }
+  let output = fs::File::create(path("output")).unwrap();
+  let mut client = Command::new(std::env::current_exe().unwrap())
+    .args(["--ignored", "--exact", "--nocapture", "script::the_client"])
+    .env("GPST_TEST_CLIENT", directory.path())
+    .process_group(0)
+    .stdin(Stdio::null())
+    .stdout(output.try_clone().unwrap())
+    .stderr(output)
+    .spawn()
+    .unwrap();
+  let group = libc::pid_t::try_from(client.id()).unwrap();
+  let mut interrupted = 0;
+  let status = wait("the client ends", || {
+    if let Some(status) = client.try_wait().unwrap() {
+      return Some(status);
+    }
+    let reason = *["connect", "disconnect"].get(interrupted)?;
+    if read("log").contains(&format!("begin {reason}\n")) {
+      // SAFETY: the group of the client, which nobody has waited for.
+      assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+      fs::remove_file(path(&format!("hold-{reason}"))).unwrap();
+      interrupted += 1;
+    }
+    None
+  });
+  assert!(status.success(), "{status}: {}", read("output"));
+  assert_eq!(interrupted, 2);
+  let whole = ["pre-init", "connect", "disconnect"].map(|reason| format!("begin {reason}\nend {reason}\n"));
+  assert_eq!(read("log"), whole.concat());
+  let groups = read("groups");
+  assert_eq!(groups.lines().count(), 3);
+  assert!(groups.lines().all(|script| script != group.to_string()), "{groups}");
 }
 
 #[test]
