@@ -23,6 +23,7 @@ use gp_testgw::{Answer, CertKind, Certificates, Conns, Fault, Gateway, Nlb, Part
 use gpapi::testing::issue;
 use gpapi::utils::pkcs11::TokenError;
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, TestHooks};
+use openconnect::{Vpn, VpnBuilder};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -37,6 +38,7 @@ use super::*;
 use crate::attempt::{Request, fake};
 use crate::client_identity::RefusedPin;
 use crate::guard;
+use crate::library::{Library, vpn_builder};
 use crate::proxy::fake::{chosen, options};
 
 /// A cookie as gpapi builds it, no secret of anyone.

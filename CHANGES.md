@@ -1453,6 +1453,9 @@ on openconnect is refused, and nothing goes past the proxy:
   administrator. `api.rs` (new) has the calls of protocol 6 and the rules on
   who may do what, which were in `dbus/`. There remain D-Bus itself, polkit,
   protocol 5 and the exit of a service that nobody uses.
+  The programs and files that a request names are in `guard/files.rs`, the probe
+  of protocol 5 in `auth_flow/probe_v5.rs` and the side of the old engine in
+  `library.rs` (all new), apart from what every system has.
 - **`apps/gpclient`:** builds on Windows with one command, `hip`
   (`src/windows`), which prints the report of the machine. The template of the
   report for other systems, whose Windows part is made up, is not in a build for

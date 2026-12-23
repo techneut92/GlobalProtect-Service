@@ -14,6 +14,7 @@ mod failure;
 mod gateway_pin;
 mod gateway_sessions;
 mod guard;
+mod library;
 mod native;
 mod proxy;
 mod session_runtime;

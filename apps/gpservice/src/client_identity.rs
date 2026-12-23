@@ -5,7 +5,6 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use gp_protocol::{ClientCertificate, Secret};
@@ -13,7 +12,7 @@ use gpapi::error::{TokenError, TokenErrorKind};
 use gpapi::gp_params::GpParamsBuilder;
 use gpapi::utils::request::ClientCertificateData;
 
-use crate::guard::{Credential, sealed};
+use crate::guard::{Credential, Sealed, sealed};
 use crate::vpn_task::Link;
 
 pub(crate) enum ClientIdentity {
@@ -23,8 +22,8 @@ pub(crate) enum ClientIdentity {
   },
   File {
     data: ClientCertificateData,
-    certificate: Arc<OwnedFd>,
-    key: Option<Arc<OwnedFd>>,
+    certificate: Arc<Sealed>,
+    key: Option<Arc<Sealed>>,
     key_password: Option<Secret>,
   },
 }
@@ -70,13 +69,6 @@ impl ClientIdentity {
     })
   }
 
-  /// The certificate as openconnect and gpapi take it, in this process
-  /// only: the PKCS#11 URI with the PIN as `pin-value`, or the path of the
-  /// sealed file.
-  pub(crate) fn certificate_arg(&self) -> String {
-    self.credential().arg()
-  }
-
   pub(crate) fn key_password(&self) -> Option<&str> {
     match self {
       Self::File { key_password, .. } => key_password.as_ref().map(Secret::expose),
@@ -87,10 +79,7 @@ impl ClientIdentity {
   /// The certificate as the tunnel's checked request carries it.
   pub(crate) fn credential(&self) -> Credential {
     match self {
-      Self::Pkcs11 { uri, pin: Some(pin) } => {
-        Credential::Pkcs11(format!("{uri}?pin-value={}", urlencoding::encode(pin.expose())))
-      }
-      Self::Pkcs11 { uri, pin: None } => Credential::Pkcs11(uri.clone()),
+      Self::Pkcs11 { uri, pin } => Credential::Pkcs11(uri_with(uri, pin.as_ref())),
       Self::File { certificate, .. } => Credential::File(Arc::clone(certificate)),
     }
   }
@@ -107,8 +96,8 @@ impl ClientIdentity {
   /// or through the token.
   pub(crate) fn apply(&self, builder: &mut GpParamsBuilder) {
     match self {
-      Self::Pkcs11 { .. } => {
-        builder.certificate(self.certificate_arg());
+      Self::Pkcs11 { uri, pin } => {
+        builder.certificate(uri_with(uri, pin.as_ref()));
       }
       Self::File { data, key_password, .. } => {
         builder
@@ -116,6 +105,14 @@ impl ClientIdentity {
           .key_password(key_password.as_ref().map(|password| password.expose().to_string()));
       }
     }
+  }
+}
+
+/// The URI with the PIN as `pin-value`, for this process only.
+fn uri_with(uri: &str, pin: Option<&Secret>) -> String {
+  match pin {
+    Some(pin) => format!("{uri}?pin-value={}", urlencoding::encode(pin.expose())),
+    None => uri.to_string(),
   }
 }
 
@@ -206,7 +203,7 @@ mod tests {
       key_password: Some(Secret::new("hunter2-pw")),
     })
     .unwrap();
-    let path = identity.certificate_arg();
+    let path = identity.credential().arg();
     assert!(path.starts_with("/proc/self/fd/"), "{path}");
     let mut contents = String::new();
     File::open(&path).unwrap().read_to_string(&mut contents).unwrap();
@@ -236,10 +233,11 @@ mod tests {
       pin: Some(Secret::new("S3cr3t-PIN-4711&x")),
     })
     .unwrap();
-    assert_eq!(
-      identity.certificate_arg(),
-      "pkcs11:token=PIV;id=%01?pin-value=S3cr3t-PIN-4711%26x"
-    );
+    let uri = |identity: &ClientIdentity| match identity.credential() {
+      Credential::Pkcs11(uri) => uri,
+      Credential::File(_) => panic!("a file"),
+    };
+    assert_eq!(uri(&identity), "pkcs11:token=PIV;id=%01?pin-value=S3cr3t-PIN-4711%26x");
     assert!(identity.key_credential().is_none());
     assert!(!format!("{identity:?}").contains("S3cr3t"));
     let without = ClientIdentity::new(&ClientCertificate::Pkcs11 {
@@ -247,7 +245,7 @@ mod tests {
       pin: None,
     })
     .unwrap();
-    assert_eq!(without.certificate_arg(), "pkcs11:id=%01");
+    assert_eq!(uri(&without), "pkcs11:id=%01");
   }
 
   #[test]

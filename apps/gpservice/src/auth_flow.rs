@@ -17,7 +17,6 @@ use std::thread;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use gp_protocol::v5;
 use gp_protocol::{
   AuthCredential, AuthPrompt, AuthStep, ClientOs as WireOs, ConnectAuthRequest, Failure, FailureKind,
   Gateway as WireGateway, GatewayMode, GatewayTry, ProbeReply, SamlMethod, SavedSignIn, Secret, SessionInfo, SignInUse,
@@ -25,7 +24,7 @@ use gp_protocol::{
 };
 use gpapi::auth::SamlAuthData;
 use gpapi::credential::{AuthCookieCredential, Credential, EMPTY_PORTAL_COOKIE, PasswordCredential};
-use gpapi::error::{ProxyError, ServerTlsErrorKind, TokenError};
+use gpapi::error::{ProxyError, TokenError};
 use gpapi::gateway::{Gateway, GatewayLogin, GatewayLoginContext, GatewaySelection, gateway_login};
 use gpapi::gp_params::{ClientOs, GpParams};
 use gpapi::portal::{
@@ -35,14 +34,13 @@ use gpapi::portal::{
 use gpapi::utils::host_utils;
 use log::{info, warn};
 use tokio::sync::oneshot;
+use tunnel_types::Engine;
 use tunnel_types::settings_file::{Anchor, AttemptProxy, Requested};
-use tunnel_types::{Engine, Proxy};
 
 use crate::api::Probing;
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
 use crate::caller::Caller;
 use crate::client_identity::{ClientIdentity, RefusedPin};
-use crate::compat_v5;
 use crate::failure;
 use crate::gateway_sessions::Ticket;
 use crate::guard::Vetted;
@@ -50,11 +48,11 @@ use crate::proxy;
 use crate::session_runtime::SessionRuntime;
 use crate::vpn_task::{TunnelSession, TunnelSpec, requested_engine};
 
-/// How long a v5 probe may take, so neither a server that never answers nor
-/// a token that stops responding keeps the call or another user's connect
-/// waiting.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a v6 probe may take, within the D-Bus call timeout.
+mod probe_v5;
+
+pub(crate) use probe_v5::probe;
+
+/// How long a v6 probe may take, within the time limit of the caller.
 const PROBE_LIMIT: Duration = Duration::from_secs(20);
 /// The probe threads that may run at once, ones stuck in a token call past
 /// their limit included.
@@ -102,30 +100,12 @@ pub(crate) trait ProbeFailed: Send + 'static {
   fn probe_failed(kind: FailureKind, message: String, server: &str) -> Self;
 }
 
-impl ProbeFailed for v5::ProbeReply {
-  fn probe_failed(_kind: FailureKind, message: String, _server: &str) -> Self {
-    v5::ProbeReply::Error {
-      message,
-      cert_needed: false,
-    }
-  }
-}
-
 impl ProbeFailed for ProbeReply {
   fn probe_failed(kind: FailureKind, message: String, server: &str) -> Self {
     ProbeReply::Error {
       failure: failure::of(kind, &message, Some(server)),
     }
   }
-}
-
-/// The proxy of a v5 probe: `tunnel.conf` alone says it, and the engine too.
-fn v5_proxy(req: &v5::ProbeRequest, settings: &Anchor) -> Result<Option<Proxy>, Failure> {
-  let Some(proxy) = proxy::choose(settings, None, Requested::default())? else {
-    return Ok(None);
-  };
-  proxy::allowed(&proxy, req.as_gateway.then_some(&req.server))?;
-  Ok(Some(proxy.chosen.proxy))
 }
 
 /// The proxy of a v6 probe. The connect after it may ask for the native
@@ -140,26 +120,6 @@ fn v6_proxy(target: &Target, settings: &Anchor) -> Result<Option<AttemptProxy>, 
     proxy::allowed(proxy, None)?;
   }
   Ok(proxy)
-}
-
-/// The v5 `Probe`: the 1.6.1 prelogin, within [`PROBE_TIMEOUT`]. `probing`
-/// goes with the probe's thread, which a blocking token call can keep past
-/// the reply.
-pub(crate) async fn probe(req: v5::ProbeRequest, vetted: Vetted, settings: Anchor, probing: Probing) -> v5::ProbeReply {
-  let server = req.server.clone();
-  probe_within(&PROBES, PROBE_TIMEOUT, &server, probing, move || async move {
-    match v5_proxy(&req, &settings) {
-      Ok(proxy) => v5_prelogin_reply(&req, &vetted, proxy).await,
-      Err(failure) => {
-        warn!("Refused a probe of {}: {}", req.server, failure.detail);
-        v5::ProbeReply::Error {
-          message: failure.detail,
-          cert_needed: false,
-        }
-      }
-    }
-  })
-  .await
 }
 
 /// The v6 `Probe` of a checked target, within [`PROBE_LIMIT`].
@@ -252,48 +212,6 @@ fn overdue<R: ProbeFailed>(server: &str, limit: Duration) -> R {
     ),
     server,
   )
-}
-
-/// The 1.6.1 prelogin parameters of a v5 request.
-fn v5_params(vetted: &Vetted, req: &v5::ProbeRequest, proxy: Option<Proxy>) -> GpParams {
-  let mut builder = GpParams::builder();
-  if let Some(user_agent) = req.user_agent.as_deref() {
-    builder.user_agent(user_agent);
-  }
-  if let Some(os) = &req.os {
-    builder.client_os(compat_v5::client_os(os));
-  }
-  builder
-    .os_version(req.os_version.clone())
-    .ignore_tls_errors(vetted.ignore_tls_errors)
-    .certificate(vetted.certificate_arg())
-    .sslkey(vetted.sslkey_arg())
-    .key_password(req.key_password.clone())
-    .pkcs11_user(vetted.uid)
-    .is_gateway(req.as_gateway)
-    .proxy(proxy);
-  builder.build()
-}
-
-async fn v5_prelogin_reply(req: &v5::ProbeRequest, vetted: &Vetted, proxy: Option<Proxy>) -> v5::ProbeReply {
-  match prelogin(&req.server, &v5_params(vetted, req, proxy)).await {
-    Ok(Prelogin::Saml(saml)) => v5::ProbeReply::Saml {
-      saml_request: saml.saml_request().to_string(),
-      supports_browser: saml.support_default_browser(),
-    },
-    Ok(Prelogin::Standard(standard)) => v5::ProbeReply::Standard {
-      username_label: standard.label_username().to_string(),
-      password_label: standard.label_password().to_string(),
-    },
-    Err(err) => {
-      let message = err.to_string();
-      let cert_needed = match ServerTlsErrorKind::from_error(&err) {
-        Some(kind) => kind == ServerTlsErrorKind::ClientCertificateRequired,
-        None => message.to_lowercase().contains("certificate"),
-      };
-      v5::ProbeReply::Error { message, cert_needed }
-    }
-  }
 }
 
 /// What the server of a v6 target asks for, from a prelogin in the target's
@@ -1450,15 +1368,15 @@ mod tests {
       .unwrap()
   }
 
-  fn v5_error(message: &str) -> v5::ProbeReply {
-    v5::ProbeReply::Error {
-      message: message.to_string(),
-      cert_needed: false,
+  /// The failure of a probe that a test ran in place of a real one.
+  fn probe_error(message: &str) -> ProbeReply {
+    ProbeReply::Error {
+      failure: failure::of(FailureKind::Internal, message, None),
     }
   }
 
-  fn timed_out(reply: &v5::ProbeReply) -> bool {
-    matches!(reply, v5::ProbeReply::Error { message, cert_needed: false } if message.contains("did not finish"))
+  fn says(reply: &ProbeReply, message: &str) -> bool {
+    matches!(reply, ProbeReply::Error { failure } if failure.detail.contains(message))
   }
 
   fn wait_until(done: impl Fn() -> bool, why: &str) {
@@ -1474,45 +1392,26 @@ mod tests {
     static SLOTS: ProbeSlots = ProbeSlots::new(1);
     let limit = Duration::from_millis(300);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    let req = v5::ProbeRequest {
-      server: format!("127.0.0.1:{}", silent.local_addr().unwrap().port()),
-      as_gateway: true,
-      certificate: None,
-      sslkey: None,
-      key_password: None,
-      ignore_tls_errors: false,
-      os: None,
-      os_version: None,
-      user_agent: None,
-    };
-    let vetted = Vetted {
-      certificate: None,
-      sslkey: None,
-      vpnc_script: None,
-      csd_wrapper: None,
-      uid: 4242,
-      ignore_tls_errors: false,
-    };
-    let server = req.server.clone();
+    let server = format!("127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let target = sign_in(&server, GatewayMode::Ask).target;
     let held = Arc::new(());
     let in_thread = Arc::clone(&held);
 
     let started = Instant::now();
     let reply = current_thread().block_on(probe_within(&SLOTS, limit, &server, in_thread, move || async move {
-      v5_prelogin_reply(&req, &vetted, None).await
+      prelogin_reply(&target, Caller::fake(4242), None).await
     }));
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(timed_out(&reply), "{reply:?}");
+    assert!(says(&reply, "did not finish"), "{reply:?}");
 
     wait_until(
       || SLOTS.running.load(Ordering::Acquire) == 0 && Arc::strong_count(&held) == 1,
       "the stopped probe kept its slot",
     );
-    let next = current_thread().block_on(probe_within(&SLOTS, limit, &server, (), || async { v5_error("ran") }));
-    assert!(
-      matches!(&next, v5::ProbeReply::Error { message, .. } if message == "ran"),
-      "{next:?}"
-    );
+    let next = current_thread().block_on(probe_within(&SLOTS, limit, &server, (), || async {
+      probe_error("ran")
+    }));
+    assert!(says(&next, "ran"), "{next:?}");
     drop(silent);
   }
 
@@ -1526,7 +1425,7 @@ mod tests {
     // Like a C_Login on a hung pcscd: a call that blocks its thread.
     let blocked = move || async move {
       let _ = stuck.recv();
-      v5_error("released")
+      probe_error("released")
     };
 
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -1537,7 +1436,7 @@ mod tests {
     let reply = reply_rx
       .recv_timeout(Duration::from_secs(5))
       .expect("the probe outlasted its time limit");
-    assert!(timed_out(&reply), "{reply:?}");
+    assert!(says(&reply, "did not finish"), "{reply:?}");
 
     thread::sleep(limit);
     assert_eq!(Arc::strong_count(&held), 2, "the stuck probe let go of what it holds");
@@ -1548,10 +1447,7 @@ mod tests {
       (),
       || -> std::future::Ready<ProbeReply> { unreachable!("a probe ran beyond the limit") },
     ));
-    assert!(
-      matches!(&refused, ProbeReply::Error { failure } if failure.detail.contains("Too many")),
-      "{refused:?}"
-    );
+    assert!(says(&refused, "Too many"), "{refused:?}");
 
     drop(release);
     wait_until(
@@ -2770,11 +2666,11 @@ mod tests {
     );
     assert_eq!(spec.vetted.csd_wrapper, None);
     assert_eq!(spec.vetted.vpnc_script.as_deref(), Some(SCRIPT));
-    assert_eq!(
-      spec.vetted.certificate_arg().as_deref(),
-      Some("pkcs11:token=PIV;id=%01?pin-value=4711%26x")
-    );
-    assert_eq!(spec.vetted.sslkey_arg(), None);
+    let Some(crate::guard::Credential::Pkcs11(uri)) = &spec.vetted.certificate else {
+      panic!("{:?}", spec.vetted.certificate);
+    };
+    assert_eq!(uri, "pkcs11:token=PIV;id=%01?pin-value=4711%26x");
+    assert!(spec.vetted.sslkey.is_none());
     assert!(spec.key_password.is_none());
     assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
     assert!(spec.no_dtls && spec.hip && spec.disable_ipv6 && spec.no_xmlpost);
@@ -3383,11 +3279,15 @@ mod tests {
   /// protocol 5 edge.
   #[test]
   fn a_protocol_5_sign_in_runs_its_tunnel_on_the_same_path() {
+    use gp_protocol::v5;
+
+    use crate::compat_v5;
+
     runtime().block_on(async {
       let gateway = tls_gateway("V5-COOKIE");
       let portal = portal(&[&gateway.url]);
       let joined = joined();
-      let mut v5_request = crate::compat_v5::tests::v5_request(v5::AuthCredential::Password {
+      let mut v5_request = compat_v5::tests::v5_request(v5::AuthCredential::Password {
         username: "alice".to_string(),
         password: "hunter2-pw".to_string(),
       });

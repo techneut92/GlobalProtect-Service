@@ -19,13 +19,12 @@ use gp_protocol::{
 };
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
-use openconnect::{
-  CertificateProblem, Configuration, ConnectEnd, InterfaceAddress, PeerCertRejection, Statistics, Transport, Vpn,
-  VpnBuilder, VpnSessionInfo,
-};
 use tokio::sync::{mpsc, watch};
 use tunnel_types::settings_file::{self, Advice, Anchor, ChosenProxy, EngineSettings, Requested};
-use tunnel_types::{Engine, RekeyPolicy, WITHOUT_A_PIN, host_port};
+use tunnel_types::{
+  CertificateProblem, Configuration, ConnectEnd, Engine, InterfaceAddress, PeerCertRejection, RekeyPolicy, Statistics,
+  Transport, VpnSessionInfo, WITHOUT_A_PIN, host_port,
+};
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
 use crate::backoff::{self, Budget};
@@ -33,6 +32,7 @@ use crate::client_identity::RefusedPin;
 use crate::failure;
 use crate::gateway_pin::GatewayRoute;
 use crate::guard::{Credential, Vetted};
+use crate::library::Library;
 use crate::native;
 
 /// openconnect's own reconnect timeout when the request names none. For this
@@ -198,35 +198,6 @@ pub(crate) trait TunnelSession: Send + Sync + 'static {
   fn tunnel_spec(&self, input: &AttemptInput) -> Result<TunnelSpec, Failure>;
 }
 
-/// The openconnect settings of `spec`.
-pub(crate) fn vpn_builder(spec: &TunnelSpec) -> VpnBuilder {
-  let vetted = &spec.vetted;
-  Vpn::builder(&spec.gateway, spec.cookie.expose())
-    .script(vetted.vpnc_script.clone())
-    .user_agent(spec.user_agent.clone())
-    .os(spec.os.clone())
-    .os_version(spec.os_version.clone())
-    .client_version(spec.client_version.clone())
-    .certificate(vetted.certificate_arg())
-    .sslkey(vetted.sslkey_arg())
-    .key_password(spec.key_password.as_ref().map(|password| password.expose().to_string()))
-    .hip(spec.hip)
-    .csd_uid(vetted.uid)
-    .csd_wrapper(vetted.csd_wrapper.clone())
-    .ignore_tls_errors(vetted.ignore_tls_errors)
-    .reconnect_timeout(spec.reconnect_timeout)
-    .mtu(spec.mtu)
-    .disable_ipv6(spec.disable_ipv6)
-    .no_dtls(spec.no_dtls)
-    .local_hostname(spec.local_hostname.clone())
-    .dpd_interval(spec.dpd_interval)
-    .no_xmlpost(spec.no_xmlpost)
-    .dns_domains(scoped_dns_domains(&spec.dns_domains))
-    .gateway_ip_family(spec.gateway_ip_family)
-    .peer_cert_pin(spec.peer_cert_pin.clone())
-    .host_id(spec.host_id.clone())
-}
-
 /// Scoped DNS: the domains to scope the tunnel's DNS to, comma-joined for the
 /// vpnc-script, which word-splits the value unquoted and hands it to a
 /// root-run `resolvectl`. Only dot-separated labels of `[A-Za-z0-9_-]` that do
@@ -260,8 +231,8 @@ pub(crate) fn scoped_dns_domains(domains: &[String]) -> Option<String> {
 
 pub(crate) type OnConnected = Box<dyn FnOnce(VpnSessionInfo) + Send + Sync>;
 
-/// One connection of an engine: a [`Vpn`] or a `gpst::Tunnel` in the service,
-/// a fake in tests.
+/// One connection of an engine: an `openconnect::Vpn` or a `gpst::Tunnel` in the
+/// service, a fake in tests.
 pub(crate) trait Link: Send + Sync {
   /// Runs until the connection ends; `on_connected` fires once the tunnel is
   /// up. The callbacks run on this thread.
@@ -289,64 +260,9 @@ pub(crate) trait Link: Send + Sync {
   fn refuse_pin(&self, _error: &TokenError) {}
 }
 
-impl Link for Vpn {
-  fn connect(&self, on_connected: OnConnected) -> ConnectEnd {
-    Vpn::connect(self, on_connected)
-  }
-
-  fn set_on_reconnected(&self, callback: Box<dyn Fn() + Send + Sync>) {
-    Vpn::set_on_reconnected(self, callback);
-  }
-
-  fn set_on_transport_changed(&self, callback: Box<dyn Fn(Transport) + Send + Sync>) {
-    Vpn::set_on_transport_changed(self, callback);
-  }
-
-  fn disconnect(&self) {
-    Vpn::disconnect(self);
-  }
-
-  fn pause(&self) {
-    Vpn::pause(self);
-  }
-
-  fn configuration(&self) -> Option<Configuration> {
-    Vpn::configuration(self)
-  }
-
-  fn transport(&self) -> Option<Transport> {
-    Vpn::transport(self)
-  }
-
-  fn statistics(&self) -> Option<Statistics> {
-    Vpn::statistics(self)
-  }
-
-  fn last_error_line(&self) -> Option<String> {
-    Vpn::last_error_line(self)
-  }
-
-  fn peer_cert_rejection(&self) -> Option<PeerCertRejection> {
-    Vpn::peer_cert_rejection(self)
-  }
-}
-
 /// Builds the connections of a tunnel.
 pub(crate) trait Openconnect: Send + Sync {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String>;
-}
-
-struct Library;
-
-impl Openconnect for Library {
-  fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
-    // `launch` refuses it before; without this it would connect past the proxy.
-    if spec.proxy.is_some() {
-      return Err("openconnect cannot use a proxy".to_string());
-    }
-    let vpn = vpn_builder(spec).build().map_err(|err| err.to_string())?;
-    Ok(Arc::new(vpn))
-  }
 }
 
 /// Builds each connection with the engine its spec names, and no other.
@@ -1363,7 +1279,7 @@ pub(crate) mod openconnect_fake {
 
   use std::collections::VecDeque;
 
-  use openconnect::VpnSessionWarning;
+  use tunnel_types::VpnSessionWarning;
 
   use super::*;
 
