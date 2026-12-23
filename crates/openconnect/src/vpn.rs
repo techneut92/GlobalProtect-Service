@@ -1353,7 +1353,7 @@ mod tests {
     let (tun, ended) = run_on_tun(&vpn);
     let knobs = DeviceKnobs {
       interval: Duration::from_millis(20),
-      quiet: Vec::new(),
+      ..DeviceKnobs::default()
     };
     let device = Device::start(tun, gateway.started(), &knobs).unwrap();
 

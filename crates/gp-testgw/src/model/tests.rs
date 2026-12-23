@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use super::*;
 use crate::{
   esp::Opened,
+  frame,
   scenario::{ConfigTemplate, Conns, Setup},
 };
 

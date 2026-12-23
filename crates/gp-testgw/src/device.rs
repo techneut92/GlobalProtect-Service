@@ -23,6 +23,8 @@ pub const HOST: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 9);
 /// The ICMP id of its pings.
 pub const ECHO_ID: u16 = 0x4750;
 const PAYLOAD: usize = 56;
+/// What [`DeviceKnobs::growth`] adds to it stays below this.
+const GROWTH: usize = 1100;
 const POLL: Duration = Duration::from_millis(5);
 
 /// A ping that came back.
@@ -78,6 +80,14 @@ pub fn ping(ping: u64) -> Echo {
     seq: ping as u16,
     payload,
   }
+}
+
+/// [`ping`], `growth` bytes longer than the one before.
+fn grown_ping(number: u64, growth: usize) -> Echo {
+  let mut echo = ping(number);
+  let more = (number as usize).wrapping_mul(growth) % GROWTH;
+  echo.payload.resize(PAYLOAD + more, 0xa5);
+  echo
 }
 
 impl Device {
@@ -159,7 +169,7 @@ fn send_pings(shared: &Shared, tun: &UnixDatagram, knobs: &DeviceKnobs) {
     }
     // Logged before it leaves, so that its answer finds it.
     shared.log.lock().unwrap().sent.push(at);
-    if tun.send(&ping(number).packet()).is_ok() {
+    if tun.send(&grown_ping(number, knobs.growth).packet()).is_ok() {
       number += 1;
     } else {
       shared.log.lock().unwrap().sent.pop();
@@ -202,7 +212,7 @@ mod tests {
     let (tun, device) = UnixDatagram::pair().unwrap();
     let knobs = DeviceKnobs {
       interval: Duration::from_millis(5),
-      quiet: Vec::new(),
+      ..DeviceKnobs::default()
     };
     let start = Instant::now();
     let device = Device::start(device, start, &knobs).unwrap();
@@ -226,5 +236,17 @@ mod tests {
     assert_eq!(log.other, 1);
     assert!(log.answers.iter().all(|answer| answer.received >= answer.sent));
     assert_eq!(log.answers[2].ping, 3);
+  }
+
+  #[test]
+  fn growing_pings_have_every_length_up_to_a_block_and_keep_their_number() {
+    let lengths: std::collections::BTreeSet<usize> = (0..16).map(|n| grown_ping(n, 23).packet().len() % 16).collect();
+    assert_eq!(lengths.len(), 16);
+    for number in 0..200 {
+      let echo = Echo::parse(&grown_ping(number, 23).packet()).unwrap();
+      assert_eq!(echo.payload[..8], number.to_be_bytes());
+      assert!(echo.payload.len() < PAYLOAD + GROWTH);
+    }
+    assert_eq!(grown_ping(9, 0), ping(9));
   }
 }

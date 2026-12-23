@@ -497,6 +497,9 @@ pub struct DeviceKnobs {
   /// Times of the scenario, from and until, in which the device sends no
   /// ping.
   pub quiet: Vec<(Duration, Duration)>,
+  /// How much longer each ping's payload is than the last, up to about 1100
+  /// bytes and then from the start again; 0 for pings of one size.
+  pub growth: usize,
 }
 
 impl Default for DeviceKnobs {
@@ -504,6 +507,7 @@ impl Default for DeviceKnobs {
     DeviceKnobs {
       interval: Duration::from_millis(50),
       quiet: Vec::new(),
+      growth: 0,
     }
   }
 }

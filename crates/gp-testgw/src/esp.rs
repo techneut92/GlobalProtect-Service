@@ -9,6 +9,8 @@ use openssl::{
   symm::{self, Cipher, Crypter, Mode},
 };
 
+use crate::frame;
+
 /// The ESP suites a gateway can choose, as openconnect parses them
 /// (`gpst.c:359-392`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,8 +200,9 @@ impl ReplayWindow {
   }
 }
 
-/// Seals and opens ESP for the gateway. The gateway's own implementation is
-/// [`OpensslEsp`]; a test may plug in another one.
+/// Seals and opens ESP for the gateway, and frames its packets over TLS. The
+/// gateway's own implementation is [`OpensslEsp`]; a test may plug in another
+/// one.
 pub trait EspCodec: Send {
   /// The datagram that carries `inner` under `sa` with `seq` and `iv`, whose
   /// length is the suite's IV length.
@@ -207,6 +210,11 @@ pub trait EspCodec: Send {
 
   /// `datagram`'s contents, after its SPI was found to be `sa`'s.
   fn open(&mut self, sa: &Sa, datagram: &[u8]) -> Result<Opened, OpenError>;
+
+  /// The GPST frame that carries `packet` over TLS.
+  fn frame(&mut self, packet: &[u8]) -> Vec<u8> {
+    frame::data(packet)
+  }
 }
 
 /// ESP on OpenSSL: AES-CBC with a truncated HMAC, MAC over the header and

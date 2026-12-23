@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
   esp::{EspCodec, OpenError, OpensslEsp, ReplayWindow, Sa, Suite},
-  frame::{self, Frame, FrameDecoder},
+  frame::{Frame, FrameDecoder},
   http::{self, HttpRequest},
   icmp::Echo,
   lzo,
@@ -975,7 +975,8 @@ impl GatewayModel {
             echo: Some((echo.id, echo.seq)),
             compressed: false,
           });
-          self.send(conn, frame::data(&echo.reply().packet()));
+          let frame = self.codec.frame(&echo.reply().packet());
+          self.send(conn, frame);
         }
       }
     }
