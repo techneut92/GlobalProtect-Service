@@ -265,14 +265,47 @@ fn expiry(time: &Asn1TimeRef) -> Option<(i64, String)> {
   };
   let left = since(&*Asn1Time::days_from_now(0).ok()?)?;
   let unix = since(&*Asn1Time::from_unix(0).ok()?)?;
-  let weekday = DAYS.get(usize::try_from(unix.div_euclid(DAY).rem_euclid(7)).ok()?)?;
-  // OpenSSL writes "Oct  5 14:30:05 2026 GMT".
-  let text = time.to_string();
-  let parts: Vec<&str> = text.split_whitespace().collect();
-  let [month, day, clock, year, zone] = parts[..] else {
-    return None;
-  };
-  Some((left, format!("{weekday}, {day:0>2} {month} {year} {clock} {zone}")))
+  let (days, second) = (unix.div_euclid(DAY), unix.rem_euclid(DAY));
+  let weekday = DAYS.get(usize::try_from(days.rem_euclid(7)).ok()?)?;
+  let (year, month, day) = date(days);
+  let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+  Some((
+    left,
+    format!("{weekday}, {day:02} {month} {year} {hour:02}:{minute:02}:{second:02} GMT"),
+  ))
+}
+
+/// The year, month and day of the month, `days` after the first of 1970.
+fn date(mut days: i64) -> (i64, &'static str, i64) {
+  const MONTHS: [(&str, i64); 12] = [
+    ("Jan", 31),
+    ("Feb", 28),
+    ("Mar", 31),
+    ("Apr", 30),
+    ("May", 31),
+    ("Jun", 30),
+    ("Jul", 31),
+    ("Aug", 31),
+    ("Sep", 30),
+    ("Oct", 31),
+    ("Nov", 30),
+    ("Dec", 31),
+  ];
+  // After 400 years the calendar repeats itself.
+  const CYCLE: i64 = 146_097;
+  let mut year = 1970 + 400 * days.div_euclid(CYCLE);
+  days = days.rem_euclid(CYCLE);
+  loop {
+    let leap = i64::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+    for (month, length) in MONTHS {
+      let length = length + if month == "Feb" { leap } else { 0 };
+      if days < length {
+        return (year, month, days + 1);
+      }
+      days -= length;
+    }
+    year += 1;
+  }
 }
 /// What the signer of one handshake did. The engine learns from it why the
 /// handshake failed, and never asks a token twice that refused the PIN.
@@ -448,6 +481,14 @@ mod tests {
     let (left, date) = expiry(&time).unwrap();
     assert_eq!(date, "Tue, 29 Feb 2000 00:00:00 GMT");
     assert!(left < 0);
+    for (text, shown) in [
+      ("19691231235959Z", "Wed, 31 Dec 1969 23:59:59 GMT"),
+      ("20991231235959Z", "Thu, 31 Dec 2099 23:59:59 GMT"),
+      ("21000301000000Z", "Mon, 01 Mar 2100 00:00:00 GMT"),
+      ("99991231235959Z", "Fri, 31 Dec 9999 23:59:59 GMT"),
+    ] {
+      assert_eq!(expiry(&Asn1Time::from_str(text).unwrap()).unwrap().1, shown);
+    }
   }
 
   #[test]
