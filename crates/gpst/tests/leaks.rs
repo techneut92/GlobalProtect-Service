@@ -1,7 +1,5 @@
 //! An attempt leaves nothing behind, however it ends. A process of its own,
 //! as it counts what the whole process has.
-// It counts what Linux shows of a process in /proc.
-#![cfg(unix)]
 
 #[allow(dead_code)]
 #[path = "l3/logs.rs"]
@@ -10,16 +8,23 @@ mod logs;
 #[path = "l3/support.rs"]
 mod support;
 
-use std::{fs, io::ErrorKind, process::Command, sync::Arc, thread};
+use std::{fs, sync::Arc, thread};
+#[cfg(unix)]
+use std::{io::ErrorKind, process::Command};
 
 use gp_testgw::{
   Certificates, Conns, Fault, Gateway, RequestKind, Setup, Suite,
   proxy::{Proxy, ProxyFault, ProxyKind, ProxySetup},
 };
-use gpst::{ConnectEnd, Network, Transport, Tunnel};
+#[cfg(unix)]
+use gpst::Network;
+use gpst::{ConnectEnd, Transport, Tunnel};
+#[cfg(windows)]
+use gpst::{ScriptReason, ScriptStatus};
 use support::{Run, Script, Seen, client, wait};
 
-/// The descriptors, threads and children of this process.
+/// The descriptors, threads and children of this process. On Windows the
+/// descriptors are handles, and no attempt starts a child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
   descriptors: usize,
@@ -27,6 +32,7 @@ struct Held {
   children: usize,
 }
 
+#[cfg(unix)]
 fn held() -> Held {
   let count = |path: &str| fs::read_dir(path).unwrap().count();
   let children = fs::read_dir("/proc/self/task").unwrap().map(|task| {
@@ -42,6 +48,50 @@ fn held() -> Held {
     children: children.sum(),
     descriptors: count("/proc/self/fd"),
     threads: count("/proc/self/task"),
+  }
+}
+
+#[cfg(windows)]
+fn held() -> Held {
+  use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+  use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    System::{
+      Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+      },
+      Threading::{GetCurrentProcess, GetProcessHandleCount},
+    },
+  };
+
+  let mut handles = 0;
+  // SAFETY: the handle of this process is always valid, and the call writes one
+  // number.
+  let counted = unsafe { GetProcessHandleCount(GetCurrentProcess(), &raw mut handles) };
+  assert_ne!(counted, 0, "{}", std::io::Error::last_os_error());
+
+  // SAFETY: takes numbers only.
+  let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+  assert_ne!(snapshot, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+  // SAFETY: the handle is ours, and is closed here only.
+  let _closes = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+  // It has the threads of the whole system.
+  let mut thread = THREADENTRY32 {
+    dwSize: size_of::<THREADENTRY32>() as u32,
+    ..THREADENTRY32::default()
+  };
+  let mut threads = 0;
+  // SAFETY: the snapshot is open, and the entry tells its size.
+  let mut more = unsafe { Thread32First(snapshot, &raw mut thread) };
+  while more != 0 {
+    threads += usize::from(thread.th32OwnerProcessID == std::process::id());
+    // SAFETY: as above.
+    more = unsafe { Thread32Next(snapshot, &raw mut thread) };
+  }
+  Held {
+    descriptors: handles as usize,
+    threads,
+    children: 0,
   }
 }
 
@@ -104,14 +154,20 @@ fn attempts(certificates: &Arc<Certificates>, how: usize) {
   });
   stop(run);
 
-  let hip = gateway(Setup::tls_only().fault(Fault::HipReportNeeded));
-  let wrapper = Script::new("echo $$ > \"$DIR/pid\"; sleep 60");
-  let run = Run::start(&hip, |spec, _| spec.hip = Some(wrapper.hip()));
-  run.wait("the wrapper", || (!wrapper.read("pid").is_empty()).then_some(()));
-  stop(run);
+  #[cfg(unix)]
+  {
+    let hip = gateway(Setup::tls_only().fault(Fault::HipReportNeeded));
+    let wrapper = Script::new("echo $$ > \"$DIR/pid\"; sleep 60");
+    let run = Run::start(&hip, |spec, _| spec.hip = Some(wrapper.hip()));
+    run.wait("the wrapper", || (!wrapper.read("pid").is_empty()).then_some(()));
+    stop(run);
+  }
 
-  // Up, once with a script and once with a program.
+  // Up, once with a script and once with a program, which Windows does not have.
+  #[cfg(unix)]
   let script = Script::new("true");
+  #[cfg(windows)]
+  let script = Script::new(|_, _| ScriptStatus::Exited(0));
   for (setup, transport) in [
     (Setup::esp(Suite::Aes128Gcm16), Transport::Esp),
     (Setup::tls_only(), Transport::Tls),
@@ -119,9 +175,19 @@ fn attempts(certificates: &Arc<Certificates>, how: usize) {
     let gateway = gateway(setup);
     let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
     stop_up(run, transport);
-    let program = "exec sleep 60".to_owned();
-    let run = Run::start(&gateway, |spec, _| spec.network = Network::Script { program });
-    stop_up(run, transport);
+    #[cfg(windows)]
+    {
+      let reasons = script.take();
+      let first = reasons.iter().take(2);
+      assert!(first.eq(&[ScriptReason::PreInit, ScriptReason::Connect]), "{reasons:?}");
+      assert_eq!(reasons.last(), Some(&ScriptReason::Disconnect));
+    }
+    #[cfg(unix)]
+    {
+      let program = "exec sleep 60".to_owned();
+      let run = Run::start(&gateway, |spec, _| spec.network = Network::Script { program });
+      stop_up(run, transport);
+    }
     // One that never runs.
     let (spec, hooks, _device) = client(&gateway, gateway.port());
     drop(Tunnel::with_test_hooks(spec, hooks).unwrap());
@@ -129,6 +195,7 @@ fn attempts(certificates: &Arc<Certificates>, how: usize) {
 }
 
 /// That [`held`] counts one more of each.
+#[cfg(unix)]
 fn counts() {
   let before = held();
   let file = fs::File::open("/dev/null").unwrap();
@@ -152,6 +219,24 @@ fn counts() {
     };
     (held() == more).then_some(())
   });
+  drop(go_on);
+  thread.join().unwrap();
+  support::wait("the same as before", || (held() == before).then_some(()));
+}
+
+#[cfg(windows)]
+fn counts() {
+  let before = held();
+  let file = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+  let descriptors = before.descriptors + 1;
+  assert_eq!(held(), Held { descriptors, ..before });
+  drop(file);
+
+  let (go_on, wait) = std::sync::mpsc::channel::<()>();
+  let thread = thread::spawn(move || {
+    let _ = wait.recv();
+  });
+  support::wait("a thread more", || (held().threads == before.threads + 1).then_some(()));
   drop(go_on);
   thread.join().unwrap();
   support::wait("the same as before", || (held() == before).then_some(()));

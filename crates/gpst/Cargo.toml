@@ -39,6 +39,9 @@ gpapi = { path = "../gpapi", features = ["test-support"] }
 gp-testgw = { path = "../gp-testgw" }
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+
 [[test]]
 name = "l3"
 path = "tests/l3/main.rs"

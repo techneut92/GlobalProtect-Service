@@ -1,11 +1,10 @@
-//! An attempt against gp-testgw on loopback, with one end of a socketpair for
-//! its tun device.
+//! An attempt against gp-testgw on loopback, with one end of a pair of sockets
+//! for its tun device.
 
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 use std::{
-  fs,
   net::SocketAddr,
-  os::unix::{fs::PermissionsExt as _, net::UnixDatagram},
-  path::PathBuf,
   sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -14,8 +13,17 @@ use std::{
   time::{Duration, Instant},
 };
 
-use gp_testgw::{Device, Gateway, RequestKind, certs::HOST, scenario::DeviceKnobs};
-use gpst::{ConnectEnd, HipWrapper, Limits, Network, Spec, TestHooks, Transport, Tunnel, VpnSessionInfo};
+use gp_testgw::{
+  Device, Gateway, RequestKind,
+  certs::HOST,
+  device::{TunSocket, pair},
+  scenario::DeviceKnobs,
+};
+#[cfg(unix)]
+use gpst::HipWrapper;
+use gpst::{ConnectEnd, Limits, Network, Spec, TestHooks, Transport, Tunnel, VpnSessionInfo};
+#[cfg(windows)]
+use gpst::{Env, ScriptReason, ScriptStatus, Setup};
 use log::Level;
 use rustls::pki_types::CertificateDer;
 
@@ -43,7 +51,7 @@ pub enum Seen {
 pub struct Run {
   pub tunnel: Arc<Tunnel>,
   /// The other end of the tun device.
-  pub device: UnixDatagram,
+  pub device: TunSocket,
   name: String,
   thread: Option<JoinHandle<ConnectEnd>>,
   seen: Arc<Mutex<Vec<Seen>>>,
@@ -72,13 +80,17 @@ pub fn wait<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
 
 /// A client of the gateway that listens on `port`, by its name, which only
 /// trusts the CA of `gateway`. A script is run only when `change` gives one.
-pub fn client(gateway: &Gateway, port: u16) -> (Spec, TestHooks, UnixDatagram) {
-  let (ours, theirs) = UnixDatagram::pair().unwrap();
+pub fn client(gateway: &Gateway, port: u16) -> (Spec, TestHooks, TunSocket) {
+  let (ours, theirs) = pair().unwrap();
   let network = Network::Injected {
     fd: ours.into(),
     script: None,
   };
-  let spec = Spec::new(format!("{HOST}:{port}"), COOKIE, network);
+  let mut spec = Spec::new(format!("{HOST}:{port}"), COOKIE, network);
+  if cfg!(windows) {
+    // Loopback there names an MTU beyond any packet.
+    spec.mtu = 1400;
+  }
   let hooks = TestHooks {
     roots: Some(vec![CertificateDer::from(gateway.certificates().ca_der())]),
     resolve: Some(Arc::new(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]))),
@@ -94,12 +106,12 @@ impl Run {
     Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device)
   }
 
-  pub fn of(tunnel: Tunnel, device: UnixDatagram) -> Run {
+  pub fn of(tunnel: Tunnel, device: TunSocket) -> Run {
     Run::again(Arc::new(tunnel), device)
   }
 
   /// Another attempt of a tunnel.
-  pub fn again(tunnel: Arc<Tunnel>, device: UnixDatagram) -> Run {
+  pub fn again(tunnel: Arc<Tunnel>, device: TunSocket) -> Run {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("attempt-{}", COUNT.fetch_add(1, Ordering::Relaxed));
     logs::keep(&name);
@@ -129,6 +141,7 @@ impl Run {
   }
 
   /// How long the thread of the attempt has run on a processor.
+  #[cfg(unix)]
   pub fn processor_time(&self) -> Duration {
     for task in fs::read_dir("/proc/self/task").unwrap() {
       let task = task.unwrap().path();
@@ -266,11 +279,13 @@ pub fn quick(limits: &mut Limits) {
 }
 
 /// A script of the test, which ends with its directory.
+#[cfg(unix)]
 pub struct Script {
   pub dir: tempfile::TempDir,
   pub path: PathBuf,
 }
 
+#[cfg(unix)]
 impl Script {
   /// `body` for `/bin/sh`, where `$DIR` is a directory of its own.
   pub fn new(body: &str) -> Script {
@@ -293,6 +308,7 @@ impl Script {
   }
 }
 
+#[cfg(unix)]
 impl Script {
   /// Makes it the vpnc-script of an injected device.
   pub fn beside(&self, network: &mut Network) {
@@ -309,5 +325,46 @@ impl Script {
       // SAFETY: getuid cannot fail.
       uid: unsafe { libc::getuid() },
     }
+  }
+}
+
+#[cfg(windows)]
+type Body = Box<dyn Fn(ScriptReason, &Env) -> ScriptStatus + Send + Sync>;
+
+/// What a test does in the place of the vpnc-script, and what it was asked.
+#[cfg(windows)]
+pub struct Script {
+  body: Body,
+  reasons: Mutex<Vec<ScriptReason>>,
+}
+
+#[cfg(windows)]
+impl Script {
+  pub fn new(body: impl Fn(ScriptReason, &Env) -> ScriptStatus + Send + Sync + 'static) -> Arc<Script> {
+    Arc::new(Script {
+      body: Box::new(body),
+      reasons: Mutex::default(),
+    })
+  }
+
+  /// Makes it the setup of an injected device.
+  pub fn beside(self: &Arc<Self>, network: &mut Network) {
+    let Network::Injected { script, .. } = network else {
+      panic!("no injected device");
+    };
+    *script = Some(Arc::clone(self) as _);
+  }
+
+  /// Takes the reasons of the runs so far, in their order.
+  pub fn take(&self) -> Vec<ScriptReason> {
+    std::mem::take(&mut self.reasons.lock().unwrap())
+  }
+}
+
+#[cfg(windows)]
+impl Setup for Script {
+  fn run(&self, reason: ScriptReason, env: &Env) -> ScriptStatus {
+    self.reasons.lock().unwrap().push(reason);
+    (self.body)(reason, env)
   }
 }
