@@ -289,7 +289,7 @@ jobs:
         name: artifact-gp-rpm-amd64
         path: rpms
     - name: Install backend (dnf resolves deps)
-      run: dnf -y install ./rpms/globalprotect-openconnect-dw-*.x86_64.rpm dbus-daemon systemd
+      run: dnf -y install ./rpms/globalprotect-openconnect-dw-*.x86_64.rpm binutils dbus-daemon systemd
     - name: Verify the install
       run: |
         set -eux
@@ -300,6 +300,7 @@ jobs:
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
         if rpm -ql globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
         gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+        gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
     - name: rpm-ostree checks
       run: |
         set -e
@@ -339,7 +340,7 @@ jobs:
       run: |
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y ./debs/globalprotect-openconnect-dw*amd64.deb dbus-daemon systemd
+        apt-get install -y ./debs/globalprotect-openconnect-dw*amd64.deb binutils dbus-daemon systemd
     - name: Verify the install
       run: |
         set -eux
@@ -350,6 +351,7 @@ jobs:
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
         if dpkg -L globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
         gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+        gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
 
   # Upgrade over a resident backend, in a container with a system bus of its
   # own: an idle 1.6.1 is replaced, one with a connection up is left running.
