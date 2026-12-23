@@ -19,9 +19,9 @@ const OTHER_APP: &str = "2";
 /// The connection of `UID + 1`.
 const OTHERS_APP: &str = "3";
 
+/// On this thread alone, so that [`settle`] lets every task run.
 fn block_on<F: Future>(future: F) -> F::Output {
-  tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(2)
+  tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()
     .unwrap()
