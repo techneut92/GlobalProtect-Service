@@ -5,7 +5,7 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   ffi::OsString,
   fmt,
-  time::UNIX_EPOCH,
+  time::{Duration, UNIX_EPOCH},
 };
 
 use gp_testgw::RequestKind;
@@ -67,7 +67,10 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
       });
     }
   };
-  let (their_requests, our_requests) = agreed(theirs, ours, sequences);
+  let (mut their_requests, our_requests) = agreed(theirs, ours, sequences);
+  if their_requests.len() > our_requests.len() && gave_up_at_once(theirs) {
+    their_requests.pop();
+  }
   differ(
     Part::Requests,
     "requests",
@@ -225,6 +228,21 @@ fn sequences(run: &Run) -> Vec<(f64, Vec<RequestKind>)> {
   accepted.zip(run.records.requests_per_connection()).collect()
 }
 
+/// Whether the last connection is one that the client closed as it opened it,
+/// for want of time, and ended. openconnect does that after a request that got
+/// no answer, and the gateway sees such a connection only now and then.
+fn gave_up_at_once(run: &Run) -> bool {
+  const AT_ONCE: Duration = Duration::from_millis(50);
+  let (Some(connection), Some((_, end))) = (run.records.connections.last(), &run.measures.end) else {
+    return false;
+  };
+  let closed = connection.closed_by_client;
+  connection.requests.is_empty()
+    && connection.handshake.is_none()
+    && closed.is_some_and(|closed| closed <= connection.accepted + AT_ONCE)
+    && *end <= connection.accepted + AT_ONCE
+}
+
 fn transports(run: &Run) -> Vec<(f64, Transport)> {
   let reported = run.transports.iter();
   reported.map(|(at, transport)| (at.as_secs_f64(), *transport)).collect()
@@ -347,7 +365,7 @@ pub fn given(environment: &[(OsString, OsString)]) -> BTreeMap<String, OsString>
 
 #[cfg(test)]
 mod tests {
-  use std::time::{Duration, Instant};
+  use std::time::Instant;
 
   use gp_testgw::{
     device::Answer,
@@ -534,6 +552,45 @@ mod tests {
     run.transports.pop();
     run.measures.end = Some(("Exited(-22)".to_owned(), secs(10.0)));
     assert_eq!(parts(&run), [Part::Requests], "how a client ends is compared");
+  }
+
+  /// Only openconnect's, only the last one, and only if it is that short.
+  #[test]
+  fn a_connection_given_up_at_the_end_may_be_missing() {
+    let ended = |client, more: Option<Connection>| {
+      let mut run = a_run(client);
+      run.measures.end = Some(("Exited(-5)".to_owned(), secs(9.51)));
+      run.records.connections.extend(more);
+      run
+    };
+    let short = Connection {
+      accepted: secs(9.5),
+      closed_by_client: Some(secs(9.5)),
+      ..Connection::default()
+    };
+    let ours = ended(Client::Engine, None);
+    let theirs = |connection: &Connection| ended(Client::Openconnect, Some(connection.clone()));
+    assert_eq!(differences(&theirs(&short), &ours), []);
+    let found = |theirs: &Run, ours: &Run| -> Vec<Part> {
+      let found = differences(theirs, ours);
+      found.into_iter().map(|difference| difference.part).collect()
+    };
+    let openconnect = ended(Client::Openconnect, None);
+    let engine = ended(Client::Engine, Some(short.clone()));
+    assert_eq!(found(&openconnect, &engine), [Part::Requests], "the engine's own");
+    assert_eq!(found(&theirs(&short), &engine), [], "both");
+    let others: [fn(&mut Connection); 5] = [
+      |connection| connection.closed_by_client = None,
+      |connection| connection.closed_by_client = Some(secs(9.6)),
+      |connection| connection.handshake = Some(secs(9.5)),
+      |connection| connection.requests = vec![request(9.5, RequestKind::Logout, 4000)],
+      |connection| (connection.accepted, connection.closed_by_client) = (secs(9.4), Some(secs(9.4))),
+    ];
+    for (index, change) in others.into_iter().enumerate() {
+      let mut other = short.clone();
+      change(&mut other);
+      assert_eq!(found(&theirs(&other), &ours), [Part::Requests], "change {index}");
+    }
   }
 
   /// The end of the login counts from the start of each run.
