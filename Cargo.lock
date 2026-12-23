@@ -990,8 +990,8 @@ name = "gp-testgw"
 version = "1.8.0"
 dependencies = [
  "gpapi",
- "libc",
  "openssl",
+ "socket2",
  "tunnel-types",
 ]
 
@@ -1162,6 +1162,7 @@ dependencies = [
  "sha1",
  "sha2 0.11.3",
  "tunnel-types",
+ "windows-sys 0.101.0",
  "xml",
  "zeroize",
 ]

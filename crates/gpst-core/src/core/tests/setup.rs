@@ -210,11 +210,14 @@ fn what_the_engine_cannot_serve_ends_the_first_handshake_with_its_name() {
   assert_eq!(end.connect_end(), tunnel_types::ConnectEnd::Exited(-95));
   assert_eq!(
     rig.last_error(),
-    Some(
-      "The native tunnel engine cannot serve this gateway: no common TLS version. To connect, choose the openconnect \
-       engine in the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with \
-       this gateway in its gateways line if there is one"
-    )
+    Some(if cfg!(windows) {
+      "The native tunnel engine cannot serve this gateway: no common TLS version. On Windows there is no other \
+         engine. Report the gateway at https://github.com/techneut92/GlobalProtect-Service/issues"
+    } else {
+      "The native tunnel engine cannot serve this gateway: no common TLS version. To connect, choose the \
+         openconnect engine in the app. If the app makes no choice, set engine = openconnect in \
+         /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one"
+    })
   );
   assert_eq!(rig.events, []);
 

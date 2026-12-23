@@ -1382,6 +1382,8 @@ on openconnect is refused, and nothing goes past the proxy:
   settings. A client certificate in a file works with RSA, P-256, P-384 and
   Ed25519 keys there, not with P-521. OpenSSL, which reads the files, is built
   from source for Windows.
+- **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
+  it runs on Windows too, as do the tests of `crates/gpst-core`.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `.cargo/config.toml` (new) links the C runtime of Windows statically.

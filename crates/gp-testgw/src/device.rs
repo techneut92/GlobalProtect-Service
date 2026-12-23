@@ -1,10 +1,9 @@
 //! The device behind the tunnel: it pings a host behind the gateway through
-//! the client's tun, here one end of a socketpair, and logs every answer.
+//! the client's tun, here one end of [`pair`], and logs every answer.
 
 use std::{
   io,
   net::{IpAddr, Ipv4Addr},
-  os::unix::net::UnixDatagram,
   sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -14,6 +13,28 @@ use std::{
 };
 
 use crate::{icmp::Echo, scenario::DeviceKnobs};
+
+/// An end of the pair of sockets that stands in for a tun.
+#[cfg(unix)]
+pub type TunSocket = std::os::unix::net::UnixDatagram;
+/// Windows has no datagrams on Unix sockets, so there it is UDP on loopback.
+#[cfg(windows)]
+pub type TunSocket = std::net::UdpSocket;
+
+/// Two sockets, each with what the other sends.
+#[cfg(unix)]
+pub fn pair() -> io::Result<(TunSocket, TunSocket)> {
+  TunSocket::pair()
+}
+
+#[cfg(windows)]
+pub fn pair() -> io::Result<(TunSocket, TunSocket)> {
+  let one = TunSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+  let other = TunSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+  one.connect(other.local_addr()?)?;
+  other.connect(one.local_addr()?)?;
+  Ok((one, other))
+}
 
 /// The device's address in the tunnel, as the default configuration gives
 /// it.
@@ -93,7 +114,7 @@ fn grown_ping(number: u64, growth: usize) -> Echo {
 impl Device {
   /// Pings through `tun` every `knobs.interval`, but in its quiet times,
   /// counting time from `start`.
-  pub fn start(tun: UnixDatagram, start: Instant, knobs: &DeviceKnobs) -> io::Result<Device> {
+  pub fn start(tun: TunSocket, start: Instant, knobs: &DeviceKnobs) -> io::Result<Device> {
     tun.set_read_timeout(Some(POLL))?;
     tun.set_write_timeout(Some(POLL))?;
     let receiver = tun.try_clone()?;
@@ -153,7 +174,7 @@ impl Drop for Device {
   }
 }
 
-fn send_pings(shared: &Shared, tun: &UnixDatagram, knobs: &DeviceKnobs) {
+fn send_pings(shared: &Shared, tun: &TunSocket, knobs: &DeviceKnobs) {
   let mut next = Instant::now();
   let mut number = 0;
   while !shared.stop.load(Ordering::Relaxed) {
@@ -177,7 +198,7 @@ fn send_pings(shared: &Shared, tun: &UnixDatagram, knobs: &DeviceKnobs) {
   }
 }
 
-fn receive_answers(shared: &Shared, tun: &UnixDatagram) {
+fn receive_answers(shared: &Shared, tun: &TunSocket) {
   let mut buffer = vec![0; 65536];
   while !shared.stop.load(Ordering::Relaxed) {
     let Ok(len) = tun.recv(&mut buffer) else {
@@ -209,7 +230,7 @@ mod tests {
   /// The far end of the tun answers every ping, and drops one in three.
   #[test]
   fn the_device_logs_each_answer_with_its_round_trip() {
-    let (tun, device) = UnixDatagram::pair().unwrap();
+    let (tun, device) = pair().unwrap();
     let knobs = DeviceKnobs {
       interval: Duration::from_millis(5),
       ..DeviceKnobs::default()

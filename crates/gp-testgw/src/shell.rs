@@ -6,7 +6,6 @@ use std::{
   env,
   io::{self, Read, Write},
   net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
-  os::fd::{AsRawFd, FromRawFd, OwnedFd},
   sync::{
     Arc, Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
@@ -24,6 +23,7 @@ use openssl::{
     ClientHelloResponse, ErrorCode, HandshakeError, Ssl, SslAcceptor, SslAlert, SslMethod, SslOptions, SslVersion,
   },
 };
+use socket2::{Domain, SockRef, Socket, Type};
 
 use crate::{
   certs::Certificates,
@@ -38,11 +38,11 @@ use crate::{
 const POLL: Duration = Duration::from_millis(5);
 /// The receive buffer of the gateway's connections when it stops reading a
 /// tunnel, so that the client's writes stall soon.
-const SMALL_RCVBUF: libc::c_int = 4096;
+const SMALL_RCVBUF: usize = 4096;
 /// The receive buffer of the gateway's UDP socket, as far as the kernel
 /// allows it. After an outage a client sends some 250 packets at once, more
 /// than the default holds.
-const UDP_RCVBUF: libc::c_int = 1024 * 1024;
+const UDP_RCVBUF: usize = 1024 * 1024;
 /// More than the plaintext of one TLS record.
 const READ_BUFFER: usize = 17 * 1024;
 /// How long the connection that fills a full listener's queue may take. It
@@ -64,16 +64,16 @@ struct ConnSlot {
 }
 
 /// A listening port whose state the model sets. The port stays the
-/// gateway's in every state: sockets with `SO_REUSEPORT` share it, and a
+/// gateway's in every state: sockets of [`bound_socket`] share it, and a
 /// bound socket that does not listen holds it while nothing listens.
 struct Listener {
   address: Ipv4Addr,
   port: u16,
   state: ListenerState,
   socket: Option<TcpListener>,
-  placeholder: Option<OwnedFd>,
+  placeholder: Option<Socket>,
   filler: Option<TcpStream>,
-  rcvbuf: Option<libc::c_int>,
+  rcvbuf: Option<usize>,
   /// The TLS side of a connection, by its number.
   acceptor: Acceptor,
 }
@@ -96,7 +96,7 @@ pub struct Parts {
 }
 
 impl Listener {
-  fn new(address: Ipv4Addr, acceptor: Acceptor, rcvbuf: Option<libc::c_int>) -> Listener {
+  fn new(address: Ipv4Addr, acceptor: Acceptor, rcvbuf: Option<usize>) -> Listener {
     let socket = listening_socket((address, 0).into(), rcvbuf);
     Listener {
       address,
@@ -118,16 +118,16 @@ impl Listener {
     let placeholder = self
       .placeholder
       .take()
-      .unwrap_or_else(|| reuseport_socket(address, self.rcvbuf));
+      .unwrap_or_else(|| bound_socket(address, self.rcvbuf));
     self.socket = None;
     self.filler = None;
     match state {
       ListenerState::Open => self.socket = Some(listening_socket(address, self.rcvbuf)),
       ListenerState::Full => {
         // With a backlog of 0 the kernel queues one connection, and drops
-        // the SYN of the next.
-        let socket = reuseport_socket(address, self.rcvbuf);
-        listen(&socket, 0);
+        // the SYN of the next. Windows refuses the next one, after 2 s.
+        let socket = bound_socket(address, self.rcvbuf);
+        socket.listen(0).unwrap();
         self.socket = Some(TcpListener::from(socket));
         self.filler = TcpStream::connect_timeout(&address, FILLER_TIMEOUT).ok();
       }
@@ -138,100 +138,32 @@ impl Listener {
 }
 
 /// A TCP socket on `address` that takes connections and shares its port, as
-/// [`reuseport_socket`] does.
-pub(crate) fn listening_socket(address: SocketAddr, rcvbuf: Option<libc::c_int>) -> TcpListener {
-  let socket = reuseport_socket(address, rcvbuf);
-  listen(&socket, 128);
+/// [`bound_socket`] does.
+pub(crate) fn listening_socket(address: SocketAddr, rcvbuf: Option<usize>) -> TcpListener {
+  let socket = bound_socket(address, rcvbuf);
+  socket.listen(128).unwrap();
   let socket = TcpListener::from(socket);
   socket.set_nonblocking(true).unwrap();
   socket
 }
 
-/// A TCP socket on `address` with `SO_REUSEPORT`, bound, not listening.
-pub(crate) fn reuseport_socket(address: SocketAddr, rcvbuf: Option<libc::c_int>) -> OwnedFd {
-  // SAFETY: a new socket this function owns.
-  let socket = unsafe {
-    let family = if address.is_ipv4() {
-      libc::AF_INET
-    } else {
-      libc::AF_INET6
-    };
-    let fd = libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-    assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
-    OwnedFd::from_raw_fd(fd)
-  };
-  set_option(&socket, libc::SO_REUSEPORT, 1);
+/// A TCP socket on `address`, bound, not listening, that lets others of this
+/// kind have the same port.
+pub(crate) fn bound_socket(address: SocketAddr, rcvbuf: Option<usize>) -> Socket {
+  let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).unwrap();
+  #[cfg(unix)]
+  socket.set_reuse_port(true).unwrap();
+  // Windows has no SO_REUSEPORT. This option does there what that one does here.
+  #[cfg(windows)]
+  socket.set_reuse_address(true).unwrap();
   if let Some(rcvbuf) = rcvbuf {
-    set_option(&socket, libc::SO_RCVBUF, rcvbuf);
+    socket.set_recv_buffer_size(rcvbuf).unwrap();
   }
-  let bound = match address {
-    SocketAddr::V4(address) => bind(
-      &socket,
-      &libc::sockaddr_in {
-        sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: address.port().to_be(),
-        sin_addr: libc::in_addr {
-          s_addr: u32::from(*address.ip()).to_be(),
-        },
-        sin_zero: [0; 8],
-      },
-    ),
-    SocketAddr::V6(address) => bind(
-      &socket,
-      &libc::sockaddr_in6 {
-        sin6_family: libc::AF_INET6 as libc::sa_family_t,
-        sin6_port: address.port().to_be(),
-        sin6_flowinfo: 0,
-        sin6_addr: libc::in6_addr {
-          s6_addr: address.ip().octets(),
-        },
-        sin6_scope_id: 0,
-      },
-    ),
-  };
-  bound.unwrap_or_else(|error| panic!("bind to {address}: {error}"));
+  socket
+    .bind(&address.into())
+    .unwrap_or_else(|error| panic!("bind to {address}: {error}"));
   socket
 }
-
-/// Binds `socket` to `address`, a C socket address of the socket's family.
-fn bind<T>(socket: &OwnedFd, address: &T) -> io::Result<()> {
-  // SAFETY: a socket the caller owns, and an address that lives across the
-  // call and is as long as it says.
-  let bound = unsafe {
-    libc::bind(
-      socket.as_raw_fd(),
-      (address as *const T).cast(),
-      size_of::<T>() as libc::socklen_t,
-    )
-  };
-  if bound == 0 {
-    Ok(())
-  } else {
-    Err(io::Error::last_os_error())
-  }
-}
-
-fn set_option(socket: &impl AsRawFd, name: libc::c_int, value: libc::c_int) {
-  let size = size_of::<libc::c_int>() as libc::socklen_t;
-  // SAFETY: a socket the caller owns, and a value that lives across the call.
-  let set = unsafe {
-    libc::setsockopt(
-      socket.as_raw_fd(),
-      libc::SOL_SOCKET,
-      name,
-      (&raw const value).cast(),
-      size,
-    )
-  };
-  assert_eq!(set, 0, "setsockopt: {}", io::Error::last_os_error());
-}
-
-fn listen(socket: &OwnedFd, backlog: libc::c_int) {
-  // SAFETY: a socket the caller owns.
-  let listening = unsafe { libc::listen(socket.as_raw_fd(), backlog) };
-  assert_eq!(listening, 0, "listen: {}", io::Error::last_os_error());
-}
-
 struct State {
   model: GatewayModel,
   conns: Vec<ConnSlot>,
@@ -371,7 +303,7 @@ impl Gateway {
       listeners.push(Listener::new(address, second, None));
     }
     let udp = UdpSocket::bind((address, 0)).unwrap();
-    set_option(&udp, libc::SO_RCVBUF, UDP_RCVBUF);
+    SockRef::from(&udp).set_recv_buffer_size(UDP_RCVBUF).unwrap();
     udp.set_read_timeout(Some(POLL)).unwrap();
     let addresses = Addresses {
       port: listeners[0].port,
@@ -568,6 +500,8 @@ fn accept(shared: &Arc<Shared>) {
           continue;
         };
         accepted = true;
+        // On Windows it does not wait either, as the listener.
+        stream.set_nonblocking(false).unwrap();
         let conn = state.conns.len();
         let acceptor = (listener.acceptor)(conn);
         let (commands, received) = mpsc::channel();
@@ -681,6 +615,29 @@ fn is_timeout(error: &io::Error) -> bool {
   matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+/// A socket whose reads end after [`POLL`], for OpenSSL, which tries again
+/// after `WouldBlock` alone. Windows says `TimedOut`.
+struct Polled(TcpStream);
+
+impl Read for Polled {
+  fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+    self.0.read(buffer).map_err(|error| match error.kind() {
+      io::ErrorKind::TimedOut if cfg!(windows) => io::ErrorKind::WouldBlock.into(),
+      _ => error,
+    })
+  }
+}
+
+impl Write for Polled {
+  fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+    self.0.write(data)
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    self.0.flush()
+  }
+}
+
 /// Reads the header of the ClientHello, reports it, and answers nothing.
 fn hold(shared: &Shared, conn: usize, mut stream: TcpStream, commands: &Receiver<Command>) {
   let mut header = [0; 5];
@@ -707,13 +664,13 @@ fn hold(shared: &Shared, conn: usize, mut stream: TcpStream, commands: &Receiver
 }
 
 fn tls(shared: &Shared, conn: usize, stream: TcpStream, commands: &Receiver<Command>, acceptor: &SslAcceptor) {
-  let mut handshake = acceptor.accept(stream);
+  let mut handshake = acceptor.accept(Polled(stream));
   let mut stream = loop {
     match handshake {
       Ok(stream) => break stream,
       Err(HandshakeError::WouldBlock(mid)) => {
         if shared.stopped() || matches!(commands.try_recv(), Ok(Command::Close)) {
-          let _ = mid.get_ref().shutdown(Shutdown::Both);
+          let _ = mid.get_ref().0.shutdown(Shutdown::Both);
           return;
         }
         handshake = mid.handshake();
@@ -737,7 +694,7 @@ fn tls(shared: &Shared, conn: usize, stream: TcpStream, commands: &Receiver<Comm
           }
         }
         Ok(Command::Close) => {
-          let _ = stream.get_ref().shutdown(Shutdown::Both);
+          let _ = stream.get_ref().0.shutdown(Shutdown::Both);
           return;
         }
         Ok(Command::StopReading) => reading = false,
@@ -766,14 +723,14 @@ fn tls(shared: &Shared, conn: usize, stream: TcpStream, commands: &Receiver<Comm
         if refused {
           let Some(client_closed) = drain(
             shared,
-            stream.get_ref(),
+            &stream.get_ref().0,
             commands,
             Some(Instant::now() + Duration::from_secs(1)),
           ) else {
             return;
           };
           shared.handle_now(Input::Renegotiation { conn, client_closed });
-          if !client_closed && drain(shared, stream.get_ref(), commands, None).is_none() {
+          if !client_closed && drain(shared, &stream.get_ref().0, commands, None).is_none() {
             return;
           }
         }
