@@ -25,6 +25,10 @@
 - **Client certificate files with a key in the older PEM forms**
   (`BEGIN RSA PRIVATE KEY` and `BEGIN EC PRIVATE KEY`) work, encrypted or not,
   and the certificates in the file can be in any order.
+- **`gpauth --proxy http://host:port`,** or `socks5://host:port`, asks the portal
+  for the sign-in page through a proxy. A user name and password for it go into
+  a file that `--proxy-credentials` names. The browser follows its own proxy
+  settings.
 
 ### Changed
 

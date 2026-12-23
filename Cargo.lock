@@ -1054,6 +1054,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tunnel-types",
+ "uzers",
 ]
 
 [[package]]
