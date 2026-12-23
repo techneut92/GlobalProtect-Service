@@ -29,6 +29,16 @@ const MTU_MIN: u32 = 576;
 /// openconnect's `openconnect_set_dpd` makes 2 of 1.
 const DPD_MIN: u32 = 2;
 
+/// openconnect's name for a system, its `platname`: the version it reports
+/// when none is set (`openconnect_get_gp_os_version`, `oc/library.c`).
+fn platform(client_os: ClientOs) -> &'static str {
+  match client_os {
+    ClientOs::Linux => "linux",
+    ClientOs::Windows => "win",
+    ClientOs::Mac => "mac-intel",
+  }
+}
+
 /// The settings of a [`Tunnel`](crate::Tunnel).
 pub struct Spec {
   /// A host name or address, with a port when it is not 443, and with or
@@ -38,7 +48,7 @@ pub struct Spec {
   pub cookie: String,
   pub user_agent: String,
   pub client_os: ClientOs,
-  /// The name of the client's system when None, as openconnect sends it.
+  /// openconnect's name of the client's system when None, as it sends it.
   pub os_version: Option<String>,
   pub client_version: Option<String>,
   pub host_id: Option<String>,
@@ -234,7 +244,7 @@ impl Checked {
         port,
         user_agent,
         client_os,
-        os_version: os_version.unwrap_or_else(|| client_os.name().to_owned()),
+        os_version: os_version.unwrap_or_else(|| platform(client_os).to_owned()),
         app_version: client_version.unwrap_or_else(|| CLIENT_VERSION.to_owned()),
         host_id,
         ipv6: !disable_ipv6,
@@ -483,7 +493,7 @@ mod tests {
     assert_eq!((core.host.as_str(), core.port), ("gw.example.com", 443));
     assert_eq!(
       (core.os_version.as_str(), core.app_version.as_str()),
-      ("Linux", "6.3.0-33")
+      ("linux", "6.3.0-33")
     );
     assert_eq!((core.mtu, core.dpd), (None, None));
     assert_eq!(core.reconnect_timeout, Duration::from_secs(300));
@@ -520,7 +530,10 @@ mod tests {
     });
     let checked = checked.unwrap();
     let core = &checked.core;
-    assert_eq!((core.os_version.as_str(), core.app_version.as_str()), ("Mac", "6.2"));
+    assert_eq!(
+      (core.os_version.as_str(), core.app_version.as_str()),
+      ("mac-intel", "6.2")
+    );
     assert_eq!(core.host_id.as_deref(), Some("id"));
     assert_eq!((core.mtu, core.dpd), (Some(576), Some(2)));
     assert!(!core.ipv6 && !core.esp);
