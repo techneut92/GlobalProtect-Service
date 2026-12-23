@@ -334,6 +334,9 @@ impl<'a> ConnectHandler<'a> {
       );
     }
 
+    #[cfg(target_os = "linux")]
+    self.needs_no_proxy()?;
+
     self.latest_key_password.replace(self.args.key_password.clone());
 
     loop {

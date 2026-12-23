@@ -56,9 +56,14 @@ impl Front {
 }
 
 fn front_with(uid: Option<u32>, remember: bool) -> Front {
+  front_on(uid, remember, fake::no_settings())
+}
+
+/// On a machine with `settings`, which the fake sign-in does not read.
+fn front_on(uid: Option<u32>, remember: bool, settings: Anchor) -> Front {
   let rig = fake::rig(remember);
   let uid = Arc::new(Mutex::new(uid));
-  let core = Core::new(rig.machine.clone(), Gate::Fixed(Arc::clone(&uid)), false);
+  let core = Core::new(rig.machine.clone(), Gate::Fixed(Arc::clone(&uid)), false, settings);
   Front {
     v5: Service1::new(Arc::clone(&core)),
     v6: Service2::new(Arc::clone(&core)),
@@ -245,6 +250,7 @@ fn an_undecided_check_holds_the_idle_exit_off_for_a_while() {
       rig.machine.clone(),
       Gate::Prompt(Arc::clone(&answered), Some(UID)),
       false,
+      fake::no_settings(),
     );
     let v5 = Service1::new(Arc::clone(&core));
     quiet(&core.activity, IDLE_EXIT);
@@ -326,7 +332,12 @@ fn in_session_mode_the_services_own_user_may_stop_it() {
     // SAFETY: geteuid cannot fail.
     let own = unsafe { libc::geteuid() };
     let uid = Arc::new(Mutex::new(Some(own)));
-    let core = Core::new(rig.machine.clone(), Gate::Fixed(Arc::clone(&uid)), true);
+    let core = Core::new(
+      rig.machine.clone(),
+      Gate::Fixed(Arc::clone(&uid)),
+      true,
+      fake::no_settings(),
+    );
     let v5 = Service1::new(Arc::clone(&core));
     let msg = call(STOP_IF_IDLE);
     if own != 0 {
@@ -877,6 +888,69 @@ fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
   });
 }
 
+/// Nor one past the proxy of `tunnel.conf`, which cannot be used yet either.
+/// The attempts are in `auth_flow`.
+#[test]
+fn a_probe_on_a_machine_with_a_proxy_is_refused() {
+  keep_log();
+  let refusal = "Cannot use the proxy in /etc/gpservice/tunnel.conf: ";
+  for (text, mode, why) in [
+    (
+      "proxy = http://canary-proxy.example.com:3128\n",
+      0o644,
+      Some("this version cannot connect through one yet"),
+    ),
+    (
+      "engine = native\nproxy = http://canary-proxy.example.com\n",
+      0o644,
+      Some("its host has to be followed by a port from 1 to 65535 and nothing else"),
+    ),
+    // The controls: a file that names none, and one that is not trusted.
+    ("engine = native\n", 0o644, None),
+    ("proxy = http://canary-proxy.example.com:3128\n", 0o666, None),
+  ] {
+    let (_root, settings) = fake::settings_file(text, mode);
+    let portal = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = portal.local_addr().unwrap().to_string();
+    let asked = Arc::<AtomicUsize>::default();
+    let count = Arc::clone(&asked);
+    // It hangs up on every request.
+    std::thread::spawn(move || while portal.accept().map(|_| count.fetch_add(1, Ordering::SeqCst)).is_ok() {});
+    let mut of_v6: serde_json::Value = serde_json::from_str(&v6_probe()).unwrap();
+    of_v6["target"]["server"] = address.as_str().into();
+    of_v6["target"]["clientCertificate"] = json!(null);
+    let mut of_v5: serde_json::Value = serde_json::from_str(&v5_probe("")).unwrap();
+    of_v5["server"] = address.into();
+    of_v5["certificate"] = json!(null);
+    block_on(async {
+      let front = front_on(Some(UID), false, settings);
+      let msg = call("Probe");
+      let reply = front.v6.probe(msg.header(), of_v6.to_string()).await.unwrap();
+      let gp_protocol::ProbeReply::Error { failure } = serde_json::from_str(&reply).unwrap() else {
+        panic!("{text}: {reply}");
+      };
+      let after_v6 = asked.load(Ordering::SeqCst);
+      let reply = front.v5.probe(msg.header(), of_v5.to_string()).await.unwrap();
+      let v5::ProbeReply::Error { message, .. } = serde_json::from_str(&reply).unwrap() else {
+        panic!("{text}: {reply}");
+      };
+      let after_v5 = asked.load(Ordering::SeqCst);
+      match why {
+        Some(why) => {
+          assert_eq!((failure.kind, &failure.detail), (FailureKind::Internal, &message));
+          assert_eq!(message, format!("{refusal}{why}"));
+          assert_eq!(after_v5, 0, "{text}: the portal was asked");
+        }
+        None => {
+          assert!(0 < after_v6 && after_v6 < after_v5, "{text}: {failure:?}, {message}");
+          assert_eq!(failure.kind, FailureKind::Network);
+        }
+      }
+    });
+  }
+  assert_eq!(logged("canary-"), [""; 0]);
+}
+
 /// Never a connection past the proxy the request names.
 #[test]
 fn a_request_with_a_proxy_is_refused() {
@@ -1214,7 +1288,12 @@ impl Drop for PrivateBus {
 /// The service on a private bus, over the fakes.
 async fn service_on(bus: &PrivateBus, rig: &Rig) -> Arc<Core> {
   let conn = bus.connect().await;
-  let core = Core::new(rig.machine.clone(), Gate::Session(conn.clone()), true);
+  let core = Core::new(
+    rig.machine.clone(),
+    Gate::Session(conn.clone()),
+    true,
+    fake::no_settings(),
+  );
   serve(&conn, &core).await.unwrap();
   tokio::spawn(watch_controller(conn.clone(), Arc::clone(&core)));
   let broadcasting = Arc::clone(&core);

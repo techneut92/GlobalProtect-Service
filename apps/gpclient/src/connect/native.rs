@@ -41,6 +41,16 @@ impl From<EngineArg> for Engine {
 }
 
 impl ConnectHandler<'_> {
+  /// Fails while `tunnel.conf` names a proxy: nothing here connects through
+  /// one yet, and neither a request nor the tunnel may go past it.
+  pub(super) fn needs_no_proxy(&self) -> anyhow::Result<()> {
+    let warnings = settings_file::refuse_proxy(&self.files.settings).map_err(anyhow::Error::msg)?;
+    for warning in warnings {
+      warn!("{warning}");
+    }
+    Ok(())
+  }
+
   /// The engine for `gateway`: of `--engine`, else of `tunnel.conf`, else the
   /// default, with the file's `native = off` above all.
   pub(super) fn choose_engine(&self, gateway: &str) -> Choice {

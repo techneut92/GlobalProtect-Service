@@ -1213,16 +1213,50 @@ pub(crate) mod fake {
   //! An [`AuthFlow`] and a [`Tunnel`] a test drives step by step.
 
   use std::collections::HashSet;
+  use std::fs::{self, Permissions};
+  use std::os::unix::fs::PermissionsExt;
 
   use gp_protocol::{
     ClientCertificate, ClientOs, ClientProfile, GatewayMode, IpPreference, SsoMode, Target, TunnelOptions,
   };
+  use tempfile::TempDir;
   use tokio::sync::Mutex as AsyncMutex;
+  use tunnel_types::settings_file::Anchor;
 
   use super::*;
 
   pub(crate) const SAML_SENTINEL: &str = "SAMLRequest-SENTINEL-0451";
   pub(crate) const SECRET_SENTINELS: &[&str] = &["cookie-ABCDEF", "hunter2-pw", "S3cr3t-PIN-4711"];
+
+  /// Where a machine without a `tunnel.conf` has none.
+  pub(crate) fn no_settings() -> Anchor {
+    Anchor {
+      root: "/nonexistent".into(),
+      owner: 0,
+    }
+  }
+
+  /// A machine with `text` as its `tunnel.conf`, which has `mode`.
+  pub(crate) fn settings_file(text: &str, mode: u32) -> (TempDir, Anchor) {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("etc/gpservice");
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("tunnel.conf");
+    fs::write(&file, text).unwrap();
+    for (path, mode) in [
+      (root.path().to_path_buf(), 0o755),
+      (root.path().join("etc"), 0o755),
+      (directory, 0o755),
+      (file, mode),
+    ] {
+      fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+    let anchor = Anchor {
+      root: root.path().into(),
+      owner: uzers::get_effective_uid(),
+    };
+    (root, anchor)
+  }
 
   /// What the fake sign-in does next.
   #[derive(Debug, Clone)]

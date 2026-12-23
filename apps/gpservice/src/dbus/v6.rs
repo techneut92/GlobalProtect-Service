@@ -116,7 +116,12 @@ impl Service2 {
     let reply = self
       .core
       .tokio
-      .spawn(crate::auth_flow::probe_target(target, caller, probing))
+      .spawn(crate::auth_flow::probe_target(
+        target,
+        caller,
+        self.core.settings.clone(),
+        probing,
+      ))
       .await
       .map_err(|e| V6Error::ZBus(zbus::Error::Failure(format!("probe task failed: {e}"))))?;
     json(&reply)

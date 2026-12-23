@@ -372,6 +372,35 @@ fn a_gateway_the_engine_cannot_serve_is_an_error_with_its_line() {
   assert_eq!(records.count(RequestKind::Getconfig), 0);
 }
 
+/// Neither a request nor the tunnel goes past the proxy of `tunnel.conf`,
+/// which cannot be used yet.
+#[test]
+fn a_machine_with_a_proxy_gets_no_connection() {
+  let gateway = gateway_without_a_common_suite();
+  for (settings, why) in [
+    (
+      "engine = native\nproxy = http://proxy.example.com:3128\n",
+      "this version cannot connect through one yet",
+    ),
+    (
+      "engine = native\nproxy = proxy.example.com:3128\n",
+      "it does not start with http:// or socks5://",
+    ),
+  ] {
+    let ended = Client::start(&gateway.url(), &[], Some(settings), None).ended();
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.output);
+    let line = format!("Error: Cannot use the proxy in /etc/gpservice/tunnel.conf: {why}\n");
+    assert!(ended.output.contains(&line), "{}", ended.output);
+    assert!(!ended.output.contains("proxy.example.com"), "{}", ended.output);
+    assert_eq!(gateway.records().requests_per_connection().len(), 0);
+  }
+
+  // The same file without the line gets as far as the engine.
+  let ended = Client::start(&gateway.url(), &[], Some("engine = native\n"), None).ended();
+  assert!(ended.output.contains("cannot serve this gateway"), "{}", ended.output);
+  assert!(gateway.records().requests_per_connection().len() >= 3);
+}
+
 #[test]
 fn a_refused_certificate_is_an_error_and_another_end_is_none_on_both_engines() {
   let ca = Arc::new(issue("Test CA", (-1, 30), None, true));

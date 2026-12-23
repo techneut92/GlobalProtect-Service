@@ -33,8 +33,9 @@ use gpapi::portal::{
   can_use_external_browser, prelogin, retrieve_config,
 };
 use gpapi::utils::host_utils;
-use log::{info, warn};
+use log::{error, info, warn};
 use tokio::sync::oneshot;
+use tunnel_types::settings_file::{self, Anchor};
 
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
 use crate::client_identity::{ClientIdentity, RefusedPin};
@@ -115,22 +116,44 @@ impl ProbeFailed for ProbeReply {
   }
 }
 
+/// Fails while `tunnel.conf` names a proxy: nothing here connects through one
+/// yet, and neither a request nor a tunnel may go past it.
+fn needs_no_proxy(settings: &Anchor) -> Result<(), Failure> {
+  let warnings = settings_file::refuse_proxy(settings).map_err(|why| {
+    error!("{why}");
+    failure::of(FailureKind::Internal, &why, None)
+  })?;
+  for warning in warnings {
+    warn!("{warning}");
+  }
+  Ok(())
+}
+
 /// The v5 `Probe`: the 1.6.1 prelogin, within [`PROBE_TIMEOUT`]. `probing`
 /// goes with the probe's thread, which a blocking token call can keep past
 /// the reply.
-pub(crate) async fn probe(req: v5::ProbeRequest, vetted: Vetted, probing: Probing) -> v5::ProbeReply {
+pub(crate) async fn probe(req: v5::ProbeRequest, vetted: Vetted, settings: Anchor, probing: Probing) -> v5::ProbeReply {
   let server = req.server.clone();
   probe_within(&PROBES, PROBE_TIMEOUT, &server, probing, move || async move {
-    v5_prelogin_reply(&req, &vetted).await
+    match needs_no_proxy(&settings) {
+      Ok(()) => v5_prelogin_reply(&req, &vetted).await,
+      Err(failure) => v5::ProbeReply::Error {
+        message: failure.detail,
+        cert_needed: false,
+      },
+    }
   })
   .await
 }
 
 /// The v6 `Probe` of a checked target, within [`PROBE_LIMIT`].
-pub(crate) async fn probe_target(target: Target, caller: Caller, probing: Probing) -> ProbeReply {
+pub(crate) async fn probe_target(target: Target, caller: Caller, settings: Anchor, probing: Probing) -> ProbeReply {
   let server = target.server.clone();
   probe_within(&PROBES, PROBE_LIMIT, &server, probing, move || async move {
-    prelogin_reply(&target, caller).await
+    match needs_no_proxy(&settings) {
+      Ok(()) => prelogin_reply(&target, caller).await,
+      Err(failure) => ProbeReply::Error { failure },
+    }
   })
   .await
 }
@@ -473,7 +496,10 @@ impl TunnelSession for GatewaySession {
 }
 
 /// The sign-in of the v6 `ConnectAuth` and of the v5 one, converted.
-pub(crate) struct GatewayAuth;
+pub(crate) struct GatewayAuth {
+  /// Where `tunnel.conf` is.
+  pub(crate) settings: Anchor,
+}
 
 impl AuthFlow for GatewayAuth {
   type Session = GatewaySession;
@@ -484,6 +510,7 @@ impl AuthFlow for GatewayAuth {
     input: &'a AttemptInput,
   ) -> BoxFuture<'a, Result<Signed<GatewaySession>, Failure>> {
     Box::pin(async move {
+      needs_no_proxy(&self.settings)?;
       match &input.request {
         Request::GatewayCookie {
           gateway,
@@ -1666,17 +1693,28 @@ mod tests {
   struct Rig {
     machine: Machine,
     events: Events,
-    _log: SharedLog,
+    log: SharedLog,
+  }
+
+  /// The sign-in of a machine without a `tunnel.conf`.
+  fn unconfigured() -> GatewayAuth {
+    GatewayAuth {
+      settings: fake::no_settings(),
+    }
   }
 
   fn rig() -> Rig {
+    rig_with(unconfigured())
+  }
+
+  fn rig_with(auth: GatewayAuth) -> Rig {
     let log = SharedLog::default();
     let tunnel = FakeTunnel::new(Arc::clone(&log));
     let events = Arc::clone(&tunnel.events);
     Rig {
-      machine: Machine::new(GatewayAuth, tunnel),
+      machine: Machine::new(auth, tunnel),
       events,
-      _log: log,
+      log,
     }
   }
 
@@ -2697,9 +2735,9 @@ mod tests {
     let tunnel = VpnTunnel::with(Arc::new(engines), Arc::clone(&host) as _);
     Joined {
       rig: Rig {
-        machine: Machine::new(GatewayAuth, tunnel),
+        machine: Machine::new(unconfigured(), tunnel),
         events: Events::default(),
-        _log: SharedLog::default(),
+        log: SharedLog::default(),
       },
       openconnect,
       host,
@@ -2742,6 +2780,80 @@ mod tests {
       LOGOUT => Answer::Ok(String::new()),
       _ => Answer::Refused,
     })
+  }
+
+  /// Nothing goes past the proxy of `tunnel.conf`, which cannot be used yet:
+  /// no attempt of either protocol asks the portal, or starts a tunnel with the
+  /// cookie it came with. The probes are in `dbus`.
+  #[test]
+  fn an_attempt_on_a_machine_with_a_proxy_fails_before_its_first_request() {
+    let given = || {
+      let vetted = Vetted {
+        certificate: None,
+        sslkey: None,
+        vpnc_script: None,
+        csd_wrapper: None,
+        uid: CALLER,
+        ignore_tls_errors: false,
+      };
+      Request::GatewayCookie {
+        portal: "vpn.example.com".to_string(),
+        gateway: fake::gateway(1),
+        gateways: vec![fake::gateway(1)],
+        tunnel: Box::new(TunnelSpec::new(
+          "gw1.example.com",
+          Secret::new("authcookie=GIVEN"),
+          vetted,
+        )),
+      }
+    };
+    for (text, mode, why) in [
+      (
+        "proxy = socks5://proxy.example.com:1080\n",
+        0o644,
+        Some("this version cannot connect through one yet"),
+      ),
+      (
+        "proxy = https://proxy.example.com:3128\n",
+        0o644,
+        Some("it does not start with http:// or socks5://"),
+      ),
+      // The controls: a file that names none, and one that is not trusted.
+      ("engine = openconnect\n", 0o644, None),
+      ("proxy = socks5://proxy.example.com:1080\n", 0o666, None),
+    ] {
+      let (_root, settings) = fake::settings_file(text, mode);
+      runtime().block_on(async {
+        let gateway = gateway("COOKIE");
+        let portal = portal(&[&gateway.url]);
+        let inputs = [
+          input(sign_in(&portal.url, GatewayMode::Ask), false),
+          input(sign_in(&portal.url, GatewayMode::Ask), true),
+          AttemptInput {
+            request: given(),
+            flags: AttemptFlags { v5: true },
+            caller: Caller { uid: CALLER },
+          },
+        ];
+        for (at, input) in inputs.into_iter().enumerate() {
+          let rig = rig_with(GatewayAuth {
+            settings: settings.clone(),
+          });
+          rig.machine.begin(input).unwrap();
+          match why {
+            Some(why) => {
+              let failure = rig.failure().await;
+              assert_eq!(failure.kind, FailureKind::Internal);
+              let said = format!("Cannot use the proxy in /etc/gpservice/tunnel.conf: {why}");
+              assert_eq!((failure.detail, failure.server), (said, None));
+              assert!(rig.log.lock().unwrap().starts.is_empty(), "{text}, {at}");
+            }
+            None => drop(rig.connected().await),
+          }
+        }
+        assert_eq!(portal.seen(PRELOGIN).len(), if why.is_some() { 0 } else { 2 }, "{text}");
+      });
+    }
   }
 
   /// The whole path of a protocol 6 `ConnectAuth`: the sign-in against the

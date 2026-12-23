@@ -8,6 +8,7 @@ use gpapi::logger;
 use gpapi::utils::{redact::Redaction, shutdown_signal};
 use log::{info, warn};
 use tokio::sync::mpsc;
+use tunnel_types::settings_file::Anchor;
 
 use crate::attempt::Machine;
 use crate::auth_flow::GatewayAuth;
@@ -60,7 +61,10 @@ impl Cli {
 
     let tunnel = VpnTunnel::new();
     let resumer = tunnel.resumer();
-    let machine = Machine::new(GatewayAuth, tunnel);
+    let auth = GatewayAuth {
+      settings: Anchor::system(),
+    };
+    let machine = Machine::new(auth, tunnel);
     // Resume-from-sleep watcher on logind, which only the system bus has.
     if !session {
       tokio::spawn(crate::sleep_monitor::run(resumer));

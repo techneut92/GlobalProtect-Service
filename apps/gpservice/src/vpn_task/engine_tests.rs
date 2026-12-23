@@ -807,23 +807,15 @@ fn the_client_certificate_reaches_the_native_engine_with_its_user() {
   }
 }
 
-/// The settings in `text` as a file of `owner` with `mode`.
+/// The settings in `text` as a file with `mode`, of another owner than root if
+/// `owner_differs`.
 fn settings_in(text: Option<&str>, mode: u32, owner_differs: bool) -> EngineSettings {
-  let root = tempfile::tempdir().unwrap();
-  let dir = root.path().join("etc/gpservice");
-  fs::create_dir_all(&dir).unwrap();
-  for dir in [root.path(), &root.path().join("etc"), &dir] {
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
-  }
-  if let Some(text) = text {
-    let file = dir.join("tunnel.conf");
-    fs::write(&file, text).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-  }
-  read_engine_settings(&Anchor {
-    root: root.path().into(),
-    owner: uzers::get_current_uid() + u32::from(owner_differs),
-  })
+  let Some(text) = text else {
+    return read_engine_settings(&fake::no_settings());
+  };
+  let (_root, mut anchor) = fake::settings_file(text, mode);
+  anchor.owner += u32::from(owner_differs);
+  read_engine_settings(&anchor)
 }
 
 /// The tunnel options of a request with this engine and this rekey policy.

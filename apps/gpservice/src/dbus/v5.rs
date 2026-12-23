@@ -161,7 +161,12 @@ impl Service1 {
     let reply = self
       .core
       .tokio
-      .spawn(crate::auth_flow::probe(request, vetted, probing))
+      .spawn(crate::auth_flow::probe(
+        request,
+        vetted,
+        self.core.settings.clone(),
+        probing,
+      ))
       .await
       .map_err(|e| fdo::Error::Failed(format!("probe task failed: {e}")))?;
     serde_json::to_string(&reply).map_err(|e| fdo::Error::Failed(e.to_string()))
