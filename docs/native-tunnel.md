@@ -1538,7 +1538,7 @@ The rest is the same in both. Every refusal is -EIO, so it ends a first setup an
 | Phase | Place | Password |
 |---|---|---|
 | 1 | `proxy` in `tunnel.conf` (§4.5), for gpservice and gpclient; `gpclient connect --proxy URL` goes first | `/etc/gpservice/proxy-credentials` (`username = ...`, `password = ...`), owned by root and closed to group and others; for `--proxy`, a file named with `--proxy-credentials PATH`, owned by the caller or root |
-| 2 | `Target.proxy` in gp-protocol 1.8.0, so that the GUI's probe of the portal goes through it as well as the sign-in and the tunnel, and a field in the GUI (§4.8); a request's proxy goes before the file's | `Secret` in the protocol, the keyring in the GUI |
+| 2 | `Target.proxy` in gp-protocol 1.8.0, so that the GUI's probe of the portal goes through it as well as the sign-in and the tunnel, and a field in the GUI (§4.8); a request's proxy goes before the file's | `Secret` in the protocol, the identity vault in the GUI |
 
 A URL with a user name or password in it is refused in every place, with a line that points to the credentials file and does not repeat the URL. §7.5 has the rules for the password.
 
@@ -1812,6 +1812,8 @@ pub struct Failure { /* the 1.7.0 fields */ #[serde(default)] pub unsupported: O
 pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsupported: Option<String> }   // §4.7
 ```
 
+`gp_protocol::features` names what a backend can do within its protocol version: `TUNNEL_ENGINE` (`tunnelEngine`) for the engine and the rekey policy, and `PROXY` (`proxy`). gpservice lists the names it supports in a new property `Features` (`as`) beside `ProtocolRange` on `GPService2`. A backend without the property has none of them. A version number would not do: a test build carries the one of the last release.
+
 **Compatibility.** `PROTOCOL_MIN` and `PROTOCOL_MAX` stay 6.
 
 - On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because no type has `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
@@ -1821,10 +1823,10 @@ pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsuppo
 
 **The GUI** (gp-client, a pull request in that repository) gets, in one pull request:
 
-- "Tunnel engine: default / native / openconnect" in the connection settings of an identity, where the default sends no value. It shows the option only when the backend's version reads the field, and it shows the running engine in the connection details;
+- "Tunnel engine: default / native / openconnect" in the connection settings of an identity, where the default sends no value. It shows the option only when the backend lists `tunnelEngine`, and it shows the running engine in the connection details;
 - the rekey policy beside it: "default / as openconnect / at the session's lifetime / every N minutes / off", from 1 to 1440 minutes, where the default sends no value. Only the native engine uses it, so it is off while the identity asks for openconnect, and a line under it says so;
 - the warning of §4.7, in each of its languages, in the window and as a notification, and the notice for a gateway that automatic mode skipped for such a reason;
-- a proxy field in the same settings, with the password in the keyring, and the proxy for its sign-in window (§3.19).
+- a proxy field in the same settings, with the password beside the identity's other secrets, and the proxy for its sign-in window (§3.19). The field shows when the backend lists `proxy`, or when the identity has a proxy. An identity with a proxy does not connect through a backend that does not list it, which would connect past the proxy: the attempt ends before the first call, with a text that says to update the backend.
 
 The rekey policy started as a diagnostic for #85, and an identity can set it too, like the engine. If one policy proves better for everyone, it also becomes the engine's default.
 
@@ -2546,7 +2548,7 @@ A make-before-break login, where gpservice signs in again before the session end
 | 11b | `test/86/proxy` | `gp_testgw::proxy` (§8.3); a `proxy` option in the openconnect crate's builder, used by the tests only so far; openconnect's baseline of the `proxy_*` rows. No engine code | the `proxy_*` rows for openconnect (`#[ignore]`) | a baseline per row; no password in any recorded line |
 | 11c | `feat/86/proxy` | §3.19, phase 1: `Proxy` in tunnel-types; `codec::proxy` and the fuzz target `proxy_answer`; the engine's connections; the patch of openconnect for X2, X4 and the length of the gateway's name (§3.19), with the vectors and baselines recorded again; the openconnect builder's wiring in gpservice and gpclient; gpapi's sign-in and `gpauth`; the file's `proxy` line, the credentials file, gpclient's options; the route pin, the reachability probe and the loopback warning | L1, L3 and L5 of §3.19; the `proxy_*` rows for both engines; a new row in which the gateway answers the getconfig of a reconnect through SOCKS5 with a `Location` whose name has 255, 256 and 1100 characters (the last never against openconnect without the patch): from 256 on, an error line and no request to the proxy | with openconnect too, no cookie and no `Location` of the proxy has an effect; every `proxy_*` row passes the rules of §8.6; no password in any log line or argument list; without a setting, no request changes; the earlier L4 rows still pass |
 | | maintainer | the real-gateway stage and the #85 runs (§8.11) | | the exit criteria of §8.11 |
-| 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository) with the engine, the rekey policy, the proxy and `unsupported` on `Failure` and `SkippedGateway`; both pins to `=1.8.0`; the request's engine and rekey policy in the order of §4.6; the reason kept in automatic mode (§4.7); `ConnectedInfo.engine`; in gp-client the warning of §4.7, the engine option, the rekey policy, the proxy field and the proxy of its sign-in window | protocol round trips both ways between 1.7 and 1.8, a 1.7 GUI reading a failure with `unsupported` included; precedence tests for the engine and the rekey policy, a value out of range included; the L5 rows of §8.9 with `unsupported`; in gp-client, the texts of the warning and the notice in each language, and that no other failure shows them | released together with the GUI |
+| 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository) with the engine, the rekey policy, the proxy and `unsupported` on `Failure` and `SkippedGateway`; both pins to `=1.8.0`; the request's engine and rekey policy in the order of §4.6; the reason kept in automatic mode (§4.7); `ConnectedInfo.engine`; the `Features` property; in gp-client the warning of §4.7, the engine option, the rekey policy, the proxy field and the proxy of its sign-in window | protocol round trips both ways between 1.7 and 1.8, a 1.7 GUI reading a failure with `unsupported` included; precedence tests for the engine and the rekey policy, a value out of range included; the L5 rows of §8.9 with `unsupported`; in gp-client, the texts of the warning and the notice in each language, and that no other failure shows them | released together with the GUI |
 | 13 | `feat/86/native-default` | `Engine::default()` becomes `Native` on Linux; the comments of §4.5; README and changelog (§4.9) | the L5 suite, whose expectations of the default change; the full L4 matrix on the release commit | stage 4 of §4.9 holds: first of all, the maintainer's own test on a real gateway has passed |
 
 **Later, each on its own:**
