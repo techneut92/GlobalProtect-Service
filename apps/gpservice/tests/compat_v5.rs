@@ -1,8 +1,12 @@
 //! The protocol 5 edge (design 3.9 and 3.10): every request of gp-protocol's
 //! frozen v5 samples adapts to a valid protocol 6 request, or is refused as
 //! the design says, and every protocol 6 state projects to JSON that a
-//! protocol 5 client decodes.
+//! protocol 5 client decodes. Also what a protocol 6 client with gp-protocol
+//! 1.7.0 reads and sends, which has none of the fields of 1.8.0.
 
+mod common;
+
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -16,6 +20,7 @@ use gp_protocol::{
 };
 use gpservice::compat_v5::{self, Unadaptable};
 use gpservice::{Credential, Vetted};
+use serde_json::Value;
 
 const CALLER: u32 = 4242;
 const CERTIFICATE: &[u8] = b"CERTIFICATE";
@@ -351,4 +356,79 @@ fn every_state_projects_to_json_a_v5_client_decodes() {
     let decoded: v5::VpnState = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
     assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
   }
+}
+
+/// `value` without the fields that gp-protocol 1.7.0 does not have.
+fn as_in_1_7(value: impl serde::Serialize) -> Value {
+  fn strip(value: &mut Value) {
+    match value {
+      Value::Object(fields) => {
+        for new in ["engine", "rekey", "proxy", "unsupported"] {
+          fields.remove(new);
+        }
+        fields.values_mut().for_each(strip);
+      }
+      Value::Array(entries) => entries.iter_mut().for_each(strip),
+      _ => {}
+    }
+  }
+  let mut value = serde_json::to_value(value).unwrap();
+  strip(&mut value);
+  value
+}
+
+fn every_service_state() -> impl Iterator<Item = ServiceState> {
+  let states = every_state().into_iter();
+  states.map(|state| ServiceState { attempt: 7, state })
+}
+
+#[test]
+fn the_engine_and_its_reason_change_nothing_for_a_v5_client() {
+  let mut changed = 0;
+  for state in every_service_state() {
+    let before: ServiceState = serde_json::from_value(as_in_1_7(&state)).unwrap();
+    changed += usize::from(before != state);
+    let shown = [&before, &state].map(|state| serde_json::to_string(&compat_v5::state(state)).unwrap());
+    assert_eq!(shown[0], shown[1]);
+  }
+  assert_eq!(changed, 8, "the states that have a tunnel or a failure");
+}
+
+/// The fields of `value` and of every object in it.
+fn objects(value: &Value) -> Vec<BTreeSet<&str>> {
+  match value {
+    Value::Object(fields) => {
+      let own = fields.keys().map(String::as_str).collect();
+      let inner = fields.values().flat_map(objects);
+      std::iter::once(own).chain(inner).collect()
+    }
+    Value::Array(entries) => entries.iter().flat_map(objects).collect(),
+    _ => Vec::new(),
+  }
+}
+
+/// 1.7.0 ignores a field it does not know, and needs each one that it writes.
+#[test]
+fn a_1_7_client_finds_its_fields_in_every_state() {
+  let written = common::written_by_1_7_0();
+  let known: BTreeSet<_> = written.iter().flat_map(|(_, value)| objects(value)).collect();
+  let mut more = 0;
+  for state in every_service_state() {
+    let state = serde_json::to_value(&state).unwrap();
+    let theirs = as_in_1_7(&state);
+    for fields in objects(&theirs) {
+      assert!(known.contains(&fields), "{fields:?} in {theirs}");
+    }
+    more += objects(&state).iter().filter(|fields| !known.contains(*fields)).count();
+  }
+  assert!(more > 0, "no state has a new field");
+}
+
+#[test]
+fn a_request_of_a_1_7_client_names_no_engine() {
+  let written = common::request_of_1_7_0();
+  let read: ConnectAuthRequest = serde_json::from_value(written.clone()).unwrap();
+  assert_eq!((read.tunnel.engine, read.tunnel.rekey), (None, None));
+  assert_eq!(read.target.proxy, None);
+  assert_eq!(as_in_1_7(&read), written);
 }

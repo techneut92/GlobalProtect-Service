@@ -14,6 +14,7 @@ use gp_protocol::{
   AuthCredential, ClientOs, ClientProfile, ConnectAuthRequest, DisconnectReason, FailureKind, GatewayMode,
   IpPreference, Secret, ServiceState, SsoMode, Target, TunnelOptions, VpnState,
 };
+use serde_json::Value;
 use zbus::OwnedVariant;
 
 fn closed_port() -> String {
@@ -162,6 +163,26 @@ fn the_features_are_read_without_starting_anything() {
       seen[0].contains("\"attempt\":1") && seen[0].contains("authenticating"),
       "{seen:?}"
     );
+  });
+}
+
+/// The request that gp-protocol 1.7.0 wrote, without what this machine does
+/// not have.
+#[test]
+fn a_1_7_client_connects() {
+  runtime().block_on(async {
+    let bus = PrivateBus::start();
+    let service = Service::start(&bus, true).await;
+    let gui = bus.connect().await;
+    let mut stream = signals(&gui, V6, "StateChanged").await;
+    let mut request = common::request_of_1_7_0();
+    request["target"]["server"] = closed_port().into();
+    request["target"]["clientCertificate"] = Value::Null;
+    request["tunnel"]["vpncScript"] = Value::Null;
+    call(&gui, V6, "ConnectAuth", &(request.to_string(),)).await.unwrap();
+    let seen = receive(&mut stream, &service, |json| json.contains("\"disconnected\"")).await;
+    let last: ServiceState = serde_json::from_str(seen.last().unwrap()).unwrap();
+    assert_eq!(failed(&last), Some(FailureKind::Network), "{seen:?}");
   });
 }
 

@@ -1,0 +1,1055 @@
+# gp-protocol wire format, protocol 6..=6
+# Generated: UPDATE_WIRE_SNAPSHOT=1 cargo test --test wire_v6
+
+## Secret
+"hunter2-pw"
+
+## SecretBytes
+"Y2VydGlmaWNhdGU6Y29va2llLUFCQ0RFRg=="
+
+## ClientOs::Linux
+"linux"
+
+## ClientOs::Windows
+"windows"
+
+## ClientOs::Mac
+"mac"
+
+## SsoMode::Embedded
+"embedded"
+
+## SsoMode::External
+"external"
+
+## SamlMethod::Redirect
+"REDIRECT"
+
+## SamlMethod::Post
+"POST"
+
+## ClientCertificate::Pkcs11
+{
+  "kind": "pkcs11",
+  "uri": "pkcs11:token=PIV%20Card;id=%03",
+  "pin": "S3cr3t-PIN-4711"
+}
+
+## ClientCertificate::File
+{
+  "kind": "file",
+  "certificate": "Y2VydGlmaWNhdGU6Y29va2llLUFCQ0RFRg==",
+  "key": "a2V5OlMzY3IzdC1QSU4tNDcxMQ==",
+  "keyPassword": "hunter2-pw"
+}
+
+## ClientProfile
+{
+  "os": "linux",
+  "osVersion": "Fedora 44",
+  "userAgent": "PAN GlobalProtect",
+  "clientVersion": null
+}
+
+## Target
+{
+  "server": "vpn.example.com",
+  "asGateway": false,
+  "clientCertificate": {
+    "kind": "pkcs11",
+    "uri": "pkcs11:token=PIV%20Card;id=%03",
+    "pin": "S3cr3t-PIN-4711"
+  },
+  "ignoreTlsErrors": false,
+  "profile": {
+    "os": "linux",
+    "osVersion": "Fedora 44",
+    "userAgent": "PAN GlobalProtect",
+    "clientVersion": null
+  },
+  "sso": "embedded"
+}
+
+## ProbeRequest
+{
+  "target": {
+    "server": "vpn.example.com",
+    "asGateway": false,
+    "clientCertificate": {
+      "kind": "pkcs11",
+      "uri": "pkcs11:token=PIV%20Card;id=%03",
+      "pin": "S3cr3t-PIN-4711"
+    },
+    "ignoreTlsErrors": false,
+    "profile": {
+      "os": "linux",
+      "osVersion": "Fedora 44",
+      "userAgent": "PAN GlobalProtect",
+      "clientVersion": null
+    },
+    "sso": "embedded"
+  }
+}
+
+## AuthPrompt::Saml
+{
+  "kind": "saml",
+  "samlRequest": "SAMLRequest=SAML-REQUEST-SENTINEL",
+  "samlMethod": "REDIRECT",
+  "supportsBrowser": true
+}
+
+## AuthPrompt::Password
+{
+  "kind": "password",
+  "usernameLabel": "Username",
+  "passwordLabel": "Password"
+}
+
+## AuthPromptKind::Saml
+"saml"
+
+## AuthPromptKind::Password
+"password"
+
+## ProbeReply::Prompt
+{
+  "kind": "prompt",
+  "prompt": {
+    "kind": "saml",
+    "samlRequest": "SAMLRequest=SAML-REQUEST-SENTINEL",
+    "samlMethod": "REDIRECT",
+    "supportsBrowser": true
+  }
+}
+
+## ProbeReply::Error
+{
+  "kind": "error",
+  "failure": {
+    "kind": {
+      "code": "clientCertificateRequired"
+    },
+    "detail": "received fatal alert: CertificateRequired",
+    "server": "vpn.example.com"
+  }
+}
+
+## AuthCredential::Password
+{
+  "kind": "password",
+  "username": "alice",
+  "password": "hunter2-pw"
+}
+
+## AuthCredential::Saml
+{
+  "kind": "saml",
+  "username": "alice",
+  "preloginCookie": "cookie-ABCDEF",
+  "portalUserauthcookie": "cookie-ABCDEF",
+  "token": "cookie-ABCDEF"
+}
+
+## AuthCredential::SavedSignIn
+{
+  "kind": "savedSignIn",
+  "signIn": {
+    "server": "vpn.example.com",
+    "username": "alice",
+    "hostId": "6f1e3c2a-host",
+    "lastGateway": {
+      "name": "EU-West",
+      "address": "gw1.example.com"
+    },
+    "userAuthCookie": "cookie-ABCDEF",
+    "prelogonUserAuthCookie": "cookie-ABCDEF"
+  }
+}
+
+## SavedSignIn
+{
+  "server": "vpn.example.com",
+  "username": "alice",
+  "hostId": "6f1e3c2a-host",
+  "lastGateway": {
+    "name": "EU-West",
+    "address": "gw1.example.com"
+  },
+  "userAuthCookie": "cookie-ABCDEF",
+  "prelogonUserAuthCookie": "cookie-ABCDEF"
+}
+
+## GatewayMode::Ask
+{
+  "mode": "ask"
+}
+
+## GatewayMode::Auto
+{
+  "mode": "auto"
+}
+
+## GatewayMode::Fixed
+{
+  "mode": "fixed",
+  "address": "gw2.example.com"
+}
+
+## IpPreference::Auto
+"auto"
+
+## IpPreference::Ipv4
+"ipv4"
+
+## IpPreference::Ipv6
+"ipv6"
+
+## TunnelOptions
+{
+  "mtu": 1400,
+  "reconnectTimeoutSecs": 300,
+  "forceDpdSecs": 30,
+  "disableIpv6": true,
+  "noDtls": false,
+  "noXmlpost": false,
+  "localHostname": "workstation",
+  "vpncScript": "/usr/share/vpnc-scripts/vpnc-script",
+  "dnsDomains": [
+    "corp.example.com"
+  ],
+  "hip": true,
+  "gatewayIp": "ipv4",
+  "autoExtendSession": true
+}
+
+## ConnectAuthRequest
+{
+  "target": {
+    "server": "vpn.example.com",
+    "asGateway": false,
+    "clientCertificate": {
+      "kind": "file",
+      "certificate": "Y2VydGlmaWNhdGU6Y29va2llLUFCQ0RFRg==",
+      "key": "a2V5OlMzY3IzdC1QSU4tNDcxMQ==",
+      "keyPassword": "hunter2-pw"
+    },
+    "ignoreTlsErrors": false,
+    "profile": {
+      "os": "linux",
+      "osVersion": "Fedora 44",
+      "userAgent": "PAN GlobalProtect",
+      "clientVersion": null
+    },
+    "sso": "embedded"
+  },
+  "credential": {
+    "kind": "password",
+    "username": "alice",
+    "password": "hunter2-pw"
+  },
+  "gateway": {
+    "mode": "auto"
+  },
+  "rememberSignIn": true,
+  "tunnel": {
+    "mtu": 1400,
+    "reconnectTimeoutSecs": 300,
+    "forceDpdSecs": 30,
+    "disableIpv6": true,
+    "noDtls": false,
+    "noXmlpost": false,
+    "localHostname": "workstation",
+    "vpncScript": "/usr/share/vpnc-scripts/vpnc-script",
+    "dnsDomains": [
+      "corp.example.com"
+    ],
+    "hip": true,
+    "gatewayIp": "ipv4",
+    "autoExtendSession": true
+  }
+}
+
+## PromptAnswer::Mfa
+{
+  "kind": "mfa",
+  "response": "S3cr3t-PIN-4711"
+}
+
+## PromptAnswer::Gateway
+{
+  "kind": "gateway",
+  "address": "gw2.example.com"
+}
+
+## PromptAnswer::GatewayAuto
+{
+  "kind": "gatewayAuto"
+}
+
+## PromptAnswer::Credential
+{
+  "kind": "credential",
+  "credential": {
+    "kind": "password",
+    "username": "alice",
+    "password": "hunter2-pw"
+  }
+}
+
+## PromptAnswer::RefreshPrelogin
+{
+  "kind": "refreshPrelogin"
+}
+
+## Gateway
+{
+  "name": "EU-West",
+  "address": "gw1.example.com"
+}
+
+## ServiceState(Disconnected)
+{
+  "attempt": 0,
+  "state": {
+    "kind": "disconnected",
+    "reason": {
+      "kind": "idle"
+    }
+  }
+}
+
+## ServiceState(Authenticating)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "authenticating",
+    "portal": "vpn.example.com",
+    "step": "gatewayLogin",
+    "gateway": {
+      "name": "EU-West",
+      "address": "gw1.example.com"
+    },
+    "trying": {
+      "index": 2,
+      "total": 3
+    }
+  }
+}
+
+## ServiceState(MfaChallenge)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "mfaChallenge",
+    "promptId": 41,
+    "portal": "vpn.example.com",
+    "gateway": null,
+    "message": "Enter the code from your token"
+  }
+}
+
+## ServiceState(GatewaySelect)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "gatewaySelect",
+    "promptId": 43,
+    "portal": "vpn.example.com",
+    "preferred": "gw1.example.com",
+    "gateways": [
+      {
+        "name": "EU-West",
+        "address": "gw1.example.com"
+      },
+      {
+        "name": "US-East",
+        "address": "gw2.example.com"
+      }
+    ]
+  }
+}
+
+## ServiceState(AuthRequired)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "authRequired",
+    "promptId": 42,
+    "portal": "vpn.example.com",
+    "gateway": {
+      "name": "EU-West",
+      "address": "gw1.example.com"
+    },
+    "promptKind": "saml",
+    "rejected": false
+  }
+}
+
+## ServiceState(Connecting)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "connecting",
+    "portal": "vpn.example.com",
+    "gateway": {
+      "name": "US-East",
+      "address": "gw2.example.com"
+    },
+    "trying": null
+  }
+}
+
+## ServiceState(Connected)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "connected",
+    "info": {
+      "portal": "vpn.example.com",
+      "gateway": {
+        "name": "US-East",
+        "address": "gw2.example.com"
+      },
+      "gateways": [
+        {
+          "name": "EU-West",
+          "address": "gw1.example.com"
+        },
+        {
+          "name": "US-East",
+          "address": "gw2.example.com"
+        }
+      ],
+      "establishedAt": 1900000000000,
+      "session": {
+        "expiresAt": 1900043200,
+        "lifetimeWarning": {
+          "priorSecs": 600,
+          "message": ""
+        },
+        "inactivityWarning": {
+          "priorSecs": 300,
+          "message": "You will be signed out when idle"
+        },
+        "adminLogoutMessage": null,
+        "canExtend": true,
+        "extension": {
+          "kind": "none"
+        }
+      },
+      "tunnel": {
+        "interface": "tun0",
+        "ipv4": {
+          "address": "10.8.0.2",
+          "prefixLength": 32
+        },
+        "ipv6": {
+          "address": "fd00::2",
+          "prefixLength": 128
+        },
+        "gatewayIp": "203.0.113.10",
+        "dns": [
+          "10.8.0.53"
+        ],
+        "searchDomains": [
+          "corp.example.com"
+        ],
+        "splitDns": [
+          "corp.example.com"
+        ],
+        "includedRoutes": [
+          "10.0.0.0/8"
+        ],
+        "excludedRoutes": [
+          "10.99.0.0/16"
+        ],
+        "mtu": 1400,
+        "truncated": false
+      },
+      "transport": "esp",
+      "skipped": [
+        {
+          "gateway": {
+            "name": "EU-West",
+            "address": "gw1.example.com"
+          },
+          "reason": "unreachable"
+        }
+      ],
+      "signIn": "issued"
+    }
+  }
+}
+
+## ServiceState(Reconnecting)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "reconnecting",
+    "info": {
+      "portal": "vpn.example.com",
+      "gateway": {
+        "name": "US-East",
+        "address": "gw2.example.com"
+      },
+      "gateways": [
+        {
+          "name": "EU-West",
+          "address": "gw1.example.com"
+        },
+        {
+          "name": "US-East",
+          "address": "gw2.example.com"
+        }
+      ],
+      "establishedAt": 1900000000000,
+      "session": {
+        "expiresAt": 1900043200,
+        "lifetimeWarning": {
+          "priorSecs": 600,
+          "message": ""
+        },
+        "inactivityWarning": {
+          "priorSecs": 300,
+          "message": "You will be signed out when idle"
+        },
+        "adminLogoutMessage": null,
+        "canExtend": true,
+        "extension": {
+          "kind": "none"
+        }
+      },
+      "tunnel": {
+        "interface": "tun0",
+        "ipv4": {
+          "address": "10.8.0.2",
+          "prefixLength": 32
+        },
+        "ipv6": {
+          "address": "fd00::2",
+          "prefixLength": 128
+        },
+        "gatewayIp": "203.0.113.10",
+        "dns": [
+          "10.8.0.53"
+        ],
+        "searchDomains": [
+          "corp.example.com"
+        ],
+        "splitDns": [
+          "corp.example.com"
+        ],
+        "includedRoutes": [
+          "10.0.0.0/8"
+        ],
+        "excludedRoutes": [
+          "10.99.0.0/16"
+        ],
+        "mtu": 1400,
+        "truncated": false
+      },
+      "transport": "esp",
+      "skipped": [
+        {
+          "gateway": {
+            "name": "EU-West",
+            "address": "gw1.example.com"
+          },
+          "reason": "unreachable"
+        }
+      ],
+      "signIn": "issued"
+    },
+    "retry": 2,
+    "givesUpAt": 1900000600
+  }
+}
+
+## ServiceState(Disconnecting)
+{
+  "attempt": 7,
+  "state": {
+    "kind": "disconnecting",
+    "cancelling": true
+  }
+}
+
+## AuthStep::Prelogin
+"prelogin"
+
+## AuthStep::PortalConfig
+"portalConfig"
+
+## AuthStep::GatewayLogin
+"gatewayLogin"
+
+## AuthStep::SavedSignIn
+"savedSignIn"
+
+## GatewayTry
+{
+  "index": 1,
+  "total": 3
+}
+
+## DisconnectReason::Idle
+{
+  "kind": "idle"
+}
+
+## DisconnectReason::User
+{
+  "kind": "user"
+}
+
+## DisconnectReason::ExternalRequest
+{
+  "kind": "externalRequest"
+}
+
+## DisconnectReason::ControllerLost
+{
+  "kind": "controllerLost"
+}
+
+## DisconnectReason::Failed
+{
+  "kind": "failed",
+  "failure": {
+    "kind": {
+      "code": "serverCertificate",
+      "reason": "expired"
+    },
+    "detail": "invalid peer certificate: Expired",
+    "server": "vpn.example.com"
+  }
+}
+
+## DisconnectReason::Dropped
+{
+  "kind": "dropped",
+  "retries": 9,
+  "failure": {
+    "kind": {
+      "code": "network"
+    },
+    "detail": "connection timed out",
+    "server": "vpn.example.com"
+  }
+}
+
+## DisconnectReason::SessionEnded
+{
+  "kind": "sessionEnded",
+  "message": "Logged out by admin"
+}
+
+## DisconnectReason::SmartCardRemoved
+{
+  "kind": "smartCardRemoved"
+}
+
+## Failure
+{
+  "kind": {
+    "code": "tlsHandshake"
+  },
+  "detail": "received fatal alert: HandshakeFailure",
+  "server": "vpn.example.com"
+}
+
+## FailureKind::ServerCertificate
+{
+  "code": "serverCertificate",
+  "reason": "untrusted"
+}
+
+## FailureKind::TlsHandshake
+{
+  "code": "tlsHandshake"
+}
+
+## FailureKind::ClientCertificateRequired
+{
+  "code": "clientCertificateRequired"
+}
+
+## FailureKind::ClientCertificateRejected
+{
+  "code": "clientCertificateRejected"
+}
+
+## FailureKind::PinIncorrect
+{
+  "code": "pinIncorrect"
+}
+
+## FailureKind::PinLocked
+{
+  "code": "pinLocked"
+}
+
+## FailureKind::PinRejected
+{
+  "code": "pinRejected"
+}
+
+## FailureKind::TokenRemoved
+{
+  "code": "tokenRemoved"
+}
+
+## FailureKind::TokenError
+{
+  "code": "tokenError"
+}
+
+## FailureKind::Network
+{
+  "code": "network"
+}
+
+## FailureKind::PortalRejected
+{
+  "code": "portalRejected"
+}
+
+## FailureKind::GatewayRejected
+{
+  "code": "gatewayRejected"
+}
+
+## FailureKind::SamlRejected
+{
+  "code": "samlRejected",
+  "status": "-1"
+}
+
+## FailureKind::MfaRejected
+{
+  "code": "mfaRejected"
+}
+
+## FailureKind::SavedSignInRejected
+{
+  "code": "savedSignInRejected"
+}
+
+## FailureKind::NoGateways
+{
+  "code": "noGateways"
+}
+
+## FailureKind::GatewayNotOffered
+{
+  "code": "gatewayNotOffered",
+  "address": "gw9.example.com"
+}
+
+## FailureKind::AllGatewaysFailed
+{
+  "code": "allGatewaysFailed",
+  "count": 3
+}
+
+## FailureKind::NonTunnelGateway
+{
+  "code": "nonTunnelGateway"
+}
+
+## FailureKind::Protocol
+{
+  "code": "protocol"
+}
+
+## FailureKind::TunnelFailed
+{
+  "code": "tunnelFailed"
+}
+
+## FailureKind::RequestRejected
+{
+  "code": "requestRejected",
+  "field": "vpncScript"
+}
+
+## FailureKind::Internal
+{
+  "code": "internal"
+}
+
+## FailureKind::FileUnreadable
+{
+  "code": "fileUnreadable",
+  "field": "certificate"
+}
+
+## FailureKind::SignInLoadFailed
+{
+  "code": "signInLoadFailed"
+}
+
+## FailureKind::SignInCrashed
+{
+  "code": "signInCrashed"
+}
+
+## FailureKind::SignInTimedOut
+{
+  "code": "signInTimedOut"
+}
+
+## FailureKind::BackendStopped
+{
+  "code": "backendStopped"
+}
+
+## FailureKind::NotAuthorized
+{
+  "code": "notAuthorized"
+}
+
+## CertificateReason::Untrusted
+"untrusted"
+
+## CertificateReason::Expired
+"expired"
+
+## CertificateReason::NotYetValid
+"notYetValid"
+
+## CertificateReason::HostnameMismatch
+"hostnameMismatch"
+
+## CertificateReason::Invalid
+"invalid"
+
+## RejectedField::VpncScript
+"vpncScript"
+
+## RejectedField::Pkcs11Uri
+"pkcs11Uri"
+
+## RejectedField::Certificate
+"certificate"
+
+## RejectedField::Key
+"key"
+
+## FileField::Certificate
+"certificate"
+
+## FileField::Key
+"key"
+
+## ConnectedInfo
+{
+  "portal": "vpn.example.com",
+  "gateway": {
+    "name": "US-East",
+    "address": "gw2.example.com"
+  },
+  "gateways": [
+    {
+      "name": "EU-West",
+      "address": "gw1.example.com"
+    },
+    {
+      "name": "US-East",
+      "address": "gw2.example.com"
+    }
+  ],
+  "establishedAt": 1900000000000,
+  "session": {
+    "expiresAt": 1900043200,
+    "lifetimeWarning": {
+      "priorSecs": 600,
+      "message": ""
+    },
+    "inactivityWarning": {
+      "priorSecs": 300,
+      "message": "You will be signed out when idle"
+    },
+    "adminLogoutMessage": null,
+    "canExtend": true,
+    "extension": {
+      "kind": "inProgress"
+    }
+  },
+  "tunnel": {
+    "interface": "tun0",
+    "ipv4": {
+      "address": "10.8.0.2",
+      "prefixLength": 32
+    },
+    "ipv6": {
+      "address": "fd00::2",
+      "prefixLength": 128
+    },
+    "gatewayIp": "203.0.113.10",
+    "dns": [
+      "10.8.0.53"
+    ],
+    "searchDomains": [
+      "corp.example.com"
+    ],
+    "splitDns": [
+      "corp.example.com"
+    ],
+    "includedRoutes": [
+      "10.0.0.0/8"
+    ],
+    "excludedRoutes": [
+      "10.99.0.0/16"
+    ],
+    "mtu": 1400,
+    "truncated": false
+  },
+  "transport": "esp",
+  "skipped": [
+    {
+      "gateway": {
+        "name": "EU-West",
+        "address": "gw1.example.com"
+      },
+      "reason": "unreachable"
+    }
+  ],
+  "signIn": "issued"
+}
+
+## TunnelTransport::Negotiating
+"negotiating"
+
+## TunnelTransport::Esp
+"esp"
+
+## TunnelTransport::Tls
+"tls"
+
+## TunnelConfiguration
+{
+  "interface": "tun0",
+  "ipv4": {
+    "address": "10.8.0.2",
+    "prefixLength": 32
+  },
+  "ipv6": {
+    "address": "fd00::2",
+    "prefixLength": 128
+  },
+  "gatewayIp": "203.0.113.10",
+  "dns": [
+    "10.8.0.53"
+  ],
+  "searchDomains": [
+    "corp.example.com"
+  ],
+  "splitDns": [
+    "corp.example.com"
+  ],
+  "includedRoutes": [
+    "10.0.0.0/8"
+  ],
+  "excludedRoutes": [
+    "10.99.0.0/16"
+  ],
+  "mtu": 1400,
+  "truncated": false
+}
+
+## TunnelAddress
+{
+  "address": "10.8.0.2",
+  "prefixLength": 32
+}
+
+## SkippedGateway
+{
+  "gateway": {
+    "name": "EU-West",
+    "address": "gw1.example.com"
+  },
+  "reason": "rejected"
+}
+
+## SkipReason::Rejected
+"rejected"
+
+## SkipReason::Unreachable
+"unreachable"
+
+## SkipReason::TunnelFailed
+"tunnelFailed"
+
+## SignInUse::Interactive
+"interactive"
+
+## SignInUse::Saved
+"saved"
+
+## SignInUse::Issued
+"issued"
+
+## TunnelStatistics
+{
+  "rxBytes": 1048576,
+  "txBytes": 262144,
+  "rxPackets": 900,
+  "txPackets": 450,
+  "ageMs": 1200
+}
+
+## SessionInfo
+{
+  "expiresAt": 1900043200,
+  "lifetimeWarning": {
+    "priorSecs": 600,
+    "message": ""
+  },
+  "inactivityWarning": {
+    "priorSecs": 300,
+    "message": "You will be signed out when idle"
+  },
+  "adminLogoutMessage": null,
+  "canExtend": true,
+  "extension": {
+    "kind": "none"
+  }
+}
+
+## SessionWarning
+{
+  "priorSecs": 600,
+  "message": ""
+}
+
+## Extension::None
+{
+  "kind": "none"
+}
+
+## Extension::InProgress
+{
+  "kind": "inProgress"
+}
+
+## Extension::Extended
+{
+  "kind": "extended",
+  "at": 1900001000
+}
+
+## Extension::Failed
+{
+  "kind": "failed",
+  "at": 1900001000,
+  "failure": {
+    "kind": {
+      "code": "gatewayRejected"
+    },
+    "detail": "extension refused",
+    "server": "vpn.example.com"
+  }
+}
