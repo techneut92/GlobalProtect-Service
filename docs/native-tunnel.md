@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 8 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, and a proxy in front of the test gateway with openconnect's baseline through it) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 9 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, and a proxy in front of the test gateway with openconnect's baseline through it) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -623,7 +623,7 @@ Inside `Running`, the data plane is in one of four states:
   - a proxy, from the start (§3.19);
   - a first configuration without usable ESP keys (§3.5);
   - the P0020 verdict "until the next login" (§3.8).
-- **Reporting** follows openconnect's mapping of its UDP state (`crates/openconnect/src/ffi/tunnel.rs:49-55`). The core reports the transport after a `handle` in which it changed. The first report comes when `FirstSetup` succeeds, which is where openconnect's main loop starts (`oc/mainloop.c:170-188`), and none comes while the session ends, after that loop, or during a reconnect, which that loop waits for.
+- **Reporting** follows openconnect's mapping of its UDP state (`crates/openconnect/src/ffi/tunnel.rs:49-55`). The core reports the transport after a `handle` in which it changed. The first report comes when `FirstSetup` succeeds, which is where openconnect's main loop starts (`oc/mainloop.c:170-188`), and none comes while the session ends, after that loop, or during a reconnect, which that loop waits for. A fallback reports TLS once the gateway has answered its tunnel GET, or at a pause meanwhile, not when it starts: until then nothing carries the tunnel, and a gateway that is out of reach leaves ESP in its report, as openconnect does.
 
 ### 3.3 Session setup
 
@@ -1324,6 +1324,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 43 | one trial signature decides whether an RSA key can do PSS (`oc/gnutls.c:1899-1922`) | the word of the token decides, and a trial only when it gives none. If the token says it has PSS and refuses it, the handshake fails with a gateway that takes PSS | each trial can ask for a touch on the card, and the sign-in opens the card again for each of its requests |
 | 44 | through a proxy: a password that is never sent again once an HTTP proxy refused it, a cookie of the proxy that goes to the gateway, a host that the proxy names in place of the gateway, and more | the points X1 to X6 of §3.19 | faults of its proxy code; each has a run in the `proxy_*` rows (§8.5) |
 | 45 | a PIN that the token refuses fails the handshake like any other error, and the reconnects go on with it (GnuTLS, not checked) | `PinRefused` ends the attempt at once, and nothing of the same `Tunnel` gives the token a PIN again (§3.12) | a card locks after a few wrong PINs |
+| 46 | the last error line is "Failed to parse XML server response" after a getconfig without an address, behind "No IP address received. Aborting" (`oc/library.c:677-680`, `oc/gpst.c:326-331`), and "GlobalProtect IPv6 support is experimental. ..." after one with an IPv6 address until another error (`:795-799`) | "No IP address received. Aborting" stays the last error line; the line about IPv6 does not exist | the user sees that line when a session ends, and neither of openconnect's says why it did |
 
 ---
 
@@ -2028,6 +2029,7 @@ Lines that are artefacts of openconnect's C or of GnuTLS get the engine's own te
 - "Failed select()" becomes "The gateway did not answer {what} within {n} s" (error). Like the line it replaces, it may become the last error line;
 - "openconnect_make_cstp_connection failed: %d" becomes "Connecting the tunnel failed: {reason}" (error). The C glue writes the original with `ERROR()`, which does not go through `attempt_log` (`crates/openconnect/src/ffi/vpn.c:505`, `vpn.h:151-156`), so it never becomes the last error line; the replacement is logged with `cause: false` for the same reason;
 - "openconnect_mainloop returned 0, reconnecting" (`crates/openconnect/src/ffi/vpn.c:534`), logged where a pause fires `Event::Reconnected`, becomes "Resuming after a pause; reconnecting" (info). The engine has no main loop that returns;
+- "Connected to HTTPS on %s with ciphersuite %s" (`oc/gnutls.c:2559`) ends at the host: the suite there is GnuTLS's own name for it;
 - "Server '%s' requested Basic authentication which is disabled by default" (`oc/http-auth.c:155-157`), which openconnect logs at the first 401 whatever the gateway asked for, and "No more authentication methods to try" (`:169`) at the next ones, become "Unexpected 401 result from server" (error).
 
 ### 6.4 New lines
@@ -2340,6 +2342,8 @@ Each row runs in L2 (exact, 100 seeds) and in L4 (real time, both engines, three
 
 The matrix of gp-testgw keeps the three `rekey_policy_*` rows that openconnect cannot run apart, as `ENGINE_ROWS`, and the `proxy_*` rows, which L2 cannot run, as `PROXY_ROWS`. There is a baseline for each of `ROWS` and `PROXY_ROWS`.
 
+In `tests/matrix.rs` of tunnel-compare, `openconnect_alone::<row>` holds openconnect to its column, and `engine::<row>` runs each seed with openconnect and then with the engine and applies §8.6. `engine_alone::<row>` is for `ENGINE_ROWS`. The `proxy_*` rows are `openconnect_through_a_proxy::<row>`, and for the engine `engine_left_out::<row>`, which is ignored with the reason and fails with it when it is run, until PR 11c. A default test asserts that every row is run or left out by name.
+
 ### 8.6 Comparison rules ("at least as good")
 
 The measures, per scenario and seed:
@@ -2372,6 +2376,15 @@ The engine passes a scenario and seed when:
 
 Loss scenarios run three seeds, and both the worst and the median must pass. openconnect and the engine run back to back for each seed, never at the same time.
 
+How PR 9 applies them (`tunnel_compare::rules` and `compare`):
+
+- The engine is held to the run of openconnect just before it, and to the recorded baseline.
+- Two rules more: `first_answer` is at most openconnect's + 1 s, and two ends are within 1 s of each other.
+- A count of `gateway_load` is too high when both the count and its rate per minute are. Where openconnect's session ended and the engine's did not, the rate alone says nothing.
+- Each number of a loss scenario is ranked by itself.
+- Beside the numbers, the bytes of every request, the settings, the script environment, the counters, the last error line and the events of §6.5 are equal. The timers of openconnect count whole seconds (§3.17, row 5), so what only one client did in the last second before the disconnect is left out.
+- `INTENDED` in `tests/matrix.rs` names, per scenario, each difference that §3.17 or §3.18 lists. It covers nothing else, and a listed difference that does not show fails the row.
+
 ### 8.7 Byte compatibility
 
 - **Golden vectors,** captured once from openconnect through `vpn_run_mainloop` (`CAPTURE_VECTORS=1`, PR 3) into `crates/gpst-core/tests/vectors/`:
@@ -2390,8 +2403,10 @@ Loss scenarios run three seeds, and both the worst and the median must pass. ope
   - `the_engine_decodes_esp_built_by_openconnect`, with zero failures.
   - `the_engine_works_with_an_independent_gateway`, which is gp-testgw on OpenSSL.
   - The same pair for GPST frames.
+
+  All of them are in `tests/interop.rs` (PR 9), with pings that grow byte by byte, so every length of padding occurs. The gateway's codec is pluggable (`gp_testgw::esp::EspCodec`), its GPST frames included. `openconnect_names_the_damage_to_esp` is the control: with one byte changed, the lines above appear.
 - **Requests** are compared byte for byte with the captures.
-- **Settings and the script environment** are compared field by field: in L1 against the captures of the fixed corpus, and from PR 9 against openconnect's recorder live, over a generated corpus. Each difference is either fixed or listed in §3.17.
+- **Settings and the script environment** are compared field by field: in L1 against the captures of the fixed corpus, and from PR 9 against openconnect's recorder live, over a generated corpus: 150 seeded documents with every element in any order, some twice, and with values a gateway should not send (`tests/parity.rs`). Each difference is either fixed or listed in §3.17.
 - **Known-answer tests** per primitive, checked against the RFC texts.
 - **C oracles,** in tunnel-compare, which depends on gpst-core. They need openconnect's patched tree and its generated `config.h`, which only the openconnect crate's build has:
   - **The tree reaches tunnel-compare through Cargo's `links` metadata.** The openconnect crate already declares `links = "openconnect"` (`crates/openconnect/Cargo.toml:6`) and emits `cargo:include=` (`crates/openconnect/build.rs:167`). Its build script adds `cargo:src=<OUT_DIR>/openconnect_build`, the patched sources it builds from (`build.rs:98`), and `cargo:build=<dst>/build`, where `config.h` lies. tunnel-compare's build script reads them as `DEP_OPENCONNECT_SRC` and `DEP_OPENCONNECT_BUILD`, since tunnel-compare depends on the openconnect crate. The two lines change nothing for gpservice.
@@ -2504,6 +2519,18 @@ AES-128-CBC with HMAC-SHA1 seals at 5.3 Gbit/s, well above 1 Gbit/s, so the CBC 
 | ESP, aes-256-gcm-16 | 5.51 Gbit/s | 3.67 Gbit/s |
 
 The driver runs on one thread. From the client over ESP it was busy for 75 to 82% of the time, so there the test's own sender was a part of the limit. A real tun device costs more per packet than a socketpair.
+
+**Recorded in PR 9** on 2026-12-23, with both clients on one harness: a socketpair in the place of the tun, the small gateway of the test of PR 8, 1400-byte IPv4 packets, 2 s each, one run, `cargo test --release -p tunnel-compare --test throughput -- --ignored --nocapture`. In brackets the rate per second of the client's thread:
+
+| Tunnel | openconnect, to the client | the engine | openconnect, from the client | the engine |
+|---|---|---|---|---|
+| TLS | 3.91 (3.97) Gbit/s | 8.22 (8.43) | 3.55 (4.70) | 8.66 (9.15) |
+| ESP, aes-128-cbc-sha1 | 2.07 (2.08) | 4.35 (4.83) | 2.83 (3.52) | 2.57 (3.17) |
+| ESP, aes-256-cbc-sha256 | 3.03 (3.37) | 4.26 (4.69) | 2.09 (2.45) | 2.42 (2.95) |
+| ESP, aes-128-gcm-16 | 2.31 (4.36) | 5.09 (5.50) | 3.79 (5.22) | 3.72 (4.98) |
+| ESP, aes-256-gcm-16 | 4.91 (5.46) | 5.06 (5.45) | 3.69 (5.11) | 3.69 (4.92) |
+
+The engine is faster towards the client and over TLS. From the client over ESP it is up to 10% slower per second of its thread with aes-128-cbc-sha1 and up to 5% with GCM, where the test's sender is a part of the limit for both. One run on a machine with other work says no more than that.
 
 ### 8.11 What needs a real gateway, and #85
 

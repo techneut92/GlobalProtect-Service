@@ -1651,6 +1651,29 @@ yet:
 - **`apps/gpservice/tests/shipped_features.rs`:** no shipped crate has
   gpst's `testing`, and gpst-core has no tokio, rustls or openssl.
 
+## 2026-12-23 - the engine beside openconnect (#86)
+
+Pull request 9 of `docs/native-tunnel.md`. gpservice and gpclient do not use
+the engine yet:
+
+- **`crates/tunnel-compare`:** the engine as a client. `tests/matrix.rs` runs
+  each row of the scenario matrix with openconnect and then with the engine,
+  and holds the engine to the rules of §8.6 beside that run and the recorded
+  baseline; every difference that the design lists is named and has to show.
+  `tests/interop.rs` has ESP and GPST frames both ways per suite,
+  `tests/parity.rs` generated getconfig documents and the lines that the watch
+  script reads, and `tests/throughput.rs` both clients on one harness. All but
+  a few of them run in real time and are ignored by default. No log, report or
+  environment of an engine run may hold its cookie or a key.
+- **`crates/gp-testgw`:** the codec of its ESP also builds the GPST frames, so
+  a test can put another one in its place, and the device can send pings that
+  grow byte by byte.
+- **`crates/gpst`:** the default OS version of a request is openconnect's name
+  of the platform, `linux` and not `Linux`.
+- **`crates/gpst-core`:** a fallback reports TLS once TLS carries the tunnel;
+  one that finds no gateway keeps the reason of the fallback as the last error
+  line; and a `<lifetime>` out of range gives no end of the login.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
