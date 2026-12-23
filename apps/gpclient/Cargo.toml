@@ -30,3 +30,17 @@ compile-time.workspace = true
 netdev.workspace = true
 xmltree.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpst = { path = "../../crates/gpst" }
+tunnel-types = { path = "../../crates/tunnel-types" }
+uzers.workspace = true
+
+[dev-dependencies]
+# Keeps the proxy of the machine out of the tests.
+gpapi = { path = "../../crates/gpapi", features = ["test-support"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gp-testgw = { path = "../../crates/gp-testgw" }
+tunnel-types = { path = "../../crates/tunnel-types", features = ["testing"] }
+libc = "0.2"
+openssl.workspace = true

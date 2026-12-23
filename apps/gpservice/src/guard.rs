@@ -15,7 +15,7 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -37,6 +37,7 @@ use libc::{c_int, c_long};
 use log::warn;
 
 use crate::failure;
+use crate::proxy;
 
 /// The only directories a caller-chosen vpnc-script or CSD wrapper may live in.
 /// `/usr/libexec/gpclient` holds the scripts this project's packages install.
@@ -942,6 +943,14 @@ pub(crate) fn sealed(bytes: &[u8]) -> io::Result<OwnedFd> {
   memfd.seal()
 }
 
+/// The whole of a checked copy.
+pub(crate) fn contents(copy: &OwnedFd) -> io::Result<Vec<u8>> {
+  let file = fs::File::from(copy.try_clone()?);
+  let mut bytes = vec![0; usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?];
+  file.read_exact_at(&mut bytes, 0)?;
+  Ok(bytes)
+}
+
 /// Why a protocol 6 request is refused before anything runs.
 #[derive(Debug)]
 pub(crate) enum Refusal {
@@ -970,11 +979,18 @@ fn refused(kind: FailureKind, detail: &str) -> Refusal {
   Refusal::Rejected(failure::of(kind, detail, None))
 }
 
-/// The target of a v6 `Probe` or `ConnectAuth`: plain texts and a client
-/// certificate the service can use. Certificate and key are bytes, at most
+/// The target of a v6 `Probe` or `ConnectAuth`: plain texts, and a proxy and
+/// a client certificate the service can use.
+/// Certificate and key are bytes, at most
 /// [`gp_protocol::SecretBytes::MAX_LEN`] each, which the request's parser
 /// already enforced.
 pub(crate) fn vet_target(target: &Target, caller: Caller) -> Result<(), Refusal> {
+  if let Some(proxy) = &target.proxy {
+    proxy::of_request(proxy).map_err(|why| {
+      warn!("rejected a request from uid {}: {why}", caller.uid);
+      refused(FailureKind::Internal, &why)
+    })?;
+  }
   let profile = &target.profile;
   plain("server", &target.server)
     .and_then(|()| {

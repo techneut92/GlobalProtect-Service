@@ -1,4 +1,10 @@
-use std::{env::temp_dir, fs::File, str::FromStr};
+use std::{
+  env::{args_os, temp_dir},
+  ffi::OsString,
+  fs::File,
+  path::Path,
+  str::FromStr,
+};
 
 use anyhow::bail;
 use clap::{Parser, Subcommand};
@@ -13,8 +19,7 @@ use tempfile::NamedTempFile;
 use tokio::fs;
 
 use crate::{
-  GP_CLIENT_LOCK_FILE,
-  connect::{ConnectArgs, ConnectHandler},
+  connect::{ConnectArgs, ConnectHandler, Files},
   disconnect::{DisconnectArgs, DisconnectHandler},
   hip::{HipArgs, HipHandler},
   launch_gui::{LaunchGuiArgs, LaunchGuiHandler},
@@ -96,8 +101,8 @@ impl Cli {
     }
   }
 
-  async fn is_running(&self) -> bool {
-    let Ok(c) = fs::read_to_string(GP_CLIENT_LOCK_FILE).await else {
+  async fn is_running(&self, lock_file: &Path) -> bool {
+    let Ok(c) = fs::read_to_string(lock_file).await else {
       return false;
     };
 
@@ -126,9 +131,9 @@ impl Cli {
     Ok(None)
   }
 
-  async fn run(&self) -> anyhow::Result<()> {
+  async fn run(&self, files: &Files) -> anyhow::Result<()> {
     // check if an instance is running
-    if !self.can_run_alongside_client() && self.is_running().await {
+    if !self.can_run_alongside_client() && self.is_running(&files.lock).await {
       bail!("Another instance of the client is already running");
     }
 
@@ -146,7 +151,7 @@ impl Cli {
     }
 
     match &self.command {
-      CliCommand::Connect(args) => ConnectHandler::new(args, &shared_args).handle().await,
+      CliCommand::Connect(args) => ConnectHandler::new(args, &shared_args, files).handle().await,
       CliCommand::Disconnect(args) => DisconnectHandler::new(args).handle().await,
       CliCommand::LaunchGui(args) => LaunchGuiHandler::new(args).handle().await,
       CliCommand::Hip(args) => HipHandler::new(args).handle().await,
@@ -173,13 +178,18 @@ fn init_logger(cli: &Cli) {
 }
 
 pub(crate) async fn run() {
-  let cli = Cli::parse();
+  run_with(args_os(), &Files::default()).await;
+}
+
+/// Runs the command in `args`, behind the name of the program.
+pub(crate) async fn run_with(args: impl IntoIterator<Item = OsString>, files: &Files) {
+  let cli = Cli::parse_from(args);
 
   init_logger(&cli);
 
   info!("gpclient started: {}", VERSION);
 
-  if let Err(err) = cli.run().await {
+  if let Err(err) = cli.run(files).await {
     handle_error(err, &cli);
     std::process::exit(1);
   }

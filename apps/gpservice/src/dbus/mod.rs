@@ -23,6 +23,7 @@ use futures::StreamExt;
 use gp_protocol::{DisconnectReason, ServiceState, VpnState};
 use log::{info, warn};
 use tokio::sync::{Notify, broadcast, mpsc};
+use tunnel_types::settings_file::Anchor;
 use zbus::message::Header;
 use zbus::names::BusName;
 
@@ -287,11 +288,13 @@ pub(crate) struct Core {
   tokio: tokio::runtime::Handle,
   /// `GP_DBUS_SESSION`: the service runs as the user, who may stop it.
   session: bool,
+  /// Where `tunnel.conf` is, for the probes.
+  settings: Anchor,
   conn: OnceLock<zbus::Connection>,
 }
 
 impl Core {
-  pub(crate) fn new(machine: Machine, gate: Gate, session: bool) -> Arc<Self> {
+  pub(crate) fn new(machine: Machine, gate: Gate, session: bool, settings: Anchor) -> Arc<Self> {
     Arc::new(Self {
       machine,
       clients: Arc::default(),
@@ -299,6 +302,7 @@ impl Core {
       gate,
       tokio: tokio::runtime::Handle::current(),
       session,
+      settings,
       conn: OnceLock::new(),
     })
   }
@@ -472,7 +476,7 @@ pub(crate) async fn run(machine: Machine, session: bool, shutdown: mpsc::Sender<
   } else {
     Gate::Polkit(conn.clone())
   };
-  let core = Core::new(machine, gate, session);
+  let core = Core::new(machine, gate, session, Anchor::system());
   serve(&conn, &core).await?;
   info!(
     "gpservice serves {INTERFACE_V5} and {INTERFACE_V6} on the {} bus as {BUS_NAME}",

@@ -2,7 +2,9 @@
 //! errors of each member, and both on one private bus (R9).
 
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,9 +12,12 @@ use futures::StreamExt;
 use gp_protocol::v5;
 use gp_protocol::{
   AuthPrompt, ConnectedInfo, DisconnectReason, Extension, FailureKind, Gateway, PromptAnswer, RejectedField, Secret,
-  ServiceState, SessionInfo, SessionWarning, TunnelAddress, TunnelTransport, VpnState,
+  ServiceState, SessionInfo, SessionWarning, TunnelAddress, TunnelEngine, TunnelTransport, VpnState,
 };
+use gpapi::testing::{ProxyDoes, TestProxy};
+use serde_json::json;
 use tokio::sync::Notify;
+use tunnel_types::ProxyKind;
 use zbus::message::Message;
 use zbus::object_server::Interface as _;
 
@@ -23,6 +28,7 @@ use crate::attempt::fake::{self, Received, Rig, SAML_SENTINEL, Step, settle};
 use crate::attempt::{TunnelEvent, TunnelUp};
 use crate::auth_flow::{ProbeSlots, probe_within};
 use crate::compat_v5::tests::v5_request;
+use crate::vpn_task::engine_tests::{keep_log, logged};
 
 const UID: u32 = 4242;
 const SENDER: &str = ":1.42";
@@ -52,9 +58,14 @@ impl Front {
 }
 
 fn front_with(uid: Option<u32>, remember: bool) -> Front {
+  front_on(uid, remember, fake::no_settings())
+}
+
+/// On a machine with `settings`, which the fake sign-in does not read.
+fn front_on(uid: Option<u32>, remember: bool, settings: Anchor) -> Front {
   let rig = fake::rig(remember);
   let uid = Arc::new(Mutex::new(uid));
-  let core = Core::new(rig.machine.clone(), Gate::Fixed(Arc::clone(&uid)), false);
+  let core = Core::new(rig.machine.clone(), Gate::Fixed(Arc::clone(&uid)), false, settings);
   Front {
     v5: Service1::new(Arc::clone(&core)),
     v6: Service2::new(Arc::clone(&core)),
@@ -241,6 +252,7 @@ fn an_undecided_check_holds_the_idle_exit_off_for_a_while() {
       rig.machine.clone(),
       Gate::Prompt(Arc::clone(&answered), Some(UID)),
       false,
+      fake::no_settings(),
     );
     let v5 = Service1::new(Arc::clone(&core));
     quiet(&core.activity, IDLE_EXIT);
@@ -322,7 +334,12 @@ fn in_session_mode_the_services_own_user_may_stop_it() {
     // SAFETY: geteuid cannot fail.
     let own = unsafe { libc::geteuid() };
     let uid = Arc::new(Mutex::new(Some(own)));
-    let core = Core::new(rig.machine.clone(), Gate::Fixed(Arc::clone(&uid)), true);
+    let core = Core::new(
+      rig.machine.clone(),
+      Gate::Fixed(Arc::clone(&uid)),
+      true,
+      fake::no_settings(),
+    );
     let v5 = Service1::new(Arc::clone(&core));
     let msg = call(STOP_IF_IDLE);
     if own != 0 {
@@ -825,6 +842,255 @@ fn v6_requests_are_checked_before_an_attempt_starts() {
   });
 }
 
+/// Never the default engine or policy in the place of the one asked for.
+#[test]
+fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
+  block_on(async {
+    let front = front(Some(UID));
+    let msg = call("ConnectAuth");
+    let with = |field: &str, value: serde_json::Value| {
+      let mut request = serde_json::to_value(fake::request()).unwrap();
+      request["tunnel"][field] = value;
+      request.to_string()
+    };
+    for (field, value) in [
+      ("engine", json!("wireguard")),
+      ("engine", json!("Native")),
+      ("engine", json!("")),
+      ("engine", json!(1)),
+      ("rekey", json!("soon")),
+      // The name of an engine, never of a policy.
+      ("rekey", json!("openconnect")),
+      ("rekey", json!(3600)),
+      ("rekey", json!({"seconds": -60})),
+      ("rekey", json!({"seconds": 4_294_967_296_u64})),
+      ("rekey", json!({"minutes": 60})),
+    ] {
+      let refused = front.v6.connect_auth(msg.header(), with(field, value.clone())).await;
+      let Err(V6Error::InvalidRequest(said)) = refused else {
+        panic!("{field} {value}: {refused:?}");
+      };
+      assert!(said.starts_with("invalid ConnectAuthRequest: "), "{said}");
+      assert_eq!(front.rig.machine.current().attempt, 0, "{field} {value}");
+    }
+
+    let mut attempt = 0;
+    for (field, value) in [
+      ("engine", json!("openconnect")),
+      ("engine", json!("native")),
+      ("engine", json!(null)),
+      ("rekey", json!("gateway")),
+      ("rekey", json!("lifetime")),
+      // Out of range, which costs the policy and not the connection.
+      ("rekey", json!({"seconds": 5})),
+    ] {
+      attempt += 1;
+      let taken = front.v6.connect_auth(msg.header(), with(field, value.clone())).await;
+      assert_eq!(taken.unwrap(), attempt, "{field} {value}");
+      front.rig.step(Step::Fail(FailureKind::PortalRejected));
+      settle().await;
+    }
+  });
+}
+
+/// Nor one past the proxy of `tunnel.conf`. The attempts are in `auth_flow`.
+#[test]
+fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
+  /// What the probe of an interface does.
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  enum Does {
+    Goes,
+    GoesThrough,
+    IsRefused(&'static str),
+  }
+  use Does::{Goes, GoesThrough, IsRefused};
+
+  keep_log();
+  let unusable = IsRefused("Cannot use the proxy in /etc/gpservice/tunnel.conf: ");
+  let on_openconnect = IsRefused("A proxy needs the native tunnel engine");
+  for (text, mode, of_v6, of_v5) in [
+    ("PROXY", 0o644, GoesThrough, GoesThrough),
+    // The app may ask for the native engine, which a v5 client cannot.
+    ("engine = openconnect\nPROXY", 0o644, GoesThrough, on_openconnect),
+    ("native = off\nPROXY", 0o644, on_openconnect, on_openconnect),
+    (
+      "PROXY\nproxy = http://canary-proxy.example.com",
+      0o644,
+      unusable,
+      unusable,
+    ),
+    ("\0PROXY", 0o644, unusable, unusable),
+    // The controls: a file that names none, and one that is not trusted.
+    ("engine = native", 0o644, Goes, Goes),
+    ("PROXY", 0o666, Goes, Goes),
+  ] {
+    let portal = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = portal.local_addr().unwrap();
+    let proxy = TestProxy::start(ProxyKind::Http, None, address, ProxyDoes::Connects);
+    let line = format!("proxy = {}", proxy.setting(None));
+    let (_root, settings) = fake::settings_file(&text.replace("PROXY", &line), mode);
+    let asked = Arc::<AtomicUsize>::default();
+    let count = Arc::clone(&asked);
+    // It hangs up on every request.
+    std::thread::spawn(move || while portal.accept().map(|_| count.fetch_add(1, Ordering::SeqCst)).is_ok() {});
+    let address = address.to_string();
+    let mut v6_probe: serde_json::Value = serde_json::from_str(&v6_probe()).unwrap();
+    v6_probe["target"]["server"] = address.as_str().into();
+    v6_probe["target"]["clientCertificate"] = json!(null);
+    let mut v5_probe: serde_json::Value = serde_json::from_str(&v5_probe("")).unwrap();
+    v5_probe["server"] = address.as_str().into();
+    v5_probe["certificate"] = json!(null);
+    block_on(async {
+      let front = front_on(Some(UID), false, settings);
+      let msg = call("Probe");
+      let mut before = (0, 0);
+      let mut check = |does, said: &str| {
+        let through = proxy.asked();
+        assert!(through.iter().all(|asked| asked.target.as_deref() == Some(&*address)));
+        let now = (asked.load(Ordering::SeqCst), through.len());
+        let went = (now.0 > before.0, now.1 > before.1);
+        let expected = match does {
+          Goes => (true, false),
+          GoesThrough => (true, true),
+          IsRefused(refusal) => {
+            assert!(said.starts_with(refusal), "{text:?}: {said}");
+            (false, false)
+          }
+        };
+        assert_eq!(went, expected, "{text:?}: {said}");
+        before = now;
+      };
+      let reply = front.v6.probe(msg.header(), v6_probe.to_string()).await.unwrap();
+      let gp_protocol::ProbeReply::Error { failure } = serde_json::from_str(&reply).unwrap() else {
+        panic!("{text}: {reply}");
+      };
+      check(of_v6, &failure.detail);
+      let kind = match of_v6 {
+        Goes | GoesThrough => FailureKind::Network,
+        refused if refused == unusable => FailureKind::Internal,
+        _ => FailureKind::TunnelFailed,
+      };
+      assert_eq!(failure.kind, kind);
+      let reply = front.v5.probe(msg.header(), v5_probe.to_string()).await.unwrap();
+      let v5::ProbeReply::Error { message, .. } = serde_json::from_str(&reply).unwrap() else {
+        panic!("{text}: {reply}");
+      };
+      check(of_v5, &message);
+    });
+  }
+  assert_eq!(logged("canary-"), [""; 0]);
+}
+
+/// The answer has the reason, for the app to show, but nothing of the proxy.
+#[test]
+fn a_request_whose_proxy_cannot_be_used_is_refused() {
+  keep_log();
+  block_on(async {
+    let front = front(Some(UID));
+    let msg = call("ConnectAuth");
+    let portal = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = portal.local_addr().unwrap();
+    let with = |proxy: Option<serde_json::Value>| {
+      let mut request = serde_json::to_value(fake::request()).unwrap();
+      let target = request["target"].as_object_mut().unwrap();
+      target.insert("server".into(), address.to_string().into());
+      target.insert("clientCertificate".into(), json!(null));
+      match proxy {
+        Some(proxy) => target.insert("proxy".into(), proxy),
+        None => target.remove("proxy"),
+      };
+      let probe = json!({"target": target});
+      (request.to_string(), probe.to_string())
+    };
+
+    portal.set_nonblocking(true).unwrap();
+    for (proxy, why) in [
+      (
+        json!({"url": "http://canary-user:canary-pw@canary-host.example.com:3128", "username": null, "password": null}),
+        "a user name and password do not go into the URL but into fields of their own",
+      ),
+      (json!({"url": ""}), "it does not start with http:// or socks5://"),
+      (
+        json!({"url": "https://canary-host.example.com:3128"}),
+        "it does not start with http:// or socks5://",
+      ),
+      // As GP Client sends a user name without a password.
+      (
+        json!({"url": "socks5://canary-host.example.com:1080", "username": "canary-user"}),
+        "a SOCKS5 proxy takes no user name without a password",
+      ),
+      (
+        json!({"url": "http://canary-host.example.com:3128", "username": "canary-user", "password": "canary-\0pw"}),
+        "the user name or the password has a NUL character in it",
+      ),
+    ] {
+      let (sign_in, probe) = with(Some(proxy));
+      let signed_in = front.v6.connect_auth(msg.header(), sign_in).await.map(drop);
+      let probed = front.v6.probe(msg.header(), probe).await.map(drop);
+      for refused in [signed_in, probed] {
+        let Err(V6Error::Rejected(failure)) = refused else {
+          panic!("{why}: {refused:?}");
+        };
+        let failure: gp_protocol::Failure = serde_json::from_str(&failure).unwrap();
+        assert_eq!(failure.kind, FailureKind::Internal);
+        assert_eq!(failure.detail, format!("Cannot use the proxy of the request: {why}"));
+      }
+      assert_eq!(front.rig.machine.current().attempt, 0, "{why}");
+      assert!(portal.accept().is_err(), "{why}: the portal was asked");
+      let line = format!("WARN rejected a request from uid {UID}: Cannot use the proxy of the request: {why}");
+      assert!(!logged(&line).is_empty());
+    }
+    assert_eq!(logged("canary-"), [""; 0]);
+
+    // Nor one that it cannot read.
+    for proxy in [json!("http://canary-host.example.com:3128"), json!({})] {
+      let (sign_in, probe) = with(Some(proxy.clone()));
+      let signed_in = front.v6.connect_auth(msg.header(), sign_in).await.map(drop);
+      let probed = front.v6.probe(msg.header(), probe).await.map(drop);
+      for refused in [signed_in, probed] {
+        let Err(V6Error::InvalidRequest(said)) = refused else {
+          panic!("{proxy}: {refused:?}");
+        };
+        assert!(!said.contains("canary-"), "{said}");
+      }
+      assert_eq!(front.rig.machine.current().attempt, 0, "{proxy}");
+    }
+
+    // The same requests with one that it can use and without one are taken.
+    // The probe asks the portal, which hangs up, through the proxy or not.
+    let (asked, done) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+    let (count, stop) = (Arc::clone(&asked), Arc::clone(&done));
+    let portal = std::thread::spawn(move || {
+      while !stop.load(Ordering::SeqCst) {
+        match portal.accept() {
+          Ok(_) => drop(count.fetch_add(1, Ordering::SeqCst)),
+          Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+      }
+    });
+    let login = "canary-user:canary-pw";
+    let proxy = TestProxy::start(ProxyKind::Socks5, Some(login), address, ProxyDoes::Connects);
+    let url = proxy.setting(None).to_string();
+    let options = json!({"url": url, "username": "canary-user", "password": "canary-pw"});
+    for (attempt, proxied) in [(1, None), (2, Some(json!(null))), (3, Some(options))] {
+      let through = proxied.as_ref().is_some_and(|proxy| !proxy.is_null());
+      let (sign_in, probe) = with(proxied);
+      assert_eq!(front.v6.connect_auth(msg.header(), sign_in).await.unwrap(), attempt);
+      front.rig.step(Step::Fail(FailureKind::PortalRejected));
+      settle().await;
+      let before = asked.load(Ordering::SeqCst);
+      let reply = front.v6.probe(msg.header(), probe).await.unwrap();
+      assert!(asked.load(Ordering::SeqCst) > before, "{reply}");
+      assert_eq!(!proxy.asked().is_empty(), through, "{reply}");
+      assert!(!reply.contains("canary-"), "{reply}");
+    }
+    assert!(proxy.asked().iter().all(|asked| asked.login.as_deref() == Some(login)));
+    assert_eq!(logged("canary-"), [""; 0]);
+    done.store(true, Ordering::SeqCst);
+    portal.join().unwrap();
+  });
+}
+
 #[test]
 fn v6_connect_auth_returns_the_attempt_and_is_busy_until_it_ends() {
   block_on(async {
@@ -1015,6 +1281,7 @@ fn the_interfaces_are_the_ones_clients_name() {
     assert!(xml.contains(&format!("<method name=\"{STOP_IF_IDLE}\">")), "{xml}");
     assert_eq!(front.v6.protocol_range(), (5, 6));
     assert_eq!(front.v6.version(), crate::cli::VERSION);
+    assert_eq!(front.v6.features(), ["tunnelEngine", "proxy"]);
   });
 }
 
@@ -1078,7 +1345,12 @@ impl Drop for PrivateBus {
 /// The service on a private bus, over the fakes.
 async fn service_on(bus: &PrivateBus, rig: &Rig) -> Arc<Core> {
   let conn = bus.connect().await;
-  let core = Core::new(rig.machine.clone(), Gate::Session(conn.clone()), true);
+  let core = Core::new(
+    rig.machine.clone(),
+    Gate::Session(conn.clone()),
+    true,
+    fake::no_settings(),
+  );
   serve(&conn, &core).await.unwrap();
   tokio::spawn(watch_controller(conn.clone(), Arc::clone(&core)));
   let broadcasting = Arc::clone(&core);
@@ -1312,6 +1584,8 @@ fn tunnel_up() -> TunnelEvent {
   TunnelEvent::Up(Box::new(TunnelUp {
     tunnel,
     transport: TunnelTransport::Esp,
+    engine: TunnelEngine::Openconnect,
+    advised_engine: Some(TunnelEngine::Native),
     session: Some(SessionInfo {
       expires_at: Some(1_700_000_000),
       lifetime_warning: Some(SessionWarning {

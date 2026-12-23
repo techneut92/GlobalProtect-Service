@@ -205,6 +205,29 @@ pub fn runtime() -> tokio::runtime::Runtime {
     .unwrap()
 }
 
+/// What gp-protocol 1.7.0 wrote of each of its protocol 6 types, by section
+/// name: a byte copy of that release's `tests/wire_v6.snapshot`. The crate
+/// itself cannot be a dependency beside the current one.
+pub fn written_by_1_7_0() -> Vec<(&'static str, serde_json::Value)> {
+  include_str!("../../testdata/v6_1_7_0.snapshot")
+    .split("\n## ")
+    .skip(1)
+    .map(|section| {
+      let (name, body) = section.split_once('\n').expect("section name");
+      (
+        name,
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{name}: {e}")),
+      )
+    })
+    .collect()
+}
+
+/// The sign-in request in it.
+pub fn request_of_1_7_0() -> serde_json::Value {
+  let mut written = written_by_1_7_0().into_iter();
+  written.find(|(name, _)| *name == "ConnectAuthRequest").unwrap().1
+}
+
 pub fn exists(path: &Path) -> bool {
   path.try_exists().unwrap()
 }

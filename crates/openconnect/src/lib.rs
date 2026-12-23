@@ -1,11 +1,14 @@
 mod command;
 mod ffi;
-#[cfg(test)]
-mod test_gateway;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod tunnel;
 mod vpn;
 mod vpn_utils;
 
-pub use tunnel::{CertificateProblem, Configuration, InterfaceAddress, PeerCertRejection, Statistics, Transport};
+pub use tunnel_types::{
+  CertificateProblem, Configuration, ConnectEnd, InterfaceAddress, LOGOUT_TIMEOUT, PeerCertRejection, Statistics,
+  Transport, VpnSessionInfo, VpnSessionWarning,
+};
 pub use vpn::*;
 pub use vpn_utils::*;

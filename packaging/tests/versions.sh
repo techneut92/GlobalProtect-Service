@@ -1,11 +1,14 @@
 #!/bin/sh
 # Checks the versions `make` gives the packages of a release and of a release
-# candidate, and that a release candidate sorts between the previous release
-# and its own where dpkg or rpm is installed.
+# candidate, that a release candidate sorts between the previous release and
+# its own where dpkg or rpm is installed, and that scripts/release-sources.sh
+# refuses a release with a crate from git.
 # Usage: packaging/tests/versions.sh
 set -eu
 
 cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 failures=0
 fail() {
@@ -39,8 +42,34 @@ if command -v rpm >/dev/null; then
   expect "rpm $version~rc.2 against 1.6.1" "$(rpmcmp "$version~rc.2" 1.6.1)" 1
 fi
 
+# sources <released or refused> <tag> <line of Cargo.toml> <source in Cargo.lock>
+registry="registry+https://github.com/rust-lang/crates.io-index"
+sources() {
+  printf '[workspace.dependencies]\n%s\n' "$3" >"$work/Cargo.toml"
+  printf '[[package]]\nname = "wire"\nsource = "%s"\n' "$4" >"$work/Cargo.lock"
+  result=released
+  scripts/release-sources.sh "$2" "$work" 2>"$work/message" || result=refused
+  expect "$2 with '$3' and '$4'" "$result" "$1"
+  [ "$result" = released ] || grep -q "$2 cannot be released" "$work/message" || fail "$2 is refused without the reason"
+}
+git="git+https://example.com/wire?rev=1#1"
+sources released v1.2.3 'wire = "=1.0.0"' "$registry"
+sources released v1.2.3 '# wire = { git = "https://example.com/wire" }' "$registry"
+sources released v1.2.3 'digit = "1"' "$registry"
+sources refused v1.2.3 'wire = { git = "https://example.com/wire", rev = "1" }' "$registry"
+sources refused v1.2.3 'wire = {git="https://example.com/wire"}' "$registry"
+sources refused v1.2.3 'git = "https://example.com/wire"' "$registry"
+sources refused v1.2.3 'wire = "=1.0.0"' "$git"
+sources released v1.2.3-rc.1 'wire = { git = "https://example.com/wire", rev = "1" }' "$git"
+rm "$work/Cargo.lock"
+if scripts/release-sources.sh v1.2.3 "$work" 2>/dev/null; then
+  fail "release-sources.sh passes without a Cargo.lock"
+fi
+grep -q '^ *scripts/release-sources.sh "$GITHUB_REF_NAME"$' .github/workflows/build.yaml ||
+  fail "build.yaml does not run release-sources.sh on a tag"
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed" >&2
   exit 1
 fi
-echo "package versions: all checks passed"
+echo "package versions and sources: all checks passed"

@@ -4,15 +4,15 @@
 //! login with `extend-lifetime=true` on the credential the session was
 //! issued for, kept in memory for it.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gp_protocol::{Failure, FailureKind, SessionInfo, SessionWarning};
 use gpapi::credential::Credential;
 use gpapi::gateway::{GatewayLogin, gateway_login_with_extend_lifetime};
-use gpapi::gp_params::GpParams;
 use log::{info, warn};
 
+use crate::auth_flow::Client;
 use crate::failure;
 
 /// The lifetime warning when the gateway sends none (design 3.4).
@@ -20,8 +20,8 @@ pub(crate) const DEFAULT_WARNING_SECS: u32 = 600;
 
 pub(crate) struct SessionRuntime {
   can_extend: bool,
-  /// The credential and parameters of the login that issued the session.
-  extension: Option<(Credential, GpParams)>,
+  /// The credential and the client of the login that issued the session.
+  extension: Option<(Credential, Arc<Client>)>,
   issued_at: u64,
   last: Mutex<Last>,
 }
@@ -35,7 +35,7 @@ struct Last {
 
 impl SessionRuntime {
   /// `extension` is kept only when the portal allows extending.
-  pub(crate) fn new(can_extend: bool, extension: Option<(Credential, GpParams)>) -> Self {
+  pub(crate) fn new(can_extend: bool, extension: Option<(Credential, Arc<Client>)>) -> Self {
     Self {
       can_extend,
       extension: extension.filter(|_| can_extend),
@@ -66,17 +66,21 @@ impl SessionRuntime {
   }
 
   /// The extension login on `gateway`; the new expiry is a whole lifetime
-  /// from now.
+  /// from now. A PIN that the smart card refused is not given to it for this.
   pub(crate) async fn extend(&self, gateway: &str) -> Result<SessionInfo, Failure> {
-    let Some((credential, params)) = &self.extension else {
+    let Some((credential, client)) = &self.extension else {
       return Err(failure::of(
         FailureKind::Internal,
         "No credential is kept to extend this session",
         Some(gateway),
       ));
     };
+    if let Some(refused) = client.refused_pin.get() {
+      warn!("Not extending the session on {gateway}: the smart card refused the PIN");
+      return Err(failure::refused_pin(refused, gateway));
+    }
     info!("Extending the session on {gateway}");
-    match gateway_login_with_extend_lifetime(gateway, credential, params).await {
+    match gateway_login_with_extend_lifetime(gateway, credential, &client.params(true)).await {
       Ok(GatewayLogin::Authenticated(_)) => {
         let at = now_secs();
         let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -100,6 +104,7 @@ impl SessionRuntime {
         Some(gateway),
       )),
       Err(err) => {
+        client.refused_pin.note(&err);
         warn!("Extending the session on {gateway} failed: {err:#}");
         Err(failure::failure(&err, Some(gateway)))
       }

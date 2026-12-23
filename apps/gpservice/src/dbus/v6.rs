@@ -116,7 +116,12 @@ impl Service2 {
     let reply = self
       .core
       .tokio
-      .spawn(crate::auth_flow::probe_target(target, caller, probing))
+      .spawn(crate::auth_flow::probe_target(
+        target,
+        caller,
+        self.core.settings.clone(),
+        probing,
+      ))
       .await
       .map_err(|e| V6Error::ZBus(zbus::Error::Failure(format!("probe task failed: {e}"))))?;
     json(&reply)
@@ -242,6 +247,12 @@ impl Service2 {
   #[zbus(property(emits_changed_signal = "const"))]
   pub(crate) fn protocol_range(&self) -> (u32, u32) {
     (gp_protocol::v5::PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX)
+  }
+
+  /// What this backend can do within its protocol version.
+  #[zbus(property(emits_changed_signal = "const"))]
+  pub(crate) fn features(&self) -> Vec<&'static str> {
+    vec![gp_protocol::features::TUNNEL_ENGINE, gp_protocol::features::PROXY]
   }
 
   #[zbus(property(emits_changed_signal = "const"))]
