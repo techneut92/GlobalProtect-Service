@@ -1855,8 +1855,10 @@ openconnect, its only engine there, and says nothing of it:
 - **`apps/gpclient/src/connect.rs`, `connect/native.rs`:** the same warning, once
   in a connect. The help of `--engine` names the new default.
 - **The message about a gateway that the native engine cannot serve** still says
-  to choose openconnect, the only way to connect then. The README asks to report
-  such a gateway.
+  to choose openconnect, the only way to connect then. It now names the
+  `gateways` line of the file as well: a gateway outside it is on the native
+  engine from now on, whatever `engine` says. The README asks to report such a
+  gateway.
 
 ### Third-party components
 

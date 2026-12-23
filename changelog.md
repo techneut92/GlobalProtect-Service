@@ -33,10 +33,10 @@
 ### Changed
 
 - **The `native` tunnel engine is the default on Linux,** for the service and
-  for `gpclient connect`. To go back to openconnect, choose it in the app, set
-  `engine = openconnect` in `/etc/gpservice/tunnel.conf` if the app makes no
-  choice, or use `gpclient connect --engine openconnect`. There is no automatic
-  switch.
+  for `gpclient connect`. To go back to openconnect, choose it in the app, or use
+  `gpclient connect --engine openconnect`. If the app makes no choice, set
+  `engine = openconnect` in `/etc/gpservice/tunnel.conf`, and add the gateway to
+  the `gateways` line if the file has one. There is no automatic switch.
 - **The private key of a smart card is found by its certificate** when the URI
   gives a label that only the certificate has. With several keys on the card
   the one of the certificate is used, not the first.

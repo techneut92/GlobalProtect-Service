@@ -18,8 +18,10 @@ const ISSUES: &str = concat!(env!("CARGO_PKG_HOMEPAGE"), "/issues");
 
 /// What a user can do about a gateway that the native engine cannot serve.
 /// The app's choice goes before the file's `engine`, so it comes first here.
-pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app, or set engine = \
-                                      openconnect in /etc/gpservice/tunnel.conf if the app makes no choice";
+/// A `gateways` line can keep the file's `engine` from this gateway.
+pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app. If the app makes no \
+                                      choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with this \
+                                      gateway in its gateways line if there is one";
 
 /// What the file says; the default is what a machine without one has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -455,13 +457,43 @@ mod tests {
   #[test]
   fn the_advice_names_the_file_and_a_line_it_takes() {
     let line = "engine = openconnect";
-    for named in [PATH, line] {
+    for named in [PATH, line, "gateways"] {
       assert!(TO_USE_OPENCONNECT.contains(named), "{TO_USE_OPENCONNECT}");
     }
     let choice = |requested| settings(line).choose(GATEWAY, requested).engine;
     assert_eq!(choice(Requested::default()), Engine::Openconnect);
     // Why the app comes first in it.
     assert_eq!(choice(requested(Some(Engine::Native), None)), Engine::Native);
+  }
+
+  /// The gateway is on the native engine because the file says so, says
+  /// nothing, or speaks of other gateways only.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn who_follows_the_advice_to_connect_gets_openconnect() {
+    for engine in ["", "engine = native\n", "engine = openconnect\n"] {
+      for (gateways, with_this_one, listed) in [
+        ("", "", true),
+        ("gateways = vpn1.example.com\n", "gateways = vpn1.example.com\n", true),
+        (
+          "gateways = vpn2.example.com\n",
+          "gateways = vpn2.example.com vpn1.example.com\n",
+          false,
+        ),
+        ("gateways =\n", "gateways = vpn1.example.com\n", false),
+      ] {
+        let on = |engine: &str, gateways: &str| chosen(Some(&format!("{engine}{gateways}")), None, false).engine;
+        let set = "engine = openconnect\n";
+        if on(engine, gateways) == Engine::Openconnect {
+          assert_eq!((engine, listed), (set, true), "{gateways}");
+          continue;
+        }
+        let shown = format!("{engine}{gateways}");
+        assert_eq!(on(set, with_this_one), Engine::Openconnect, "{shown}");
+        // With such a line the engine alone does nothing.
+        assert_eq!(on(set, gateways) == Engine::Openconnect, listed, "{shown}");
+      }
+    }
   }
 
   #[test]

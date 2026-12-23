@@ -19,7 +19,7 @@ use tunnel_types::settings_file::TO_USE_OPENCONNECT;
 const MAX_DETAIL: usize = 512;
 /// The longest gateway address, and the longest reason, in front of an advice
 /// that has to fit in [`MAX_DETAIL`] as well.
-const MAX_NAMED: usize = 160;
+const MAX_NAMED: usize = 128;
 
 /// `error` as a [`Failure`] about `server`.
 pub(crate) fn failure(error: &anyhow::Error, server: Option<&str>) -> Failure {
@@ -415,8 +415,8 @@ mod tests {
     assert_eq!(
       failure.detail,
       "The native tunnel engine cannot serve gw1.example.com: no cipher suite in common. To connect, choose the \
-       openconnect engine in the app, or set engine = openconnect in /etc/gpservice/tunnel.conf if the app makes no \
-       choice. No gateway"
+       openconnect engine in the app. If the app makes no choice, set engine = openconnect in \
+       /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one. No gateway"
     );
 
     let advice = format!(". {TO_USE_OPENCONNECT}. ");

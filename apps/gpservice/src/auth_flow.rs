@@ -2977,8 +2977,9 @@ mod tests {
       let (first, second) = (&first.url, &second.url);
       let told = format!(
         "The native tunnel engine cannot serve {second}: no cipher suite in common. To connect, choose the openconnect \
-         engine in the app, or set engine = openconnect in /etc/gpservice/tunnel.conf if the app makes no choice. No \
-         gateway could be used: {first} (tunnel failed), {second} (tunnel failed)."
+         engine in the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with \
+         this gateway in its gateways line if there is one. No gateway could be used: {first} (tunnel failed), \
+         {second} (tunnel failed)."
       );
       assert!(failure.detail.starts_with(&told), "{}", failure.detail);
       assert_eq!((native.built(), joined.openconnect.built()), (2, 0));

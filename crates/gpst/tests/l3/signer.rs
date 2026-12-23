@@ -220,7 +220,8 @@ fn a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason() {
     let reason = ended.tunnel.unsupported().unwrap();
     let line = format!(
       "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine in \
-       the app, or set engine = openconnect in /etc/gpservice/tunnel.conf if the app makes no choice"
+       the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with this \
+       gateway in its gateways line if there is one"
     );
     assert!(ended.has(Level::Warn, &line), "{:#?}", ended.lines);
     assert_eq!(ended.tunnel.last_error_line(), Some(line));

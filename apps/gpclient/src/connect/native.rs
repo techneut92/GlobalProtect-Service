@@ -21,8 +21,9 @@ use super::{ConnectArgs, ConnectHandler, get_uid};
 
 /// The words for gpclient of what `settings_file::TO_USE_OPENCONNECT` says of
 /// the app.
-const TO_USE_OPENCONNECT: &str = "To connect, use --engine openconnect, or set engine = openconnect in \
-                                  /etc/gpservice/tunnel.conf and leave out --engine";
+const TO_USE_OPENCONNECT: &str = "To connect, use --engine openconnect, or leave out --engine and set engine = \
+                                  openconnect in /etc/gpservice/tunnel.conf, with this gateway in its gateways line \
+                                  if there is one";
 
 /// `--engine`.
 #[derive(Debug, Clone, Copy, ValueEnum)]

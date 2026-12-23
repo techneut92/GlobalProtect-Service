@@ -363,8 +363,8 @@ fn a_gateway_the_engine_cannot_serve_is_an_error_with_its_line() {
   assert!(!reason.is_empty());
   assert_eq!(
     advice,
-    "To connect, use --engine openconnect, or set engine = openconnect in /etc/gpservice/tunnel.conf and leave out \
-     --engine"
+    "To connect, use --engine openconnect, or leave out --engine and set engine = openconnect in \
+     /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one"
   );
   assert!(!ended.output.contains("in the app"), "{}", ended.output);
   // The prelogin, the login and the logout: no other sign-in, and no other

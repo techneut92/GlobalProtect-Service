@@ -325,7 +325,8 @@ does not work with your gateway, you can go back to openconnect for now:
 
 - choose openconnect in the connection settings of an identity,
 - put `engine = openconnect` in `/etc/gpservice/tunnel.conf`, for every
-  identity that makes no choice,
+  identity that makes no choice, and add your gateway to the `gateways` line if
+  the file has one,
 - or use `gpclient connect --engine openconnect` on the command line.
 
 Then connect again, and please
