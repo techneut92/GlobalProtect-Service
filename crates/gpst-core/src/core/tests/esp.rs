@@ -1479,6 +1479,29 @@ fn a_main_connection_that_the_gateway_closes_is_replaced_for_the_fallback() {
   assert!(esp.is_running());
 }
 
+/// The reason stays the last error line, until a request of the reconnect
+/// fails too.
+#[test]
+fn a_fallback_without_a_connection_leaves_the_reason_as_the_last_error_line() {
+  let mut esp = Esp::up(config());
+  esp.secs(6);
+  esp.error();
+  esp.closes_udp();
+  let conn = esp.connect(FIRST);
+  esp.secs(10);
+  esp.closes(conn);
+  let not_opened = "Failed to open HTTPS connection to gw.example.com";
+  let reason = "Failed to reconnect to host gw.example.com: Connection timed out";
+  assert_eq!(esp.last_error(), Some(reason));
+  assert!(!esp.logged(not_opened));
+
+  esp.runs(ScriptReason::AttemptReconnect);
+  let conn = esp.connect(FIRST);
+  esp.secs(10);
+  esp.closes(conn);
+  assert_eq!(esp.last_error(), Some(not_opened));
+}
+
 #[test]
 fn a_fallback_that_the_gateway_refuses_ends_the_session() {
   let refusals: [(&str, i32); 2] = [

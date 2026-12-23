@@ -384,10 +384,15 @@ impl Link {
     }
   }
 
-  /// Without `cause`, the line before stays the last error line.
+  /// Without `cause`, the line before stays the last error line. The tunnel
+  /// GET has no line of its own, so that it stays there too
+  /// (`oc/gpst.c:1016-1048`, `oc/http.c:915-918`).
   fn not_opened(&mut self, cx: &mut Cx<'_>, failure: Failure, cause: bool) -> Option<Outcome> {
-    let line = Line::error(format!("Failed to open HTTPS connection to {}", cx.site.host));
-    cx.out.line(Line { cause, ..line });
+    let tunnel = |exchange: &Exchange| exchange.request == Request::TunnelGet;
+    if !self.exchange.as_ref().is_some_and(tunnel) {
+      let line = Line::error(format!("Failed to open HTTPS connection to {}", cx.site.host));
+      cx.out.line(Line { cause, ..line });
+    }
     self.fail(cx, failure)
   }
 
