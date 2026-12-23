@@ -7,6 +7,10 @@
 - **A second tunnel engine, `native`,** chosen with `engine = native` in
   `/etc/gpservice/tunnel.conf`. The default stays openconnect. The README
   describes the file under "Tunnel engine".
+- **An identity can choose the engine and when `native` renews the keys,** in a
+  GP Client that has these settings. They go before the file, but not before
+  its `native = off`. The app can show which engine a connection runs on, and
+  why `native` cannot serve a gateway, also one that automatic mode skipped.
 - **More smart cards can sign in to the portal and gateway:** those with an
   ECDSA key (P-256, P-384 or P-521) or an Ed25519 key, with a key that asks for
   the PIN at every signature (PIV slot 9c), without RSA-PSS (over TLS 1.2), and

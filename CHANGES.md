@@ -1713,6 +1713,31 @@ nothing changes on a machine without `/etc/gpservice/tunnel.conf`:
   gpclient link to with committed lists, and the licence expressions name
   `LGPL-2.1-or-later`, of `crates/gpst-core/src/esp/lzo.rs`.
 
+## 2026-12-23 - gpservice, the engine option (#86)
+
+The backend's part of pull request 12 of `docs/native-tunnel.md`, without the
+proxy. The default stays openconnect:
+
+- **Workspace:** depends on gp-protocol `=1.8.0`, taken by git rev through
+  `[patch.crates-io]` until it is on crates.io. The wire protocol stays 6.
+  `apps/gpservice/testdata/v6_1_7_0.snapshot` is what 1.7.0 wrote, for the
+  tests with an older GP Client.
+- **`scripts/release-sources.sh`** (new) refuses a release tag with a crate from
+  git; the `tarball` job of `build.yaml` runs it next to its version check, and
+  `packaging/tests/versions.sh` tests it.
+- **`crates/tunnel-types`:** `settings_file` takes the engine and the rekey
+  policy a request asks for, which go before those of the file.
+- **`apps/gpservice/src/vpn_task.rs`:** both come from the sign-in request. A
+  rekey interval out of range gives a warning and the openconnect policy. The
+  failure of an engine that cannot serve a gateway has the reason in a field of
+  its own, redacted like the detail.
+- **`apps/gpservice/src/attempt.rs`:** `Connected` and `Reconnecting` name the
+  engine that runs, and a skipped gateway has that reason.
+- **`apps/gpservice/src/auth_flow.rs`:** when automatic mode has no gateway left,
+  the detail starts with the last one that the engine cannot serve.
+- **`apps/gpservice/src/dbus/v6.rs`:** the property `Features`, with
+  `tunnelEngine`.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

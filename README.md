@@ -318,9 +318,11 @@ connection, a connected client or an authorised call.
 ### Tunnel engine
 
 GP Client has two tunnel engines: openconnect, the default, and its own
-engine, `native`. `native` is new; to try it, put `engine = native` in
-`/etc/gpservice/tunnel.conf` and connect again. No package ships the file, and
-without it nothing changes.
+engine, `native`. `native` is new; to try it, choose it in the connection
+settings of an identity, or put `engine = native` in
+`/etc/gpservice/tunnel.conf` for the whole machine, and connect again. No
+package ships the file, and without either nothing changes. The app shows the
+choice, and the one for `rekey`, when the installed backend has it.
 
 ```
 # openconnect (default) or native.
@@ -335,8 +337,11 @@ gateways = vpn1.example.com vpn2.example.com
 | `engine` | `openconnect` (default) or `native` |
 | `gateways` | The hosts that `engine` is for; other gateways use the default engine |
 | `rekey` | When `native` renews the tunnel's keys: `openconnect` (default, as openconnect does), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
-| `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine` says |
+| `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine` or the app says |
 
+- **Which setting wins:** `native = off`, then what the identity chooses in the
+  app, then the file, then the default. For `rekey` it is the identity, then
+  the file, then the default.
 - `gpservice` reads the file at the start of every connection. `gpclient
   connect` does not use it and always runs openconnect.
 - **The file must be safe:** a regular file of at most 4 KiB, owned by root and
@@ -348,8 +353,8 @@ gateways = vpn1.example.com vpn2.example.com
   engine of each connection and where the choice comes from:
   `journalctl _COMM=gpservice | grep tunnel`.
 - There is no automatic switch. If `native` cannot serve a gateway, the
-  connection ends and the journal says why. To go back, remove the file or set
-  `engine = openconnect`, and connect again.
+  connection ends, and the app and the journal say why. To go back, choose
+  openconnect in the app or set `engine = openconnect`, and connect again.
 
 ## Building from source
 

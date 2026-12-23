@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 10 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 10 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`) are implemented, and so is the backend's part of PR 12 without the proxy; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -39,7 +39,7 @@ It exists for two reasons. The tunnel's behaviour then lives in Rust that the pr
    - the replay check runs only after authentication, and no packet under the old SPI is accepted after a rekey (P0018);
    - lossy ESP is left, and TLS stays after early failures that follow a rekey (P0020).
 3. **The rekey policy is a setting.** It offers openconnect's `<timeout>` minus 60 s, a rekey on the session `<lifetime>`, a fixed interval, or none. Issue #85 (ESP stops about 6 hours after the login) can then be tested by changing a setting (§3.11, §8.11).
-4. **Least change to the attempt machine.** `apps/gpservice/src/attempt.rs` does not change. The changes in `vpn_task.rs` are listed in §4.1.
+4. **Least change to the attempt machine.** `apps/gpservice/src/attempt.rs` changes only in the two places that PR 12 needs (§4.1). The changes in `vpn_task.rs` are listed in §4.1.
 5. **Tests without privileges.** Every automated test runs without root and without a real gateway, on loopback addresses and socketpairs.
 6. **Light builds.** Builds run one at a time in a memory-capped container, so the dependency weight stays low. No C dependency is added beyond what the workspace already has.
 7. **Safe parsing.** Every parser of gateway input is fuzzable, no gateway input can cause a panic, and MAC and ICV checks are constant time.
@@ -1633,7 +1633,7 @@ A URL with a user name or password in it is refused in every place, with a line 
 
 ### 4.1 What changes in gpservice
 
-The events (`attempt.rs:106-137`) and traits (`:212-234`) of `attempt.rs` do not change, and neither does `sleep_monitor.rs`. `attempt.rs` itself changes in one place, the entry it adds for a skipped gateway (`:1028-1031`, PR 12, §4.7).
+The traits of `attempt.rs` (`:212-234`) do not change, and neither does `sleep_monitor.rs`. `attempt.rs` itself changes in two places, both in PR 12: the entry it adds for a skipped gateway has the reason of §4.7 (`:1028-1031`), and `TunnelUp` (`:116-121`) names the engine of its tunnel, from which `ConnectedInfo.engine` comes.
 
 PR 10 changes these files beside `vpn_task.rs`:
 
@@ -1857,7 +1857,7 @@ pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsuppo
 - On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because no type has `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
 - In source it breaks struct-literal construction of `Target`, `TunnelOptions`, `ConnectedInfo`, `Failure` and `SkippedGateway`. So the backend's pin (`Cargo.toml:20`, `gp-protocol = "=1.7.0"`) and the GUI's pin move to `=1.8.0` together, and each construction site gets the field.
 
-**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine` and both `unsupported` fields. A request's proxy goes before the file's, and so does its rekey policy. `Seconds` outside 60 to 86400 is warned about and gives the `openconnect` policy, as in the file (§4.5).
+**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine` and both `unsupported` fields. A request's proxy goes before the file's, and so does its rekey policy. `Seconds` outside 60 to 86400 is warned about and gives the `openconnect` policy, also when the file has another one: the identity asked for something else than the file. An engine or a policy that the backend does not know, from a later GUI, is refused with `InvalidRequest`, never replaced by the default.
 
 **The GUI** (gp-client, a pull request in that repository) gets, in one pull request:
 
@@ -2479,7 +2479,13 @@ The existing `FakeLink` tests stay as they are. New tests:
 | `a_gateway_the_engine_cannot_serve_ends_with_its_reason` | a fake native link ends with `-EOPNOTSUPP`, a reason and the line of §4.7. The state is `Disconnected` with `Failed`, kind `TunnelFailed`, the line in `detail` with the reason and the openconnect advice, and from PR 12 on the reason in `unsupported`; `Engines` built openconnect not once; gpservice logged the session out |
 | `automatic_mode_names_the_reason_when_no_gateway_is_left` | the same end on each of two gateways: the walk goes on, then `AllGatewaysFailed` with the line in `detail`. From PR 12 on also with only the first gateway unsupported and the second one unreachable: the first one's reason and the openconnect advice in `detail`, and the reason in `unsupported` |
 | `automatic_mode_keeps_the_reason_when_a_later_gateway_works` | the first gateway unsupported, the second one up on the native engine: `Connected`, with the reason logged, and from PR 12 on in the `unsupported` field of the skipped gateway |
-| `a_reconnect_the_engine_cannot_serve_ends_at_once` | a link that was up drops, and the rebuilt one ends that way: no further rebuild and no 600 s loop |
+| `automatic_mode_keeps_the_reason_when_a_later_gateway_fails` (PR 12) | the first gateway unsupported, the second one with another failure, unreachable or refusing the sign-in: the reason and the address of the first one |
+| `a_reconnect_the_engine_cannot_serve_ends_at_once` | a link that was up drops, and the rebuilt one ends that way: no further rebuild and no 600 s loop, and from PR 12 on the reason in `unsupported` |
+| `the_request_goes_before_the_file_but_not_before_the_kill_switch` (PR 12) | table: the engine and the rekey policy with each source present and absent, and seconds at and outside the bounds |
+| `every_state_of_a_connection_names_the_engine_that_runs` (PR 12) | `Connected` and `Reconnecting` through a resume, another transport and a rebuild, while the file changes |
+| `an_engine_or_rekey_policy_this_backend_does_not_know_is_refused` (PR 12) | `InvalidRequest`, and no attempt |
+| `a_1_7_client_finds_its_fields_in_every_state`, `a_request_of_a_1_7_client_names_no_engine`, `a_1_7_client_connects` (PR 12) | with what gp-protocol 1.7.0 wrote, its frozen snapshot, since Cargo takes only one 1.x version of a crate; the last one over a private bus. That the 1.7.0 crate reads what 1.8.0 writes is a test of gp-protocol |
+| `the_features_are_read_without_starting_anything` (PR 12) | `Features` over a private bus; `authz.rs` reads it as a caller that polkit refuses |
 | `the_native_engine_logs_out_only_after_its_main_loop` | gp-testgw counts `logout.esp`: a cancel during setup gives none from the engine; a cancel after `Up` gives one within 5 s |
 | `a_removed_smart_card_ends_the_native_reconnects_at_once` | a failing test signer and a `token_present` hook that says false (§2.8), with the `Host` fake's `token_present` false too: `SmartCardRemoved` without waiting for `reconnect_timeout` |
 | `a_refused_pin_reaches_the_card_once_in_an_attempt`, `a_pin_refused_while_the_tunnel_is_up_is_not_given_again` | a signer that counts its calls: the refused PIN reaches the card once over the whole attempt, at the first setup and at a reconnect, and the failure is the one of a wrong PIN |
@@ -2652,6 +2658,8 @@ A make-before-break login, where gpservice signs in again before the session end
 | | maintainer | the real-gateway stage and the #85 runs (§8.11) | | the exit criteria of §8.11 |
 | 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository) with the engine, the rekey policy, the proxy and `unsupported` on `Failure` and `SkippedGateway`; both pins to `=1.8.0`; the request's engine and rekey policy in the order of §4.6; the reason kept in automatic mode (§4.7); `ConnectedInfo.engine`; the `Features` property; in gp-client the warning of §4.7, the engine option, the rekey policy, the proxy field and the proxy of its sign-in window | protocol round trips both ways between 1.7 and 1.8, a 1.7 GUI reading a failure with `unsupported` included; precedence tests for the engine and the rekey policy, a value out of range included; the L5 rows of §8.9 with `unsupported`; in gp-client, the texts of the warning and the notice in each language, and that no other failure shows them | released together with the GUI |
 | 13 | `feat/86/native-default` | `Engine::default()` becomes `Native` on Linux; the comments of §4.5; README and changelog (§4.9) | the L5 suite, whose expectations of the default change; the full L4 matrix on the release commit | stage 4 of §4.9 holds: first of all, the maintainer's own test on a real gateway has passed |
+
+**Order.** The backend's part of PR 12, without the proxy, comes right after PR 10 and before PRs 11a and 11c, so that the engine can be chosen in the GUI during the tests of §8.11. `Target.proxy` and the feature name `proxy` come with PR 11c. The branch takes gp-protocol 1.8.0 by git rev until it is published, and `scripts/release-sources.sh` refuses a release until then.
 
 **Later, each on its own:**
 
