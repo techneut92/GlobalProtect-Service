@@ -25,7 +25,7 @@ use gp_testgw::{
 use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, VpnBuilder};
 use tunnel_compare::{
   build_id::build_id,
-  run::{self, Openconnect, Run, Tools},
+  run::{self, Client, Run, Tools},
   vectors::{self, ESP_PACKETS, USER_MTU, corpus, escape, escape_line, frame_packets, hex, stem, suite_name},
 };
 
@@ -166,7 +166,7 @@ fn capture_esp(tools: &Tools, build: &str) -> Vec<(PathBuf, String)> {
         Arc::new(Certificates::issue()),
         Box::new(Recording(Arc::clone(&seen))),
       );
-      let run = run::run_on(gateway, &scenario, 7, Openconnect::Mainloop, tools, |builder| builder);
+      let run = run::run_on(gateway, &scenario, 7, Client::Mainloop, tools, |builder| builder);
       run.write_report(&tools.reports, build);
       let sa = run.records.configs[0].c2s.clone().expect("an SA");
       let seen = seen.lock().unwrap();
@@ -382,7 +382,7 @@ fn capture_client(tools: &Tools, build: &str, variant: Variant) -> String {
   scenario.client.cookie = Some(variant.cookie.to_owned());
   let gateway = Gateway::start(scenario.gateway_for(7).strict());
   let address = format!("127.0.0.1:{}", gateway.port());
-  let run = run::run_on(gateway, &scenario, 7, Openconnect::Mainloop, tools, variant.prepare);
+  let run = run::run_on(gateway, &scenario, 7, Client::Mainloop, tools, variant.prepare);
   run.write_report(&tools.reports, build);
   let mut text = header(
     &format!(
@@ -511,7 +511,7 @@ fn environment_run(tools: &Tools, scenario: &Scenario, document: &str, user_mtu:
     gateway,
     scenario,
     7,
-    Openconnect::Connect,
+    Client::Openconnect,
     tools,
     |builder| match user_mtu {
       Some(mtu) => builder.mtu(mtu),

@@ -3271,11 +3271,14 @@ version = "1.7.1"
 dependencies = [
  "cc",
  "gp-testgw",
+ "gpapi",
+ "gpst",
  "gpst-core",
  "libc",
  "log",
  "openconnect",
  "openssl",
+ "regex",
  "tempfile",
  "tunnel-types",
 ]

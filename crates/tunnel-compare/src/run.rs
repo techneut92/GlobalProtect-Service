@@ -1,5 +1,5 @@
-//! One scenario, one seed, one client: openconnect against gp-testgw on
-//! loopback, with the device pinging through the tunnel.
+//! One scenario, one seed, one client: openconnect or the engine against
+//! gp-testgw on loopback, with the device pinging through the tunnel.
 
 use std::{
   ffi::OsString,
@@ -24,15 +24,16 @@ use std::{
 };
 
 use gp_testgw::{
-  ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario,
+  ClientEspDrops, ClientReport, Device, DeviceLog, Gateway, Measures, Records, Scenario,
   certs::HOST,
   proxy::{Access, Credentials, Exchange, Login, Proxy, ProxyRecords},
   records::ControlRequest,
   scenario::ClientAction,
 };
+use gpst::{EspCounters, HipWrapper, Limits, Network, Spec, TestHooks, Tunnel};
 use log::Level;
-use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, Transport, Vpn, VpnBuilder};
-use tunnel_types::{Configuration, RekeyPolicy};
+use openconnect::{Vpn, VpnBuilder};
+use tunnel_types::{Configuration, ConnectEnd, LOGOUT_TIMEOUT, RekeyPolicy, Statistics, Transport, VpnSessionInfo};
 
 use crate::{
   logs::{self, Line},
@@ -60,22 +61,101 @@ const EVERY_RUN: [&str; 4] = [
   "Failed to set vring #0 RX backend",
 ];
 
-/// Which of openconnect's entry points runs the tunnel.
+/// Why the engine runs no `proxy_*` row.
+pub const NO_PROXY: &str = "the engine has no proxy before pull request 11c";
+
+/// Which engine runs the tunnel, and through which entry point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Openconnect {
-  /// `vpn_run_mainloop` on a socketpair tun: the attempt starts with a
-  /// reconnect, without a vpnc-script.
+pub enum Client {
+  /// openconnect's `vpn_run_mainloop` on a socketpair tun: the attempt starts
+  /// with a reconnect, without a vpnc-script.
   Mainloop,
-  /// `Vpn::connect` with `script_tun` and the tun recorder as the tun
-  /// program: the attempt as gpservice runs it.
-  Connect,
+  /// `openconnect::Vpn::connect` with `script_tun` and the tun recorder as the
+  /// tun program: the attempt as gpservice runs it.
+  Openconnect,
+  /// `gpst::Tunnel::connect` with the same tun program.
+  Engine,
 }
 
-impl Openconnect {
+impl Client {
   pub fn name(self) -> &'static str {
     match self {
-      Openconnect::Mainloop => "openconnect-mainloop",
-      Openconnect::Connect => "openconnect",
+      Client::Mainloop => "openconnect-mainloop",
+      Client::Openconnect => "openconnect",
+      Client::Engine => "engine",
+    }
+  }
+}
+
+/// A client that is ready to connect.
+#[derive(Clone)]
+enum Attempt {
+  Openconnect(Arc<Vpn>),
+  Engine(Arc<Tunnel>),
+}
+
+impl Attempt {
+  fn on_transport_changed(&self, changed: impl Fn(Transport) + Send + Sync + 'static) {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.set_on_transport_changed(changed),
+      Attempt::Engine(tunnel) => tunnel.set_on_transport_changed(changed),
+    }
+  }
+
+  fn on_reconnected(&self, reconnected: impl Fn() + Send + Sync + 'static) {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.set_on_reconnected(reconnected),
+      Attempt::Engine(tunnel) => tunnel.set_on_reconnected(reconnected),
+    }
+  }
+
+  fn connect(&self, connected: impl FnOnce(VpnSessionInfo) + Send + Sync + 'static) -> ConnectEnd {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.connect(connected),
+      Attempt::Engine(tunnel) => tunnel.connect(connected),
+    }
+  }
+
+  fn pause(&self) {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.pause(),
+      Attempt::Engine(tunnel) => tunnel.pause(),
+    }
+  }
+
+  fn disconnect(&self) {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.disconnect(),
+      Attempt::Engine(tunnel) => tunnel.disconnect(),
+    }
+  }
+
+  fn configuration(&self) -> Option<Configuration> {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.configuration(),
+      Attempt::Engine(tunnel) => tunnel.configuration(),
+    }
+  }
+
+  fn statistics(&self) -> Option<Statistics> {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.statistics(),
+      Attempt::Engine(tunnel) => tunnel.statistics(),
+    }
+  }
+
+  fn last_error_line(&self) -> Option<String> {
+    match self {
+      Attempt::Openconnect(vpn) => vpn.last_error_line(),
+      Attempt::Engine(tunnel) => tunnel.last_error_line(),
+    }
+  }
+
+  /// openconnect has none.
+  fn esp_counters(&self) -> Option<EspCounters> {
+    match self {
+      Attempt::Openconnect(_) => None,
+      Attempt::Engine(tunnel) => Some(tunnel.esp_counters()),
     }
   }
 }
@@ -112,7 +192,43 @@ impl Tools {
     }
   }
 
-  /// A builder for a client of `gateway` with the scenario's knobs.
+  /// The user the HIP wrapper runs as.
+  fn uid() -> u32 {
+    // SAFETY: getuid cannot fail.
+    unsafe { libc::getuid() }
+  }
+
+  /// An engine's client of `gateway` with the scenario's knobs, whose packets
+  /// go to `program`.
+  pub fn spec(&self, gateway: &Gateway, scenario: &Scenario, program: String) -> (Spec, TestHooks) {
+    assert!(scenario.proxy.is_none(), "{}: {NO_PROXY}", scenario.name);
+    let knobs = &scenario.client;
+    let cookie = knobs.cookie.as_deref().unwrap_or(COOKIE);
+    let spec = Spec {
+      ignore_tls_errors: true,
+      dpd: knobs.dpd,
+      reconnect_timeout: Duration::from_secs(knobs.reconnect_timeout.into()),
+      no_esp: knobs.no_esp,
+      rekey: knobs.rekey,
+      hip: Some(HipWrapper {
+        program: self.hip_wrapper.clone(),
+        uid: Tools::uid(),
+      }),
+      hip_interval: Duration::from_secs(knobs.hip_interval.unwrap_or(0).into()),
+      ..Spec::new(gateway.url(), cookie, Network::Script { program })
+    };
+    let hooks = TestHooks {
+      limits: knobs.rekey_floor.map(|floor| Limits {
+        rekey_floor: Duration::from_secs(floor.into()),
+        ..Limits::OPENCONNECT
+      }),
+      ..TestHooks::default()
+    };
+    (spec, hooks)
+  }
+
+  /// A builder for openconnect as a client of `gateway` with the scenario's
+  /// knobs.
   pub fn builder(&self, gateway: &Gateway, scenario: &Scenario) -> VpnBuilder {
     let knobs = &scenario.client;
     assert_eq!(
@@ -121,8 +237,6 @@ impl Tools {
       "{}: a policy openconnect does not have",
       scenario.name
     );
-    // SAFETY: getuid cannot fail.
-    let uid = unsafe { libc::getuid() };
     let url = match &knobs.host {
       Some(host) => format!("https://{host}:{}/", gateway.port()),
       None => gateway.url(),
@@ -135,7 +249,7 @@ impl Tools {
       .reconnect_timeout(knobs.reconnect_timeout)
       .no_dtls(knobs.no_esp)
       .hip(true)
-      .csd_uid(uid)
+      .csd_uid(Tools::uid())
       .csd_wrapper(self.hip_wrapper.to_str().unwrap().to_owned());
     match knobs.hip_interval {
       Some(seconds) => builder.hip_interval(seconds),
@@ -148,9 +262,10 @@ impl Tools {
 pub struct Run {
   pub scenario: String,
   pub seed: u64,
-  pub client: Openconnect,
+  pub client: Client,
   /// The gateway's start on the wall clock.
   pub started: SystemTime,
+  pub gateway_port: u16,
   pub measures: Measures,
   pub records: Records,
   pub device: DeviceLog,
@@ -162,15 +277,21 @@ pub struct Run {
   pub end_after_run: Option<(ConnectEnd, Duration)>,
   /// The fault window in the gateway's time.
   pub window: Option<(Duration, Option<Duration>)>,
+  /// What the client gave once it was up; nothing with [`Client::Mainloop`].
+  pub session: Option<VpnSessionInfo>,
   /// The tunnel's settings, as of the attempt's setup.
   pub configuration: Option<Configuration>,
-  /// The tun program's environment, with [`Openconnect::Connect`].
+  /// The tunnel's counters at the end of the device's log, when it ran then.
+  pub statistics: Option<Statistics>,
+  /// The engine's counters of ESP; none of openconnect.
+  pub esp_counters: Option<EspCounters>,
+  /// The tun program's environment; none with [`Client::Mainloop`].
   pub environment: Option<Vec<(OsString, OsString)>>,
-  /// openconnect's lines, from the gateway's start.
+  /// The client's lines, from the gateway's start.
   pub log: Vec<String>,
   pub last_error_line: Option<String>,
-  /// openconnect's errors among them, without their times and without those
-  /// that every run has ([`EVERY_RUN`]).
+  /// The client's errors among them, without their times and without those
+  /// that every run of openconnect has ([`EVERY_RUN`]).
   pub errors: Vec<String>,
   /// Whether the gateway sat behind a load balancer.
   pub nlb: bool,
@@ -269,9 +390,12 @@ impl ProxyRun {
 }
 
 /// Runs `scenario` with `seed` against gp-testgw in strict mode.
-pub fn run(scenario: &Scenario, seed: u64, client: Openconnect, tools: &Tools) -> Run {
+pub fn run(scenario: &Scenario, seed: u64, client: Client, tools: &Tools) -> Run {
   let gateway = Gateway::start(scenario.gateway_for(seed).strict());
-  run_on(gateway, scenario, seed, client, tools, |builder| builder)
+  match client {
+    Client::Engine => run_engine_on(gateway, scenario, seed, tools, |_, _| ()),
+    _ => run_on(gateway, scenario, seed, client, tools, |builder| builder),
+  }
 }
 
 /// [`run_on`] up to the first answer at the device, through [`Vpn::connect`]
@@ -284,31 +408,103 @@ pub fn run_to_the_first_answer(
 ) -> Run {
   let gateway = Gateway::start(scenario.gateway_for(7).strict());
   let answered = |device: &Device| !device.log().answers.is_empty();
-  run_until(gateway, scenario, 7, Openconnect::Connect, tools, prepare, answered)
+  let build = openconnect(scenario, Client::Openconnect, tools, prepare);
+  run_until(gateway, scenario, 7, Client::Openconnect, tools, build, answered)
 }
 
-/// Runs `scenario` against `gateway`, which the caller started with the
-/// scenario's setup for `seed`; `prepare` changes the client before it is
-/// built, after the scenario's knobs.
+/// Runs `scenario` with openconnect against `gateway`, which the caller
+/// started with the scenario's setup for `seed`; `prepare` changes the client
+/// before it is built, after the scenario's knobs.
 pub fn run_on(
   gateway: Gateway,
   scenario: &Scenario,
   seed: u64,
-  client: Openconnect,
+  client: Client,
   tools: &Tools,
   prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
 ) -> Run {
-  run_until(gateway, scenario, seed, client, tools, prepare, |_| false)
+  let build = openconnect(scenario, client, tools, prepare);
+  run_until(gateway, scenario, seed, client, tools, build, |_| false)
 }
 
-/// [`run_on`] until `is_over`, at the latest until the scenario's end.
+/// [`run_on`] with the engine.
+pub fn run_engine_on(
+  gateway: Gateway,
+  scenario: &Scenario,
+  seed: u64,
+  tools: &Tools,
+  prepare: impl FnOnce(&mut Spec, &mut TestHooks),
+) -> Run {
+  let build = engine(scenario, tools, prepare);
+  run_until(gateway, scenario, seed, Client::Engine, tools, build, |_| false)
+}
+
+/// Runs `client` against `gateway` up to the first answer at the device, with
+/// the user's MTU, if there is one.
+pub fn run_until_answered(
+  gateway: Gateway,
+  scenario: &Scenario,
+  client: Client,
+  tools: &Tools,
+  mtu: Option<u32>,
+) -> Run {
+  let mtu = mtu.unwrap_or(0);
+  let answered = |device: &Device| !device.log().answers.is_empty();
+  match client {
+    Client::Engine => {
+      let build = engine(scenario, tools, |spec, _| spec.mtu = mtu);
+      run_until(gateway, scenario, 7, client, tools, build, answered)
+    }
+    _ => {
+      let build = openconnect(scenario, client, tools, |builder| builder.mtu(mtu));
+      run_until(gateway, scenario, 7, client, tools, build, answered)
+    }
+  }
+}
+
+/// How to build the engine for a run, as [`openconnect`] does for openconnect.
+fn engine(
+  scenario: &Scenario,
+  tools: &Tools,
+  prepare: impl FnOnce(&mut Spec, &mut TestHooks),
+) -> impl FnOnce(&Gateway, String, Option<String>) -> Attempt {
+  move |gateway, program, _| {
+    let (mut spec, mut hooks) = tools.spec(gateway, scenario, program);
+    prepare(&mut spec, &mut hooks);
+    Attempt::Engine(Arc::new(Tunnel::with_test_hooks(spec, hooks).unwrap()))
+  }
+}
+
+/// How to build openconnect for a run: for its gateway, with the program that
+/// takes the tun and the proxy's URL.
+fn openconnect(
+  scenario: &Scenario,
+  client: Client,
+  tools: &Tools,
+  prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
+) -> impl FnOnce(&Gateway, String, Option<String>) -> Attempt {
+  move |gateway, script, proxy| {
+    let mut builder = tools
+      .builder(gateway, scenario)
+      .script(script)
+      .script_tun(client == Client::Openconnect)
+      .proxy(proxy);
+    if let Some(Credentials { user, password }) = scenario.client.proxy_login.clone() {
+      builder = builder.proxy_login(user, password);
+    }
+    Attempt::Openconnect(Arc::new(prepare(builder).build().unwrap()))
+  }
+}
+
+/// Runs the client that `build` gives until `is_over`, at the latest until the
+/// scenario's end.
 fn run_until(
   gateway: Gateway,
   scenario: &Scenario,
   seed: u64,
-  client: Openconnect,
+  client: Client,
   tools: &Tools,
-  prepare: impl FnOnce(VpnBuilder) -> VpnBuilder,
+  build: impl FnOnce(&Gateway, String, Option<String>) -> Attempt,
   is_over: impl Fn(&Device) -> bool,
 ) -> Run {
   logs::install();
@@ -317,38 +513,34 @@ fn run_until(
   let started = SystemTime::now() - start.elapsed();
   let recorder = Arc::new(TunRecorder::new().unwrap());
   let script = match client {
-    Openconnect::Mainloop => "true".to_owned(),
-    Openconnect::Connect => recorder.command(&tools.recorder),
+    Client::Mainloop => "true".to_owned(),
+    Client::Openconnect | Client::Engine => recorder.command(&tools.recorder),
   };
   let _ = fs::remove_file(&tools.hip_calls);
   let proxy = scenario.proxy.clone().map(|setup| Proxy::start(setup, &gateway));
-  let mut builder = tools
-    .builder(&gateway, scenario)
-    .script(script)
-    .script_tun(client == Openconnect::Connect)
-    .proxy(proxy.as_ref().map(Proxy::url));
-  if let Some(Credentials { user, password }) = scenario.client.proxy_login.clone() {
-    builder = builder.proxy_login(user, password);
-  }
-  let vpn = Arc::new(prepare(builder).build().unwrap());
+  let attempt = build(&gateway, script, proxy.as_ref().map(Proxy::url));
 
   let transports = Arc::new(Mutex::new(Vec::new()));
   let reconnects = Arc::new(Mutex::new(Vec::new()));
   {
     let transports = Arc::clone(&transports);
-    vpn.set_on_transport_changed(move |transport| transports.lock().unwrap().push((start.elapsed(), transport)));
+    attempt.on_transport_changed(move |transport| transports.lock().unwrap().push((start.elapsed(), transport)));
     let reconnects = Arc::clone(&reconnects);
-    vpn.set_on_reconnected(move || reconnects.lock().unwrap().push(start.elapsed()));
+    attempt.on_reconnected(move || reconnects.lock().unwrap().push(start.elapsed()));
   }
 
   let thread_name = format!("{}{} {seed}", logs::THREAD_PREFIX, scenario.name);
   let (done, ended) = mpsc::channel();
   let (tun_sender, tuns) = mpsc::channel::<(UnixDatagram, Option<UnixStream>)>();
   let stop_accepting = Arc::new(AtomicBool::new(false));
+  let session = Arc::new(Mutex::new(None));
   {
-    let vpn = Arc::clone(&vpn);
+    let attempt = attempt.clone();
     match client {
-      Openconnect::Mainloop => {
+      Client::Mainloop => {
+        let Attempt::Openconnect(vpn) = attempt else {
+          panic!("only openconnect has this entry point");
+        };
         let (tun, device) = UnixDatagram::pair().unwrap();
         tun_sender.send((device, None)).unwrap();
         thread::Builder::new()
@@ -356,10 +548,12 @@ fn run_until(
           .spawn(move || done.send(openconnect::testing::run_mainloop(&vpn, tun.as_fd())))
           .unwrap();
       }
-      Openconnect::Connect => {
+      Client::Openconnect | Client::Engine => {
+        let session = Arc::clone(&session);
+        let connected = move |info| *session.lock().unwrap() = Some(info);
         thread::Builder::new()
           .name(thread_name.clone())
-          .spawn(move || done.send(vpn.connect(|_| {})))
+          .spawn(move || done.send(attempt.connect(connected)))
           .unwrap();
         let recorder = Arc::clone(&recorder);
         let stop = Arc::clone(&stop_accepting);
@@ -389,8 +583,8 @@ fn run_until(
     }
     while let Some((_, action)) = actions.next_if(|(at, _)| start + *at <= Instant::now()) {
       match action {
-        ClientAction::Pause => vpn.pause(),
-        ClientAction::Disconnect => vpn.disconnect(),
+        ClientAction::Pause => attempt.pause(),
+        ClientAction::Disconnect => attempt.disconnect(),
       }
     }
     let now = Instant::now();
@@ -416,8 +610,9 @@ fn run_until(
       ..DeviceLog::default()
     },
   };
+  let statistics = end.is_none().then(|| attempt.statistics()).flatten();
   let end_after_run = end.is_none().then(|| {
-    vpn.disconnect();
+    attempt.disconnect();
     let code = ended
       .recv_timeout(LOGOUT_TIMEOUT + Duration::from_secs(5))
       .expect("the attempt did not end after a disconnect");
@@ -425,7 +620,7 @@ fn run_until(
   });
   stop_accepting.store(true, Ordering::Relaxed);
   drop(keep_recorder);
-  let environment = (client == Openconnect::Connect)
+  let environment = (client != Client::Mainloop)
     .then(|| recorder.environment().ok())
     .flatten();
   let proxy = proxy.map(|proxy| ProxyRun {
@@ -437,15 +632,23 @@ fn run_until(
       _ => None,
     },
   });
+  let gateway_port = gateway.port();
   let records = gateway.stop();
 
   let transports = transports.lock().unwrap().clone();
   let reconnects = reconnects.lock().unwrap().clone();
+  let esp_counters = attempt.esp_counters();
+  let drops = esp_counters.unwrap_or_default();
   let report = ClientReport {
     switches: switches(&transports, device_log.until),
     reconnects: reconnects.clone(),
     end: end.map(|(code, at)| (format!("{code:?}"), at)),
-    esp_drops: Default::default(),
+    esp_drops: ClientEspDrops {
+      unknown_spi: drops.unknown_spi,
+      forged: drops.forged,
+      replayed: drops.stale,
+      malformed: drops.malformed,
+    },
   };
   let window = scenario.window.and_then(|(from, until)| {
     let from = from.time(&records)?;
@@ -478,6 +681,7 @@ fn run_until(
     seed,
     client,
     started,
+    gateway_port,
     measures,
     records,
     device: device_log,
@@ -485,14 +689,17 @@ fn run_until(
     reconnects,
     end_after_run,
     window,
-    configuration: vpn.configuration(),
+    session: session.lock().unwrap().take(),
+    configuration: attempt.configuration(),
+    statistics,
+    esp_counters,
     environment,
     log: up_to(Level::Debug).map(|line| line.since(start)).collect(),
     errors: up_to(Level::Warn)
       .map(|line| line.text.trim_end().to_owned())
       .filter(|error| !EVERY_RUN.iter().any(|start| error.starts_with(start)))
       .collect(),
-    last_error_line: vpn.last_error_line(),
+    last_error_line: attempt.last_error_line(),
     nlb: scenario.gateway.nlb.is_some(),
     proxy,
     unreported,
@@ -507,6 +714,10 @@ fn run_until(
   }
   if let Some(proxy) = &run.proxy {
     assert_eq!(proxy.records.violations, [""; 0], "{}", scenario.name);
+  }
+  if client == Client::Engine {
+    let places = run.secrets_told(scenario.client.cookie.as_deref().unwrap_or(COOKIE));
+    assert_eq!(places, [""; 0], "{}: a cookie or a key", scenario.name);
   }
   run
 }
@@ -697,6 +908,37 @@ impl Run {
     found.collect()
   }
 
+  /// Where the log or the report has a part of `cookie` that is a secret, or a
+  /// key of ESP or of a load balancer. The gateway's requests have to have
+  /// them, and the HIP wrapper gets the cookie as openconnect gives it.
+  fn secrets_told(&self, cookie: &str) -> Vec<&'static str> {
+    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let fields = cookie.split('&').filter_map(|field| field.split_once('='));
+    let mut secrets: Vec<String> = fields
+      .filter(|(name, _)| matches!(*name, "authcookie" | "persistent-cookie"))
+      .map(|(_, value)| value.to_owned())
+      .collect();
+    for config in &self.records.configs {
+      for sa in [&config.c2s, &config.s2c].into_iter().flatten() {
+        secrets.extend([hex(&sa.enc_key), hex(&sa.mac_key)]);
+      }
+      if let Some(nlb) = &config.nlb {
+        secrets.extend([hex(&nlb.hs_key), nlb.enc_hs_key.clone(), nlb.tunnel_opaque.clone()]);
+      }
+    }
+    secrets.retain(|secret| !secret.is_empty());
+    let mut texts = vec![("the report", self.report(""))];
+    let others = self.unreported.iter();
+    let others = others.filter(|(place, _)| matches!(*place, "the log" | "the tun program's environment"));
+    texts.extend(others.map(|(place, text)| (*place, text.clone())));
+    let told = |text: &str| {
+      let text = text.to_lowercase();
+      secrets.iter().any(|secret| text.contains(&secret.to_lowercase()))
+    };
+    let places = texts.into_iter().filter(|(_, text)| told(text));
+    places.map(|(place, _)| place).collect()
+  }
+
   /// Everything about the run, for a reader who wants to know why.
   pub fn report(&self, build: &str) -> String {
     let mut text = String::new();
@@ -707,6 +949,10 @@ impl Run {
     let _ = writeln!(text, "reconnects: {:?}", self.reconnects);
     let _ = writeln!(text, "end after the run: {:?}", self.end_after_run);
     let _ = writeln!(text, "last error line: {:?}", self.last_error_line);
+    let _ = writeln!(text, "session: {:?}", self.session);
+    let _ = writeln!(text, "settings: {:?}", self.configuration);
+    let _ = writeln!(text, "statistics: {:?}", self.statistics);
+    let _ = writeln!(text, "ESP counters: {:?}", self.esp_counters);
     let _ = writeln!(text, "configurations: {:?}", self.configs());
     if self.nlb {
       let _ = writeln!(text, "NLB: {}", self.nlb_summary());
@@ -756,8 +1002,74 @@ impl Run {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
+
+  /// A run in which nothing happened.
+  pub fn empty(scenario: &str, client: Client) -> Run {
+    let (device, records) = (DeviceLog::default(), Records::default());
+    Run {
+      scenario: scenario.to_owned(),
+      seed: 7,
+      client,
+      started: UNIX_EPOCH,
+      gateway_port: 443,
+      measures: Measures::of(&device, &records, &ClientReport::default(), None),
+      records,
+      device,
+      transports: Vec::new(),
+      reconnects: Vec::new(),
+      end_after_run: None,
+      window: None,
+      session: None,
+      configuration: None,
+      statistics: None,
+      esp_counters: None,
+      environment: None,
+      log: Vec::new(),
+      last_error_line: None,
+      errors: Vec::new(),
+      nlb: false,
+      proxy: None,
+      unreported: Vec::new(),
+    }
+  }
+
+  /// The guard of every engine run finds what it looks for.
+  #[test]
+  fn a_cookie_or_a_key_in_the_log_is_found() {
+    let sa = |byte| gp_testgw::esp::Sa {
+      spi: 1,
+      suite: gp_testgw::Suite::Aes128CbcSha1,
+      enc_key: vec![byte; 16],
+      mac_key: vec![byte + 1; 20],
+    };
+    let mut run = empty("a_run", Client::Engine);
+    run.records.configs = vec![gp_testgw::records::ConfigRecord {
+      n: 1,
+      at: Duration::ZERO,
+      conn: 0,
+      c2s: Some(sa(0xa1)),
+      s2c: Some(sa(0xb1)),
+      nlb: None,
+    }];
+    assert_eq!(run.secrets_told(COOKIE), [""; 0]);
+    let hex = |byte: u8, count: usize| format!("{byte:02x}").repeat(count);
+    for secret in [
+      "0123456789abcdef0123456789abcdef".to_owned(),
+      "fedcba9876543210fedcba9876543210".to_owned(),
+      hex(0xa1, 16),
+      hex(0xa2, 20).to_uppercase(),
+      hex(0xb1, 16),
+      hex(0xb2, 20),
+    ] {
+      run.unreported = vec![("the log", format!("a line\nwith {secret} in it\n"))];
+      assert_eq!(run.secrets_told(COOKIE), ["the log"], "{secret}");
+    }
+    run.unreported.clear();
+    run.log = vec!["    0.100 DEBUG authcookie=0123456789abcdef0123456789abcdef".to_owned()];
+    assert_eq!(run.secrets_told(COOKIE), ["the report"]);
+  }
 
   #[test]
   fn the_cookie_has_gpapis_keys_in_gpapis_order() {

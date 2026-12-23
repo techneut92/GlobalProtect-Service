@@ -1,37 +1,45 @@
-//! L4 for openconnect alone: every row of the scenario matrix of design
-//! §8.5 in real time, through `Vpn::connect` with `script_tun`, as gpservice
-//! runs it. Each run writes a report under `target/tmp/tunnel-compare/`.
+//! L4: every row of the scenario matrix of design §8.5 in real time, with a
+//! script tun, as gpservice runs both clients. Each run writes a report under
+//! `target/tmp/tunnel-compare/`.
 //!
-//! Each test asserts what the openconnect column of §8.5 states for its row,
-//! and that the row's fault took effect; [`row`] asserts for all of them that
-//! no ping was lost outside the fault window.
-//! With `RECORD_BASELINE=1`, a row whose assertions held writes its baseline
-//! to `crates/tunnel-compare/baseline/openconnect/<row>.txt`.
+//! - `openconnect_alone::<row>` asserts the openconnect column of §8.5. With
+//!   `RECORD_BASELINE=1`, a row whose assertions held writes its baseline to
+//!   `crates/tunnel-compare/baseline/openconnect/<row>.txt`.
+//! - `engine::<row>` runs each seed with openconnect and then with the engine.
+//!   It asserts the engine column, the rules of §8.6 beside that run and the
+//!   baseline, and that nothing else differs but what [`INTENDED`] lists.
+//! - `engine_alone::<row>` is for the rows openconnect cannot run.
+//! - `openconnect_through_a_proxy::<row>` and `engine_left_out::<row>` are the
+//!   `proxy_*` rows.
+//!
+//! Every test asserts that the row's fault took effect, and that no ping was
+//! lost outside the fault window.
 //!
 //! The rows measure time, so they run one at a time, also under
 //! `cargo test -p tunnel-compare --test matrix -- --ignored`; one row runs
-//! with `--exact <row>`.
+//! with `--exact engine::<row>`.
 
 use std::{
   fs,
-  ops::Deref,
-  path::Path,
+  path::{Path, PathBuf},
   slice,
   sync::{Mutex, MutexGuard, PoisonError},
   time::Duration,
 };
 
 use gp_testgw::{
-  Carrier, RequestKind,
+  Carrier, RequestKind, Scenario,
   matrix::proxies,
   nlb::{VIP, VIP6},
   proxy::{Exchange, Login},
+  scenario::ClientAction,
 };
 use openconnect::Transport;
 use tunnel_compare::{
   build_id::{self, build_id},
-  matrix,
-  run::{self, Openconnect, ProxyRun, Run, Tools},
+  compare, matrix,
+  rules::{self, Numbers, Terms},
+  run::{self, Client, ProxyRun, Run, Tools},
 };
 
 use RequestKind::{
@@ -41,87 +49,306 @@ use RequestKind::{
 /// Held by the row that runs: design §8.6 has runs never overlap.
 static MATRIX: Mutex<()> = Mutex::new(());
 
-/// The runs of a row, which has the matrix to itself until it is dropped.
-struct Row {
-  name: &'static str,
-  build: String,
-  runs: Vec<Run>,
-  _alone: MutexGuard<'static, ()>,
+fn alone() -> MutexGuard<'static, ()> {
+  MATRIX.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Deref for Row {
-  type Target = [Run];
-
-  fn deref(&self) -> &[Run] {
-    &self.runs
-  }
-}
-
-impl Row {
-  /// To be called once the row's assertions held: with `RECORD_BASELINE=1`,
-  /// writes the row's baseline.
-  fn passed(self) {
-    if std::env::var_os("RECORD_BASELINE").is_none_or(|value| value != "1") {
-      return;
-    }
-    let dir = build_id::root().join("crates/tunnel-compare/baseline/openconnect");
-    fs::create_dir_all(&dir).unwrap();
-    let mut text = format!(
-      "# Design §8.5, row {}: openconnect through Vpn::connect with script_tun.\n",
-      self.name
-    );
-    text.push_str(&format!("# build: {}\n", self.build));
-    for run in &self.runs {
-      text.push_str(&run.summary());
-      text.push('\n');
-      if run.nlb {
-        text.push_str(&format!("  {}\n", run.nlb_summary()));
-      }
-      for line in run.proxy_summary() {
-        text.push_str(&format!("  {line}\n"));
-      }
-      if let Some(proxy) = &run.proxy {
-        for error in &run.errors {
-          text.push_str(&format!("  error: {}\n", proxy.without_ports(error)));
-        }
-      }
-    }
-    for login in [proxies::login(), proxies::wrong_login()] {
-      assert_eq!(login.found_in(&text), None, "{}", self.name);
-    }
-    let path = dir.join(format!("{}.txt", self.name));
-    fs::write(&path, text).unwrap();
-    println!("recorded {}", path.display());
-  }
-}
-
-/// Runs the scenarios of a row, none of which may lose a ping outside its
-/// fault window.
-fn row(name: &'static str) -> Row {
-  let alone = MATRIX.lock().unwrap_or_else(PoisonError::into_inner);
-  let tools = Tools::new(
+fn tools() -> Tools {
+  Tools::new(
     Path::new(env!("CARGO_BIN_EXE_tun-recorder")),
     &Path::new(env!("CARGO_TARGET_TMPDIR")).join("tunnel-compare"),
+  )
+}
+
+fn baselines() -> PathBuf {
+  build_id::root().join("crates/tunnel-compare/baseline/openconnect")
+}
+
+/// Runs `scenario` with `client`, which may not lose a ping outside the fault
+/// window, and writes the report.
+fn run(scenario: &Scenario, seed: u64, client: Client, tools: &Tools, build: &str) -> Run {
+  let run = run::run(scenario, seed, client, tools);
+  let report = run.write_report(&tools.reports, build);
+  println!(
+    "{} with {}\n  report: {}",
+    run.summary(),
+    client.name(),
+    report.display()
   );
-  let build = build_id();
+  run
+}
+
+/// Runs the scenarios of a row with openconnect and checks them. With
+/// `RECORD_BASELINE=1` the row then writes its baseline.
+fn openconnect_row(name: &'static str, check: fn(&[Run])) {
+  let _alone = alone();
+  let (tools, build) = (tools(), build_id());
   let mut runs = Vec::new();
   for scenario in matrix::scenarios(name) {
     for seed in scenario.seeds.clone() {
-      let run = run::run(&scenario, seed, Openconnect::Connect, &tools);
-      let report = run.write_report(&tools.reports, &build);
-      println!("{}\n  report: {}", run.summary(), report.display());
-      runs.push(run);
+      runs.push(run(&scenario, seed, Client::Openconnect, &tools, &build));
     }
   }
   for run in &runs {
     assert_eq!(run.measures.lost_outside_window, 0, "{}", run.summary());
   }
-  Row {
-    name,
-    build,
-    runs,
-    _alone: alone,
+  check(&runs);
+  if std::env::var_os("RECORD_BASELINE").is_some_and(|value| value == "1") {
+    record(name, &build, &runs);
   }
+}
+
+fn record(name: &str, build: &str, runs: &[Run]) {
+  let dir = baselines();
+  fs::create_dir_all(&dir).unwrap();
+  let mut text = format!("# Design §8.5, row {name}: openconnect through Vpn::connect with script_tun.\n");
+  text.push_str(&format!("# build: {build}\n"));
+  for run in runs {
+    text.push_str(&run.summary());
+    text.push('\n');
+    if run.nlb {
+      text.push_str(&format!("  {}\n", run.nlb_summary()));
+    }
+    for line in run.proxy_summary() {
+      text.push_str(&format!("  {line}\n"));
+    }
+    if let Some(proxy) = &run.proxy {
+      for error in &run.errors {
+        text.push_str(&format!("  error: {}\n", proxy.without_ports(error)));
+      }
+    }
+  }
+  for login in [proxies::login(), proxies::wrong_login()] {
+    assert_eq!(login.found_in(&text), None, "{name}");
+  }
+  let path = dir.join(format!("{name}.txt"));
+  fs::write(&path, text).unwrap();
+  println!("recorded {}", path.display());
+}
+
+/// What the design lists as a difference between the clients in a scenario, by
+/// the names of [`compare::Difference`] and of the rules of §8.6. Each of them
+/// has to show, and nothing else may.
+struct Intended {
+  scenarios: &'static [&'static str],
+  what: &'static [&'static str],
+}
+
+const INTENDED: &[Intended] = &[
+  // §3.18, N6: no route to the private gateway on a full tunnel.
+  Intended {
+    scenarios: &[
+      "nlb_on_esp_as_a_full_tunnel",
+      "nlb_answer_lost_twice",
+      "nlb_without_an_answer",
+      "nlb_on_tls",
+      "nlb_on_tls_with_a_longer_line",
+      "nlb_on_tls_ipv6",
+      "nlb_rekey",
+      "nlb_outage_18_s",
+      "nlb_pause",
+      "nlb_110_line_without_elements",
+      "nlb_first_address_repeated",
+      "nlb_first_address_repeated_at_a_rekey",
+    ],
+    what: &[
+      "included_routes",
+      "CISCO_CSTP_OPTIONS",
+      "CISCO_SPLIT_INC",
+      "CISCO_SPLIT_INC_0_ADDR",
+      "CISCO_SPLIT_INC_0_MASK",
+      "CISCO_SPLIT_INC_0_MASKLEN",
+    ],
+  },
+  Intended {
+    scenarios: &["nlb_on_tls_ipv6"],
+    what: &[
+      "CISCO_IPV6_SPLIT_INC",
+      "CISCO_IPV6_SPLIT_INC_0_ADDR",
+      "CISCO_IPV6_SPLIT_INC_0_MASKLEN",
+    ],
+  },
+  // §3.17, row 1: without ESP, one setup with TLS's MTU. openconnect does a
+  // setup for ESP, takes its connection for a dead peer and does another.
+  Intended {
+    scenarios: &[
+      "nlb_on_tls",
+      "nlb_on_tls_with_a_longer_line",
+      "nlb_on_tls_ipv6",
+      "nlb_110_line_without_elements",
+      "nlb_first_address_repeated",
+    ],
+    what: &["requests", "events", "mtu", "INTERNAL_IP4_MTU", "last error line"],
+  },
+  // The same row: the second getconfig of openconnect is still one of the
+  // connect, that of the engine one of the reconnect, with the VIP in it. The
+  // reconnect itself is that of N2 and N5: openconnect's fails.
+  Intended {
+    scenarios: &["nlb_110_line_without_elements", "nlb_first_address_repeated"],
+    what: &["Getconfig number 1"],
+  },
+  Intended {
+    scenarios: &["nlb_110_line_without_elements"],
+    what: &["HipCheck number 1"],
+  },
+  // N3: a setup over TLS, where openconnect ends.
+  Intended {
+    scenarios: &["nlb_incomplete"],
+    what: &[
+      "requests",
+      "HIP checks",
+      "logouts",
+      "settings",
+      "session",
+      "tun program",
+      "last error line",
+    ],
+  },
+  // N4: the client keeps its address.
+  Intended {
+    scenarios: &["nlb_plain_start_tunnel"],
+    what: &[
+      "ipv4",
+      "session",
+      "CISCO_CSTP_OPTIONS",
+      "INTERNAL_IP4_ADDRESS",
+      "INTERNAL_IP4_NETADDR",
+    ],
+  },
+  // N5: the rekey goes through, where openconnect ends.
+  Intended {
+    scenarios: &["nlb_first_address_repeated_at_a_rekey"],
+    what: &["requests", "events", "last error line"],
+  },
+];
+
+/// The name of a rule of §8.6 in its finding.
+fn rule_name(finding: &str) -> &str {
+  let ranks = ["Worst: ", "Median: "];
+  let finding = ranks
+    .iter()
+    .find_map(|rank| finding.strip_prefix(rank))
+    .unwrap_or(finding);
+  finding.split(':').next().unwrap_or(finding)
+}
+
+/// `findings` of `scenario`, by name, without those that [`INTENDED`] lists,
+/// and with each of its names that found nothing.
+fn unintended(scenario: &str, findings: Vec<(String, String)>) -> Vec<String> {
+  let intended = INTENDED
+    .iter()
+    .filter(|intended| intended.scenarios.contains(&scenario));
+  let intended: Vec<&str> = intended.flat_map(|intended| intended.what).copied().collect();
+  let missing = intended
+    .iter()
+    .filter(|name| !findings.iter().any(|(what, _)| what == *name));
+  let missing: Vec<String> = missing
+    .map(|name| format!("{name}: the difference that the design lists does not show"))
+    .collect();
+  let others = findings.into_iter();
+  let others = others.filter(|(what, _)| !intended.contains(&what.as_str()));
+  let others = others.map(|(_, finding)| finding).chain(missing);
+  others.map(|finding| format!("{scenario}: {finding}")).collect()
+}
+
+#[test]
+fn a_listed_difference_has_to_show_and_covers_no_other() {
+  let finding = |what: &str| (what.to_owned(), format!("{what}: 1, not 2"));
+  let listed = ["requests", "events", "mtu", "INTERNAL_IP4_MTU", "last error line"];
+  let routes = INTENDED[0].what;
+  let all = || -> Vec<_> { listed.iter().chain(routes).map(|what| finding(what)).collect() };
+  assert_eq!(unintended("nlb_on_tls", all()), [""; 0]);
+  let mut more = all();
+  more.push(finding("dns"));
+  assert_eq!(unintended("nlb_on_tls", more), ["nlb_on_tls: dns: 1, not 2"]);
+  assert_eq!(unintended("nlb_on_tls", all()[1..].to_vec()).len(), 1, "requests");
+  assert_eq!(unintended("hip_check_beside_esp", vec![finding("mtu")]).len(), 1);
+  assert_eq!(unintended("hip_check_beside_esp", Vec::new()), [""; 0]);
+  for (rule, name) in [
+    ("logouts: 1, openconnect 0", "logouts"),
+    ("Worst: gap_rtt: never, openconnect 0.05 s, at most 0.31 s", "gap_rtt"),
+    ("Median: lost outside the window: 1", "lost outside the window"),
+  ] {
+    assert_eq!(rule_name(rule), name);
+  }
+}
+
+/// Runs the scenarios of a row with the engine, each seed right after a run
+/// of openconnect, and holds it to that run and to the recorded baseline.
+fn engine_row(name: &'static str, check: fn(&[Run])) {
+  let _alone = alone();
+  let (tools, build) = (tools(), build_id());
+  let recorded = Numbers::baseline(&baselines(), name);
+  let mut runs = Vec::new();
+  let mut findings = Vec::new();
+  for scenario in matrix::scenarios(name) {
+    let mut found = Vec::new();
+    let terms = Terms {
+      duration: scenario.duration.as_secs_f64(),
+      paused_early: matches!(scenario.actions[..], [(at, ClientAction::Pause)] if at < secs(5.0)),
+    };
+    let numbers = |run: &Run| Numbers::parse(&run.summary()).unwrap();
+    let (mut theirs, mut ours) = (Vec::new(), Vec::new());
+    for seed in scenario.seeds.clone() {
+      let openconnect = run(&scenario, seed, Client::Openconnect, &tools, &build);
+      let engine = run(&scenario, seed, Client::Engine, &tools, &build);
+      theirs.push(numbers(&openconnect));
+      ours.push(numbers(&engine));
+      if let Some(bad) = bad_esp(&engine) {
+        found.push(("ESP".to_owned(), format!("seed {seed}: {bad}")));
+      }
+      for difference in compare::differences(&openconnect, &engine) {
+        let text = format!("seed {seed}: {difference}");
+        found.push((difference.what, text));
+      }
+      runs.push(engine);
+    }
+    let baseline: Vec<Numbers> = recorded
+      .iter()
+      .filter(|run| run.scenario == scenario.name)
+      .cloned()
+      .collect();
+    for (which, theirs) in [("the baseline", baseline), ("the run before it", theirs)] {
+      for rule in rules::broken_by_seeds(&theirs, &ours, terms) {
+        found.push((rule_name(&rule).to_owned(), format!("beside {which}: {rule}")));
+      }
+    }
+    findings.extend(unintended(&scenario.name, found));
+  }
+  println!("{}", findings.join("\n"));
+  check(&runs);
+  assert!(findings.is_empty(), "{} findings", findings.len());
+}
+
+/// Runs a row of what openconnect does not have with the engine alone.
+fn engine_only_row(name: &'static str, check: fn(&[Run])) {
+  let _alone = alone();
+  let (tools, build) = (tools(), build_id());
+  let mut runs = Vec::new();
+  for scenario in matrix::scenarios(name) {
+    for seed in scenario.seeds.clone() {
+      runs.push(run(&scenario, seed, Client::Engine, &tools, &build));
+    }
+  }
+  for run in &runs {
+    assert_eq!(run.measures.lost_outside_window, 0, "{}", run.summary());
+    assert_eq!(bad_esp(run), None, "{}", run.summary());
+  }
+  check(&runs);
+}
+
+/// Datagrams that the engine could not open or took for repeated: no scenario
+/// has any.
+fn bad_esp(run: &Run) -> Option<String> {
+  let drops = &run.measures.esp_drops;
+  let bad = [drops.forged, drops.malformed, drops.replayed];
+  (bad != [0; 3]).then(|| format!("ESP not authentic, malformed, repeated: {bad:?}"))
+}
+
+/// Whether the run is the engine's, for the rows whose columns differ in
+/// §8.5.
+fn is_ours(run: &Run) -> bool {
+  run.client == Client::Engine
 }
 
 fn secs(seconds: f64) -> Duration {
@@ -257,140 +484,93 @@ fn assert_hip_checks_beside_the_tunnel(runs: &[Run]) {
   }
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn hip_check_beside_esp() {
-  let runs = row("hip_check_beside_esp");
-  assert_no_gap(&runs);
-  assert_stays_on_esp(&runs);
-  assert_hip_checks_beside_the_tunnel(&runs);
-  runs.passed();
+fn hip_check_beside_esp(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_stays_on_esp(runs);
+  assert_hip_checks_beside_the_tunnel(runs);
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn hip_check_beside_tls() {
-  let runs = row("hip_check_beside_tls");
-  assert_no_gap(&runs);
-  assert_running(&runs);
-  assert_hip_checks_beside_the_tunnel(&runs);
-  runs.passed();
+fn hip_check_beside_tls(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
+  assert_hip_checks_beside_the_tunnel(runs);
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn rekey_beside_tls() {
-  let runs = row("rekey_beside_tls");
-  assert_no_gap(&runs);
-  assert_running(&runs);
+fn rekey_beside_tls(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
   assert!(runs[0].configs().len() >= 2, "{}", runs[0].summary());
   assert!(first_wait(&runs[0], 1) > secs(6.9), "{}", runs[0].summary());
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 15 s"]
-fn rekey_beside_esp_with_a_slow_gateway() {
-  let runs = row("rekey_beside_esp_with_a_slow_gateway");
-  assert_no_gap(&runs);
-  assert_running(&runs);
-  for run in runs.iter() {
+fn rekey_beside_esp_with_a_slow_gateway(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
+  for run in runs {
     assert_eq!(requests(run, 0)[..2], [GETCONFIG, HIP_CHECK]);
     assert_eq!(requests(run, 1)[..3], [HIP_CHECK, GETCONFIG, HIP_CHECK]);
     assert!(first_wait(run, 1) > secs(2.9), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn total_silence() {
-  let runs = row("total_silence");
-  assert_running(&runs);
-  assert_gap_within(&runs, 5.0, 9.5);
-  for run in runs.iter() {
+fn total_silence(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 5.0, 9.5);
+  for run in runs {
     let to_tls = run.measures.time_to_tls.expect("no TLS");
     assert!(within(to_tls, 5.0, 9.0), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn outage_18_s() {
-  let runs = row("outage_18_s");
-  assert_running(&runs);
-  assert_gap_within(&runs, 18.0, 25.0);
-  for run in runs.iter() {
+fn outage_18_s(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 18.0, 25.0);
+  for run in runs {
     let back = run.measures.time_back_to_esp.expect("ESP not back");
     assert!(back < secs(1.5), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 50 s"]
-fn outage_right_after_a_rekey() {
-  let runs = row("outage_right_after_a_rekey");
-  assert_running(&runs);
-  assert_gap_within(&runs, 12.0, 20.0);
-  runs.passed();
+fn outage_right_after_a_rekey(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 12.0, 20.0);
 }
 
-#[test]
-#[ignore = "L4, 3 x 45 s"]
-fn loss_25_percent() {
-  let runs = row("loss_25_percent");
-  assert_lost_at_the_gateway(&runs, 150);
-  assert_stays_on_esp(&runs);
-  assert_gap_below(&runs, 1.0);
-  runs.passed();
+fn loss_25_percent(runs: &[Run]) {
+  assert_lost_at_the_gateway(runs, 150);
+  assert_stays_on_esp(runs);
+  assert_gap_below(runs, 1.0);
 }
 
-#[test]
-#[ignore = "L4, 3 x 32 s and 3 x 55 s"]
-fn loss_60_percent() {
-  let runs = row("loss_60_percent");
-  assert_lost_at_the_gateway(&runs, 200);
-  assert_running(&runs);
-  assert_lossy_verdicts_stay_on_tls(&runs);
-  assert_gap_below(&runs, 1.5);
-  runs.passed();
+fn loss_60_percent(runs: &[Run]) {
+  assert_lost_at_the_gateway(runs, 200);
+  assert_running(runs);
+  assert_lossy_verdicts_stay_on_tls(runs);
+  assert_gap_below(runs, 1.5);
 }
 
-#[test]
-#[ignore = "L4, 3 x 55 s"]
-fn loss_90_percent() {
-  let runs = row("loss_90_percent");
-  assert_running(&runs);
+fn loss_90_percent(runs: &[Run]) {
+  assert_running(runs);
   assert!(runs.iter().any(|run| run.measures.switches > 0), "no lossy verdict");
-  assert_lossy_verdicts_stay_on_tls(&runs);
-  assert_gap_below(&runs, 5.0);
-  runs.passed();
+  assert_lossy_verdicts_stay_on_tls(runs);
+  assert_gap_below(runs, 5.0);
 }
 
-#[test]
-#[ignore = "L4, 3 x 38 s"]
-fn loss_95_percent() {
-  let runs = row("loss_95_percent");
-  assert_running(&runs);
-  for run in runs.iter() {
+fn loss_95_percent(runs: &[Run]) {
+  assert_running(runs);
+  for run in runs {
     assert_eq!(run.measures.switches, 1, "a verdict in every seed: {}", run.summary());
     assert!(logged(run, "ESP loses most packets"), "{}", run.summary());
     let to_tls = run.measures.time_to_tls.expect("no TLS");
     assert!(within(to_tls, 5.0, 30.0), "{}", run.summary());
   }
-  assert_gap_below(&runs, 6.0);
-  runs.passed();
+  assert_gap_below(runs, 6.0);
 }
 
-#[test]
-#[ignore = "L4, 3 x 30 s"]
-fn loss_answered_with_an_unknown_spi() {
-  let runs = row("loss_answered_with_an_unknown_spi");
-  assert_running(&runs);
+fn loss_answered_with_an_unknown_spi(runs: &[Run]) {
+  assert_running(runs);
   assert!(runs.iter().any(|run| run.measures.switches > 0), "no lossy verdict");
-  for run in runs.iter() {
+  for run in runs {
     let departures = run.records.departures.iter();
     let unknown = departures.filter(|departure| departure.spi == Some(0xbad)).count();
     assert!(unknown > 100, "{unknown} answers on the SPI: {}", run.summary());
@@ -402,17 +582,13 @@ fn loss_answered_with_an_unknown_spi() {
       );
     }
   }
-  assert_gap_below(&runs, 5.0);
-  runs.passed();
+  assert_gap_below(runs, 5.0);
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn one_way_traffic() {
-  let runs = row("one_way_traffic");
-  assert_stays_on_esp(&runs);
-  assert_gap_within(&runs, 29.0, 32.0);
-  for run in runs.iter() {
+fn one_way_traffic(runs: &[Run]) {
+  assert_stays_on_esp(runs);
+  assert_gap_within(runs, 29.0, 32.0);
+  for run in runs {
     assert!(run.measures.longest_gap_up.unwrap() < secs(0.2), "{}", run.summary());
     assert!(
       logged(run, "Few ESP packets came in, but the gateway answered 5 of 5 probes"),
@@ -420,7 +596,6 @@ fn one_way_traffic() {
       run.summary()
     );
   }
-  runs.passed();
 }
 
 /// The ESP answers the gateway sent under the inbound SPI of a configuration
@@ -439,26 +614,19 @@ fn strays(run: &Run) -> usize {
     .count()
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn stray_packets_on_old_spis() {
-  let runs = row("stray_packets_on_old_spis");
-  assert_stays_on_esp(&runs);
-  assert_no_gap(&runs);
-  for run in runs.iter() {
+fn stray_packets_on_old_spis(runs: &[Run]) {
+  assert_stays_on_esp(runs);
+  assert_no_gap(runs);
+  for run in runs {
     assert!(run.configs().len() >= 2, "{}", run.summary());
     assert!(strays(run) > 0, "no stray: {}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 45 s"]
-fn upload_with_few_answers() {
-  let runs = row("upload_with_few_answers");
-  assert_stays_on_esp(&runs);
-  assert_gap_below(&runs, 1.0);
-  for run in runs.iter() {
+fn upload_with_few_answers(runs: &[Run]) {
+  assert_stays_on_esp(runs);
+  assert_gap_below(runs, 1.0);
+  for run in runs {
     // Three of four pings from 3 s on, and every probe.
     assert!(run.measures.lost > 500, "{}", run.summary());
     let (from, _) = run.window.expect("a fault window");
@@ -471,16 +639,12 @@ fn upload_with_few_answers() {
       run.summary()
     );
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn probes_answered_only_while_esp_comes_up() {
-  let runs = row("probes_answered_only_while_esp_comes_up");
-  assert_running(&runs);
-  assert_gap_below(&runs, 3.0);
-  for run in runs.iter() {
+fn probes_answered_only_while_esp_comes_up(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_below(runs, 3.0);
+  for run in runs {
     assert_eq!(requests(run, 0), [GETCONFIG, HIP_CHECK]);
     assert_eq!(requests(run, 1), [HIP_CHECK, GETCONFIG, HIP_CHECK], "the first rekey");
     assert_eq!(requests(run, 2), [TUNNEL_GET], "instead of ESP");
@@ -497,7 +661,6 @@ fn probes_answered_only_while_esp_comes_up() {
     );
     assert_eq!(run.measures.switches, 1, "{}", run.summary());
   }
-  runs.passed();
 }
 
 /// The background HIP check failed, its retry 60 s later failed too, and the
@@ -519,61 +682,41 @@ fn assert_hip_check_retried_then_given_up(runs: &[Run]) {
   }
 }
 
-#[test]
-#[ignore = "L4, 90 s"]
-fn hip_check_dropped() {
-  let runs = row("hip_check_dropped");
-  assert_hip_check_retried_then_given_up(&runs);
-  runs.passed();
+fn hip_check_dropped(runs: &[Run]) {
+  assert_hip_check_retried_then_given_up(runs);
 }
 
-#[test]
-#[ignore = "L4, 90 s"]
-fn hip_check_redirected() {
-  let runs = row("hip_check_redirected");
-  assert_hip_check_retried_then_given_up(&runs);
-  runs.passed();
+fn hip_check_redirected(runs: &[Run]) {
+  assert_hip_check_retried_then_given_up(runs);
 }
 
-#[test]
-#[ignore = "L4, 90 s"]
-fn hip_check_refused() {
-  let runs = row("hip_check_refused");
-  for run in runs.iter() {
+fn hip_check_refused(runs: &[Run]) {
+  for run in runs {
     assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
     assert_eq!(requests(run, 2), [LOGOUT], "no retry: {}", run.summary());
     assert_end(run, &exited(libc::EPERM), 13.0, 16.0);
     assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 20 s"]
-fn hip_report_needed() {
-  let runs = row("hip_report_needed");
-  assert_running(&runs);
-  assert_no_gap(&runs);
-  for run in runs.iter() {
+fn hip_report_needed(runs: &[Run]) {
+  assert_running(runs);
+  assert_no_gap(runs);
+  for run in runs {
     assert_eq!(run.records.count(RequestKind::HipReport), 1, "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 80 s"]
-fn gateway_gone_after_the_first_connection() {
-  let runs = row("gateway_gone_after_the_first_connection");
-  assert_running(&runs);
-  assert_no_gap(&runs);
-  for run in runs.iter() {
+fn gateway_gone_after_the_first_connection(runs: &[Run]) {
+  assert_running(runs);
+  assert_no_gap(runs);
+  for run in runs {
     let failed = logged_at(run, "GlobalProtect HIP check failed; trying again in 60 seconds");
     assert_eq!(failed.len(), 2, "{failed:?}: {}", run.summary());
     assert!((13.0..17.0).contains(&failed[0]), "{failed:?}: {}", run.summary());
     assert!((failed[1] - failed[0] - 60.0).abs() < 0.5, "{failed:?}");
     assert_eq!(run.measures.gateway_load.connections, 1, "{}", run.summary());
   }
-  runs.passed();
 }
 
 fn assert_given_up_after_30_s(runs: &[Run]) {
@@ -582,56 +725,33 @@ fn assert_given_up_after_30_s(runs: &[Run]) {
   }
 }
 
-#[test]
-#[ignore = "L4, 35 s"]
-fn silent_at_handshake() {
-  let runs = row("silent_at_handshake");
-  assert_given_up_after_30_s(&runs);
-  runs.passed();
+fn silent_at_handshake(runs: &[Run]) {
+  assert_given_up_after_30_s(runs);
 }
 
-#[test]
-#[ignore = "L4, 35 s"]
-fn silent_at_getconfig() {
-  let runs = row("silent_at_getconfig");
-  assert_given_up_after_30_s(&runs);
-  runs.passed();
+fn silent_at_getconfig(runs: &[Run]) {
+  assert_given_up_after_30_s(runs);
 }
 
-#[test]
-#[ignore = "L4, 35 s"]
-fn silent_at_hip_check() {
-  let runs = row("silent_at_hip_check");
-  assert_given_up_after_30_s(&runs);
-  runs.passed();
+fn silent_at_hip_check(runs: &[Run]) {
+  assert_given_up_after_30_s(runs);
 }
 
-#[test]
-#[ignore = "L4, 1 s"]
-fn no_listener() {
-  let runs = row("no_listener");
-  for run in runs.iter() {
+fn no_listener(runs: &[Run]) {
+  for run in runs {
     assert_end(run, &exited(libc::EIO), 0.0, 2.0);
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 12 s"]
-fn full_backlog() {
-  let runs = row("full_backlog");
-  for run in runs.iter() {
+fn full_backlog(runs: &[Run]) {
+  for run in runs {
     assert_end(run, &exited(libc::EIO), 10.0, 13.0);
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn udp_port_unreachable() {
-  let runs = row("udp_port_unreachable");
-  assert_running(&runs);
-  for run in runs.iter() {
+fn udp_port_unreachable(runs: &[Run]) {
+  assert_running(runs);
+  for run in runs {
     assert!(logged(run, "ESP receive error"), "{}", run.summary());
     let to_tls = run.measures.time_to_tls.expect("no TLS");
     assert!(to_tls < secs(1.0), "{}", run.summary());
@@ -642,31 +762,25 @@ fn udp_port_unreachable() {
     );
     assert!(run.measures.lost <= 2, "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 17 s"]
-fn unanswered_logout() {
-  let runs = row("unanswered_logout");
-  for run in runs.iter() {
+fn unanswered_logout(runs: &[Run]) {
+  for run in runs {
     assert_end(run, "Cancelled", 15.0, 17.5);
     assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert!(logged(run, "Logout failed."), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 8 x 10 to 15 s"]
-fn pause_and_disconnect_at_each_stage() {
-  let runs = row("pause_and_disconnect_at_each_stage");
+fn pause_and_disconnect_at_each_stage(runs: &[Run]) {
   let eio = exited(libc::EIO);
   let eintr = exited(libc::EINTR);
-  for run in runs.iter() {
+  for run in runs {
     // The client acts at 2 s in the setup, and at 5 s on a running tunnel.
     match run.scenario.as_str() {
-      "pause_at_handshake" | "pause_at_hip_check" => assert_end(run, &eio, 2.0, 3.0),
+      // Row 12 of design §3.17: the engine names the pause at each stage.
+      "pause_at_handshake" | "pause_at_hip_check" if !is_ours(run) => assert_end(run, &eio, 2.0, 3.0),
+      "pause_at_handshake" | "pause_at_hip_check" => assert_end(run, &eintr, 2.0, 3.0),
       "pause_at_getconfig" => assert_end(run, &eintr, 2.0, 3.0),
       "pause_on_a_running_tunnel" => {
         assert_running(slice::from_ref(run));
@@ -678,15 +792,11 @@ fn pause_and_disconnect_at_each_stage() {
       _ => assert_end(run, "Cancelled", 2.0, 3.0),
     }
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 2 x 35 s"]
-fn pause_on_esp() {
-  let runs = row("pause_on_esp");
-  assert_running(&runs);
-  for run in runs.iter() {
+fn pause_on_esp(runs: &[Run]) {
+  assert_running(runs);
+  for run in runs {
     let reconnect = *run.reconnects.first().expect("no reconnect");
     assert!(within(reconnect, 20.0, 20.5), "reconnected at once: {}", run.summary());
     if run.scenario == "pause_on_esp" {
@@ -704,15 +814,11 @@ fn pause_on_esp() {
       assert!(within(to_tls, 2.5, 4.0), "{}", run.summary());
     }
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 20 s"]
-fn getconfig_redirected_to_another_host() {
+fn getconfig_redirected_to_another_host(runs: &[Run]) {
   // openconnect asks for the configuration without following redirects.
-  let runs = row("getconfig_redirected_to_another_host");
-  for run in runs.iter() {
+  for run in runs {
     assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
     assert!(
       run
@@ -724,16 +830,12 @@ fn getconfig_redirected_to_another_host() {
       run.summary()
     );
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 45 s"]
-fn outage_on_tls() {
-  let runs = row("outage_on_tls");
-  assert_running(&runs);
-  assert_gap_within(&runs, 25.0, 28.0);
-  for run in runs.iter() {
+fn outage_on_tls(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 25.0, 28.0);
+  for run in runs {
     let dead_peer = logged_at(run, "GPST Dead Peer Detection detected dead peer!");
     assert_eq!(dead_peer.len(), 1, "{dead_peer:?}: {}", run.summary());
     assert!((15.0..17.5).contains(&dead_peer[0]), "{dead_peer:?}");
@@ -742,14 +844,10 @@ fn outage_on_tls() {
     assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
     assert!(within(run.reconnects[0], 35.5, 37.5), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 100 s"]
-fn reconnect_budget_spent() {
-  let runs = row("reconnect_budget_spent");
-  for run in runs.iter() {
+fn reconnect_budget_spent(runs: &[Run]) {
+  for run in runs {
     let tries = logged_at(run, "/ssl-vpn/getconfig.esp");
     assert_times(run, &tries[1..], &[10.0, 20.0, 40.0, 70.0], 0.5);
     for wait in [
@@ -764,14 +862,10 @@ fn reconnect_budget_spent() {
     assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
     assert_end(run, &exited(libc::EIO), 69.5, 72.0);
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn refused_at_a_reconnect() {
-  let runs = row("refused_at_a_reconnect");
-  for run in runs.iter() {
+fn refused_at_a_reconnect(runs: &[Run]) {
+  for run in runs {
     assert!(
       logged(run, "Cookie is no longer valid, ending session"),
       "{}",
@@ -781,30 +875,24 @@ fn refused_at_a_reconnect() {
     assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert_end(run, &exited(libc::EPERM), 10.0, 11.0);
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn bad_credentials_at_a_reconnect() {
-  tried_again("bad_credentials_at_a_reconnect");
+fn bad_credentials_at_a_reconnect(runs: &[Run]) {
+  tried_again(runs);
 }
 
 /// openconnect has nothing to authenticate with, and -EINVAL does not end its
 /// reconnect loop.
-#[test]
-#[ignore = "L4, 40 s"]
-fn unauthorized_at_a_reconnect() {
-  tried_again("unauthorized_at_a_reconnect");
+fn unauthorized_at_a_reconnect(runs: &[Run]) {
+  tried_again(runs);
 }
 
 /// The first getconfig of the reconnect is refused, the second one, 10 s
 /// later, brings the tunnel back.
-fn tried_again(name: &'static str) {
-  let runs = row(name);
-  assert_running(&runs);
-  assert_gap_within(&runs, 9.5, 11.0);
-  for run in runs.iter() {
+fn tried_again(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 9.5, 11.0);
+  for run in runs {
     assert_eq!(
       requests(run, 1),
       [GETCONFIG, GETCONFIG, HIP_CHECK, TUNNEL_GET],
@@ -820,16 +908,12 @@ fn tried_again(name: &'static str) {
     assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
     assert!(within(run.reconnects[0], 19.5, 21.0), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn pause_during_the_reconnect_loop() {
-  let runs = row("pause_during_the_reconnect_loop");
-  assert_running(&runs);
-  assert_gap_within(&runs, 4.5, 6.0);
-  for run in runs.iter() {
+fn pause_during_the_reconnect_loop(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 4.5, 6.0);
+  for run in runs {
     let tunnel = run.records.connections[1].tunnel.expect("no tunnel");
     assert!(within(tunnel, 15.0, 15.5), "up at the pause: {}", run.summary());
     assert_eq!(
@@ -839,16 +923,12 @@ fn pause_during_the_reconnect_loop() {
       run.summary()
     );
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 55 s"]
-fn rekey_policy_openconnect() {
-  let runs = row("rekey_policy_openconnect");
-  assert_running(&runs);
-  assert_no_gap(&runs);
-  for run in runs.iter() {
+fn rekey_policy_openconnect(runs: &[Run]) {
+  assert_running(runs);
+  assert_no_gap(runs);
+  for run in runs {
     let configs = run.configs();
     let rekeys: Vec<f64> = configs[1..].iter().map(|at| (*at - configs[0]).as_secs_f64()).collect();
     // openconnect keeps the rekey time in whole seconds.
@@ -860,16 +940,41 @@ fn rekey_policy_openconnect() {
       run.summary()
     );
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 20 s"]
-fn lzo_from_the_gateway() {
-  let runs = row("lzo_from_the_gateway");
-  assert_stays_on_esp(&runs);
-  assert_no_gap(&runs);
-  for run in runs.iter() {
+/// The rekeys, and the HIP checks beside the tunnel, in seconds from the
+/// first configuration.
+fn assert_rekeys_and_checks(runs: &[Run], rekeys: &[f64], checks: &[f64]) {
+  assert_running(runs);
+  assert_no_gap(runs);
+  for run in runs {
+    let configs = run.configs();
+    let since = |at: Duration| (at - configs[0]).as_secs_f64();
+    let times: Vec<f64> = configs[1..].iter().map(|at| since(*at)).collect();
+    assert_times(run, &times, rekeys, 0.5);
+    let connections = 0..run.records.connections.len();
+    let beside = connections.filter(|conn| requests(run, *conn) == [HIP_CHECK]);
+    let times: Vec<f64> = beside.map(|conn| since(accepted(run, conn))).collect();
+    assert_times(run, &times, checks, 0.5);
+  }
+}
+
+fn rekey_policy_lifetime(runs: &[Run]) {
+  assert_rekeys_and_checks(runs, &[25.0, 50.0], &[20.0, 45.0]);
+}
+
+fn rekey_policy_interval(runs: &[Run]) {
+  assert_rekeys_and_checks(runs, &[12.0, 24.0, 36.0, 48.0], &[]);
+}
+
+fn rekey_policy_off(runs: &[Run]) {
+  assert_rekeys_and_checks(runs, &[], &[20.0, 40.0]);
+}
+
+fn lzo_from_the_gateway(runs: &[Run]) {
+  assert_stays_on_esp(runs);
+  assert_no_gap(runs);
+  for run in runs {
     assert_eq!(run.measures.lost, 0, "{}", run.summary());
     let answers = &run.records.departures;
     let compressed = answers.iter().filter(|answer| answer.compressed).count();
@@ -885,7 +990,6 @@ fn lzo_from_the_gateway() {
       run.summary()
     );
   }
-  runs.passed();
 }
 
 /// The addresses, the DNS servers and the access routes the client set up.
@@ -926,11 +1030,12 @@ fn assert_control_requests(run: &Run, config: u32, expected: &[f64], last_answer
   );
 }
 
-/// Over TLS from the start, openconnect asks for its configuration twice
-/// (design §3.17), and never for its addresses.
-fn assert_no_control_request_but_two_getconfigs(run: &Run) {
+/// Over TLS from the start, openconnect asks for its configuration twice and
+/// the engine once (design §3.17, row 1), and neither for its addresses.
+fn assert_no_control_request_but_getconfigs(run: &Run) {
   assert!(run.records.control_requests.is_empty(), "{}", run.summary());
-  assert_eq!(run.measures.gateway_load.getconfigs, 2, "{}", run.summary());
+  let getconfigs = if is_ours(run) { 1 } else { 2 };
+  assert_eq!(run.measures.gateway_load.getconfigs, getconfigs, "{}", run.summary());
 }
 
 /// When the gateway handed out each configuration from `from` on, in
@@ -963,112 +1068,96 @@ fn assert_tls_after_an_unanswered_exchange(run: &Run) {
   );
 }
 
+/// openconnect's only access route on a full tunnel, to the private gateway;
+/// the engine has none (design §3.18, N6).
+fn private_route_alone(run: &Run) -> &'static [&'static str] {
+  if is_ours(run) { &[] } else { &[PRIVATE_ROUTE] }
+}
+
 const PRIVATE_ROUTE: &str = "10.107.0.1/32";
 const PRIVATE_ROUTE6: &str = "fd00:107::1/128";
 const CONTROL_DNS: Option<&str> = Some("10.107.0.53 10.107.0.54");
 const HS_KEY_NEEDED: &str = "NLB requires a 256-bit hs-key for the tunnel-control exchange";
 const ESTABLISHED: &str = "NLB tunnel-control established: vip=10.107.0.108 inner_gw=10.107.0.1";
 
-#[test]
-#[ignore = "L4, 2 x 15 s"]
-fn nlb_on_esp() {
-  let runs = row("nlb_on_esp");
-  assert_no_gap(&runs);
-  assert_stays_on_esp(&runs);
-  for run in runs.iter() {
+fn nlb_on_esp(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_stays_on_esp(runs);
+  for run in runs {
     assert_control_requests(run, 1, &[0.0], true);
     let routes: &[&str] = if run.scenario == "nlb_on_esp" {
       &[PRIVATE_ROUTE, "10.1.0.0/16", "10.107.0.0/24"]
     } else {
-      &[PRIVATE_ROUTE]
+      private_route_alone(run)
     };
     assert_set_up_with(run, VIP, None, CONTROL_DNS, routes);
     assert!(logged(run, ESTABLISHED), "{}", run.summary());
     assert!(run.measures.first_answer.unwrap() < secs(1.0), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 15 s"]
-fn nlb_answer_lost_twice() {
-  let runs = row("nlb_answer_lost_twice");
-  assert_no_gap(&runs);
-  assert_stays_on_esp(&runs);
-  for run in runs.iter() {
+fn nlb_answer_lost_twice(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_stays_on_esp(runs);
+  for run in runs {
     assert_control_requests(run, 1, &[0.0, 1.0, 2.0], true);
-    assert_set_up_with(run, VIP, None, CONTROL_DNS, &[PRIVATE_ROUTE]);
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, private_route_alone(run));
     let first_answer = run.measures.first_answer.unwrap();
     assert!(within(first_answer, 2.0, 2.5), "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 20 s"]
-fn nlb_without_an_answer() {
-  let runs = row("nlb_without_an_answer");
-  assert_no_gap(&runs);
-  assert_running(&runs);
-  for run in runs.iter() {
+fn nlb_without_an_answer(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
+  for run in runs {
     assert_tls_after_an_unanswered_exchange(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
-    assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
+    assert_set_up_with(run, VIP, None, None, private_route_alone(run));
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 2 x 10 s"]
-fn nlb_on_tls() {
-  let runs = row("nlb_on_tls");
-  assert_no_gap(&runs);
-  assert_running(&runs);
-  for run in runs.iter() {
-    assert_no_control_request_but_two_getconfigs(run);
+fn nlb_on_tls(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
+  for run in runs {
+    assert_no_control_request_but_getconfigs(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
-    assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
+    assert_set_up_with(run, VIP, None, None, private_route_alone(run));
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 10 s"]
-fn nlb_on_tls_ipv6() {
-  let runs = row("nlb_on_tls_ipv6");
-  assert_no_gap(&runs);
-  assert_running(&runs);
-  for run in runs.iter() {
-    assert_no_control_request_but_two_getconfigs(run);
+fn nlb_on_tls_ipv6(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
+  for run in runs {
+    assert_no_control_request_but_getconfigs(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
-    assert_set_up_with(run, VIP, Some(VIP6), None, &[PRIVATE_ROUTE, PRIVATE_ROUTE6]);
+    let routes: &[&str] = if is_ours(run) {
+      &[]
+    } else {
+      &[PRIVATE_ROUTE, PRIVATE_ROUTE6]
+    };
+    assert_set_up_with(run, VIP, Some(VIP6), None, routes);
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn nlb_rekey() {
-  let runs = row("nlb_rekey");
-  assert_no_gap(&runs);
-  assert_stays_on_esp(&runs);
-  for run in runs.iter() {
+fn nlb_rekey(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_stays_on_esp(runs);
+  for run in runs {
     assert_eq!(run.configs().len(), 3, "{}", run.summary());
     for config in 1..=3 {
       assert_control_requests(run, config, &[0.0], true);
     }
-    assert_set_up_with(run, VIP, None, CONTROL_DNS, &[PRIVATE_ROUTE]);
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, private_route_alone(run));
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 40 s"]
-fn nlb_outage_18_s() {
-  let runs = row("nlb_outage_18_s");
-  assert_running(&runs);
-  assert_gap_within(&runs, 18.0, 25.0);
-  for run in runs.iter() {
+fn nlb_outage_18_s(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 18.0, 25.0);
+  for run in runs {
     let back = run.measures.time_back_to_esp.expect("ESP not back");
     assert!(back < secs(1.5), "{}", run.summary());
     let restoration = "NLB tunnel restoration did not receive a valid ESP response";
@@ -1078,16 +1167,12 @@ fn nlb_outage_18_s() {
     }
     assert_eq!(run.configs().len(), 2, "{}", run.summary());
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 35 s"]
-fn nlb_pause() {
-  let runs = row("nlb_pause");
-  assert_no_gap(&runs);
-  assert_stays_on_esp(&runs);
-  for run in runs.iter() {
+fn nlb_pause(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_stays_on_esp(runs);
+  for run in runs {
     let reconnect = *run.reconnects.first().expect("no reconnect");
     assert!(within(reconnect, 20.0, 20.5), "reconnected at once: {}", run.summary());
     assert_control_requests(run, 1, &[0.0], true);
@@ -1095,19 +1180,33 @@ fn nlb_pause() {
     let restored = "NLB tunnel restored by ESP keepalive; tunnel-control exchange not required";
     assert_times(run, &logged_at(run, restored), &[20.0], 0.5);
   }
-  runs.passed();
+}
+
+/// The first try of the only reconnect, at `from` seconds, brought the tunnel
+/// back.
+fn assert_reconnects_at_once(run: &Run, from: f64) {
+  assert_running(slice::from_ref(run));
+  assert_gap_below(slice::from_ref(run), 0.5);
+  assert_eq!(configs_from(run, from - 0.5).len(), 1, "one try: {}", run.summary());
+  assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
+  assert!(within(run.reconnects[0], from, from + 1.0), "{}", run.summary());
 }
 
 /// N2 of design §3.18.
-#[test]
-#[ignore = "L4, 40 s"]
-fn nlb_110_line_without_elements() {
-  let runs = row("nlb_110_line_without_elements");
-  for run in runs.iter() {
+fn nlb_110_line_without_elements(runs: &[Run]) {
+  for run in runs {
     let lines = run.nlb_lines();
-    assert_eq!(lines.len(), 1, "{}", run.summary());
     assert!(lines[0] < secs(10.0), "{}", run.summary());
-    assert_set_up_with(run, VIP, None, None, &[PRIVATE_ROUTE]);
+    if is_ours(run) {
+      assert_set_up_with(run, VIP, None, None, private_route_alone(run));
+      assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+      assert!(!logged(run, HS_KEY_NEEDED), "{}", run.summary());
+      assert_reconnects_at_once(run, 10.0);
+      assert_eq!(lines.len(), 2, "{}", run.summary());
+      continue;
+    }
+    assert_eq!(lines.len(), 1, "{}", run.summary());
+    assert_set_up_with(run, VIP, None, None, private_route_alone(run));
     assert!(run.records.control_requests.is_empty(), "{}", run.summary());
     let tries = [10.0, 20.0, 40.0];
     assert_times(run, &configs_from(run, 9.5), &tries, 0.5);
@@ -1116,32 +1215,38 @@ fn nlb_110_line_without_elements() {
     assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert_end(run, &exited(libc::EINVAL), 39.5, 42.0);
   }
-  runs.passed();
 }
 
-/// N4 of design §3.18: the address is the getconfig's `gw-address`.
-#[test]
-#[ignore = "L4, 15 s"]
-fn nlb_plain_start_tunnel() {
-  let runs = row("nlb_plain_start_tunnel");
-  assert_no_gap(&runs);
-  assert_running(&runs);
-  for run in runs.iter() {
+/// N4 of design §3.18: openconnect's address is the getconfig's `gw-address`.
+fn nlb_plain_start_tunnel(runs: &[Run]) {
+  assert_no_gap(runs);
+  assert_running(runs);
+  for run in runs {
     assert_tls_after_an_unanswered_exchange(run);
     assert!(run.nlb_lines().is_empty(), "{}", run.summary());
     assert_eq!(run.records.count(TUNNEL_GET), 1, "{}", run.summary());
-    assert_set_up_with(run, "10.99.0.1", None, None, &[]);
+    let address = if is_ours(run) { "10.0.0.2" } else { "10.99.0.1" };
+    assert_set_up_with(run, address, None, None, &[]);
   }
-  runs.passed();
 }
 
 /// N3 of design §3.18.
-#[test]
-#[ignore = "L4, 1 s"]
-fn nlb_incomplete() {
-  let runs = row("nlb_incomplete");
-  for run in runs.iter() {
+fn nlb_incomplete(runs: &[Run]) {
+  for run in runs {
     assert!(logged(run, HS_KEY_NEEDED), "{}", run.summary());
+    if is_ours(run) {
+      assert_running(slice::from_ref(run));
+      assert_no_gap(slice::from_ref(run));
+      assert_eq!(
+        requests(run, 0),
+        [GETCONFIG, HIP_CHECK, TUNNEL_GET],
+        "{}",
+        run.summary()
+      );
+      assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+      assert_set_up_with(run, VIP, None, None, private_route_alone(run));
+      continue;
+    }
     let all_requests = run.records.requests_per_connection();
     assert_eq!(
       all_requests,
@@ -1153,28 +1258,28 @@ fn nlb_incomplete() {
     assert_eq!(run.measures.first_answer, None, "{}", run.summary());
     assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
   }
-  runs.passed();
 }
 
 /// N5 of design §3.18.
-#[test]
-#[ignore = "L4, 11 s and 16 s"]
-fn nlb_first_address_repeated() {
-  let runs = row("nlb_first_address_repeated");
-  for run in runs.iter() {
+fn nlb_first_address_repeated(runs: &[Run]) {
+  for run in runs {
     let (dns, from) = if run.scenario == "nlb_first_address_repeated" {
       (None, 9.5)
     } else {
       (CONTROL_DNS, 14.0)
     };
-    assert_set_up_with(run, VIP, None, dns, &[PRIVATE_ROUTE]);
+    assert_set_up_with(run, VIP, None, dns, private_route_alone(run));
+    if is_ours(run) {
+      assert!(!logged(run, "different Legacy IP"), "{}", run.summary());
+      assert_reconnects_at_once(run, from + 0.5);
+      continue;
+    }
     let different = "Reconnect gave different Legacy IP address (10.0.0.2 != 10.107.0.108)";
     assert!(logged(run, different), "{}", run.summary());
     assert_eq!(configs_from(run, from).len(), 1, "one try: {}", run.summary());
     assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
     assert_end(run, &exited(libc::EPERM), from, from + 1.5);
   }
-  runs.passed();
 }
 
 fn proxy(run: &Run) -> &ProxyRun {
@@ -1326,10 +1431,7 @@ fn granted(login: bool) -> Socks {
   (methods, login.then_some(true), Some(3), Some(0))
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn proxy_http() {
-  let runs = row("proxy_http");
+fn proxy_http(runs: &[Run]) {
   runs.iter().for_each(assert_works_inline);
   let open: Vec<_> = (0..4).map(|conn| (conn, None, Some(200))).collect();
   assert_eq!(connects(&runs[0]), open);
@@ -1351,26 +1453,18 @@ fn proxy_http() {
       format!("{head}Proxy-Authorization: Basic {{credentials}}\r\n\r\n")
     );
   }
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 30 s"]
-fn proxy_socks5() {
-  let runs = row("proxy_socks5");
+fn proxy_socks5(runs: &[Run]) {
   runs.iter().for_each(assert_works_inline);
   assert_eq!(socks(&runs[0]), vec![granted(false); 4]);
   assert_eq!(socks(&runs[1]), vec![granted(true); 4]);
-  runs.passed();
 }
 
 /// A name and an address alike go to the proxy as they stand in the URL.
 /// SOCKS5 gets an address as a name, an IPv6 address with its brackets, which
 /// no resolver takes.
-#[test]
-#[ignore = "L4, 20 s"]
-fn proxy_addresses() {
-  let runs = row("proxy_addresses");
+fn proxy_addresses(runs: &[Run]) {
   for (name, host) in [
     ("proxy_http_for_an_ipv4_address", "127.0.0.1"),
     ("proxy_http_for_an_ipv6_address", "[::1]"),
@@ -1378,31 +1472,27 @@ fn proxy_addresses() {
     ("proxy_http_on_ipv6", "gateway.gp-testgw.test"),
     ("proxy_socks5_on_ipv6", "gateway.gp-testgw.test"),
   ] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_works(run);
     assert_eq!(targets(run), vec![format!("{host}:<gateway port>"); 2], "{name}");
   }
-  let run = named(&runs, "proxy_socks5_for_an_ipv4_address");
+  let run = named(runs, "proxy_socks5_for_an_ipv4_address");
   assert_eq!(socks(run), vec![granted(false); 2]);
-  let run = named(&runs, "proxy_socks5_for_an_ipv6_address");
+  let run = named(runs, "proxy_socks5_for_an_ipv6_address");
   assert_fails(run, &["SOCKS proxy error 04: host unreachable"]);
   assert_eq!(socks(run), [(vec![0], None, Some(3), Some(4))]);
   assert_eq!(targets(run), ["[::1]:<gateway port>"]);
-  runs.passed();
 }
 
 /// The login goes on the same connection, or on a new one when the 407 says
 /// that this one closes. Without a length of its body the 407 ends the
 /// attempt, also when the connection closes behind the body.
-#[test]
-#[ignore = "L4, 15 s"]
-fn proxy_407_forms() {
-  let runs = row("proxy_407_forms");
-  let run = named(&runs, "proxy_407_in_chunks");
+fn proxy_407_forms(runs: &[Run]) {
+  let run = named(runs, "proxy_407_in_chunks");
   assert_works(run);
   assert_eq!(connects(run), asked_each_time(2));
   for name in ["proxy_407_closes", "proxy_407_closes_by_proxy_connection"] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_works(run);
     let on_a_new_one = [
       (0, None, Some(407)),
@@ -1427,38 +1517,34 @@ fn proxy_407_forms() {
       &["Error reading HTTP response: Connection reset by peer"],
     ),
   ] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_fails(run, errors);
     assert_eq!(connects(run), [(0, None, Some(407))], "{name}");
   }
-  runs.passed();
 }
 
 /// A cookie of the proxy goes on to the gateway, from the second request on:
 /// the first one was written before the proxy answered. The length of a name in the
 /// SOCKS5 answer is read as a signed byte, so from 128 on openconnect waits
 /// for bytes that never come.
-#[test]
-#[ignore = "L4, 20 s"]
-fn proxy_answer_forms() {
-  let runs = row("proxy_answer_forms");
-  let run = named(&runs, "proxy_http_byte_by_byte");
+fn proxy_answer_forms(runs: &[Run]) {
+  let run = named(runs, "proxy_http_byte_by_byte");
   assert_works(run);
   assert_eq!(connects(run), asked_each_time(2));
-  let run = named(&runs, "proxy_socks5_byte_by_byte");
+  let run = named(runs, "proxy_socks5_byte_by_byte");
   assert_works(run);
   assert_eq!(socks(run), vec![granted(true); 2]);
-  assert_works(named(&runs, "proxy_http_answers_in_http_1_0"));
+  assert_works(named(runs, "proxy_http_answers_in_http_1_0"));
   for name in ["proxy_socks5_bound_to_ipv6", "proxy_socks5_bound_to_a_name_of_127"] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_works(run);
     assert_eq!(socks(run), vec![granted(false); 2], "{name}");
   }
-  let run = named(&runs, "proxy_socks5_bound_to_a_name_of_128");
+  let run = named(runs, "proxy_socks5_bound_to_a_name_of_128");
   assert_ends_at_the_disconnect(run);
   assert_eq!(socks(run), [granted(false)]);
 
-  let run = named(&runs, "proxy_http_answers_with_a_cookie");
+  let run = named(runs, "proxy_http_answers_with_a_cookie");
   assert_works(run);
   let requests = run
     .records
@@ -1478,17 +1564,13 @@ fn proxy_answer_forms() {
       (LOGOUT, visited)
     ]
   );
-  runs.passed();
 }
 
 /// openconnect keeps the `Location` of the proxy until the gateway answers
 /// something other than 200, here the first getconfig of the reconnect, and
 /// takes it for the gateway's: the later tries and the logout ask for the host
 /// that the proxy named, and would give it the cookie. The proxy refuses it.
-#[test]
-#[ignore = "L4, 35 s"]
-fn proxy_names_another_host() {
-  let runs = row("proxy_names_another_host");
+fn proxy_names_another_host(runs: &[Run]) {
   let run = &runs[0];
   assert_reports_the_proxys_address(run);
   let gateway = "gateway.gp-testgw.test:<gateway port>";
@@ -1507,27 +1589,19 @@ fn proxy_names_another_host() {
   assert_times(run, &tries[..2], &[13.0, 33.0], 0.5);
   assert!(run.errors.iter().any(|error| error == "Reconnect failed"));
   assert_end(run, &exited(libc::EIO), 32.5, 34.5);
-  runs.passed();
 }
 
 /// The bytes go to TLS, which fails on them.
-#[test]
-#[ignore = "L4, 1 s"]
-fn proxy_bytes_behind_the_answer() {
-  let runs = row("proxy_bytes_behind_the_answer");
-  for run in runs.iter() {
+fn proxy_bytes_behind_the_answer(runs: &[Run]) {
+  for run in runs {
     assert_fails(run, &["SSL connection failure: An unexpected TLS packet was received."]);
     assert_eq!(proxy(run).records.opened.len(), 1, "{}", run.summary());
   }
-  runs.passed();
 }
 
 /// No line of the HTTP proxy's refusal names the password.
-#[test]
-#[ignore = "L4, 1 s"]
-fn proxy_wrong_password() {
-  let runs = row("proxy_wrong_password");
-  let run = named(&runs, "proxy_http_wrong_password");
+fn proxy_wrong_password(runs: &[Run]) {
+  let run = named(runs, "proxy_http_wrong_password");
   assert_fails(run, &[]);
   assert!(
     logged(run, "No more authentication methods to try"),
@@ -1538,23 +1612,19 @@ fn proxy_wrong_password() {
     connects(run),
     [(0, None, Some(407)), (0, Some(false), Some(407)), (1, None, Some(407))]
   );
-  let run = named(&runs, "proxy_socks5_wrong_password");
+  let run = named(runs, "proxy_socks5_wrong_password");
   assert_fails(run, &["Password authentication to SOCKS server failed"]);
   assert_eq!(socks(run), [(vec![0, 2], Some(false), None, None)]);
-  for run in runs.iter() {
+  for run in runs {
     let given: Vec<_> = logins(run).into_iter().map(|login| login.hash).collect();
     assert_eq!(given, [proxies::wrong_login().hash()], "{}", run.summary());
   }
-  runs.passed();
 }
 
 /// No password goes out: there is none, or the proxy offers no scheme for it.
-#[test]
-#[ignore = "L4, 5 s"]
-fn proxy_asks_for_a_login() {
-  let runs = row("proxy_asks_for_a_login");
+fn proxy_asks_for_a_login(runs: &[Run]) {
   for name in ["proxy_http_asks_for_a_password", "proxy_http_asks_for_ntlm_or_digest"] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_fails(run, &[]);
     assert!(
       logged(run, "No more authentication methods to try"),
@@ -1567,34 +1637,26 @@ fn proxy_asks_for_a_login() {
     ("proxy_socks5_asks_for_a_password", vec![0]),
     ("proxy_socks5_takes_no_method", vec![0, 2]),
   ] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_fails(run, &["SOCKS server requires authentication"]);
     assert_eq!(socks(run), [(methods, None, None, None)], "{name}");
   }
-  let run = named(&runs, "proxy_http_asks_for_basic_among_others");
+  let run = named(runs, "proxy_http_asks_for_basic_among_others");
   assert_works(run);
   assert_eq!(connects(run), asked_each_time(2));
-  runs.passed();
 }
 
-#[test]
-#[ignore = "L4, 1 s"]
-fn proxy_refuses() {
-  let runs = row("proxy_refuses");
-  let run = named(&runs, "proxy_http_answers_502");
+fn proxy_refuses(runs: &[Run]) {
+  let run = named(runs, "proxy_http_answers_502");
   assert_fails(run, &["Proxy CONNECT request failed: 502"]);
   assert_eq!(connects(run), [(0, None, Some(502))]);
-  let run = named(&runs, "proxy_socks5_answers_5");
+  let run = named(runs, "proxy_socks5_answers_5");
   assert_fails(run, &["SOCKS proxy error 05: connection refused by destination host"]);
   assert_eq!(socks(run), [(vec![0], None, Some(3), Some(5))]);
-  runs.passed();
 }
 
 /// One connection, and no second try.
-#[test]
-#[ignore = "L4, 1 s"]
-fn proxy_closes() {
-  let runs = row("proxy_closes");
+fn proxy_closes(runs: &[Run]) {
   for (name, error) in [
     (
       "proxy_http_closes_at_accept",
@@ -1613,18 +1675,14 @@ fn proxy_closes() {
       "Error reading connect response from SOCKS proxy: Connection reset by peer",
     ),
   ] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     assert_fails(run, &[error]);
     assert_eq!(proxy(run).records.connections.len(), 1, "{name}");
   }
-  runs.passed();
 }
 
 /// The 30 s of the request cover the proxy's handshake.
-#[test]
-#[ignore = "L4, 65 s"]
-fn proxy_silent() {
-  let runs = row("proxy_silent");
+fn proxy_silent(runs: &[Run]) {
   for (name, error) in [
     ("proxy_http_silent", "Error reading HTTP response: Input/output error"),
     (
@@ -1632,7 +1690,7 @@ fn proxy_silent() {
       "Error reading auth response from SOCKS proxy: Input/output error",
     ),
   ] {
-    let run = named(&runs, name);
+    let run = named(runs, name);
     let timed_out = "Failed select() for socket recv: Connection timed out";
     assert_fails_within(run, &[timed_out, error], 29.5, 31.5);
     assert_eq!(proxy(run).records.connections.len(), 1, "{name}");
@@ -1641,19 +1699,15 @@ fn proxy_silent() {
     "proxy_http_silent_and_a_disconnect",
     "proxy_socks5_silent_and_a_disconnect",
   ] {
-    assert_ends_at_the_disconnect(named(&runs, name));
+    assert_ends_at_the_disconnect(named(runs, name));
   }
-  runs.passed();
 }
 
 /// The tries of the reconnect, at 3, 13 and 33 s: two are refused, and the
 /// third one brings the tunnel back.
-#[test]
-#[ignore = "L4, 40 s"]
-fn proxy_gone_for_18_s() {
-  let runs = row("proxy_gone_for_18_s");
-  assert_gap_within(&runs, 29.5, 31.0);
-  for run in runs.iter() {
+fn proxy_gone_for_18_s(runs: &[Run]) {
+  assert_gap_within(runs, 29.5, 31.0);
+  for run in runs {
     assert_works(run);
     let refused = logged_at(run, "Failed to reconnect to proxy 127.0.0.2: Connection refused");
     assert_times(run, &refused, &[3.0, 13.0], 0.5);
@@ -1663,17 +1717,13 @@ fn proxy_gone_for_18_s() {
     let back = run.measures.time_to_tls.expect("no ping after the outage");
     assert!(within(back, 29.5, 31.0), "{}", run.summary());
   }
-  runs.passed();
 }
 
 /// Once an HTTP proxy has refused the password, openconnect never sends it
 /// again, so the session ends though the proxy takes it from 8 s on. A SOCKS5
 /// proxy gets it at each try.
-#[test]
-#[ignore = "L4, 55 s"]
-fn proxy_password_refused_once() {
-  let runs = row("proxy_password_refused_once");
-  let run = named(&runs, "proxy_http_password_refused_once");
+fn proxy_password_refused_once(runs: &[Run]) {
+  let run = named(runs, "proxy_http_password_refused_once");
   let unanswered = |conn| (conn, None, Some(407));
   assert_eq!(
     connects(run),
@@ -1695,21 +1745,17 @@ fn proxy_password_refused_once() {
   assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
   assert_reports_the_proxys_address(run);
 
-  let run = named(&runs, "proxy_socks5_password_refused_once");
+  let run = named(runs, "proxy_socks5_password_refused_once");
   assert_works(run);
   assert_gap_within(slice::from_ref(run), 9.5, 11.0);
   let refused = (vec![0, 2], Some(false), None, None);
   assert_eq!(socks(run), [granted(true), refused, granted(true), granted(true)]);
-  runs.passed();
 }
 
 /// With ESP on, openconnect sends its probes to the proxy's address, never to
 /// the gateway's, and only then takes TLS.
-#[test]
-#[ignore = "L4, 20 s"]
-fn proxy_esp() {
-  let runs = row("proxy_esp");
-  for run in runs.iter() {
+fn proxy_esp(runs: &[Run]) {
+  for run in runs {
     assert_works(run);
     let transports: Vec<Transport> = run.transports.iter().map(|(_, transport)| *transport).collect();
     assert_eq!(
@@ -1738,5 +1784,133 @@ fn proxy_esp() {
     "{}",
     runs[1].summary()
   );
-  runs.passed();
+}
+
+macro_rules! rows {
+  ($($name:ident: $time:literal,)*) => {
+    const RUN_BY_BOTH: &[&str] = &[$(stringify!($name)),*];
+    mod openconnect_alone {
+      $(#[test] #[ignore = $time] fn $name() { super::openconnect_row(stringify!($name), super::$name); })*
+    }
+    mod engine {
+      $(#[test] #[ignore = $time] fn $name() { super::engine_row(stringify!($name), super::$name); })*
+    }
+  };
+}
+
+/// The rows of what openconnect does not have.
+macro_rules! engine_rows {
+  ($($name:ident: $time:literal,)*) => {
+    const RUN_BY_THE_ENGINE: &[&str] = &[$(stringify!($name)),*];
+    mod engine_alone {
+      $(#[test] #[ignore = $time] fn $name() { super::engine_only_row(stringify!($name), super::$name); })*
+    }
+  };
+}
+
+/// The rows through a proxy, which the engine leaves out by name until it has
+/// one: `cargo test` lists each with the reason, and the first engine that
+/// takes a proxy fails them.
+macro_rules! proxy_rows {
+  ($($name:ident: $time:literal,)*) => {
+    const LEFT_OUT: &[&str] = &[$(stringify!($name)),*];
+    mod openconnect_through_a_proxy {
+      $(#[test] #[ignore = $time] fn $name() { super::openconnect_row(stringify!($name), super::$name); })*
+    }
+    mod engine_left_out {
+      $(
+        #[test]
+        #[ignore = "left out: the engine has no proxy before pull request 11c"]
+        #[should_panic(expected = "the engine has no proxy before pull request 11c")]
+        fn $name() { super::engine_only_row(stringify!($name), super::$name); }
+      )*
+    }
+  };
+}
+
+/// No row is skipped without a word: each has its test here.
+#[test]
+fn every_row_is_run_or_left_out_by_name() {
+  use gp_testgw::matrix::{ENGINE_ROWS, PROXY_ROWS, ROWS};
+  assert_eq!(RUN_BY_BOTH, ROWS);
+  assert_eq!(RUN_BY_THE_ENGINE, ENGINE_ROWS);
+  assert_eq!(LEFT_OUT, PROXY_ROWS);
+}
+
+rows! {
+  hip_check_beside_esp: "L4, 40 s",
+  hip_check_beside_tls: "L4, 30 s",
+  rekey_beside_tls: "L4, 30 s",
+  rekey_beside_esp_with_a_slow_gateway: "L4, 15 s",
+  total_silence: "L4, 30 s",
+  outage_18_s: "L4, 40 s",
+  outage_right_after_a_rekey: "L4, 50 s",
+  loss_25_percent: "L4, 3 x 45 s",
+  loss_60_percent: "L4, 3 x 32 s and 3 x 55 s",
+  loss_90_percent: "L4, 3 x 55 s",
+  loss_95_percent: "L4, 3 x 38 s",
+  loss_answered_with_an_unknown_spi: "L4, 3 x 30 s",
+  one_way_traffic: "L4, 40 s",
+  stray_packets_on_old_spis: "L4, 30 s",
+  upload_with_few_answers: "L4, 45 s",
+  probes_answered_only_while_esp_comes_up: "L4, 40 s",
+  hip_check_dropped: "L4, 90 s",
+  hip_check_redirected: "L4, 90 s",
+  hip_check_refused: "L4, 90 s",
+  hip_report_needed: "L4, 20 s",
+  gateway_gone_after_the_first_connection: "L4, 80 s",
+  silent_at_handshake: "L4, 35 s",
+  silent_at_getconfig: "L4, 35 s",
+  silent_at_hip_check: "L4, 35 s",
+  no_listener: "L4, 1 s",
+  full_backlog: "L4, 12 s",
+  udp_port_unreachable: "L4, 40 s",
+  unanswered_logout: "L4, 17 s",
+  pause_and_disconnect_at_each_stage: "L4, 8 x 10 to 15 s",
+  pause_on_esp: "L4, 2 x 35 s",
+  getconfig_redirected_to_another_host: "L4, 20 s",
+  outage_on_tls: "L4, 45 s",
+  reconnect_budget_spent: "L4, 100 s",
+  refused_at_a_reconnect: "L4, 30 s",
+  bad_credentials_at_a_reconnect: "L4, 40 s",
+  unauthorized_at_a_reconnect: "L4, 40 s",
+  pause_during_the_reconnect_loop: "L4, 30 s",
+  rekey_policy_openconnect: "L4, 55 s",
+  lzo_from_the_gateway: "L4, 20 s",
+  nlb_on_esp: "L4, 2 x 15 s",
+  nlb_answer_lost_twice: "L4, 15 s",
+  nlb_without_an_answer: "L4, 20 s",
+  nlb_on_tls: "L4, 2 x 10 s",
+  nlb_on_tls_ipv6: "L4, 10 s",
+  nlb_rekey: "L4, 40 s",
+  nlb_outage_18_s: "L4, 40 s",
+  nlb_pause: "L4, 35 s",
+  nlb_110_line_without_elements: "L4, 40 s",
+  nlb_plain_start_tunnel: "L4, 15 s",
+  nlb_incomplete: "L4, 1 s",
+  nlb_first_address_repeated: "L4, 11 s and 16 s",
+}
+
+engine_rows! {
+  rekey_policy_lifetime: "L4, 55 s",
+  rekey_policy_interval: "L4, 55 s",
+  rekey_policy_off: "L4, 55 s",
+}
+
+proxy_rows! {
+  proxy_http: "L4, 30 s",
+  proxy_socks5: "L4, 30 s",
+  proxy_addresses: "L4, 20 s",
+  proxy_407_forms: "L4, 15 s",
+  proxy_answer_forms: "L4, 20 s",
+  proxy_names_another_host: "L4, 35 s",
+  proxy_bytes_behind_the_answer: "L4, 1 s",
+  proxy_wrong_password: "L4, 1 s",
+  proxy_asks_for_a_login: "L4, 5 s",
+  proxy_refuses: "L4, 1 s",
+  proxy_closes: "L4, 1 s",
+  proxy_silent: "L4, 65 s",
+  proxy_gone_for_18_s: "L4, 40 s",
+  proxy_password_refused_once: "L4, 55 s",
+  proxy_esp: "L4, 20 s",
 }

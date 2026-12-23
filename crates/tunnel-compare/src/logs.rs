@@ -17,6 +17,9 @@ pub struct Line {
   pub text: String,
 }
 
+/// The engine names its threads for blocking work after the attempt's.
+const BLOCKING: &str = "-blocking";
+
 impl Line {
   /// The line with its time since `start`.
   pub fn since(&self, start: Instant) -> String {
@@ -43,6 +46,7 @@ impl Log for Capture {
     let Some(name) = thread.name().filter(|name| name.starts_with(THREAD_PREFIX)) else {
       return;
     };
+    let name = name.strip_suffix(BLOCKING).unwrap_or(name);
     let line = Line {
       at: Instant::now(),
       level: record.level(),

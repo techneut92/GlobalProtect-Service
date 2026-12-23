@@ -10,13 +10,16 @@ publish = false
 
 [dependencies]
 gp-testgw = { path = "../gp-testgw" }
+gpst = { path = "../gpst", features = ["testing"] }
 openconnect = { path = "../openconnect", features = ["testing"] }
 tunnel-types = { path = "../tunnel-types" }
 libc = "0.2"
 log.workspace = true
+regex.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+gpapi = { path = "../gpapi", features = ["test-support"] }
 gpst-core = { path = "../gpst-core" }
 openssl.workspace = true
 
