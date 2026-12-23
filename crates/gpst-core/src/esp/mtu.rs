@@ -74,10 +74,15 @@ pub fn tls_mtu(peer_v6: bool, user_mtu: Option<u32>, path: PathInfo) -> i32 {
   calculate(overhead, peer_v6, user_mtu, path)
 }
 
+/// The largest IP packet, and more than any UDP datagram holds.
+pub const PACKET_MAX: usize = 65_535;
+
 /// The largest inner packet to take from the gateway, which may send more
-/// than the tunnel's `mtu` (`oc/esp.c:234`).
+/// than the tunnel's `mtu` (`oc/esp.c:234`), but no more than IP allows,
+/// whatever MTU it names.
 pub fn receive_mtu(mtu: i32) -> usize {
-  usize::try_from(mtu.saturating_add(256)).unwrap_or_default().max(2048)
+  let taken = usize::try_from(mtu.saturating_add(256)).unwrap_or_default();
+  taken.clamp(2048, PACKET_MAX)
 }
 
 #[cfg(test)]
@@ -166,12 +171,14 @@ mod tests {
       (1792, 2048),
       (1793, 2049),
       (9000, 9256),
+      (65_279, 65_535),
+      (65_280, 65_535),
+      (i32::MAX, 65_535),
       (0, 2048),
       (-5, 2048),
+      (i32::MIN, 2048),
     ] {
       assert_eq!(receive_mtu(mtu), taken, "{mtu}");
     }
-    assert_eq!(receive_mtu(i32::MIN), 2048);
-    assert_eq!(receive_mtu(i32::MAX), i32::MAX as usize);
   }
 }
