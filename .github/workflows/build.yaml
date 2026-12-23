@@ -72,7 +72,7 @@ jobs:
           autoconf automake autopoint gettext libtool make patch pkg-config \
           libgmp-dev libgnutls28-dev liblz4-dev libp11-kit-dev libssl-dev \
           libxml2-dev nettle-dev zlib1g-dev \
-          dbus-daemon
+          dbus-daemon iproute2 iputils-ping
 
     - name: Install the toolchain of rust-toolchain.toml
       working-directory: gp
@@ -95,6 +95,19 @@ jobs:
     - name: cargo test
       working-directory: gp
       run: env -u DBUS_SESSION_BUS_ADDRESS cargo test --workspace --locked
+
+    # This test makes a tunnel interface, in a network namespace of its own; it
+    # refuses to run in the machine's.
+    - name: gpclient over a tunnel interface, on both engines
+      working-directory: gp
+      run: |
+        set -o pipefail
+        test=connect_over_a_tunnel_interface
+        program=$(cargo test --workspace --locked --no-run --message-format=json |
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "container") | .executable')
+        sudo unshare --net env GPCLIENT_CONTAINER_TEST="$test" \
+          "$program" --ignored --exact "$test" --nocapture | tee "$RUNNER_TEMP/container-test.log"
+        grep -q '1 passed' "$RUNNER_TEMP/container-test.log"
 
     - name: Package scripts and the version output
       working-directory: gp
