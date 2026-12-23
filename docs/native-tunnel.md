@@ -2385,7 +2385,7 @@ How PR 9 applies them (`tunnel_compare::rules` and `compare`):
 - Two rules more: `first_answer` is at most openconnect's + 1 s, and two ends are within 1 s of each other.
 - A count of `gateway_load` is too high when both the count and its rate per minute are. Where openconnect's session ended and the engine's did not, the rate alone says nothing.
 - Each number of a loss scenario is ranked by itself.
-- Beside the numbers, the bytes of every request, the settings, the script environment, the counters, the last error line and the events of §6.5 are equal. The timers of openconnect count whole seconds (§3.17, row 5), so what only one client did in the last second before the disconnect is left out.
+- Beside the numbers, the bytes of every request, the settings, the script environment, the counters, the last error line and the events of §6.5 are equal. The timers of openconnect count whole seconds (§3.17, row 5), so what only one client did in the last second before the disconnect is left out, but not where a client ended by itself: that second is how it ended. The lines that openconnect logs from its background thread count too; the harness finds their attempt by the kernel's name of the thread.
 - `INTENDED` in `tests/matrix.rs` names, per scenario, each difference that §3.17 or §3.18 lists. It covers nothing else, and a listed difference that does not show fails the row.
 
 ### 8.7 Byte compatibility

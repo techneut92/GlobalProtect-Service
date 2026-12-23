@@ -1672,7 +1672,9 @@ the engine yet:
   of the platform, `linux` and not `Linux`.
 - **`crates/gpst-core`:** a fallback reports TLS once TLS carries the tunnel;
   one that finds no gateway keeps the reason of the fallback as the last error
-  line; and a `<lifetime>` out of range gives no end of the login.
+  line; a pause before the tunnel was up says so there; a `<lifetime>` out of
+  range gives no end of the login; and an answer that is not 200 logs its
+  status line.
 
 ### Third-party components
 
