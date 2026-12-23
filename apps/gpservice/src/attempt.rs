@@ -1106,6 +1106,7 @@ where
       skipped,
       sign_in: if issued { SignInUse::Issued } else { sign_in },
       engine: Some(up.engine),
+      advised_engine: None,
     },
     session: auth.up(&session, up.session),
     extension: Extension::None,

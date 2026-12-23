@@ -875,6 +875,7 @@ fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
       ("engine", json!("openconnect")),
       ("engine", json!("native")),
       ("engine", json!(null)),
+      ("rekey", json!("gateway")),
       ("rekey", json!("lifetime")),
       // Out of range, which costs the policy and not the connection.
       ("rekey", json!({"seconds": 5})),

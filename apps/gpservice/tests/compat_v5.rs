@@ -248,6 +248,7 @@ fn connected_info(session: Option<SessionInfo>) -> ConnectedInfo {
     }],
     sign_in: SignInUse::Interactive,
     engine: Some(TunnelEngine::Native),
+    advised_engine: None,
   }
 }
 
@@ -363,7 +364,7 @@ fn as_in_1_7(value: impl serde::Serialize) -> Value {
   fn strip(value: &mut Value) {
     match value {
       Value::Object(fields) => {
-        for new in ["engine", "rekey", "proxy", "unsupported"] {
+        for new in ["engine", "advisedEngine", "rekey", "proxy", "unsupported"] {
           fields.remove(new);
         }
         fields.values_mut().for_each(strip);

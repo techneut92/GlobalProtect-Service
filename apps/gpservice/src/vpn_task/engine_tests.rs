@@ -919,7 +919,7 @@ fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
     (
       native,
       None,
-      Some(TunnelRekey::Openconnect),
+      Some(TunnelRekey::Gateway),
       (Engine::Native, RekeyPolicy::Openconnect),
     ),
     (

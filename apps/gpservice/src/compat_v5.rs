@@ -346,6 +346,7 @@ pub(crate) mod tests {
       }],
       sign_in: SignInUse::Interactive,
       engine: Some(TunnelEngine::Native),
+      advised_engine: None,
     }
   }
 

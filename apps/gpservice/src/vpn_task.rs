@@ -160,7 +160,7 @@ impl TunnelSpec {
 
 fn rekey_policy(rekey: TunnelRekey) -> RekeyPolicy {
   match rekey {
-    TunnelRekey::Openconnect => RekeyPolicy::Openconnect,
+    TunnelRekey::Gateway => RekeyPolicy::Openconnect,
     TunnelRekey::Lifetime => RekeyPolicy::Lifetime,
     TunnelRekey::Off => RekeyPolicy::Off,
     TunnelRekey::Seconds(seconds) => RekeyPolicy::every(seconds.into()).unwrap_or_else(|| {
