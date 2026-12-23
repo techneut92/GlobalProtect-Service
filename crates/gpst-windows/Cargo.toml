@@ -1,0 +1,17 @@
+[package]
+name = "gpst-windows"
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipnet = "2.12"
+
+[dev-dependencies]
+gpst-core = { path = "../gpst-core" }
+
+[lints.rust]
+unsafe_code = "deny"
