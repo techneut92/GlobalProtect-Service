@@ -17,7 +17,7 @@ use gp_protocol::{
   CertificateReason, Extension, Failure, FailureKind, IpPreference, Secret, SessionInfo, SessionWarning, TunnelAddress,
   TunnelConfiguration, TunnelEngine, TunnelOptions, TunnelRekey, TunnelStatistics, TunnelTransport,
 };
-use gpapi::utils::pkcs11::TokenErrorKind;
+use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
 use openconnect::{
   CertificateProblem, Configuration, ConnectEnd, InterfaceAddress, PeerCertRejection, Statistics, Transport, Vpn,
@@ -276,6 +276,9 @@ pub(crate) trait Link: Send + Sync {
   fn refused_pin(&self) -> Option<TokenErrorKind> {
     None
   }
+  /// Says that the card refused the PIN beside the connection, which must not
+  /// give it again. openconnect cannot be told.
+  fn refuse_pin(&self, _error: &TokenError) {}
 }
 
 impl Link for Vpn {
@@ -999,8 +1002,7 @@ impl Worker {
   fn connect(&self, link: &Arc<dyn Link>) -> ConnectEnd {
     let weak: Weak<dyn Link> = Arc::downgrade(link);
     let run = Arc::downgrade(&self.run);
-    let asked = weak.clone();
-    self.spec.refused_pin.follow(move || asked.upgrade()?.refused_pin());
+    self.spec.refused_pin.follow(link);
     {
       let (run, weak) = (run.clone(), weak.clone());
       link.set_on_reconnected(Box::new(move || {
@@ -1444,6 +1446,10 @@ pub(crate) mod openconnect_fake {
 
     fn refused_pin(&self) -> Option<TokenErrorKind> {
       *locked(&self.refused_pin)
+    }
+
+    fn refuse_pin(&self, error: &TokenError) {
+      locked(&self.refused_pin).get_or_insert(error.kind);
     }
   }
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpapi::utils::pkcs11::{Pkcs11Component, TokenErrorKind, pkcs11_attribute_names};
+use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_attribute_names};
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel};
 use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
@@ -60,6 +60,10 @@ impl Link for Tunnel {
 
   fn refused_pin(&self) -> Option<TokenErrorKind> {
     Tunnel::refused_pin(self)
+  }
+
+  fn refuse_pin(&self, error: &TokenError) {
+    Tunnel::refuse_pin(self, error);
   }
 }
 

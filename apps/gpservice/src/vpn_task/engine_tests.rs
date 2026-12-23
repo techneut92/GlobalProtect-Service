@@ -32,6 +32,7 @@ use super::openconnect_fake::*;
 use super::tests::{Rig, rig_with, runtime, spec};
 use super::*;
 use crate::attempt::{Request, fake};
+use crate::client_identity::RefusedPin;
 use crate::guard;
 
 /// A cookie as gpapi builds it, no secret of anyone.
@@ -45,6 +46,8 @@ const LONG: Duration = Duration::from_secs(30);
 pub(crate) struct Native {
   builder: native::Builder,
   pub(crate) built: Arc<AtomicUsize>,
+  /// Of the last spec.
+  refused_pin: Mutex<RefusedPin>,
 }
 
 impl Native {
@@ -89,6 +92,7 @@ impl Native {
     Arc::new(Native {
       builder: native::Builder::injected(Box::new(inject)),
       built,
+      refused_pin: Mutex::default(),
     })
   }
 
@@ -99,6 +103,7 @@ impl Native {
 
 impl Openconnect for Native {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
+    *locked(&self.refused_pin) = spec.refused_pin.clone();
     self.builder.build(spec)
   }
 }
@@ -1401,7 +1406,33 @@ fn a_pin_refused_while_the_tunnel_is_up_is_not_given_again() {
   });
 }
 
-/// A control for the two before: a card that takes the PIN goes on.
+/// A session extension gives the card the PIN too, while the tunnel is up.
+#[test]
+fn a_pin_refused_beside_the_tunnel_is_not_given_by_its_reconnect() {
+  runtime().block_on(async {
+    let gateway = demanding(Setup::tls_only());
+    let card = Card::refusing_after(usize::MAX, TokenErrorKind::PinIncorrect);
+    let resolver = card.resolver();
+    let native = Native::to(&gateway, move |_, hooks| {
+      hooks.client_cert = Some(Arc::clone(&resolver));
+    });
+    let rig = native_rig(Arc::clone(&native) as _);
+    rig.begin(fake::input(false));
+    rig.reaches("connected").await;
+    let refused = TokenError::new(TokenErrorKind::PinIncorrect, "C_Login failed");
+    locked(&native.refused_pin).note(&refused.into());
+    rig.resumer.resume().await;
+    let reason = rig.disconnected().await;
+    assert!(
+      matches!(reason, DisconnectReason::Dropped { retries: 0, .. }),
+      "{reason:?}"
+    );
+    assert_eq!(failure_of(reason).kind, FailureKind::PinIncorrect);
+    assert_eq!((card.asked(), native.built()), (1, 1), "the reconnect asked the card");
+  });
+}
+
+/// A control for the three before: a card that takes the PIN goes on.
 #[test]
 fn a_card_that_takes_the_pin_signs_every_connection() {
   runtime().block_on(async {
