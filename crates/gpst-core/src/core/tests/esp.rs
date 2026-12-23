@@ -497,6 +497,7 @@ fn tls_takes_over_5_s_after_the_configuration() {
   esp.answer();
   esp.secs(4);
   esp.quiet();
+  assert_eq!(esp.transports(), [Transport::Negotiating], "nothing carries it yet");
   esp.data(conn, "START_TUNNEL");
   esp.bring_up_device();
   assert!(esp.is_running());
@@ -580,15 +581,16 @@ fn transport_events_follow_openconnects_order() {
   assert_eq!(esp.probes(), [3, 4, 5, 6], "dead peer detection's");
   esp.closes_udp();
   let conn = esp.falls_back();
-  esp.data(conn, "START_TUNNEL");
   let dead = esp.since(DEAD);
   assert!(dead[1].starts_with("ESP carried the tunnel for 6 s and received 0 packets"));
   assert!(dead[4].starts_with("ESP keys "));
   assert_eq!(dead[2..4], ["CloseUdp", FALLBACK]);
-  assert_eq!(
-    dead[5..8],
-    ["Connecting to HTTPS tunnel endpoint ...", "Connect", "Transport(Tls)"]
-  );
+  assert_eq!(dead[5..7], ["Connecting to HTTPS tunnel endpoint ...", "Connect"]);
+  // Only what carries the tunnel is told, as openconnect waits for the answer.
+  assert!(!dead.iter().any(|told| told.starts_with("Transport(")), "{dead:?}");
+  let told = esp.order.len();
+  esp.data(conn, "START_TUNNEL");
+  assert_eq!(esp.order[told..], ["Transport(Tls)"]);
 
   // New keys: the transport, the script, and the probes.
   esp.closed_by_gateway(conn);
@@ -865,7 +867,7 @@ fn paused(config: CoreConfig, at: u64, before: impl FnOnce(&mut Esp)) -> Esp {
   esp.actions.clear();
   esp.input(Input::Pause);
   assert_eq!(esp.reconnected(), 1);
-  assert_eq!(esp.since("CloseUdp").len().min(5), 5, "{:?}", esp.since("CloseUdp"));
+  assert!(esp.since("CloseUdp").len() >= 4, "{:?}", esp.since("CloseUdp"));
   esp
 }
 
@@ -996,10 +998,7 @@ fn a_pause_is_told_before_what_follows_it() {
     ]
   );
   assert!(told[1].starts_with("ESP keys "));
-  assert_eq!(
-    told[2..],
-    ["Connecting to HTTPS tunnel endpoint ...", "Connect", "Transport(Tls)"]
-  );
+  assert_eq!(told[2..], ["Connecting to HTTPS tunnel endpoint ...", "Connect"]);
 }
 
 #[test]
@@ -1546,6 +1545,7 @@ fn a_cancel_or_a_pause_finds_esp_in_any_state() {
     esp.input(Input::Pause);
     assert_eq!(esp.reconnected(), 1, "{state}");
     if state == "falling back" {
+      assert_eq!(esp.transports().last(), Some(&Transport::Tls), "without ESP");
       // No keys any more: a reconnect.
       let closed = esp.next();
       assert!(matches!(closed, Action::Close { .. }));

@@ -524,11 +524,18 @@ impl Core {
   /// (`oc/mainloop.c:292-318`); false without an association.
   pub(super) fn pause_esp(&mut self) -> bool {
     self.stop_esp("pause");
-    let Plane::Esp(esp) = &mut self.plane else {
-      return false;
-    };
-    esp.attempt = None;
-    true
+    match &mut self.plane {
+      Plane::Esp(esp) => {
+        esp.attempt = None;
+        true
+      }
+      // Its tunnel GET was given up.
+      Plane::Fallback(_) => {
+        self.plane = Plane::Off;
+        false
+      }
+      Plane::Off | Plane::Tls(_) => false,
+    }
   }
 
   pub(super) fn datagram(&mut self, socket: UdpGen, datagram: Packet) {

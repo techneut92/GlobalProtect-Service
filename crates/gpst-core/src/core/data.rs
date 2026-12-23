@@ -93,8 +93,9 @@ impl Core {
   }
 
   /// Reports the transport if it changed, by openconnect's UDP state: without
-  /// an association it is TLS, also while nothing carries a packet. Its main
-  /// loop runs from the first setup to the end of the session.
+  /// an association it is TLS. Its main loop runs from the first setup to the
+  /// end of the session, and stands still during the tunnel GET of a fallback:
+  /// TLS is reported once that has its answer.
   pub(super) fn report_transport(&mut self) {
     if !matches!(self.phase, Phase::Running | Phase::Reconnecting(_)) {
       return;
@@ -102,7 +103,8 @@ impl Core {
     let transport = match &self.plane {
       Plane::Esp(esp) if esp.is_up() => Transport::Esp,
       Plane::Esp(_) => Transport::Negotiating,
-      Plane::Off | Plane::Fallback(_) | Plane::Tls(_) => Transport::Tls,
+      Plane::Fallback(_) => return,
+      Plane::Off | Plane::Tls(_) => Transport::Tls,
     };
     if self.reported.replace(transport) != Some(transport) {
       self.out.push(Action::Event(Event::Transport(transport)));

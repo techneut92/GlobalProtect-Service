@@ -154,7 +154,7 @@ fn nlb_rekey() {
 #[test]
 fn nlb_outage_18_s() {
   row("nlb_outage_18_s", |run| {
-    running(run, &[Negotiating, Esp, Tls, Negotiating, Esp], 1);
+    running(run, &[Negotiating, Esp, Negotiating, Esp], 1);
     let dead = run.once(ESP_DEAD);
     assert_eq!(dead, run.last_heard(dead) + secs(6) + NANO, "{run}");
     let closed = run.once("NLB UDP socket closed; restoration will try ESP before tunnel control");
@@ -168,7 +168,7 @@ fn nlb_outage_18_s() {
     for config in 1..=2 {
       assert!(matches!(run.control_requests(config)[..], [(_, true)]), "{run}");
     }
-    let (up, _) = run.transports[4];
+    let (up, _) = run.transports[3];
     between(up, run.logged(ESTABLISHED)[1], ROUND, run);
   });
 }

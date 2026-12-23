@@ -677,7 +677,7 @@ fn outage_right_after_a_rekey() {
     assert_eq!(run.connects[2].0, dead, "{run}");
     // The third SYN again of the tunnel GET's connection gets through.
     let (tls, _) = run.transports[4];
-    assert_eq!(tls, dead, "{run}");
+    between(tls, dead + secs(7), SETUP, run);
     between(run.measures.time_to_tls.unwrap(), dead + secs(7) - secs(20), SETUP, run);
     assert_eq!(run.logged(UNTIL_LOGIN), [], "one failure is none: {run}");
     let (up, _) = run.transports[6];
@@ -973,7 +973,9 @@ fn total_silence() {
 #[test]
 fn outage_18_s() {
   row("outage_18_s", |run| {
-    running(run, &[Negotiating, Esp, Tls, Negotiating, Esp], 1);
+    // The tunnel GET never got its answer.
+    running(run, &[Negotiating, Esp, Negotiating, Esp], 1);
+    assert_eq!(run.measures.switches, 0, "{run}");
     let dead = run.once(ESP_DEAD);
     assert_eq!(dead, run.last_heard(dead) + secs(6) + NANO, "{run}");
     assert_eq!(run.once(FALLBACK), dead, "{run}");
@@ -989,7 +991,7 @@ fn outage_18_s() {
     assert_eq!(run.connects.len(), next + 2, "{run}");
     between(run.connects[next].0, at, SCRIPT, run);
     // Its first SYN after the outage gets through.
-    let (up, _) = run.transports[4];
+    let (up, _) = run.transports[3];
     between(up, run.connects[next].0, secs(3) + SETUP, run);
     assert_eq!(run.measures.gateway_load.getconfigs, 2, "{run}");
   });
