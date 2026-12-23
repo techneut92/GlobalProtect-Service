@@ -1,3 +1,3 @@
 # Design §8.5, row outage_right_after_a_rekey: openconnect through Vpn::connect with script_tun.
-# build: tree v1.5.0-32-g551bfb6a1338, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
-outage_right_after_a_rekey seed 7: gap_rtt 13.86 s, gap_up 13.86 s, first_answer 0.13 s, time_to_tls 13.84 s, time_back_to_esp 3.68 s, lost 132 (0 outside the window), answers 866, rtt_p50 0.00 s, rtt_p99 6.81 s, switches 2, end running, load 5 connections 3 getconfig 5 hip checks 0 hip reports 1 logouts
+# build: tree v1.5.0-179-gbda395a783ae, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+outage_right_after_a_rekey seed 7: gap_rtt 13.40 s, gap_up 13.40 s, first_answer 0.13 s, time_to_tls 13.39 s, time_back_to_esp 3.68 s, lost 122 (0 outside the window), answers 876, rtt_p50 0.00 s, rtt_p99 6.85 s, switches 2, end running, load 5 connections 3 getconfig 5 hip checks 0 hip reports 1 logouts
