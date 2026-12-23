@@ -1,6 +1,6 @@
 //! The ledger of issued gateway sessions (design 3.7, invariant 3): each
 //! cookie a gateway login issues is registered at once and then either handed
-//! to openconnect, which logs it out itself, or logged out here within
+//! to the tunnel, whose engine logs it out itself, or logged out here within
 //! [`LOGOUT_LIMIT`].
 
 use std::sync::Arc;
@@ -56,10 +56,10 @@ impl Ticket {
     self.cookie.expose()
   }
 
-  /// openconnect connected with the cookie and now owns its logout.
+  /// The tunnel connected with the cookie and now owns its logout.
   pub(crate) fn hand_over(&self) {
     if !self.handed.swap(true, Ordering::SeqCst) && self.params.is_some() {
-      info!("The session on {} now belongs to openconnect", self.gateway);
+      info!("The session on {} now belongs to the tunnel", self.gateway);
     }
   }
 
@@ -67,7 +67,7 @@ impl Ticket {
     self.handed.load(Ordering::SeqCst)
   }
 
-  /// Ends the session unless openconnect owns it or the service did not
+  /// Ends the session unless the tunnel owns it or the service did not
   /// issue it. The caller bounds the future to [`LOGOUT_LIMIT`].
   pub(crate) fn logout(mut self) -> BoxFuture<'static, ()> {
     self.ended = true;

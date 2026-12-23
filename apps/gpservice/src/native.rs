@@ -1,0 +1,216 @@
+//! The native engine as a [`Link`] (design 4.1): what a [`TunnelSpec`] is for
+//! gpst, and a [`Tunnel`] behind gpservice's trait.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpapi::utils::pkcs11::{Pkcs11Component, TokenErrorKind, pkcs11_attribute_names};
+use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel};
+use openconnect::{find_csd_wrapper, find_vpnc_script};
+use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
+
+use crate::guard::{self, Credential};
+use crate::vpn_task::{Link, OnConnected, Openconnect, TunnelSpec, scoped_dns_domains};
+
+impl Link for Tunnel {
+  fn connect(&self, on_connected: OnConnected) -> ConnectEnd {
+    Tunnel::connect(self, on_connected)
+  }
+
+  fn set_on_reconnected(&self, callback: Box<dyn Fn() + Send + Sync>) {
+    Tunnel::set_on_reconnected(self, callback);
+  }
+
+  fn set_on_transport_changed(&self, callback: Box<dyn Fn(Transport) + Send + Sync>) {
+    Tunnel::set_on_transport_changed(self, callback);
+  }
+
+  fn disconnect(&self) {
+    Tunnel::disconnect(self);
+  }
+
+  fn pause(&self) {
+    Tunnel::pause(self);
+  }
+
+  fn configuration(&self) -> Option<Configuration> {
+    Tunnel::configuration(self)
+  }
+
+  fn transport(&self) -> Option<Transport> {
+    Tunnel::transport(self)
+  }
+
+  fn statistics(&self) -> Option<Statistics> {
+    Tunnel::statistics(self)
+  }
+
+  fn last_error_line(&self) -> Option<String> {
+    Tunnel::last_error_line(self)
+  }
+
+  fn peer_cert_rejection(&self) -> Option<PeerCertRejection> {
+    Tunnel::peer_cert_rejection(self)
+  }
+
+  fn unsupported(&self) -> Option<String> {
+    Tunnel::unsupported(self)
+  }
+
+  fn refused_pin(&self) -> Option<TokenErrorKind> {
+    Tunnel::refused_pin(self)
+  }
+}
+
+/// Builds the tunnels of the native engine.
+#[derive(Default)]
+pub(crate) struct Builder {
+  /// Gives each tunnel of a test its hooks, and one end of a socketpair for
+  /// its tun device. Without it a test gets no tunnel.
+  #[cfg(test)]
+  inject: Option<Inject>,
+}
+
+#[cfg(test)]
+pub(crate) type Inject = Box<dyn Fn(&mut Spec) -> gpst::TestHooks + Send + Sync>;
+
+impl Builder {
+  #[cfg(test)]
+  pub(crate) fn injected(inject: Inject) -> Self {
+    Self { inject: Some(inject) }
+  }
+}
+
+impl Openconnect for Builder {
+  fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
+    let spec = gpst_spec(spec)?;
+    #[cfg(test)]
+    let tunnel = {
+      let mut spec = spec;
+      let inject = self.inject.as_ref().ok_or("A test asked for a real tunnel")?;
+      let hooks = inject(&mut spec);
+      Tunnel::with_test_hooks(spec, hooks)
+    };
+    #[cfg(not(test))]
+    let tunnel = Tunnel::new(spec);
+    Ok(Arc::new(tunnel.map_err(|err| err.to_string())?))
+  }
+}
+
+/// `spec` for gpst (design 4.3). What it does not name is as openconnect has
+/// it, the errors included.
+pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
+  let vetted = &spec.vetted;
+  let script = match &vetted.vpnc_script {
+    Some(script) => script,
+    None => find_vpnc_script().ok_or("Failed to find vpnc-script")?,
+  };
+  let network = Network::Device {
+    interface: None,
+    script: script.into(),
+    dns_domains: scoped_dns_domains(&spec.dns_domains),
+  };
+  Ok(Spec {
+    user_agent: spec.user_agent.clone().unwrap_or_default(),
+    client_os: client_os(spec.os.as_deref())?,
+    os_version: spec.os_version.clone(),
+    client_version: spec.client_version.clone(),
+    host_id: spec.host_id.clone(),
+    client_cert: client_cert(spec)?,
+    ignore_tls_errors: vetted.ignore_tls_errors,
+    peer_cert_pin: spec.peer_cert_pin.clone(),
+    hip: hip(spec)?,
+    reconnect_timeout: Duration::from_secs(spec.reconnect_timeout.into()),
+    mtu: spec.mtu,
+    disable_ipv6: spec.disable_ipv6,
+    no_esp: spec.no_dtls,
+    dpd: spec.dpd_interval,
+    ip_family: ip_family(spec.gateway_ip_family)?,
+    rekey: spec.rekey,
+    ..Spec::new(&spec.gateway, spec.cookie.expose(), network)
+  })
+}
+
+/// From openconnect's `--os` vocabulary.
+fn client_os(os: Option<&str>) -> Result<ClientOs, String> {
+  match os {
+    None | Some("linux") => Ok(ClientOs::Linux),
+    Some("win") => Ok(ClientOs::Windows),
+    Some("mac-intel") => Ok(ClientOs::Mac),
+    Some(_) => Err("The client OS is not linux, win or mac-intel".to_string()),
+  }
+}
+
+fn ip_family(family: u8) -> Result<IpFamily, String> {
+  match family {
+    0 => Ok(IpFamily::System),
+    4 => Ok(IpFamily::V4),
+    6 => Ok(IpFamily::V6),
+    _ => Err(format!("The gateway IP family is {family}, not 0, 4 or 6")),
+  }
+}
+
+fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
+  if !spec.hip {
+    return Ok(None);
+  }
+  let vetted = &spec.vetted;
+  let program = match &vetted.csd_wrapper {
+    Some(wrapper) if !wrapper.is_empty() => wrapper,
+    _ => find_csd_wrapper().ok_or("Failed to find csd wrapper")?,
+  };
+  Ok(Some(HipWrapper {
+    program: PathBuf::from(program),
+    uid: vetted.uid,
+  }))
+}
+
+/// The certificate with its key, both on a token or both from files. Without
+/// a certificate a key counts for nothing, as for openconnect.
+fn client_cert(spec: &TunnelSpec) -> Result<Option<ClientCert>, String> {
+  let vetted = &spec.vetted;
+  let password = || spec.key_password.as_ref().map(|password| password.expose().to_string());
+  let cert = match (&vetted.certificate, &vetted.sslkey) {
+    (None, _) => return Ok(None),
+    (Some(Credential::Pkcs11(uri)), key @ (None | Some(Credential::Pkcs11(_)))) => {
+      let key_uri = match key {
+        Some(Credential::Pkcs11(uri)) => Some(uri.clone()),
+        _ => None,
+      };
+      // The PIN of a URI goes first. An empty one is none, and would only cost
+      // the card a try.
+      let in_uri = [Some(uri), key_uri.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|uri| has_pin(uri));
+      ClientCert::Pkcs11 {
+        pin: password().filter(|pin| !in_uri && !pin.is_empty()),
+        uri: uri.clone(),
+        key_uri,
+        uid: vetted.uid,
+      }
+    }
+    (Some(Credential::File(cert)), key @ (None | Some(Credential::File(_)))) => {
+      let read = |what: &str, file| {
+        guard::contents(file).map_err(|err| format!("The client {what} cannot be read from its copy: {err}"))
+      };
+      ClientCert::File {
+        cert: read("certificate", cert)?,
+        key: match key {
+          Some(Credential::File(key)) => Some(read("key", key)?),
+          _ => None,
+        },
+        password: password(),
+      }
+    }
+    _ => return Err("The client certificate and its key are not both on a token or both in files".to_string()),
+  };
+  Ok(Some(cert))
+}
+
+fn has_pin(uri: &str) -> bool {
+  pkcs11_attribute_names(uri)
+    .iter()
+    .any(|(component, name)| *component == Pkcs11Component::Query && name == "pin-value")
+}

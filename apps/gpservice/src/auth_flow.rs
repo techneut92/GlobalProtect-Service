@@ -504,7 +504,8 @@ impl AuthFlow for GatewayAuth {
   }
 
   /// In automatic mode, the next gateway of the portal, or
-  /// `allGatewaysFailed` once none is left; else the failure.
+  /// `allGatewaysFailed` once none is left; else the failure. A PIN that the
+  /// smart card refused goes to no other gateway.
   fn fall_back<'a>(
     &'a self,
     attempt: &'a Attempt,
@@ -525,6 +526,9 @@ impl AuthFlow for GatewayAuth {
         "Automatic mode: the tunnel to {} failed: {}",
         gateway.address, failure.detail
       );
+      if ends_walk(&failure.kind) {
+        return Err(failure);
+      }
       // The runner adds this one to the attempt's list itself.
       walk.skipped.push(SkippedGateway {
         gateway,
@@ -554,7 +558,7 @@ impl AuthFlow for GatewayAuth {
     Box::pin(session.runtime.extend(session.gateway()))
   }
 
-  /// openconnect connected with the session, which is now its to log out.
+  /// The tunnel connected with the session, which is now its to log out.
   fn up(&self, session: &GatewaySession, reported: Option<SessionInfo>) -> Option<SessionInfo> {
     session.ticket.hand_over();
     session.runtime.up(reported)
@@ -1225,13 +1229,16 @@ mod tests {
     ServiceState, SessionWarning, TunnelOptions, VpnState,
   };
   use gpapi::testing::{TlsServer, connections_to_a_proxy_of_the_machine};
+  use gpapi::utils::pkcs11::TokenErrorKind;
   use tokio::sync::mpsc;
+  use tunnel_types::Engine;
 
   use super::*;
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
   use crate::attempt::{AttemptFlags, Machine, TunnelEnd, TunnelEvent};
-  use crate::vpn_task::VpnTunnel;
+  use crate::vpn_task::engine_tests::{Card, Native, cannot_serve, choose, demanding, keep_log, logged};
   use crate::vpn_task::openconnect_fake::{Act, FakeHost, FakeOpenconnect, session_from_openconnect};
+  use crate::vpn_task::{Engines, Openconnect, VpnTunnel};
 
   fn current_thread() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -2641,9 +2648,24 @@ mod tests {
   }
 
   fn joined() -> Joined {
+    joined_to(Arc::new(FakeOpenconnect::default()))
+  }
+
+  /// With `tunnel.conf` choosing the native engine, which `native` is.
+  fn joined_on(native: Arc<dyn Openconnect>) -> Joined {
+    let joined = joined_to(native);
+    choose(&joined.host, Engine::Native);
+    joined
+  }
+
+  fn joined_to(native: Arc<dyn Openconnect>) -> Joined {
     let openconnect = Arc::new(FakeOpenconnect::default());
     let host = Arc::new(FakeHost::new());
-    let tunnel = VpnTunnel::with(Arc::clone(&openconnect) as _, Arc::clone(&host) as _);
+    let engines = Engines {
+      openconnect: Arc::clone(&openconnect) as _,
+      native,
+    };
+    let tunnel = VpnTunnel::with(Arc::new(engines), Arc::clone(&host) as _);
     Joined {
       rig: Rig {
         machine: Machine::new(GatewayAuth, tunnel),
@@ -2756,6 +2778,119 @@ mod tests {
       );
       assert_eq!(joined.openconnect.built(), 2);
     });
+  }
+
+  #[test]
+  fn a_gateway_the_engine_cannot_serve_ends_with_its_reason() {
+    runtime().block_on(async {
+      let gateway = tls_gateway("COOKIE-1");
+      let portal = portal(&[&gateway.url]);
+      let native = Arc::new(FakeOpenconnect::default());
+      let joined = joined_on(Arc::clone(&native) as _);
+      let mut request = sign_in(&portal.url, GatewayMode::Ask);
+      request.target.ignore_tls_errors = true;
+      joined.rig.machine.begin(input(request, false)).unwrap();
+      let link = native.link(0).await;
+      cannot_serve(&link);
+      let failure = joined.rig.failure().await;
+      assert_eq!(failure.kind, FailureKind::TunnelFailed);
+      for told in [
+        "no cipher suite in common",
+        "engine = openconnect in /etc/gpservice/tunnel.conf",
+      ] {
+        assert!(failure.detail.contains(told), "{}", failure.detail);
+      }
+      let logouts = gateway.requested(LOGOUT, 1).await;
+      assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
+      assert_eq!((native.built(), joined.openconnect.built()), (1, 0));
+    });
+  }
+
+  #[test]
+  fn automatic_mode_names_the_reason_when_no_gateway_is_left() {
+    runtime().block_on(async {
+      let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+      let portal = portal(&[&first.url, &second.url]);
+      let native = Arc::new(FakeOpenconnect::default());
+      let joined = joined_on(Arc::clone(&native) as _);
+      let request = sign_in(&portal.url, GatewayMode::Auto);
+      joined.rig.machine.begin(input(request, false)).unwrap();
+      for at in 0..2 {
+        let link = native.link(at).await;
+        cannot_serve(&link);
+      }
+      let failure = joined.rig.failure().await;
+      assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
+      for told in ["no cipher suite in common", "choose the openconnect engine"] {
+        assert!(failure.detail.contains(told), "{}", failure.detail);
+      }
+      assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
+    });
+  }
+
+  #[test]
+  fn automatic_mode_keeps_the_reason_when_a_later_gateway_works() {
+    keep_log();
+    runtime().block_on(async {
+      let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+      let portal = portal(&[&first.url, &second.url]);
+      let native = Arc::new(FakeOpenconnect::default());
+      let joined = joined_on(Arc::clone(&native) as _);
+      let request = sign_in(&portal.url, GatewayMode::Auto);
+      joined.rig.machine.begin(input(request, false)).unwrap();
+      let link = native.link(0).await;
+      cannot_serve(&link);
+      let link = native.link(1).await;
+      link.act(Act::Up(session_from_openconnect("tun0")));
+      let state = joined
+        .rig
+        .until("connected", |state| matches!(state, VpnState::Connected { .. }))
+        .await;
+      let VpnState::Connected { info } = state else {
+        unreachable!();
+      };
+      assert_eq!(info.gateway.address, second.url);
+      let skipped: Vec<_> = info.skipped.iter().map(|skipped| skipped.reason).collect();
+      assert_eq!(skipped, [SkipReason::TunnelFailed]);
+      let told = logged(&format!("Automatic mode: the tunnel to {} failed", first.url));
+      assert!(told[0].contains("no cipher suite in common"), "{told:?}");
+      joined.disconnect().await;
+      assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
+    });
+  }
+
+  /// The next gateway would get the same PIN, and a card locks after a few
+  /// wrong ones. The tunnels are real ones of the native engine.
+  #[test]
+  fn automatic_mode_gives_a_refused_pin_to_no_other_gateway() {
+    for (refusal, kind) in [
+      (TokenErrorKind::PinIncorrect, FailureKind::PinIncorrect),
+      (TokenErrorKind::PinLocked, FailureKind::PinLocked),
+      (TokenErrorKind::PinRejected, FailureKind::PinRejected),
+    ] {
+      runtime().block_on(async {
+        let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+        let portal = portal(&[&first.url, &second.url]);
+        let tunnels = demanding(gp_testgw::Setup::tls_only());
+        let card = Card::refusing_after(0, refusal);
+        let resolver = card.resolver();
+        let native = Native::to(&tunnels, move |_, hooks| {
+          hooks.client_cert = Some(Arc::clone(&resolver));
+        });
+        let built = Arc::clone(&native.built);
+        let joined = joined_on(native);
+        let mut request = sign_in(&portal.url, GatewayMode::Auto);
+        request.tunnel.vpnc_script = Some("/bin/sh".into());
+        joined.rig.machine.begin(input(request, false)).unwrap();
+        let failure = joined.rig.failure().await;
+        assert_eq!(failure.kind, kind, "{}", failure.detail);
+        assert_eq!((card.asked(), built.load(Ordering::SeqCst)), (1, 1));
+        let logouts = first.requested(LOGOUT, 1).await;
+        assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
+        assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
+        assert_eq!(joined.openconnect.built(), 0);
+      });
+    }
   }
 
   /// The same path for GP Client 1.6.1's `ConnectAuth`, converted at the

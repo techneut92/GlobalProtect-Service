@@ -78,7 +78,7 @@ fn said(text: &str) -> Option<FailureKind> {
   }
 }
 
-fn token_kind(kind: TokenErrorKind) -> FailureKind {
+pub(crate) fn token_kind(kind: TokenErrorKind) -> FailureKind {
   match kind {
     TokenErrorKind::PinIncorrect => FailureKind::PinIncorrect,
     TokenErrorKind::PinLocked => FailureKind::PinLocked,

@@ -29,7 +29,14 @@ fn edges(kinds: &str, args: &[&str]) -> String {
 #[test]
 fn the_shipped_crates_have_no_test_features() {
   let shipped = tree(&[]);
-  for name in ["gpclient v", "gpservice v", "gpauth v", "openconnect v", "gpapi v"] {
+  for name in [
+    "gpclient v",
+    "gpservice v",
+    "gpauth v",
+    "openconnect v",
+    "gpst v",
+    "gpapi v",
+  ] {
     assert!(shipped.contains(name), "{name} is not in the tree");
   }
   for feature in TEST_FEATURES {

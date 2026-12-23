@@ -15,7 +15,7 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -940,6 +940,14 @@ pub(crate) fn sealed(bytes: &[u8]) -> io::Result<OwnedFd> {
   let memfd = Memfd::new()?;
   memfd.write(bytes)?;
   memfd.seal()
+}
+
+/// The whole of a checked copy.
+pub(crate) fn contents(copy: &OwnedFd) -> io::Result<Vec<u8>> {
+  let file = fs::File::from(copy.try_clone()?);
+  let mut bytes = vec![0; usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?];
+  file.read_exact_at(&mut bytes, 0)?;
+  Ok(bytes)
 }
 
 /// Why a protocol 6 request is refused before anything runs.
