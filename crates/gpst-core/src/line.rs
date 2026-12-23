@@ -1,5 +1,7 @@
 //! Log lines, which the core hands to the driver instead of logging them.
 
+use tunnel_types::settings_file::TO_USE_OPENCONNECT;
+
 /// openconnect's four levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
@@ -49,8 +51,7 @@ impl Line {
   /// (design §4.7).
   pub fn cannot_serve(reason: &str) -> Line {
     Line::error(format!(
-      "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine \
-       (engine = openconnect in /etc/gpservice/tunnel.conf)"
+      "The native tunnel engine cannot serve this gateway: {reason}. {TO_USE_OPENCONNECT}"
     ))
   }
 

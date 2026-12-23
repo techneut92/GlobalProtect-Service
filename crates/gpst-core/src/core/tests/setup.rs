@@ -212,7 +212,7 @@ fn what_the_engine_cannot_serve_ends_the_first_handshake_with_its_name() {
     rig.last_error(),
     Some(
       "The native tunnel engine cannot serve this gateway: no common TLS version. To connect, choose the openconnect \
-       engine (engine = openconnect in /etc/gpservice/tunnel.conf)"
+       engine in the app, or set engine = openconnect in /etc/gpservice/tunnel.conf if the app makes no choice"
     )
   );
   assert_eq!(rig.events, []);

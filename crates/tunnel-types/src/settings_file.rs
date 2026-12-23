@@ -19,6 +19,11 @@ use crate::{Engine, RekeyPolicy, host_port};
 
 pub const PATH: &str = "/etc/gpservice/tunnel.conf";
 
+/// What a user can do about a gateway that the native engine cannot serve.
+/// The app's choice goes before the file's `engine`, so it comes first here.
+pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app, or set engine = \
+                                      openconnect in /etc/gpservice/tunnel.conf if the app makes no choice";
+
 const DIRECTORIES: [&str; 2] = ["etc", "gpservice"];
 const NAME: &str = "tunnel.conf";
 const MAX_LEN: u64 = 4096;
@@ -409,6 +414,18 @@ mod tests {
 
   fn requested(engine: Option<Engine>, rekey: Option<RekeyPolicy>) -> Requested {
     Requested { engine, rekey }
+  }
+
+  #[test]
+  fn the_advice_names_the_file_and_a_line_it_takes() {
+    let line = "engine = openconnect";
+    for named in [PATH, line] {
+      assert!(TO_USE_OPENCONNECT.contains(named), "{TO_USE_OPENCONNECT}");
+    }
+    let choice = |requested| settings(line).choose(GATEWAY, requested).engine;
+    assert_eq!(choice(Requested::default()), Engine::Openconnect);
+    // Why the app comes first in it.
+    assert_eq!(choice(requested(Some(Engine::Native), None)), Engine::Native);
   }
 
   #[test]
