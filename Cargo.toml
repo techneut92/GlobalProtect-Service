@@ -67,7 +67,7 @@ specta = "=2.0.0-rc.29"
 
 # Until gp-protocol 1.8.0 is on crates.io; remove it then. No release is built from it.
 [patch.crates-io]
-gp-protocol = { git = "https://github.com/techneut92/gp-protocol", rev = "0a06d37c387aeb1a3c6675ed8f355e51779f7bca" }
+gp-protocol = { git = "https://github.com/techneut92/gp-protocol", rev = "63ce28547ff3e562fe5f1b8bc33ee72db8691656" }
 
 [profile.release]
 opt-level = 'z'   # Optimize for size
