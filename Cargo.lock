@@ -1113,6 +1113,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpst"
+version = "1.7.1"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.4",
+ "gp-testgw",
+ "gpapi",
+ "gpst",
+ "gpst-core",
+ "libc",
+ "log",
+ "openssl",
+ "rustls",
+ "rustls-native-certs",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tunnel-types",
+ "uzers",
+ "zeroize",
+]
+
+[[package]]
 name = "gpst-core"
 version = "1.7.1"
 dependencies = [

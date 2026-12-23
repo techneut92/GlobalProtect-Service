@@ -1,0 +1,436 @@
+//! The vpnc-script, and a program in the place of the device (design §5.1,
+//! §5.3).
+
+use std::{
+  collections::BTreeMap,
+  fs,
+  os::{
+    fd::FromRawFd as _,
+    unix::{net::UnixDatagram, process::CommandExt as _},
+  },
+  path::Path,
+  process::{Command, Stdio},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  thread,
+  time::Duration,
+};
+
+use gp_testgw::{Answer, At, Conns, Device, Fault, Gateway, RequestKind, Setup, Suite, scenario::DeviceKnobs};
+use gpst::{ConnectEnd, Network, Transport, Tunnel};
+use log::Level;
+
+use crate::{
+  load,
+  mini::{Mini, flood},
+  support::{Run, Script, Seen, limits, wait},
+};
+
+/// What `env -0` wrote, less what the shell sets itself.
+fn environment(text: &str) -> BTreeMap<String, String> {
+  let vars = text.split('\0').filter_map(|var| var.split_once('='));
+  vars
+    .filter(|(name, _)| !matches!(*name, "PWD" | "OLDPWD" | "SHLVL" | "_"))
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect()
+}
+
+/// [`environment`] less what this process has as well.
+fn added(text: &str) -> BTreeMap<String, String> {
+  let mut added = environment(text);
+  added.retain(|name, value| std::env::var(name.as_str()).as_ref() != Ok(value));
+  added
+}
+
+/// The part of `env-differences.txt` for a document, or nothing.
+fn differences<'a>(text: &'a str, document: &str) -> &'a str {
+  let mut blocks = text.split("\n\n");
+  let found = blocks.find_map(|block| block.strip_prefix("document ")?.strip_prefix(document));
+  found.filter(|rest| rest.starts_with('\n')).unwrap_or_default()
+}
+
+/// The user's MTU and the variables of a golden vector, a later one in the
+/// place of an earlier one (`gpst-core/tests/vectors/README.md`).
+fn captured(vector: &str) -> (u32, BTreeMap<String, String>) {
+  let mut env = BTreeMap::new();
+  let mut mtu = 0;
+  for line in vector.lines() {
+    if let Some(var) = line.strip_prefix("env ") {
+      let (name, value) = var.split_once('=').unwrap();
+      let value = value
+        .replace("\\n", "\n")
+        .replace("{pid}", &std::process::id().to_string());
+      assert!(!value.contains('\\'), "another escape in {line}");
+      env.insert(name.to_owned(), value);
+    } else if let Some(value) = line.strip_prefix("user-mtu ") {
+      mtu = value.parse().unwrap_or_default();
+    }
+  }
+  env.remove("VPNFD");
+  (mtu, env)
+}
+
+#[test]
+fn the_script_gets_the_environment_of_the_golden_vectors() {
+  let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gpst-core/tests/vectors");
+  let differ = fs::read_to_string(vectors.join("env-differences.txt")).unwrap();
+  let mut documents = 0;
+  for file in fs::read_dir(vectors.join("getconfig")).unwrap() {
+    let file = file.unwrap().path();
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    let vector = fs::read_to_string(vectors.join("env").join(format!("{name}.txt"))).unwrap();
+    let (mtu, expected) = captured(&(vector + differences(&differ, name)));
+    let document = Fault::Answer {
+      request: RequestKind::Getconfig,
+      connections: Conns::All,
+      opening_only: false,
+      times: None,
+      answer: Answer::Body(fs::read_to_string(&file).unwrap()),
+    };
+    let gateway = Gateway::start(Setup::default().fault(document));
+    let script = Script::new("env -0 > \"$DIR/$reason\"");
+    let run = Run::start(&gateway, |spec, hooks| {
+      spec.mtu = mtu;
+      script.beside(&mut spec.network);
+      // The document's ports are no socket of this gateway.
+      hooks.limits = limits(|limits| limits.esp_wait = Duration::from_millis(20));
+    });
+    run.up();
+    run.disconnect();
+    for reason in ["pre-init", "connect", "disconnect"] {
+      let mut env = added(&script.read(reason));
+      assert_eq!(env.remove("reason").as_deref(), Some(reason));
+      let device = env.remove("TUNDEV");
+      assert_eq!(device.is_some(), reason != "pre-init", "{name}: {reason}");
+      assert_eq!(env, expected, "{name}: {reason}");
+    }
+    documents += 1;
+  }
+  assert_eq!(documents, 10);
+}
+
+#[test]
+fn scripts_run_one_after_another_at_their_times() {
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let script = Script::new("echo \"begin $reason\" >> \"$DIR/log\"; sleep 0.02; echo \"end $reason\" >> \"$DIR/log\"");
+  let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
+  run.up();
+  run.tunnel.pause();
+  run.wait_line("Tunnel re-established");
+  assert_eq!(run.count(&Seen::Reconnected), 2, "at the pause, and when it is done");
+  run.disconnect();
+  let mut expected = String::new();
+  for reason in ["pre-init", "connect", "attempt-reconnect", "reconnect", "disconnect"] {
+    expected.push_str(&format!("begin {reason}\nend {reason}\n"));
+  }
+  assert_eq!(script.read("log"), expected);
+}
+
+#[test]
+fn a_cancel_waits_for_the_script_that_runs() {
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let script = Script::new(
+    "echo \"$reason\" >> \"$DIR/log\"\n\
+     if [ $reason = connect ]; then while [ -d \"$DIR\" ] && [ ! -e \"$DIR/go\" ]; do sleep 0.01; done; echo done >> \"$DIR/log\"; fi",
+  );
+  let run = Run::start(&gateway, |spec, hooks| {
+    script.beside(&mut spec.network);
+    hooks.slow_script = Some(Duration::from_millis(20));
+  });
+  run.wait("the connect script", || {
+    script.read("log").contains("connect").then_some(())
+  });
+  run.tunnel.disconnect();
+  run.wait_line("The vpnc-script still runs (reason connect) after 0 s");
+  assert!(run.runs());
+  assert_eq!(script.read("log"), "pre-init\nconnect\n");
+  script.touch("go");
+  let ended = run.ended();
+  assert_eq!(ended.end, ConnectEnd::Cancelled);
+  assert_eq!(script.read("log"), "pre-init\nconnect\ndone\ndisconnect\n");
+  let slow = ended.lines.iter().filter(|line| line.text.contains("still runs"));
+  assert_eq!(slow.count(), 1);
+  assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
+  assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+}
+
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn count_interrupt(_: libc::c_int) {
+  INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Not a test: the client of the next one, which starts it. An interrupt
+/// disconnects it, as it does gpclient. Its script is slow while there is a
+/// file `hold-<reason>` in `GPST_TEST_CLIENT`.
+#[test]
+#[ignore = "the client of another test, which starts it"]
+fn the_client() {
+  let Some(directory) = std::env::var_os("GPST_TEST_CLIENT") else {
+    return;
+  };
+  let handler = count_interrupt as extern "C" fn(libc::c_int);
+  // SAFETY: the handler only adds to an atomic.
+  let before = unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
+  assert_ne!(before, libc::SIG_ERR);
+  let script = Script::new(&format!(
+    "cd '{}' || exit 1\n\
+     cut -d ' ' -f 5 /proc/$$/stat >> groups\n\
+     echo \"begin $reason\" >> log\n\
+     while [ -e \"hold-$reason\" ]; do sleep 0.01; done\n\
+     echo \"end $reason\" >> log",
+    Path::new(&directory).display()
+  ));
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
+  run.wait("an interrupt", || {
+    (INTERRUPTS.load(Ordering::Relaxed) > 0).then_some(())
+  });
+  let ended = run.disconnect();
+  assert!(
+    !ended.lines.iter().any(|line| line.text.contains("vpnc-script")),
+    "{:#?}",
+    ended.lines
+  );
+  wait("the second interrupt", || {
+    (INTERRUPTS.load(Ordering::Relaxed) == 2).then_some(())
+  });
+  assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+}
+
+/// A Ctrl-C in a terminal is an interrupt for each process of the group.
+#[test]
+fn an_interrupt_of_the_clients_group_stops_no_script() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = |name: &str| directory.path().join(name);
+  let read = |name: &str| fs::read_to_string(path(name)).unwrap_or_default();
+  for reason in ["connect", "disconnect"] {
+    fs::write(path(&format!("hold-{reason}")), "").unwrap();
+  }
+  let output = fs::File::create(path("output")).unwrap();
+  let mut client = Command::new(std::env::current_exe().unwrap())
+    .args(["--ignored", "--exact", "--nocapture", "script::the_client"])
+    .env("GPST_TEST_CLIENT", directory.path())
+    .process_group(0)
+    .stdin(Stdio::null())
+    .stdout(output.try_clone().unwrap())
+    .stderr(output)
+    .spawn()
+    .unwrap();
+  let group = libc::pid_t::try_from(client.id()).unwrap();
+  let mut interrupted = 0;
+  let status = wait("the client ends", || {
+    if let Some(status) = client.try_wait().unwrap() {
+      return Some(status);
+    }
+    let reason = *["connect", "disconnect"].get(interrupted)?;
+    if read("log").contains(&format!("begin {reason}\n")) {
+      // SAFETY: the group of the client, which nobody has waited for.
+      assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+      fs::remove_file(path(&format!("hold-{reason}"))).unwrap();
+      interrupted += 1;
+    }
+    None
+  });
+  assert!(status.success(), "{status}: {}", read("output"));
+  assert_eq!(interrupted, 2);
+  let whole = ["pre-init", "connect", "disconnect"].map(|reason| format!("begin {reason}\nend {reason}\n"));
+  assert_eq!(read("log"), whole.concat());
+  let groups = read("groups");
+  assert_eq!(groups.lines().count(), 3);
+  assert!(groups.lines().all(|script| script != group.to_string()), "{groups}");
+}
+
+#[test]
+fn a_script_that_fails_is_told_and_no_more() {
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let script = Script::new("[ $reason != connect ] || exit 3");
+  let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
+  run.up();
+  let device = run.ping(&gateway, Duration::from_millis(1));
+  run.wait("an answer", || (!device.log().answers.is_empty()).then_some(()));
+  let ended = run.disconnect();
+  assert!(
+    ended.has(Level::Warn, "The vpnc-script returned error 3 (connect)"),
+    "{:#?}",
+    ended.lines
+  );
+}
+
+#[test]
+fn no_script_runs_before_a_transport_carries() {
+  let gateway = Gateway::start(Setup::tls_only().fault(Fault::silent_at(RequestKind::TunnelGet)));
+  let script = Script::new("echo \"$reason\" >> \"$DIR/log\"");
+  let run = Run::start(&gateway, |spec, hooks| {
+    script.beside(&mut spec.network);
+    hooks.limits = limits(|limits| limits.exchange = Duration::from_millis(200));
+    spec.reconnect_timeout = Duration::ZERO;
+  });
+  run.wait_line("did not answer");
+  let ended = run.ended();
+  assert_ne!(ended.end, ConnectEnd::Cancelled);
+  assert_eq!(script.read("log"), "");
+  assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
+}
+
+/// Not a test: the program of the next one, which starts it. It hands the
+/// tunnel's packets to the socket `test` of its directory, and back.
+#[test]
+#[ignore = "the program of another test, which starts it"]
+fn the_program() {
+  let Some(directory) = std::env::var_os("GPST_TEST_PROGRAM") else {
+    return;
+  };
+  let directory = Path::new(&directory);
+  let starts = fs::read_to_string(directory.join("starts")).unwrap_or_default();
+  fs::write(directory.join("starts"), format!("{starts}{}\n", std::process::id())).unwrap();
+  let environment = std::env::vars().map(|(name, value)| format!("{name}={value}\0"));
+  fs::write(directory.join("env"), environment.collect::<String>()).unwrap();
+  let fd = std::env::var("VPNFD").unwrap().parse().unwrap();
+  // SAFETY: the driver gave it for this program alone.
+  let tun = unsafe { UnixDatagram::from_raw_fd(fd) };
+  let test = UnixDatagram::bind(directory.join("program")).unwrap();
+  test.connect(directory.join("test")).unwrap();
+  let copy = |from: &UnixDatagram, to: &UnixDatagram| {
+    let mut packet = vec![0; 65536];
+    while let Ok(len) = from.recv(&mut packet) {
+      if to.send(&packet[..len]).is_err() {
+        return;
+      }
+    }
+  };
+  thread::scope(|scope| {
+    scope.spawn(|| copy(&tun, &test));
+    copy(&test, &tun);
+  });
+}
+
+/// The command that starts [`the_program`] with `directory`.
+fn the_program_in(directory: &str) -> String {
+  let me = std::env::current_exe().unwrap();
+  format!(
+    "GPST_TEST_PROGRAM='{directory}' exec '{}' --ignored --exact script::the_program",
+    me.display()
+  )
+}
+
+#[test]
+fn a_script_tun_gets_the_packets_and_the_environment() {
+  for ends_itself in [false, true] {
+    let gateway = Gateway::start(Setup::esp(Suite::Aes128Gcm16).strict());
+    let files = Script::new("");
+    let directory = files.dir.path().display().to_string();
+    let far = UnixDatagram::bind(files.dir.path().join("test")).unwrap();
+    let program = the_program_in(&directory);
+    let run = Run::start(&gateway, |spec, _| spec.network = Network::Script { program });
+    assert_eq!(run.up().tun_iface.as_deref(), Some("(script)"));
+    wait("the program", || far.connect(files.dir.path().join("program")).ok());
+    let device = Device::start(far.try_clone().unwrap(), gateway.started(), &DeviceKnobs::default()).unwrap();
+    let answers = |count: usize| {
+      let before = device.log().answers.len();
+      run.wait("answers", || {
+        (device.log().answers.len() >= before + count).then_some(())
+      });
+    };
+    answers(5);
+    run.tunnel.pause();
+    run.wait("the tunnel after the pause", || {
+      (run.count(&Seen::Reconnected) == 1 && run.tunnel.transport() == Some(Transport::Esp)).then_some(())
+    });
+    answers(5);
+    drop(device);
+
+    let starts = files.read("starts");
+    let pid = starts.trim().parse::<libc::pid_t>().expect("it has started once");
+    let env = added(&files.read("env"));
+    assert!(!env.contains_key("TUNDEV") && !env.contains_key("reason"));
+    for (name, value) in [("INTERNAL_IP4_ADDRESS", "10.0.0.2"), ("VPNGATEWAY", "127.0.0.1")] {
+      assert_eq!(env.get(name).map(String::as_str), Some(value));
+    }
+    let ended = if ends_itself {
+      // SAFETY: the program this test has started, which its driver has not
+      // waited for.
+      assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+      let ended = run.ended();
+      assert_eq!(ended.tunnel.last_error_line().as_deref(), Some("Tunnel script exited"));
+      assert_eq!(ended.end, ConnectEnd::Exited(-libc::EPIPE));
+      ended
+    } else {
+      run.disconnect()
+    };
+    assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the program still runs");
+    assert!(!ended.lines.iter().any(|line| line.text.contains("vpnc-script")));
+    assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+  }
+}
+
+/// Its socket often shows the end of a program before the program does.
+#[test]
+fn a_program_that_ends_under_traffic_ends_the_attempt_as_a_program() {
+  for reads in [true, false] {
+    let gateway = Mini::start(None, flood(1000, Arc::default()));
+    let files = Script::new("");
+    let directory = files.dir.path().display().to_string();
+    let far = UnixDatagram::bind(files.dir.path().join("test")).unwrap();
+    let (mut spec, hooks, device) = load::client(&gateway);
+    let program = if reads {
+      the_program_in(&directory)
+    } else {
+      // The packets for it wait in the queue of the driver.
+      format!("echo $$ > '{directory}/starts'; exec sleep 60")
+    };
+    spec.network = Network::Script { program };
+    let run = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device);
+    run.up();
+    // Takes what the program hands on, for as long as it does.
+    far.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
+    let over = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&over);
+    let taker = thread::spawn(move || {
+      while !done.load(Ordering::Relaxed) {
+        if let Ok(len) = far.recv(&mut [0; 2000]) {
+          assert_eq!(len, 1000);
+          count.fetch_add(1, Ordering::Relaxed);
+        }
+      }
+    });
+    run.wait("the flood", || {
+      let received = run.tunnel.statistics()?.rx_packets;
+      (received > 1000 && (taken.load(Ordering::Relaxed) > 100) == reads).then_some(())
+    });
+    let pid = files.read("starts").trim().parse::<libc::pid_t>().unwrap();
+    // SAFETY: the program this test has started, which its driver has not
+    // waited for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let ended = run.ended();
+    over.store(true, Ordering::Relaxed);
+    taker.join().unwrap();
+    assert_eq!(ended.end, ConnectEnd::Exited(-libc::EPIPE), "{:#?}", ended.lines);
+    assert_eq!(ended.tunnel.last_error_line().as_deref(), Some("Tunnel script exited"));
+    assert!(!ended.lines.iter().any(|line| line.text.contains("tun device")));
+    assert!(!Path::new(&format!("/proc/{pid}")).exists(), "nobody has waited for it");
+    gateway.stop();
+  }
+}
+
+#[test]
+fn a_device_whose_other_end_is_closed_ends_the_attempt() {
+  let at = |millis| At::Config(1, Duration::from_millis(millis));
+  let gateway = Gateway::start(Setup::tls_only().strict().fault(Fault::Outage {
+    from: at(500),
+    until: at(1500),
+  }));
+  let mut run = Run::start(&gateway, |_, _| ());
+  run.up();
+  // A ping whose answer finds nobody: the gateway holds it back until then.
+  thread::sleep(Duration::from_millis(600));
+  run.device.send(&gp_testgw::device::ping(0).packet()).unwrap();
+  run.device = UnixDatagram::unbound().unwrap();
+  let ended = run.ended();
+  assert_eq!(ended.end, ConnectEnd::Exited(1), "{:#?}", ended.lines);
+  assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+}
