@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **The first parts build and pass their tests on Windows.** Nothing can connect
+  there yet.
+
 ## [1.8.0] - 2026-12-24
 
 ### Added

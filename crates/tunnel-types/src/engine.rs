@@ -1,12 +1,12 @@
 use std::{fmt, ops::RangeInclusive, time::Duration};
 
 /// The tunnel engine an attempt runs on. The default is the native one where
-/// it exists, on Linux.
+/// it exists, on Linux and Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Engine {
-  #[cfg_attr(not(target_os = "linux"), default)]
+  #[cfg_attr(not(any(target_os = "linux", windows)), default)]
   Openconnect,
-  #[cfg_attr(target_os = "linux", default)]
+  #[cfg_attr(any(target_os = "linux", windows), default)]
   Native,
 }
 
@@ -68,7 +68,7 @@ mod tests {
 
   #[test]
   fn the_default_is_the_engine_that_the_system_has() {
-    let native = cfg!(target_os = "linux");
+    let native = cfg!(any(target_os = "linux", windows));
     let expected = if native { Engine::Native } else { Engine::Openconnect };
     assert_eq!(Engine::default(), expected);
   }

@@ -10,6 +10,7 @@ mod session;
 pub mod settings_file;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg_attr(windows, path = "windows/trusted_file.rs")]
 mod trusted_file;
 mod tunnel;
 

@@ -16,13 +16,21 @@ const NAME: &str = "tunnel.conf";
 /// What a user can do about a gateway that the native engine cannot serve.
 /// The app's choice goes before the file's `engine`, so it comes first here.
 /// A `gateways` line can keep the file's `engine` from this gateway.
+#[cfg(not(windows))]
 pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app. If the app makes no \
                                       choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with this \
                                       gateway in its gateways line if there is one";
+/// Windows has the native engine only, so there is nothing to change to.
+#[cfg(windows)]
+pub const TO_USE_OPENCONNECT: &str = "On Windows there is no other engine. Report the gateway at \
+                                      https://github.com/techneut92/GlobalProtect-Service/issues";
 
 /// The same for an attempt with a proxy, which openconnect would refuse.
+#[cfg(not(windows))]
 pub const TO_USE_OPENCONNECT_WITHOUT_PROXY: &str = "To connect, take the proxy out and change to the openconnect \
                                                     engine, which cannot use one";
+#[cfg(windows)]
+pub const TO_USE_OPENCONNECT_WITHOUT_PROXY: &str = TO_USE_OPENCONNECT;
 
 /// What the file says; the default is what a machine without one has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -524,7 +532,26 @@ fn native_off(value: &str) -> Result<bool, &'static str> {
   }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+  use super::*;
+
+  #[test]
+  fn an_attempt_gets_the_native_engine_and_no_advice_for_another() {
+    let (settings, warnings) = read(&Anchor::system());
+    assert_eq!((&settings, warnings), (&EngineSettings::default(), Vec::new()));
+    let choice = settings.choose("vpn.example.com", Requested::default());
+    assert_eq!((choice.engine, choice.advice()), (Engine::Native, None));
+    for text in [TO_USE_OPENCONNECT, TO_USE_OPENCONNECT_WITHOUT_PROXY] {
+      assert!(!text.contains("openconnect") && !text.contains("/etc/"), "{text}");
+      assert!(text.ends_with(ISSUES), "{text}");
+    }
+  }
+}
+
+// The file is read on Unix only, and these tests make one with its modes and
+// links.
+#[cfg(all(test, unix))]
 mod tests {
   use std::{
     fs::{self, File},

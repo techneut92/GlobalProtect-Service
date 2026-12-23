@@ -1372,6 +1372,15 @@ on openconnect is refused, and nothing goes past the proxy:
   for a proxy on this machine. `Features` has `proxy`.
 - **`apps/gpclient`, `apps/gpauth`:** `--proxy` and `--proxy-credentials`.
 
+## 2026-12-23: The first parts on Windows
+
+- **`crates/tunnel-types`:** the native engine is the default on Windows, the
+  only one there. `windows/trusted_file.rs` (new): there is no settings file for
+  the machine, and no text advises another engine.
+- The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
+  dependencies on Unix only.
+- `.cargo/config.toml` (new) links the C runtime of Windows statically.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

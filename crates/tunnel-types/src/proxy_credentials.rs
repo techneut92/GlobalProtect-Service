@@ -84,7 +84,8 @@ fn parse(text: &[u8]) -> Result<ProxyLogin, String> {
   Ok(ProxyLogin::new(username, password.to_owned()))
 }
 
-#[cfg(test)]
+// These tests make files with the modes and owners of Unix.
+#[cfg(all(test, unix))]
 mod tests {
   use std::{
     fs,
