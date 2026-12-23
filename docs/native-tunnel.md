@@ -2022,7 +2022,7 @@ The engine emits openconnect's text at openconnect's level for each of these eve
 | Client certificate | "Using client certificate '%s'" and the lines for one that expired or expires soon (`oc/gnutls.c:1678-1684`) | info, error |
 | NLB | the lines of §3.18 at the levels named there | info, error, debug |
 | malformed ESP packet, the first of each kind of an SA (§3.7) | "Received ESP packet of %d bytes with unrecognised payload type %02x", "Short ESP GCM packet", "Invalid padding length %02x in ESP", "Invalid padding bytes in ESP" (`oc/esp.c:362-391`), "LZO decompression of ESP packet failed" (`:421-426`) | error |
-| Gateway answers | the gateway's error text or JavaScript message; "Empty response from server"; "Failed to parse XML server response"; "Failed to parse non-XML server response"; "Potential IPv6-related GlobalProtect config tag <%s>: %s"; "Gateway requested a HIP report, but HIP reporting is not configured. ..." (§3.4, §3.5, §3.9) | error, the missing-gateway text at debug |
+| Gateway answers | "Got HTTP response: %s" with the status line, where the status is neither 200 nor 100 (`oc/http.c:271-272`); the gateway's error text or JavaScript message; "Empty response from server"; "Failed to parse XML server response"; "Failed to parse non-XML server response"; "Potential IPv6-related GlobalProtect config tag <%s>: %s"; "Gateway requested a HIP report, but HIP reporting is not configured. ..." (§3.4, §3.5, §3.9) | the status line at info, the missing-gateway text at debug, the rest at error |
 
 Lines that are artefacts of openconnect's C or of GnuTLS get the engine's own text, since a copy would mislead:
 
