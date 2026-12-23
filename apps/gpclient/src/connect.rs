@@ -2,7 +2,7 @@ use std::{
   borrow::Cow,
   cell::RefCell,
   fs,
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
 };
 
@@ -33,12 +33,20 @@ use inquire::{Password, PasswordDisplayMode, Select, Text};
 use log::{info, warn};
 use openconnect::{ConnectEnd, Vpn};
 use tokio::{runtime::Handle, task::JoinHandle};
+#[cfg(target_os = "linux")]
+use tunnel_types::{Engine, settings_file::Anchor};
 
 use crate::{
   GP_CLIENT_LOCK_FILE,
   cli::SharedArgs,
   session::{SessionContextInput, build_session_context, session_info_from_vpn, spawn_session_runtime_with_info},
+  tunnel::Tunnel,
 };
+
+#[cfg(all(test, target_os = "linux"))]
+mod engine_tests;
+#[cfg(target_os = "linux")]
+mod native;
 
 struct GatewayLoginSession {
   authentication: GatewayAuthentication,
@@ -95,6 +103,14 @@ pub(crate) struct ConnectArgs {
 
   #[arg(long, short = 'S', help = "Pass traffic to '--script' program, not tun")]
   script_tun: bool,
+
+  #[cfg(target_os = "linux")]
+  #[arg(
+    long,
+    value_enum,
+    help = "The tunnel engine to use. If not specified, /etc/gpservice/tunnel.conf decides, or else it is openconnect"
+  )]
+  engine: Option<native::EngineArg>,
 
   #[arg(long, help = "Connect the server as a gateway, instead of a portal")]
   as_gateway: bool,
@@ -220,19 +236,40 @@ impl ConnectArgs {
   }
 }
 
+/// The files of the machine that a connect uses.
+pub(crate) struct Files {
+  /// Holds the PID while the tunnel is up.
+  pub(crate) lock: PathBuf,
+  /// Where `tunnel.conf` is.
+  #[cfg(target_os = "linux")]
+  pub(crate) settings: Anchor,
+}
+
+impl Default for Files {
+  fn default() -> Self {
+    Self {
+      lock: PathBuf::from(GP_CLIENT_LOCK_FILE),
+      #[cfg(target_os = "linux")]
+      settings: Anchor::system(),
+    }
+  }
+}
+
 pub(crate) struct ConnectHandler<'a> {
   args: &'a ConnectArgs,
   shared_args: &'a SharedArgs<'a>,
+  files: &'a Files,
   latest_key_password: RefCell<Option<String>>,
   password_from_stdin: RefCell<Option<String>>,
   cookie_from_stdin: RefCell<Option<String>>,
 }
 
 impl<'a> ConnectHandler<'a> {
-  pub(crate) fn new(args: &'a ConnectArgs, shared_args: &'a SharedArgs) -> Self {
+  pub(crate) fn new(args: &'a ConnectArgs, shared_args: &'a SharedArgs, files: &'a Files) -> Self {
     Self {
       args,
       shared_args,
+      files,
       latest_key_password: Default::default(),
       password_from_stdin: Default::default(),
       cookie_from_stdin: Default::default(),
@@ -412,7 +449,7 @@ impl<'a> ConnectHandler<'a> {
       .await;
 
     match result {
-      Err(err) if !err.is::<TunnelCertRefused>() => {
+      Err(err) if !err.is::<TunnelCertRefused>() && !err.is::<CannotServe>() => {
         warn!("Cached gateway connection failed: {}", err);
         self.logout_gateway(&stored.last_gateway, &cookie, &gp_params).await;
         None
@@ -657,39 +694,113 @@ impl<'a> ConnectHandler<'a> {
       extension_auth,
     } = login_session;
     let cookie = authentication.cookie();
-    let mtu = self.args.mtu.unwrap_or(0);
-    let (hip, csd_wrapper) = self.determine_hip_script();
-    let hip_user = self.determine_hip_user();
-    let csd_uid = get_uid(&hip_user)?;
-
     let client_os = ClientOs::from(&self.args.os);
-    let os = client_os.to_openconnect_os().to_owned();
-    let os_version = self.args.os_version().to_owned();
     let client_version = client_version
       .unwrap_or_else(|| client_os.default_client_version())
       .to_owned();
+    let tunnel = self.tunnel(gateway, cookie, authentication.peer_cert_pin(), &client_version)?;
     let session_ctx = build_session_context(SessionContextInput {
       portal: portal.to_string(),
       gateway: gateway.to_string(),
       cookie: cookie.to_string(),
       user_agent: self.user_agent().into_owned(),
       os: client_os,
-      os_version: os_version.clone(),
-      client_version: client_version.clone(),
+      os_version: self.args.os_version().to_owned(),
+      client_version,
       certificate: self.args.certificate.clone(),
       sslkey: self.args.sslkey.clone(),
       key_password: self.latest_key_password.borrow().clone(),
       disable_ipv6: self.args.disable_ipv6,
       extension_auth: Some(extension_auth),
     });
+
+    let tunnel = Arc::new(tunnel);
+    let tunnel_on_signal = Arc::clone(&tunnel);
+    let tunnel_on_connect = Arc::clone(&tunnel);
+    let runtime_handle = Handle::current();
+    let session_ctx = Arc::new(Mutex::new(Some(session_ctx)));
+    let session_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let session_task_on_connect = Arc::clone(&session_task);
+    let session_ctx_on_connect = Arc::clone(&session_ctx);
+
+    // Listen for the interrupt signal in the background
+    tokio::spawn(async move {
+      shutdown_signal().await;
+      info!("Received the interrupt signal, disconnecting...");
+      tunnel_on_signal.disconnect();
+    });
+
+    let lock_file = self.files.lock.clone();
+    let end = tunnel.connect(move |vpn_session_info| {
+      write_pid_file(&lock_file);
+
+      let Some(session_ctx) = session_ctx_on_connect.lock().unwrap().take() else {
+        return;
+      };
+      let session_info = session_info_from_vpn(vpn_session_info, allow_extend_session);
+      info!("VPN session info: {}", session_info.log_summary());
+
+      let task = spawn_session_runtime_with_info(&runtime_handle, session_ctx, session_info, tunnel_on_connect);
+      session_task_on_connect.lock().unwrap().replace(task);
+    });
+
+    if let Some(task) = session_task.lock().unwrap().take() {
+      task.abort();
+    }
+
+    if fs::metadata(&self.files.lock).is_ok() {
+      info!("Removing PID file");
+      fs::remove_file(&self.files.lock)?;
+    }
+
+    if end == ConnectEnd::PeerCertRejected {
+      return Err(tunnel_cert_refused(gateway));
+    }
+    if let Some(line) = tunnel.cannot_serve() {
+      // The engine logs out only what it has set up.
+      self.logout_gateway(gateway, cookie, &self.build_gp_params()).await;
+      return Err(CannotServe(line).into());
+    }
+    Ok(())
+  }
+
+  fn tunnel(
+    &self,
+    gateway: &str,
+    cookie: &str,
+    peer_cert_pin: Option<String>,
+    client_version: &str,
+  ) -> anyhow::Result<Tunnel> {
+    #[cfg(target_os = "linux")]
+    {
+      let choice = self.choose_engine(gateway);
+      info!("Tunnel engine {choice}");
+      if choice.engine == Engine::Native {
+        let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
+        return Ok(Tunnel::Native(tunnel.into()));
+      }
+    }
+    let vpn = self.openconnect_tunnel(gateway, cookie, peer_cert_pin, client_version)?;
+    Ok(Tunnel::Openconnect(vpn.into()))
+  }
+
+  fn openconnect_tunnel(
+    &self,
+    gateway: &str,
+    cookie: &str,
+    peer_cert_pin: Option<String>,
+    client_version: &str,
+  ) -> anyhow::Result<Vpn> {
+    let (hip, csd_wrapper) = self.determine_hip_script();
+    let csd_uid = get_uid(&self.determine_hip_user())?;
     let vpn = Vpn::builder(gateway, cookie)
       .script(self.args.script.clone())
       .interface(self.args.interface.clone())
       .script_tun(self.args.script_tun)
       .user_agent(self.user_agent().into_owned())
-      .os(Some(os))
-      .os_version(Some(os_version))
-      .client_version(Some(client_version))
+      .os(ClientOs::from(&self.args.os).to_openconnect_os().to_owned())
+      .os_version(self.args.os_version().to_owned())
+      .client_version(client_version.to_owned())
       // openconnect can't use our custom `winsign:` scheme (it'd try to open it as
       // a file). Drop it so the tunnel attempts cookie-only mTLS — works if the
       // gateway doesn't require the client cert for the tunnel itself.
@@ -706,7 +817,7 @@ impl<'a> ConnectHandler<'a> {
       .csd_uid(csd_uid)
       .csd_wrapper(csd_wrapper)
       .reconnect_timeout(self.args.reconnect_timeout)
-      .mtu(mtu)
+      .mtu(self.args.mtu.unwrap_or(0))
       .disable_ipv6(self.args.disable_ipv6)
       .no_dtls(self.args.no_dtls)
       .local_hostname(self.args.local_hostname.clone())
@@ -714,50 +825,9 @@ impl<'a> ConnectHandler<'a> {
       .no_xmlpost(self.args.no_xmlpost)
       .ignore_tls_errors(self.shared_args.ignore_tls_errors)
       .host_id(self.build_gp_params().host_id().to_owned())
-      .peer_cert_pin(authentication.peer_cert_pin())
+      .peer_cert_pin(peer_cert_pin)
       .build()?;
-
-    let vpn = Arc::new(vpn);
-    let vpn_clone = vpn.clone();
-    let runtime_handle = Handle::current();
-    let session_ctx = Arc::new(Mutex::new(Some(session_ctx)));
-    let session_task: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let session_task_on_connect = Arc::clone(&session_task);
-    let session_ctx_on_connect = Arc::clone(&session_ctx);
-
-    // Listen for the interrupt signal in the background
-    tokio::spawn(async move {
-      shutdown_signal().await;
-      info!("Received the interrupt signal, disconnecting...");
-      vpn_clone.disconnect();
-    });
-
-    let end = vpn.connect(move |vpn_session_info| {
-      write_pid_file();
-
-      let Some(session_ctx) = session_ctx_on_connect.lock().unwrap().take() else {
-        return;
-      };
-      let session_info = session_info_from_vpn(vpn_session_info, allow_extend_session);
-      info!("VPN session info: {}", session_info.log_summary());
-
-      let task = spawn_session_runtime_with_info(&runtime_handle, session_ctx, session_info);
-      session_task_on_connect.lock().unwrap().replace(task);
-    });
-
-    if let Some(task) = session_task.lock().unwrap().take() {
-      task.abort();
-    }
-
-    if fs::metadata(GP_CLIENT_LOCK_FILE).is_ok() {
-      info!("Removing PID file");
-      fs::remove_file(GP_CLIENT_LOCK_FILE)?;
-    }
-
-    if end == ConnectEnd::PeerCertRejected {
-      return Err(tunnel_cert_refused(gateway));
-    }
-    Ok(())
+    Ok(vpn)
   }
 
   async fn obtain_credential(&self, prelogin: &Prelogin, server: &str) -> anyhow::Result<Credential> {
@@ -877,13 +947,13 @@ impl<'a> ConnectHandler<'a> {
   }
 }
 
-fn write_pid_file() {
+fn write_pid_file(path: &Path) {
   let pid = std::process::id();
 
-  if let Err(err) = fs::write(GP_CLIENT_LOCK_FILE, pid.to_string()) {
+  if let Err(err) = fs::write(path, pid.to_string()) {
     warn!("Failed to write PID file: {}", err);
   } else {
-    info!("Wrote PID {} to {}", pid, GP_CLIENT_LOCK_FILE);
+    info!("Wrote PID {} to {}", pid, path.display());
   }
 }
 
@@ -907,6 +977,19 @@ impl std::fmt::Display for TunnelCertRefused {
 }
 
 impl std::error::Error for TunnelCertRefused {}
+
+/// The native engine cannot serve the gateway, and this is its line about it.
+/// Another sign-in would end the same way.
+#[derive(Debug)]
+struct CannotServe(String);
+
+impl std::fmt::Display for CannotServe {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl std::error::Error for CannotServe {}
 
 fn tunnel_cert_refused(gateway: &str) -> anyhow::Error {
   anyhow::Error::new(TunnelCertRefused(gateway.to_string())).context(PortalError::TlsError)
@@ -961,9 +1044,16 @@ mod tests {
     args: ConnectArgs,
   }
 
-  fn connect_args(args: &[&str]) -> Result<ConnectArgs, clap::Error> {
+  pub(super) fn connect_args(args: &[&str]) -> Result<ConnectArgs, clap::Error> {
     use clap::Parser;
     TestCli::try_parse_from([&["gpclient"], args].concat()).map(|cli| cli.args)
+  }
+
+  #[cfg(not(target_os = "linux"))]
+  #[test]
+  fn there_is_no_engine_to_choose_on_other_systems() {
+    assert!(connect_args(&["vpn.example.com"]).is_ok());
+    assert!(connect_args(&["--engine", "openconnect", "vpn.example.com"]).is_err());
   }
 
   #[test]
@@ -1108,7 +1198,8 @@ mod tests {
       ignore_tls_errors: false,
       verbose: &verbose,
     };
-    let handler = ConnectHandler::new(&args, &shared_args);
+    let files = Files::default();
+    let handler = ConnectHandler::new(&args, &shared_args, &files);
     let stored = cookie_store::StoredCookie::new(
       "vpn.example.com".to_string(),
       "alice".to_string(),
