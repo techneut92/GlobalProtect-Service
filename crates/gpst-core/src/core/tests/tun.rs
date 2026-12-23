@@ -72,6 +72,44 @@ fn the_device_comes_up_in_openconnects_order() {
   rig.quiet();
 }
 
+/// openconnect reads `<lifetime>` with `atoi` for the time of the session and
+/// with `atol` for the end of the login (`oc/gpst.c:557-558`).
+#[test]
+fn a_lifetime_out_of_range_gives_no_end_of_the_login() {
+  const DAY: u32 = 86_400;
+  // The end counts from when the test's gateway answers.
+  let rows: [(&str, Option<u32>, Option<u32>); 7] = [
+    ("86400", Some(DAY), Some(DAY)),
+    ("0", None, Some(0)),
+    ("12x", Some(12), Some(12)),
+    ("2147483648", None, Some(1 << 31)),
+    ("4294967297", Some(1), None),
+    ("99999999999999999999", None, None),
+    ("-99999999999999999999", None, None),
+  ];
+  let given = format!("<lifetime>{DAY}</lifetime>");
+  for (lifetime, lasts, ends) in rows {
+    let mut rig = Rig::started(config(), &[FIRST]);
+    let conn = rig.open(FIRST);
+    let document = getconfig("10.0.0.2");
+    assert!(document.contains(&given));
+    let document = document.replace(&given, &format!("<lifetime>{lifetime}</lifetime>"));
+    rig.configure(conn, &document);
+    rig.request(conn, "/ssl-tunnel-connect.sslvpn");
+    rig.data(conn, "START_TUNNEL");
+    rig.runs(ScriptReason::PreInit);
+    assert_eq!(rig.next(), Action::CreateTun);
+    rig.input(Input::TunUp { name: DEVICE.into() });
+    rig.runs(ScriptReason::Connect);
+    let Some(Event::TunnelUp(info)) = rig.events.last() else {
+      panic!("{lifetime}: {:?}", rig.events);
+    };
+    assert_eq!(info.lifetime_secs, lasts, "{lifetime}");
+    let start = 1_800_000_000;
+    assert_eq!(info.user_expires, ends.map(|ends| start + ends), "{lifetime}");
+  }
+}
+
 #[test]
 fn a_script_that_fails_is_logged_and_nothing_more() {
   let (mut rig, _) = at_the_first_script();

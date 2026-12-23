@@ -91,11 +91,11 @@ impl Core {
     let every = timers::rekey_after(
       policy,
       settings.timeout,
-      settings.lifetime,
+      settings.lifetime_secs(),
       self.config.limits.rekey_floor,
       &mut lines,
     );
-    let lifetime = settings.lifetime.map_or("not given".to_owned(), |lifetime| {
+    let lifetime = settings.lifetime_secs().map_or("not given".to_owned(), |lifetime| {
       format!("{} minutes", lifetime.wrapping_div(60))
     });
     let next = every.map_or("no timed rekey".to_owned(), |every| {

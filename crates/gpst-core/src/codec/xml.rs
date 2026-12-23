@@ -670,7 +670,7 @@ pub struct GatewayConfig {
   pub netmask: Option<String>,
   pub addr6: Option<String>,
   pub mtu: i32,
-  pub lifetime: Option<i32>,
+  pub lifetime: Option<i64>,
   pub user_expires: Option<i64>,
   pub lifetime_notify_prior: Option<i32>,
   pub lifetime_notify_message: Option<String>,
@@ -849,7 +849,7 @@ pub fn getconfig(root: &Element, context: Context<'_>, lines: &mut Vec<Line>) ->
         config.netmask = Some(netmask);
       }
       "mtu" => config.mtu = atoi(text().as_bytes()),
-      "lifetime" => config.lifetime = Some(atoi(text().as_bytes())),
+      "lifetime" => config.lifetime = Some(atol(text().as_bytes())),
       "user-expires" | "user_expires" => config.user_expires = Some(atol(text().as_bytes())),
       "lifetime-notify-prior" => config.lifetime_notify_prior = Some(atoi(text().as_bytes())),
       "lifetime-notify-message" => config.lifetime_notify_message = Some(text()),

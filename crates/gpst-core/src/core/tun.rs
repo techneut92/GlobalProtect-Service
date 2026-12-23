@@ -240,14 +240,14 @@ impl Core {
     let text = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
     let login_ends = settings.lifetime.map(|lifetime| {
       let now = self.unix.saturating_add(at.since(self.started).as_secs());
-      i64::try_from(now).unwrap_or(i64::MAX).saturating_add(lifetime.into())
+      i64::try_from(now).unwrap_or(i64::MAX).saturating_add(lifetime)
     });
     let warning = settings
       .lifetime_notify_prior
       .and_then(positive)
       .zip(text(&settings.lifetime_notify_message));
     VpnSessionInfo {
-      lifetime_secs: settings.lifetime.and_then(positive),
+      lifetime_secs: settings.lifetime_secs().and_then(positive),
       user_expires: settings
         .user_expires
         .and_then(positive)

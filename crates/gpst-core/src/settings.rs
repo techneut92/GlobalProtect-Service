@@ -49,7 +49,8 @@ pub struct Settings {
   /// The CSTP options for the script, in openconnect's list order.
   pub options: Vec<(String, String)>,
   pub idle_timeout: Option<i32>,
-  pub lifetime: Option<i32>,
+  /// `<lifetime>` as `atol` reads it, for the end of the login.
+  pub lifetime: Option<i64>,
   /// When the login ends, in seconds since the epoch.
   pub user_expires: Option<i64>,
   /// The administrator's warning before that end: seconds ahead, and text.
@@ -63,6 +64,12 @@ pub struct Settings {
 }
 
 impl Settings {
+  /// `<lifetime>` in seconds as `atoi` reads it (`oc/gpst.c:557`): its low 32
+  /// bits.
+  pub fn lifetime_secs(&self) -> Option<i32> {
+    self.lifetime.map(|lifetime| lifetime as i32)
+  }
+
   /// The client's IPv4 and IPv6 address in the tunnel.
   pub fn addresses(&self) -> (Option<&str>, Option<&str>) {
     (self.addr.as_deref(), self.addr6.as_deref())
