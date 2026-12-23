@@ -19,6 +19,7 @@ pub mod records;
 pub mod rng;
 pub mod scenario;
 pub mod shell;
+mod sign_in;
 
 pub use certs::{CertKind, Certificates};
 pub use device::{Device, DeviceLog};
