@@ -1325,6 +1325,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 44 | through a proxy: a password that is never sent again once an HTTP proxy refused it, a cookie of the proxy that goes to the gateway, a host that the proxy names in place of the gateway, and more | the points X1 to X6 of §3.19 | faults of its proxy code; each has a run in the `proxy_*` rows (§8.5) |
 | 45 | a PIN that the token refuses fails the handshake like any other error, and the reconnects go on with it (GnuTLS, not checked) | `PinRefused` ends the attempt at once, and nothing of the same `Tunnel` gives the token a PIN again (§3.12) | a card locks after a few wrong PINs |
 | 46 | the last error line is "Failed to parse XML server response" after a getconfig without an address, behind "No IP address received. Aborting" (`oc/library.c:677-680`, `oc/gpst.c:326-331`), and "GlobalProtect IPv6 support is experimental. ..." after one with an IPv6 address until another error (`:795-799`) | "No IP address received. Aborting" stays the last error line; the line about IPv6 does not exist | the user sees that line when a session ends, and neither of openconnect's says why it did |
+| 47 | each `100 Continue` before an answer logs its status line, however many come (`oc/http.c:271-272`, `:388-390`) | only the first before each answer (§6.3) | a gateway can send them until the deadline of the request, and must not fill the log |
 
 ---
 
@@ -2022,7 +2023,7 @@ The engine emits openconnect's text at openconnect's level for each of these eve
 | Client certificate | "Using client certificate '%s'" and the lines for one that expired or expires soon (`oc/gnutls.c:1678-1684`) | info, error |
 | NLB | the lines of §3.18 at the levels named there | info, error, debug |
 | malformed ESP packet, the first of each kind of an SA (§3.7) | "Received ESP packet of %d bytes with unrecognised payload type %02x", "Short ESP GCM packet", "Invalid padding length %02x in ESP", "Invalid padding bytes in ESP" (`oc/esp.c:362-391`), "LZO decompression of ESP packet failed" (`:421-426`) | error |
-| Gateway answers | "Got HTTP response: %s" with the status line, where the status is neither 200 nor 100 (`oc/http.c:271-272`); the gateway's error text or JavaScript message; "Empty response from server"; "Failed to parse XML server response"; "Failed to parse non-XML server response"; "Potential IPv6-related GlobalProtect config tag <%s>: %s"; "Gateway requested a HIP report, but HIP reporting is not configured. ..." (§3.4, §3.5, §3.9) | the status line at info, the missing-gateway text at debug, the rest at error |
+| Gateway answers | "Got HTTP response: %s" with the status line (`oc/http.c:271-272`), of several `100 Continue` only that of the first (§3.17, row 47); the gateway's error text or JavaScript message; "Empty response from server"; "Failed to parse XML server response"; "Failed to parse non-XML server response"; "Potential IPv6-related GlobalProtect config tag <%s>: %s"; "Gateway requested a HIP report, but HIP reporting is not configured. ..." (§3.4, §3.5, §3.9) | the status line at debug for 200 and 407 and at info for any other status, 100 included; the missing-gateway text at debug, the rest at error |
 
 Lines that are artefacts of openconnect's C or of GnuTLS get the engine's own text, since a copy would mislead:
 

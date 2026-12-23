@@ -264,6 +264,8 @@ pub struct ResponseParser {
   /// For the end of the head or the chunk line that is unread.
   search: Search,
   state: State,
+  /// Whether a `100 Continue` came before the answer.
+  continued: bool,
   response: Response,
 }
 
@@ -290,6 +292,7 @@ impl ResponseParser {
       start: 0,
       search: Search::default(),
       state: State::Head,
+      continued: false,
       response: Response {
         status: 0,
         location: None,
@@ -423,12 +426,13 @@ impl ResponseParser {
     if status == 0 {
       return Err(HttpError::Malformed("Failed to parse HTTP response".into()));
     }
-    // The error after it does not always name the status.
-    if !matches!(status, 100 | 200) {
-      let (minor, reason) = (parsed.version.unwrap_or(1), parsed.reason.unwrap_or_default());
-      let line = format!("Got HTTP response: HTTP/1.{minor} {status} {reason}");
-      lines.push(Line::info(line.trim_end()));
-    }
+    let before = lines.len();
+    let (minor, reason) = (parsed.version.unwrap_or(1), parsed.reason.unwrap_or_default());
+    let line = format!("Got HTTP response: HTTP/1.{minor} {status} {reason}");
+    lines.push(match status {
+      200 | 407 => Line::debug(line.trim_end()),
+      _ => Line::info(line.trim_end()),
+    });
     let mut close = parsed.version == Some(0);
     let mut kind = BodyKind::ToClose;
     let mut location = None;
@@ -470,6 +474,12 @@ impl ResponseParser {
     self.start = self.start.saturating_add(len);
     self.search = Search::default();
     if status == 100 {
+      // A gateway can send them until the deadline, so only the first is
+      // logged.
+      if self.continued {
+        lines.truncate(before);
+      }
+      self.continued = true;
       return Ok(true);
     }
     if kind == BodyKind::ToClose && !close {
@@ -1197,22 +1207,34 @@ Content-Length: 1\r\n 2\r\n\r\nx";
     assert_eq!(parser.surplus(), b"START");
   }
 
+  /// The levels are openconnect's (`oc/http.c:271-272`).
   #[test]
-  fn an_answer_that_is_not_200_logs_its_status_line() {
+  fn an_answer_logs_its_status_line() {
     for (line, logged) in [
-      ("HTTP/1.1 200 OK", None),
-      ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK", None),
-      ("HTTP/1.1 403 Forbidden", Some("HTTP/1.1 403 Forbidden")),
-      ("HTTP/1.0 512 Custom error", Some("HTTP/1.0 512 Custom error")),
-      ("HTTP/1.1 502", Some("HTTP/1.1 502")),
-      ("HTTP/1.1 302 Found\tthere", Some("HTTP/1.1 302 Found\tthere")),
+      ("HTTP/1.1 200 OK", Line::debug("Got HTTP response: HTTP/1.1 200 OK")),
+      (
+        "HTTP/1.1 407 Proxy Authentication Required",
+        Line::debug("Got HTTP response: HTTP/1.1 407 Proxy Authentication Required"),
+      ),
+      (
+        "HTTP/1.1 403 Forbidden",
+        Line::info("Got HTTP response: HTTP/1.1 403 Forbidden"),
+      ),
+      (
+        "HTTP/1.0 512 Custom error",
+        Line::info("Got HTTP response: HTTP/1.0 512 Custom error"),
+      ),
+      ("HTTP/1.1 502", Line::info("Got HTTP response: HTTP/1.1 502")),
+      (
+        "HTTP/1.1 302 Found\tthere",
+        Line::info("Got HTTP response: HTTP/1.1 302 Found\tthere"),
+      ),
     ] {
       let mut lines = Vec::new();
       let head = format!("{line}\r\nContent-Length: 0\r\n\r\n");
       let answer = ResponseParser::new().feed(head.as_bytes(), &mut lines).unwrap();
       assert!(answer.is_some(), "{line}");
-      let logged = logged.map(|line| Line::info(format!("Got HTTP response: {line}")));
-      assert_eq!(lines, Vec::from_iter(logged), "{line}");
+      assert_eq!(lines, [logged], "{line}");
     }
     // A control character never gets as far as the log.
     for phrase in ["a\rb", "a\0b", "a\x1b[2Jb"] {
@@ -1224,6 +1246,51 @@ Content-Length: 1\r\n 2\r\n\r\nx";
       );
       assert_eq!(lines, [], "{phrase:?}");
     }
+  }
+
+  /// openconnect logs each of them (design §3.17, row 47).
+  #[test]
+  fn only_the_first_of_many_continues_is_logged() {
+    let odd = "Set-Cookie: ClientCertAuthFailed=1\r\n";
+    let refused = "SSL certificate authentication failed";
+    let done = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    for (headers, first) in [
+      ("", vec![Line::info("Got HTTP response: HTTP/1.1 100 Continue")]),
+      (
+        odd,
+        vec![
+          Line::info("Got HTTP response: HTTP/1.1 100 Continue"),
+          Line::error(refused),
+        ],
+      ),
+    ] {
+      let answer = format!("HTTP/1.1 100 Continue\r\n{headers}\r\n").repeat(100) + done;
+      for size in [1, 7, answer.len()] {
+        let (mut parser, mut lines) = (ResponseParser::new(), Vec::new());
+        let parts = split_every(answer.as_bytes(), size);
+        let answers: Vec<_> = parts
+          .iter()
+          .filter_map(|part| parser.feed(part, &mut lines).unwrap())
+          .collect();
+        assert_eq!(answers.len(), 1);
+        let last = Line::debug("Got HTTP response: HTTP/1.1 200 OK");
+        let expected: Vec<Line> = first.iter().cloned().chain([last]).collect();
+        assert_eq!(lines, expected, "reads of {size}");
+      }
+    }
+    // What the answer itself has to say is no part of that.
+    let mut lines = Vec::new();
+    let answer = format!(
+      "{}HTTP/1.1 403 No\r\n{odd}\r\n",
+      "HTTP/1.1 100 Continue\r\n\r\n".repeat(2)
+    );
+    let _ = ResponseParser::new().feed(answer.as_bytes(), &mut lines);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    let status = [
+      "Got HTTP response: HTTP/1.1 100 Continue",
+      "Got HTTP response: HTTP/1.1 403 No",
+    ];
+    assert_eq!(texts, [status[0], status[1], refused]);
   }
 
   fn response(status: u16, location: Option<&str>, body: &[u8]) -> Response {
