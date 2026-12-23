@@ -1882,7 +1882,7 @@ There is no release with the engine before stage 1 has passed, and none with the
 
 - **PR 10,** README, under a heading "Tunnel engine": the file, its keys and the trust rules of §4.5, and "GP Client has two tunnel engines: openconnect, the default, and its own engine, `native`. `native` is new; to try it, put `engine = native` in `/etc/gpservice/tunnel.conf` and connect again." Changelog, Added: "A second tunnel engine, `native`, chosen with `engine = native` in `/etc/gpservice/tunnel.conf`. The default stays openconnect."
 - **PRs 11a and 11c** add a line each under Added: `gpclient connect --engine`, and the proxy setting for both engines.
-- **PR 13,** README: "GP Client uses its own tunnel engine. The openconnect engine stays available: choose it in the app, or with `engine = openconnect` in `/etc/gpservice/tunnel.conf`. There is no automatic switch: if the native engine cannot serve a gateway, the connection ends with a message that says so." Changelog, Changed: "The native tunnel engine is now the default. To go back to openconnect, set `engine = openconnect` in `/etc/gpservice/tunnel.conf` or choose it in the app."
+- **PR 13,** README: "GP Client uses its own tunnel engine. The openconnect engine stays available: choose it in the app, or, for an identity that makes no choice, with `engine = openconnect` in `/etc/gpservice/tunnel.conf`. There is no automatic switch: if the native engine cannot serve a gateway, the connection ends with a message that says so." Changelog, Changed: "The native tunnel engine is now the default. To go back to openconnect, choose it in the app, or set `engine = openconnect` in `/etc/gpservice/tunnel.conf` if the app makes no choice."
 
 ### 4.10 Packaging
 

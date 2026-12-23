@@ -347,14 +347,17 @@ gateways = vpn1.example.com vpn2.example.com
 - **The file must be safe:** a regular file of at most 4 KiB, owned by root and
   not writable by group or others, in directories for which the same holds, and
   no symbolic link. Any other file is ignored as a whole, `native = off`
-  included, and the connection uses the default engine.
+  included, and the connection uses the engine that the identity chose, or else
+  the default.
 - A line with an unknown key or a bad value is ignored; the others count.
 - The journal has a warning for everything that is ignored, and names the
   engine of each connection and where the choice comes from:
   `journalctl _COMM=gpservice | grep tunnel`.
 - There is no automatic switch. If `native` cannot serve a gateway, the
   connection ends, and the app and the journal say why. To go back, choose
-  openconnect in the app or set `engine = openconnect`, and connect again.
+  openconnect in the app and connect again. If the identity makes no choice, set
+  `engine = openconnect` in the file instead. `native = off` in the file does it
+  for the whole machine, whatever an identity chose.
 
 ## Building from source
 
