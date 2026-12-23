@@ -292,12 +292,8 @@ fn native_off(value: &str) -> Result<bool, &'static str> {
 #[cfg(test)]
 mod tests {
   use std::{
-    ffi::CString,
     fs::{self, File},
-    os::unix::{
-      ffi::OsStrExt,
-      fs::{MetadataExt, PermissionsExt, symlink},
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     time::Duration,
   };
@@ -634,15 +630,16 @@ mod tests {
     chmod(&tree.credentials(), 0o600);
     assert_eq!(login(&tree), alice);
 
-    for text in ["username = alice\nhunter2\n".to_owned(), "#".repeat(4097)] {
-      fs::write(tree.credentials(), &text).unwrap();
-      let why = login(&tree).unwrap_err();
-      assert!(
-        why.starts_with("Cannot use /etc/gpservice/proxy-credentials: "),
-        "{why}"
-      );
-      assert!(!why.contains("hunter2"), "{why}");
-    }
+    fs::write(tree.credentials(), "username = alice\nhunter2\n").unwrap();
+    refused(&tree, "line 2 is not \"username = ...\" or \"password = ...\"");
+    let filled = |len: usize| {
+      let text = "\nusername = alice\npassword = hunter2\n";
+      fs::write(tree.credentials(), "#".repeat(len - text.len()) + text).unwrap();
+    };
+    filled(4096);
+    assert_eq!(login(&tree), alice);
+    filled(4097);
+    refused(&tree, "it is larger than 4096 bytes");
     fs::rename(tree.credentials(), tree.path("elsewhere")).unwrap();
     symlink(tree.path("elsewhere"), tree.credentials()).unwrap();
     refused(&tree, "it is a symbolic link");
@@ -748,9 +745,7 @@ mod tests {
     assert_eq!(tree.refused(), "it is a symbolic link");
     fs::remove_file(tree.file()).unwrap();
 
-    let path = CString::new(tree.file().as_os_str().as_bytes()).unwrap();
-    // SAFETY: the path lives through the call.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+    trusted_file::make_pipe(&tree.file());
     assert_eq!(tree.refused(), "it is not a regular file");
     fs::remove_file(tree.file()).unwrap();
 

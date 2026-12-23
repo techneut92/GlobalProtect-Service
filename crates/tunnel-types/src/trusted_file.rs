@@ -171,3 +171,11 @@ pub(crate) fn contents(
   }
   Ok(text)
 }
+
+/// A pipe that only its owner can use, and that nobody has open.
+#[cfg(test)]
+pub(crate) fn make_pipe(path: &Path) {
+  let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+  // SAFETY: the path lives through the call.
+  assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}

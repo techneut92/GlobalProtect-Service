@@ -90,6 +90,9 @@ mod tests {
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::Duration,
   };
 
   use tempfile::TempDir;
@@ -249,6 +252,19 @@ mod tests {
       let refused = from_options(URL, Some(&path), owner).unwrap_err();
       assert_eq!(refused, format!("Cannot use {}: {why}", path.display()));
     }
+  }
+
+  #[test]
+  fn a_named_pipe_is_refused_without_a_wait_for_its_other_end() {
+    let (directory, _, owner) = file("");
+    let pipe = directory.path().join("pipe");
+    trusted_file::make_pipe(&pipe);
+    let why = format!("Cannot use {}: it is not a regular file", pipe.display());
+    let (sender, answer) = mpsc::channel();
+    // In a thread, so that an open that waits fails the test and does not hang it.
+    thread::spawn(move || sender.send(from_options(URL, Some(&pipe), owner)));
+    let answer = answer.recv_timeout(Duration::from_secs(10));
+    assert_eq!(answer.expect("it waits for the other end"), Err(why));
   }
 
   #[test]
