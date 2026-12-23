@@ -197,7 +197,7 @@ pub fn rekey_after(
   };
   let every = secs(seconds.saturating_sub(REKEY_AHEAD));
   match policy {
-    // The one interval of openconnect's own, however short.
+    // The gateway's own interval, however short: the floor is for those the engine sets.
     RekeyPolicy::Gateway if seconds > REKEY_AHEAD => Some(every),
     RekeyPolicy::Gateway => {
       lines.push(Line::warning(format!(
