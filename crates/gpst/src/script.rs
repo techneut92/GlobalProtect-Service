@@ -8,6 +8,7 @@ use std::{
     fd::AsRawFd as _,
     unix::{net::UnixDatagram, process::ExitStatusExt as _},
   },
+  path::Path,
   process::{ExitStatus, Stdio},
   time::Duration,
 };
@@ -46,9 +47,9 @@ fn shell(command: &OsStr, env: &Env) -> Command {
 /// Runs `script` until it ends: nothing stops a script, as it changes the
 /// network step by step. A Ctrl-C in a terminal goes to the whole process group
 /// of gpclient, so the script has one of its own.
-pub async fn run(script: &OsStr, reason: ScriptReason, mut env: Env, slow: Duration) -> ScriptStatus {
+pub async fn run(script: &Path, reason: ScriptReason, mut env: Env, slow: Duration) -> ScriptStatus {
   env.push(("reason".to_owned(), Some(reason.name().to_owned())));
-  let child = shell(script, &env).process_group(0).spawn();
+  let child = shell(script.as_os_str(), &env).process_group(0).spawn();
   let ended = match child {
     Ok(mut child) => tokio::select! {
       ended = child.wait() => ended,
@@ -158,7 +159,7 @@ mod tests {
   }
 
   fn run_one(script: &str, env: Env) -> ScriptStatus {
-    block_on(run(OsStr::new(script), ScriptReason::Connect, env, SLOW))
+    block_on(run(Path::new(script), ScriptReason::Connect, env, SLOW))
   }
 
   #[test]

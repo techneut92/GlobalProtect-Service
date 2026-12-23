@@ -1,7 +1,7 @@
 //! What sets up the network for the tunnel. Windows runs no vpnc-script and no
 //! program in place of a device, so for now each run ends without a start.
 
-use std::{convert::Infallible, ffi::OsStr, io, time::Duration};
+use std::{convert::Infallible, io, path::Path, time::Duration};
 
 use gpst_core::core::{ScriptReason, ScriptStatus};
 
@@ -13,7 +13,7 @@ pub const SLOW: Duration = Duration::from_secs(10);
 /// The names and values that say what to set up.
 pub type Env = Vec<(String, Option<String>)>;
 
-pub async fn run(_script: &OsStr, _reason: ScriptReason, _env: Env, _slow: Duration) -> ScriptStatus {
+pub async fn run(_script: &Path, _reason: ScriptReason, _env: Env, _slow: Duration) -> ScriptStatus {
   ScriptStatus::NotStarted("this version cannot set up the network of Windows".to_owned())
 }
 

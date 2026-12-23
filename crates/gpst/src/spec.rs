@@ -111,12 +111,15 @@ pub struct HipWrapper {
   pub uid: u32,
 }
 
+/// What sets up the network: a vpnc-script.
+pub type Script = PathBuf;
+
 /// Where the tunnel's packets go.
 pub enum Network {
   /// A tun device, which the vpnc-script sets up.
   Device {
     interface: Option<String>,
-    script: PathBuf,
+    script: Script,
     /// `GP_DNS_DOMAINS` for the script.
     dns_domains: Option<String>,
   },
@@ -125,7 +128,7 @@ pub enum Network {
   /// One end of a `SOCK_DGRAM` socketpair stands for the device, or on Windows
   /// of a pair of UDP sockets.
   #[cfg(feature = "testing")]
-  Injected { fd: TunEnd, script: Option<PathBuf> },
+  Injected { fd: TunEnd, script: Option<Script> },
 }
 
 impl Spec {
@@ -181,13 +184,13 @@ impl std::error::Error for SpecError {}
 pub enum Target {
   Device {
     interface: Option<String>,
-    script: PathBuf,
+    script: Script,
   },
   Program(String),
   #[cfg_attr(not(feature = "testing"), allow(dead_code))]
   Injected {
     fd: TunEnd,
-    script: Option<PathBuf>,
+    script: Option<Script>,
   },
 }
 
@@ -433,13 +436,17 @@ impl Settings {
   fn of(spec: &Spec) -> Settings {
     let or_not_set = |value: &Option<String>| value.clone().unwrap_or_else(|| "(not set)".to_owned());
     let flag = |value: bool| i32::from(value).to_string();
-    let (script, script_tun, dns_domains) = match &spec.network {
-      Network::Device {
-        script, dns_domains, ..
-      } => (shown(script), false, dns_domains.clone()),
-      Network::Script { program } => (program.clone(), true, None),
+    let script = match &spec.network {
+      Network::Device { script, .. } => shown(script),
+      Network::Script { program } => program.clone(),
       #[cfg(feature = "testing")]
-      Network::Injected { script, .. } => (script.as_deref().map(shown).unwrap_or_default(), false, None),
+      Network::Injected { script, .. } => script.as_deref().map(shown).unwrap_or_default(),
+    };
+    let (script_tun, dns_domains) = match &spec.network {
+      Network::Device { dns_domains, .. } => (false, dns_domains.clone()),
+      Network::Script { .. } => (true, None),
+      #[cfg(feature = "testing")]
+      Network::Injected { .. } => (false, None),
     };
     let family = match spec.ip_family {
       IpFamily::System => 0,
