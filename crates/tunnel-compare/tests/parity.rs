@@ -11,6 +11,7 @@ use std::{
 };
 
 use gp_testgw::{Answer, At, Conns, Fault, Gateway, RequestKind, Scenario, Setup, rng::Rng, scenario::ClientAction};
+use gpst_core::codec::xml;
 use tunnel_compare::{
   build_id::build_id,
   compare::{self, Part},
@@ -40,6 +41,42 @@ fn secs(seconds: u64) -> Duration {
 /// not, but nothing that §3.17 lists as a difference: every element of the
 /// getconfig, in any order, some of them twice.
 struct Writer(Rng);
+
+/// The elements it writes, and no other.
+const ELEMENTS: [&str; 32] = [
+  "ip-address",
+  "netmask",
+  "ip-address-v6",
+  "mtu",
+  "dns",
+  "dns-v6",
+  "wins",
+  "dns-suffix",
+  "access-routes",
+  "access-routes-v6",
+  "exclude-access-routes",
+  "exclude-access-routes-v6",
+  "lifetime",
+  "user-expires",
+  "user_expires",
+  "lifetime-notify-prior",
+  "lifetime-notify-message",
+  "timeout",
+  "disconnect-on-idle",
+  "gw-address",
+  "gw-address-v6",
+  "connected-gw-ip",
+  "quarantine",
+  "default-gateway",
+  "in-tunnel-gw-cert-chksum",
+  "valid-period",
+  "no-direct-access-to-local-network",
+  "need-tunnel",
+  "portal",
+  "an-unknown-element",
+  "ssl-tunnel-url",
+  "ipsec",
+];
 
 const ADDRESSES: [&str; 7] = [
   "10.0.0.2",
@@ -272,6 +309,10 @@ impl Writer {
         key("ekey-c2s", 128),
       ));
     }
+    for element in &elements {
+      let name = element.trim_start_matches('<').split('>').next().unwrap();
+      assert!(ELEMENTS.contains(&name), "{name} is no element of the list");
+    }
     for index in (1..elements.len()).rev() {
       let other = self.below(index + 1);
       elements.swap(index, other);
@@ -346,37 +387,58 @@ fn generated_documents_give_openconnects_settings_environment_and_requests() {
   assert!(up > 100 && without_an_address > 0, "{up} up, {without_an_address} not");
 }
 
-/// The generator writes what it is meant to: each element, an ESP document,
-/// a user's MTU, and never the values §3.17 lists.
+/// The generator writes what it is meant to: each element, an ESP document
+/// and a user's MTU, and never what §3.17 lists.
 #[test]
 fn the_documents_hold_every_element() {
   let documents: Vec<_> = (0..DOCUMENTS)
     .map(|seed| Writer(Rng::new(seed)).document(seed % WITH_ESP == 0))
     .collect();
-  let all: String = documents.iter().map(|(document, _)| document.as_str()).collect();
-  for name in [
-    "ip-address",
-    "ip-address-v6",
-    "netmask",
-    "mtu",
-    "dns",
-    "dns-v6",
-    "wins",
-    "dns-suffix",
-    "access-routes",
-    "access-routes-v6",
-    "exclude-access-routes",
-    "exclude-access-routes-v6",
-    "lifetime",
-    "timeout",
-    "disconnect-on-idle",
-    "ipsec",
-  ] {
-    let count = all.matches(&format!("<{name}>")).count();
-    assert!(count >= 5, "{name}: {count}");
+  for name in ELEMENTS {
+    let start = format!("<{name}>");
+    let count = documents
+      .iter()
+      .filter(|(document, _)| document.contains(&start))
+      .count();
+    assert!(count >= 5, "{name}: in {count} documents");
   }
   assert!(documents.iter().filter(|(_, mtu)| mtu.is_some()).count() > 10);
-  assert!(documents.iter().all(|(document, _)| !document.contains("<!DOCTYPE")));
+  for (document, _) in &documents {
+    // Row 14, and row 28 for the other control characters.
+    let control = |letter: char| letter.is_control() && letter != '\n';
+    assert!(!document.contains(control) && !document.contains("&#0;"), "{document}");
+    // Row 21.
+    let lower = document.to_lowercase();
+    assert!(
+      !lower.contains("<!doctype") && !lower.contains("<!entity"),
+      "{document}"
+    );
+    // Row 27: the engine reads what libxml2 reads.
+    let root = xml::document(document.as_bytes()).unwrap_or_else(|| panic!("no XML: {document}"));
+    for element in root.elements() {
+      let text = element.content();
+      match element.name.as_str() {
+        // Row 7.
+        "timeout" => {
+          let digits: String = text.trim_start().chars().take_while(char::is_ascii_digit).collect();
+          assert!(digits.parse::<u32>().is_ok_and(|seconds| seconds > 60), "{text:?}");
+        }
+        // Row 17.
+        "ssl-tunnel-url" => assert!(!text.contains([' ', '\t', '\r', '\n']), "{text:?}"),
+        // Row 19.
+        "ipsec" => {
+          for key in element.elements().filter(|part| part.name.contains("key-")) {
+            let parts: Vec<String> = key.elements().map(|part| part.content()).collect();
+            let [bits, value] = &parts[..] else {
+              panic!("{parts:?}");
+            };
+            assert_eq!(bits.parse(), Ok(value.len() * 4), "{}", key.name);
+          }
+        }
+        _ => {}
+      }
+    }
+  }
 }
 
 /// A pause at 3 s, a HIP check at 12 s, a rekey at 20 s, the end of ESP about
