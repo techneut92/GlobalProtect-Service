@@ -241,6 +241,7 @@ gateway login); pass `--as-gateway` to connect straight to a gateway.
 | `--hip [SCRIPT]` · `--hip-user <USER>` | Host Integrity Protection reporting |
 | `-s, --script <FILE>` · `-i, --interface <IFNAME>` · `-S, --script-tun` | Tunnel routing / device |
 | `-m, --mtu <N>` · `--disable-ipv6` · `--reconnect-timeout <SECS>` | Tunnel tuning |
+| `--engine <openconnect\|native>` | The [tunnel engine](#tunnel-engine), on Linux; without it `/etc/gpservice/tunnel.conf` decides |
 | `--os <Linux\|Windows\|Mac>` · `--os-version` · `--client-version` · `--user-agent` | Reported client identity; the client version defaults to the official client of the OS: 6.3.3-619 (Linux), 6.3.3-650 (Windows), 6.3.3-915 (Mac) |
 
 `gpclient disconnect [--wait <SECS>]` tears the tunnel down.
@@ -320,9 +321,10 @@ connection, a connected client or an authorised call.
 GP Client has two tunnel engines: openconnect, the default, and its own
 engine, `native`. `native` is new; to try it, choose it in the connection
 settings of an identity, or put `engine = native` in
-`/etc/gpservice/tunnel.conf` for the whole machine, and connect again. No
-package ships the file, and without either nothing changes. The app shows the
-choice, and the one for `rekey`, when the installed backend has it.
+`/etc/gpservice/tunnel.conf` for the whole machine, and connect again. On the
+command line it is `gpclient connect --engine native`. No package ships the
+file, and without any of these nothing changes. The app shows the choice, and
+the one for `rekey`, when the installed backend has it.
 
 ```
 # openconnect (default) or native.
@@ -337,27 +339,31 @@ gateways = vpn1.example.com vpn2.example.com
 | `engine` | `openconnect` (default) or `native` |
 | `gateways` | The hosts that `engine` is for; other gateways use the default engine |
 | `rekey` | When `native` renews the tunnel's keys: `openconnect` (default, as openconnect does), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
-| `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine` or the app says |
+| `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine`, the app or `--engine` says |
 
 - **Which setting wins:** `native = off`, then what the identity chooses in the
-  app, then the file, then the default. For `rekey` it is the identity, then
-  the file, then the default.
-- `gpservice` reads the file at the start of every connection. `gpclient
-  connect` does not use it and always runs openconnect.
+  app or `--engine` of `gpclient connect`, then the file, then the default. For
+  `rekey` it is the identity, then the file, then the default; `gpclient` has no
+  option for it.
+- `gpservice` reads the file at the start of every connection, and so does
+  `gpclient connect` on Linux. On other systems `gpclient` always runs
+  openconnect.
 - **The file must be safe:** a regular file of at most 4 KiB, owned by root and
   not writable by group or others, in directories for which the same holds, and
   no symbolic link. Any other file is ignored as a whole, `native = off`
-  included, and the connection uses the engine that the identity chose, or else
-  the default.
+  included, and the connection uses the engine that the identity or `--engine`
+  chose, or else the default.
 - A line with an unknown key or a bad value is ignored; the others count.
 - The journal has a warning for everything that is ignored, and names the
   engine of each connection and where the choice comes from:
-  `journalctl _COMM=gpservice | grep tunnel`.
+  `journalctl _COMM=gpservice | grep tunnel`. `gpclient connect` prints the
+  same lines.
 - There is no automatic switch. If `native` cannot serve a gateway, the
   connection ends, and the app and the journal say why. To go back, choose
   openconnect in the app and connect again. If the identity makes no choice, set
   `engine = openconnect` in the file instead. `native = off` in the file does it
-  for the whole machine, whatever an identity chose.
+  for the whole machine, whatever an identity chose. `gpclient connect` ends
+  with an error that says why; use `--engine openconnect` there.
 
 ## Building from source
 

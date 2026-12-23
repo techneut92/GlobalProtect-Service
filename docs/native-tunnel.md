@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 10 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`) are implemented, and so is the backend's part of PR 12 without the proxy; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 10, 11a and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`, and in `gpclient connect`) are implemented, and so is the backend's part of PR 12 without the proxy; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -469,6 +469,7 @@ pub struct Spec {
     pub rekey: RekeyPolicy,
     pub proxy: Option<Proxy>,                    // §3.19; its password in a zeroizing type; from PR 11c on
     pub network: Network,
+    pub advice: &'static str,                    // the end of §4.7's line; gpservice's by default
 }
 
 impl Spec {
@@ -502,6 +503,7 @@ impl Tunnel {
     pub fn peer_cert_rejection(&self) -> Option<PeerCertRejection>;
     pub fn unsupported(&self) -> Option<String>;            // §4.7
     pub fn refused_pin(&self) -> Option<TokenErrorKind>;    // §3.12
+    pub fn refuse_pin(&self, error: &TokenError);           // the token refused it to a login beside the tunnel
     pub fn esp_counters(&self) -> EspCounters;              // tests and diagnostics
 }
 
@@ -1328,6 +1330,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 45 | a PIN that the token refuses fails the handshake like any other error, and the reconnects go on with it (GnuTLS, not checked) | `PinRefused` ends the attempt at once, and nothing of the same `Tunnel` gives the token a PIN again; gpservice builds no other for it (§3.12) | a card locks after a few wrong PINs |
 | 46 | the last error line is "Failed to parse XML server response" after a getconfig without an address, behind "No IP address received. Aborting" (`oc/library.c:677-680`, `oc/gpst.c:326-331`), and "GlobalProtect IPv6 support is experimental. ..." after one with an IPv6 address until another error (`:795-799`) | "No IP address received. Aborting" stays the last error line; the line about IPv6 does not exist | the user sees that line when a session ends, and neither of openconnect's says why it did |
 | 47 | each `100 Continue` before an answer logs its status line, however many come (`oc/http.c:271-272`, `:388-390`) | only the first before each answer (§6.3) | a gateway can send them until the deadline of the request, and must not fill the log |
+| 48 | the library takes an MTU below 576 as it is; only openconnect's own command raises it (`oc/main.c:2090-2094`) | raised to 576, and `gpclient connect` warns about it (§4.11) | as that command does |
 
 ---
 
@@ -1818,7 +1821,7 @@ The gateway login ran shortly before with the same library and the same key (§3
 4. **The GUI** gets the failure through the D-Bus state, and today it shows only a fixed text for the kind, "The tunnel could not be established"; `detail` goes to its log (`gp-client/crates/gp-client/src/i18n.rs:206`, `:226`). gp-protocol says the same of `detail` (`gp-protocol-1.7.0/src/failure.rs:9-13`). So the reason needs a field of its own (§4.8): `Failure.unsupported`, with the reason alone. `ended_failure` fills it from `Link::unsupported()`, and `all_failed` as step 3 says. The GUI then shows, in its window and as a notification, "The native tunnel engine cannot serve this gateway: {reason}. Choose the openconnect engine in the settings to connect."
    - The kind stays `TunnelFailed`: `FailureKind` has no catch-all, so a 1.7 GUI could not decode a new kind. It ignores the new field and shows its fixed text.
    - A v5 GUI gets no reason for any failed tunnel (`gp-protocol-1.7.0/src/v5/state.rs`), so there only the journal tells.
-5. **gpclient** prints the same line and exits with an error (§4.11).
+5. **gpclient** prints the same line, with advice of its own, and exits with an error (§4.11).
 
 Until PR 12, the reason is therefore in gpservice's journal and in the GUI's log only, and in automatic mode the GUI's log has it only when no later gateway failed or worked. That is one reason why the default changes after it (§4.9).
 
@@ -1902,11 +1905,13 @@ There is no release with the engine before stage 1 has passed, and none with the
 
 `gpclient connect` runs its tunnel in its own process, through the openconnect crate (`apps/gpclient/src/connect.rs:646-762`). On Linux it gets the engine too, in PR 11a; on macOS and Windows it keeps openconnect.
 
-- **The choice:** `--engine native|openconnect`, else the file of §4.5 with the resolution of §4.6, else the default. `native = off` in the file overrides the option, as it overrides a request in gpservice.
-- **The options** it passes to openconnect today all reach `gpst::Spec`. `--interface` gives `Network::Device { interface }`, and `--script-tun` with `--script` gives `Network::Script` (§5.1). `--csd-wrapper`, `--hip`, `--hip-user`, `--mtu`, `--force-dpd`, `--no-dtls`, `--disable-ipv6`, `--reconnect-timeout`, `--os` and the certificate options map as in §4.3.
-- **The ends:** today only a refused certificate becomes an error, and every other end returns success (`connect.rs:756-759`). An end that §4.7 describes becomes an error with its line. The rest stays as it is, for both engines.
+- **The choice:** `--engine native|openconnect`, else the file of §4.5 with the resolution of §4.6, else the default. `native = off` in the file overrides the option, as it overrides a request in gpservice. The log line is gpservice's, "Tunnel engine native (from the command line), rekey openconnect (from the default)". There is no option for `rekey`; the file's applies.
+- **The options** it passes to openconnect today all reach `gpst::Spec`. `--interface` gives `Network::Device { interface }`, and `--script-tun` with `--script` gives `Network::Script` (§5.1). `--csd-wrapper`, `--hip`, `--hip-user`, `--mtu`, `--force-dpd`, `--no-dtls`, `--disable-ipv6`, `--reconnect-timeout`, `--os` and the certificate options map as in §4.3. An option that the engine has no use for gives a warning with the reason: `--interface` with `--script-tun`, `--no-xmlpost`, a `winsign:` certificate, a key without a certificate, `--hip-user` without `--hip`, and an `--mtu` below 576.
+- **The PIN:** `--key-password` goes before a `pin-value` in the URI, the reverse of §4.3, because gpclient's sign-in opened the card with it. The session extension logs in to the card beside the tunnel. A PIN that the card refuses there reaches the tunnel through `Tunnel::refuse_pin`, and one it refuses to the tunnel stops the extension, so neither gives it again.
+- **The ends:** today only a refused certificate becomes an error, and every other end returns success (`connect.rs:756-759`). An end that §4.7 describes becomes an error with its line. The line ends in "To connect, use --engine openconnect, or set engine = openconnect in /etc/gpservice/tunnel.conf and leave out --engine", since gpclient has no app. gpclient then logs the session out, as gpservice does, and signs in no second time. The rest stays as it is, for both engines.
 - **Signals** call `gpst::Tunnel::disconnect`, as they call `Vpn::disconnect` today (`connect.rs:728-733`).
 - **`--proxy URL` and `--proxy-credentials PATH`** (PR 11c, §3.19) apply to the sign-in and to both engines.
+- **Tests:** `apps/gpclient/src/connect/engine_tests.rs` runs gpclient as a process against gp-testgw on both engines, with a program in the place of the tun device: the choice, traffic both ways, SIGINT and SIGTERM with the logout, and each end above. `apps/gpclient/tests/container.rs` does it with `/dev/net/tun` and a script of its own, in CI only: it refuses to run without its name in `GPCLIENT_CONTAINER_TEST`, in the network namespace of the machine's first process, and in one that has routes.
 
 ---
 
@@ -2531,6 +2536,8 @@ gpservice did not link gpst-core then. Of the crates the overrides name, only `s
 | `gpservice`, after | 62 s, 244 crates | 0.77 GiB | 7,094,512 bytes |
 
 The engine adds no library to those that gpservice links to.
+
+In PR 11a the engine in gpclient takes its stripped release binary from 6,175,984 to 6,912,752 bytes, 719 KiB more, and adds no library either.
 
 Throughput, 1400-byte IPv4 packets, `cargo test -p gpst-core --release --test throughput -- --ignored --nocapture`:
 

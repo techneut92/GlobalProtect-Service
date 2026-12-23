@@ -7,6 +7,10 @@
 - **A second tunnel engine, `native`,** chosen with `engine = native` in
   `/etc/gpservice/tunnel.conf`. The default stays openconnect. The README
   describes the file under "Tunnel engine".
+- **`gpclient connect --engine native`** runs the command line's tunnel on that
+  engine too, on Linux. Without the option `gpclient connect` follows
+  `/etc/gpservice/tunnel.conf`, as the service does; without that file nothing
+  changes. If `native` cannot serve a gateway, the command fails and says why.
 - **An identity can choose the engine and when `native` renews the keys,** in a
   GP Client that has these settings. They go before the file, but not before
   its `native = off`. The app can show which engine a connection runs on, and

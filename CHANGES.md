@@ -1743,6 +1743,34 @@ proxy. The default stays openconnect:
 - **`apps/gpservice/src/guard.rs`:** a request that names a proxy is refused, as
   the backend cannot use one yet and would connect past it.
 
+## 2026-12-23 - gpclient, the native engine (#86)
+
+Pull request 11a of `docs/native-tunnel.md`, without the proxy. openconnect
+stays the default, and without `--engine` and `/etc/gpservice/tunnel.conf`
+gpclient does what it did:
+
+- **`apps/gpclient/src/connect/native.rs`** (new): `--engine`, on Linux only, the
+  engine of a connect, and its arguments as gpst takes them. An argument that
+  the engine has no use for gives a warning.
+- **`apps/gpclient/src/tunnel.rs`** (new): the tunnel of either engine.
+- **`apps/gpclient/src/connect.rs`:** a gateway that the engine cannot serve is
+  an error with the engine's line, after a logout, and no other sign-in follows.
+  The lock file and the directory of `tunnel.conf` come from `Files`, so that a
+  test uses its own.
+- **`apps/gpclient/src/session.rs`:** a PIN that the smart card refused, to the
+  tunnel or to the login that extends the session, is given to it by neither
+  again.
+- **`apps/gpclient/tests/container.rs`** (new): both engines with a tunnel
+  interface against gp-testgw. It runs in a network namespace of its own only,
+  which the `test` job of `build.yaml` gives it.
+- **`crates/gpst`:** `Spec::advice`, the caller's words on how to choose
+  openconnect, and `Tunnel::refuse_pin`, for a PIN refused beside the tunnel.
+- **`crates/tunnel-types`:** `settings_file::Source::CommandLine`.
+- **`crates/openconnect`:** `vpnc_script` and `csd_wrapper`, the lookup and the
+  check of both programs, which `VpnBuilder`, gpservice and gpclient share.
+- **`crates/gp-testgw`:** `Setup::sign_in`, the answers to a prelogin and a
+  login.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
