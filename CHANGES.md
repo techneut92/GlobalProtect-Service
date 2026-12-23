@@ -1381,16 +1381,21 @@ on openconnect is refused, and nothing goes past the proxy:
   with the certificates that Windows trusts, and takes no proxy of the Windows
   settings. A client certificate in a file works with RSA, P-256, P-384 and
   Ed25519 keys there, not with P-521. OpenSSL, which reads the files, is built
-  from source for Windows.
+  from source for Windows. A PKCS#11 module is only taken from the full path in
+  `GP_PKCS11_MODULE`. Two differences with Linux: a server certificate has to
+  have its name as a subjectAltName and may not be that of a CA, and the tunnel
+  gets no certificate to compare with behind a SOCKS5 proxy either.
 - **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
   it runs on Windows too, as do the tests of `crates/gpst-core`.
 - **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
-  sends no fragments, and what TCP tells of a path. There is no tun adapter, no
+  sends fragments only once the path is found to be smaller, and what TCP tells
+  of a path. There is no tun adapter, no
   script and no HIP check there yet. The date in the log line about a client
   certificate comes from the crate itself, on every system.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
-- `.cargo/config.toml` (new) links the C runtime of Windows statically.
+- `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,
+  for a build that names it with `--config`.
 
 ### Third-party components
 
