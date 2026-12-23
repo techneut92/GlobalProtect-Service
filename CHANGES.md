@@ -1646,7 +1646,8 @@ yet:
   ends (`Input::TunProgramExited`). After either failure of the token, the
   line that says so stays the last error line.
 - **`crates/gp-testgw`:** `Gateway::with_parts`, a gateway on another loopback
-  address and with a TLS acceptor per connection.
+  address and with a TLS acceptor per connection. Its records have the secrets
+  of a gateway behind a load balancer (`NlbSecrets`).
 - **`apps/gpservice/tests/shipped_features.rs`:** no shipped crate has
   gpst's `testing`, and gpst-core has no tokio, rustls or openssl.
 

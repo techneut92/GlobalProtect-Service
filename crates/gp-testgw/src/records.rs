@@ -115,6 +115,19 @@ pub struct ConfigRecord {
   /// The client's outbound and inbound keys, when the configuration had ESP.
   pub c2s: Option<Sa>,
   pub s2c: Option<Sa>,
+  /// When the configuration had elements for a load balancer.
+  pub nlb: Option<NlbSecrets>,
+}
+
+/// What a client of a gateway behind a load balancer must not tell anyone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NlbSecrets {
+  pub hs_key: Vec<u8>,
+  /// The two texts, before they were escaped for XML.
+  pub enc_hs_key: String,
+  pub tunnel_opaque: String,
+  /// The plaintext of each response.
+  pub tunnel_info: Vec<Vec<u8>>,
 }
 
 /// A control request that the control side of a gateway behind a load

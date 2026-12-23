@@ -17,7 +17,9 @@ use crate::{
   icmp::Echo,
   lzo,
   nlb::{self, Expected, Families, Line, ResponseFault},
-  records::{Arrival, Carrier, ConfigRecord, Connection, ControlRequest, Departure, Records, Request, RequestKind},
+  records::{
+    Arrival, Carrier, ConfigRecord, Connection, ControlRequest, Departure, NlbSecrets, Records, Request, RequestKind,
+  },
   rng::{Rng, keyed},
   scenario::{Answer, At, Fault, Location, NlbElement, Setup},
 };
@@ -764,6 +766,7 @@ impl GatewayModel {
       conn,
       c2s: self.keys.as_ref().map(|keys| keys.c2s.clone()),
       s2c: self.keys.as_ref().map(|keys| keys.s2c.clone()),
+      nlb: None,
     });
     if n == 1 || self.setup.nlb.as_ref().is_none_or(|nlb| nlb.repeats_the_first_address) {
       self.ip = self.setup.config.ip_address.clone();
@@ -787,6 +790,14 @@ impl GatewayModel {
       tunnel_opaque: format!("opaque\t<{n}> "),
       requests: 0,
     };
+    if let Some(config) = self.records.configs.last_mut() {
+      config.nlb = Some(NlbSecrets {
+        hs_key: control.hs_key.clone(),
+        enc_hs_key: control.enc_hs_key.clone(),
+        tunnel_opaque: control.tunnel_opaque.clone(),
+        tunnel_info: Vec::new(),
+      });
+    }
     let mut xml = format!(
       "<default-gateway>{}</default-gateway><connected-gw-ip>{}</connected-gw-ip>\
        <in-tunnel-gw-cert-chksum>{}</in-tunnel-gw-cert-chksum>",
@@ -1172,6 +1183,9 @@ impl GatewayModel {
     let mut iv = [0; 12];
     self.rng.fill(&mut iv);
     let data = nlb::response(side.framing, side.fault, &control.hs_key, &iv, families);
+    if let Some(secrets) = self.records.configs.last_mut().and_then(|config| config.nlb.as_mut()) {
+      secrets.tunnel_info.push(nlb::tunnel_info(families, side.fault));
+    }
     let valid = match side.fault {
       None => true,
       Some(ResponseFault::NoIpv4) => !families.ipv4,
