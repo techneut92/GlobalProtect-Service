@@ -26,6 +26,7 @@ use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{OtherError, SignatureAlgorithm, SignatureScheme};
+use tunnel_types::settings_file::TO_USE_OPENCONNECT;
 
 use super::openconnect_fake::*;
 use super::tests::{Rig, rig_with, runtime, spec};
@@ -252,8 +253,7 @@ pub(crate) fn cannot_serve(link: &FakeLink) {
 pub(crate) fn cannot_serve_for(link: &FakeLink, reason: &str) {
   *locked(&link.unsupported) = Some(reason.to_string());
   *locked(&link.error_line) = Some(format!(
-    "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine (engine \
-     = openconnect in /etc/gpservice/tunnel.conf)"
+    "The native tunnel engine cannot serve this gateway: {reason}. {TO_USE_OPENCONNECT}"
   ));
   link.act(Act::End(ConnectEnd::Exited(-libc::EOPNOTSUPP)));
 }

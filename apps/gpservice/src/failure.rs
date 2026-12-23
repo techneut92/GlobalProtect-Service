@@ -13,6 +13,7 @@ use gpapi::error::{
 };
 use gpapi::utils::GpError;
 use gpapi::utils::redact::redact_secrets;
+use tunnel_types::settings_file::TO_USE_OPENCONNECT;
 
 /// The longest `detail` sent, in characters.
 const MAX_DETAIL: usize = 512;
@@ -55,11 +56,9 @@ pub(crate) fn cannot_serve(
   server: Option<&str>,
 ) -> Failure {
   let text = format!(
-    "The native tunnel engine cannot serve {}: {}. To connect, choose the openconnect engine (engine = openconnect \
-     in {}). {}",
+    "The native tunnel engine cannot serve {}: {}. {TO_USE_OPENCONNECT}. {}",
     cut(shown(address), MAX_NAMED),
     cut(shown(reason), MAX_NAMED),
-    tunnel_types::settings_file::PATH,
     shown(rest),
   );
   Failure {
@@ -383,10 +382,11 @@ mod tests {
     assert_eq!(
       failure.detail,
       "The native tunnel engine cannot serve gw1.example.com: no cipher suite in common. To connect, choose the \
-       openconnect engine (engine = openconnect in /etc/gpservice/tunnel.conf). No gateway"
+       openconnect engine in the app, or set engine = openconnect in /etc/gpservice/tunnel.conf if the app makes no \
+       choice. No gateway"
     );
 
-    let advice = ". To connect, choose the openconnect engine (engine = openconnect in /etc/gpservice/tunnel.conf). ";
+    let advice = format!(". {TO_USE_OPENCONNECT}. ");
     let canaries = ["cookie-ABCDEF", "hunter2-pw"];
     let long = "é".repeat(4 * MAX_DETAIL);
     for text in [
@@ -404,7 +404,7 @@ mod tests {
       ] {
         let failure = cannot_serve(kind(), (address, reason), rest, None);
         let detail = &failure.detail;
-        assert!(detail.contains(advice), "{detail}");
+        assert!(detail.contains(&advice), "{detail}");
         assert!(detail.chars().count() <= MAX_DETAIL, "{detail}");
         let unsupported = failure.unsupported.unwrap();
         assert_eq!(unsupported, super::detail(reason));

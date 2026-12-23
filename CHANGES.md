@@ -1735,6 +1735,9 @@ proxy. The default stays openconnect:
   engine that runs, and a skipped gateway has that reason.
 - **`apps/gpservice/src/auth_flow.rs`:** when automatic mode has no gateway left,
   the detail starts with the last one that the engine cannot serve.
+- **The advice to choose openconnect,** in the engine's line and in that detail,
+  names the choice in the app before the one in the file, as the app's counts
+  first.
 - **`apps/gpservice/src/dbus/v6.rs`:** the property `Features`, with
   `tunnelEngine`.
 

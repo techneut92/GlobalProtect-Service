@@ -2831,6 +2831,7 @@ mod tests {
       assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
       for told in [
         "no cipher suite in common",
+        "choose the openconnect engine in the app",
         "engine = openconnect in /etc/gpservice/tunnel.conf",
       ] {
         assert!(failure.detail.contains(told), "{}", failure.detail);
@@ -2863,8 +2864,8 @@ mod tests {
       let (first, second) = (&first.url, &second.url);
       let told = format!(
         "The native tunnel engine cannot serve {second}: no cipher suite in common. To connect, choose the openconnect \
-         engine (engine = openconnect in /etc/gpservice/tunnel.conf). No gateway could be used: {first} (tunnel \
-         failed), {second} (tunnel failed)."
+         engine in the app, or set engine = openconnect in /etc/gpservice/tunnel.conf if the app makes no choice. No \
+         gateway could be used: {first} (tunnel failed), {second} (tunnel failed)."
       );
       assert!(failure.detail.starts_with(&told), "{}", failure.detail);
       assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
