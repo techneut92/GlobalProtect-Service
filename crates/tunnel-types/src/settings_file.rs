@@ -39,6 +39,8 @@ pub struct EngineSettings {
 pub struct Requested {
   pub engine: Option<Engine>,
   pub rekey: Option<RekeyPolicy>,
+  /// It came as arguments of a program, and not from the app.
+  pub command_line: bool,
 }
 
 /// What decided a part of a [`Choice`].
@@ -50,7 +52,6 @@ pub enum Source {
   File,
   NativeOff,
   Request,
-  /// The request, in the words of a program that takes it as arguments.
   CommandLine,
 }
 
@@ -74,45 +75,53 @@ pub struct Choice {
   pub engine_from: Source,
   pub rekey: RekeyPolicy,
   pub rekey_from: Source,
-  /// The file gives this gateway openconnect, also when a request decided.
+  requested: Requested,
+  /// The file gives this gateway openconnect, also when something else decided.
   file_has_openconnect: bool,
 }
 
-/// How an attempt that runs on openconnect can get the native engine. Its
-/// `Display` is the line for the log.
+/// What keeps an attempt on openconnect. All of it has to go before the next
+/// one gets the native engine. Its `Display` is the line for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Advice {
-  ChooseInApp,
-  LeaveOutOption,
-  /// Without the option the file would give the same engine.
-  LeaveOutOptionAndRemoveLine,
-  RemoveLine,
-  /// `native = off` goes before everything a user can choose.
-  NativeOff,
+pub struct Advice {
+  /// The choice in the app.
+  app: bool,
+  /// `--engine openconnect`.
+  option: bool,
+  /// `native = off`, which goes before everything a user can choose.
+  native_off: bool,
+  /// `engine = openconnect` in the file, unless a choice in the app goes
+  /// before it.
+  engine_line: bool,
 }
 
 impl Advice {
   /// The engine to advise to a client: none when its user cannot get it.
   pub fn engine(self) -> Option<Engine> {
-    (self != Advice::NativeOff).then_some(Engine::Native)
+    (!self.native_off).then_some(Engine::Native)
   }
 }
 
 impl fmt::Display for Advice {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("openconnect will be removed soon as a tunnel engine. ")?;
-    let to_change = "To change to the native engine,";
-    match self {
-      Advice::ChooseInApp => write!(f, "{to_change} choose it in the app"),
-      Advice::LeaveOutOption => write!(f, "{to_change} leave out --engine openconnect"),
-      Advice::LeaveOutOptionAndRemoveLine => write!(
-        f,
-        "{to_change} leave out --engine openconnect and remove engine = openconnect from {PATH}"
-      ),
-      Advice::RemoveLine => write!(f, "{to_change} remove engine = openconnect from {PATH}"),
-      Advice::NativeOff => write!(f, "The line native = off in {PATH} keeps this machine on it"),
-    }?;
-    write!(f, ". If the native engine does not work, report it at {ISSUES}")
+    let lines = match (self.native_off, self.engine_line) {
+      (true, true) => Some("native = off and engine = openconnect"),
+      (true, false) => Some("native = off"),
+      (false, true) => Some("engine = openconnect"),
+      (false, false) => None,
+    };
+    let steps = [
+      self.app.then(|| "choose it in the app".to_owned()),
+      self.option.then(|| "leave out --engine openconnect".to_owned()),
+      lines.map(|lines| format!("remove {lines} from {PATH}")),
+    ];
+    let steps: Vec<_> = steps.into_iter().flatten().collect();
+    write!(
+      f,
+      "openconnect will be removed soon as a tunnel engine. To change to the native engine, {}. If the native engine \
+       does not work, report it at {ISSUES}",
+      steps.join(" and ")
+    )
   }
 }
 
@@ -123,14 +132,19 @@ impl Choice {
     if self.engine == Engine::Native || Engine::default() == Engine::Openconnect {
       return None;
     }
-    match self.engine_from {
-      Source::Request => Some(Advice::ChooseInApp),
-      Source::CommandLine if self.file_has_openconnect => Some(Advice::LeaveOutOptionAndRemoveLine),
-      Source::CommandLine => Some(Advice::LeaveOutOption),
-      Source::File => Some(Advice::RemoveLine),
-      Source::NativeOff => Some(Advice::NativeOff),
-      Source::Default | Source::NotListed => None,
-    }
+    let Requested {
+      engine: asked,
+      rekey: _,
+      command_line,
+    } = self.requested;
+    let asked_openconnect = asked == Some(Engine::Openconnect);
+    let option = asked_openconnect && command_line;
+    Some(Advice {
+      app: asked_openconnect && !command_line,
+      option,
+      native_off: self.engine_from == Source::NativeOff,
+      engine_line: self.file_has_openconnect && (option || asked.is_none()),
+    })
   }
 }
 
@@ -151,15 +165,20 @@ impl EngineSettings {
   pub fn choose(&self, server: &str, requested: Requested) -> Choice {
     let host = host(server);
     let listed = self.gateways.as_ref().is_none_or(|gateways| gateways.contains(&host));
+    let from_request = if requested.command_line {
+      Source::CommandLine
+    } else {
+      Source::Request
+    };
     let (engine, engine_from) = match (self.native_off, requested.engine, self.engine) {
       (true, ..) => (Engine::Openconnect, Source::NativeOff),
-      (false, Some(engine), _) => (engine, Source::Request),
+      (false, Some(engine), _) => (engine, from_request),
       (false, None, Some(engine)) if listed => (engine, Source::File),
       (false, None, Some(_)) => (Engine::default(), Source::NotListed),
       (false, None, None) => (Engine::default(), Source::Default),
     };
     let (rekey, rekey_from) = match (requested.rekey, self.rekey) {
-      (Some(rekey), _) => (rekey, Source::Request),
+      (Some(rekey), _) => (rekey, from_request),
       (None, Some(rekey)) => (rekey, Source::File),
       (None, None) => (RekeyPolicy::default(), Source::Default),
     };
@@ -168,6 +187,7 @@ impl EngineSettings {
       engine_from,
       rekey,
       rekey_from,
+      requested,
       file_has_openconnect: listed && self.engine == Some(Engine::Openconnect),
     }
   }
@@ -451,7 +471,11 @@ mod tests {
   }
 
   fn requested(engine: Option<Engine>, rekey: Option<RekeyPolicy>) -> Requested {
-    Requested { engine, rekey }
+    Requested {
+      engine,
+      rekey,
+      command_line: false,
+    }
   }
 
   #[test]
@@ -1041,12 +1065,19 @@ mod tests {
     ] {
       assert_eq!(settings.choose(GATEWAY, requested).to_string(), text);
     }
-    let mut choice = nothing.choose(GATEWAY, requested(asked, None));
-    choice.engine_from = Source::CommandLine;
-    assert_eq!(
-      choice.to_string(),
-      "native (from the command line), rekey gateway (from the default)"
-    );
+    for (rekey, text) in [
+      (None, "native (from the command line), rekey gateway (from the default)"),
+      (
+        Some(RekeyPolicy::Off),
+        "native (from the command line), rekey off (from the command line)",
+      ),
+    ] {
+      let on_command_line = Requested {
+        command_line: true,
+        ..requested(asked, rekey)
+      };
+      assert_eq!(nothing.choose(GATEWAY, on_command_line).to_string(), text);
+    }
   }
 
   /// What an attempt gets on a machine with `text` as its file, when the app or
@@ -1054,11 +1085,11 @@ mod tests {
   #[cfg(target_os = "linux")]
   fn chosen(text: Option<&str>, asked: Option<Engine>, command_line: bool) -> Choice {
     let settings = text.map_or_else(EngineSettings::default, |text| read(&Tree::with(text).anchor).0);
-    let mut choice = settings.choose(GATEWAY, requested(asked, None));
-    if command_line && choice.engine_from == Source::Request {
-      choice.engine_from = Source::CommandLine;
-    }
-    choice
+    let requested = Requested {
+      command_line,
+      ..requested(asked, None)
+    };
+    settings.choose(GATEWAY, requested)
   }
 
   #[cfg(target_os = "linux")]
@@ -1080,17 +1111,28 @@ mod tests {
     }
   }
 
-  /// Whatever the file and the request say, whoever does what the advice says
-  /// gets the native engine.
+  /// Whatever the file and the request say, whoever does all that the advice
+  /// says gets the native engine, and whoever leaves out a part of it does not.
   #[cfg(target_os = "linux")]
   #[test]
   fn who_follows_the_advice_gets_the_native_engine() {
-    let line = "engine = openconnect\n";
-    let engines = [None, Some(Engine::Openconnect), Some(Engine::Native)];
-    let mut given = Vec::new();
+    use std::collections::BTreeSet;
+
+    type Step = (&'static str, fn(&mut String, &mut Option<Engine>));
+    const APP: Step = ("choose it in the app", |_, asked| *asked = Some(Engine::Native));
+    const OPTION: Step = ("leave out --engine openconnect", |_, asked| *asked = None);
+    const OFF: Step = ("native = off", |text, _| *text = without(text, "native = off\n"));
+    const LINE: Step = ("engine = openconnect", |text, _| {
+      *text = without(text, "engine = openconnect\n");
+    });
+    fn without(text: &str, line: &str) -> String {
+      text.to_lowercase().replace(line, "")
+    }
+
+    let mut given = BTreeSet::new();
     for engine in [
       "",
-      line,
+      "engine = openconnect\n",
       "engine = native\n",
       "engine = openconnect\nENGINE = openconnect\n",
     ] {
@@ -1100,52 +1142,59 @@ mod tests {
         "gateways = vpn2.example.com\n",
         "gateways =\n",
       ] {
-        for native in ["", "native = allowed\n", "native = off\n"] {
-          for (asked, command_line) in engines.into_iter().flat_map(|asked| [(asked, false), (asked, true)]) {
+        for native in [
+          "",
+          "native = allowed\n",
+          "native = off\n",
+          "native = off\nNATIVE = off\n",
+          "native = allowed\nnative = off\n",
+        ] {
+          for (asked, command_line) in [None, Some(Engine::Openconnect), Some(Engine::Native)]
+            .into_iter()
+            .flat_map(|asked| [(asked, false), (asked, true)])
+          {
             let text = format!("{engine}{gateways}{native}");
             let choice = chosen(Some(&text), asked, command_line);
-            let shown = format!("{text:?} {choice}");
+            let shown = format!("{text:?} {asked:?} {choice}");
             let Some(advice) = choice.advice() else {
               assert_eq!(choice.engine, Engine::Native, "{shown}");
               continue;
             };
             assert_eq!(choice.engine, Engine::Openconnect, "{shown}");
-            given.push(advice);
-            let without_line = text.to_lowercase().replace(line, "");
-            let (text, asked) = match advice {
-              Advice::ChooseInApp => (text.clone(), Some(Engine::Native)),
-              Advice::LeaveOutOption => (text.clone(), None),
-              Advice::LeaveOutOptionAndRemoveLine => {
-                // Neither does it alone.
-                assert_eq!(chosen(Some(&text), None, true).engine, Engine::Openconnect, "{shown}");
-                assert_eq!(
-                  chosen(Some(&without_line), asked, true).engine,
-                  Engine::Openconnect,
-                  "{shown}"
-                );
-                (without_line, None)
+            let advice = advice.to_string();
+            let mut told = vec![APP, OPTION, OFF, LINE];
+            told.retain(|(words, _)| advice.contains(words));
+            let after = |left_out: Option<&str>| {
+              let (mut text, mut asked) = (text.clone(), asked);
+              for (words, change) in &told {
+                if left_out != Some(words) {
+                  change(&mut text, &mut asked);
+                }
               }
-              Advice::RemoveLine => (without_line, asked),
-              Advice::NativeOff => (text.replace("native = off", ""), Some(Engine::Native)),
+              chosen(Some(&text), asked, command_line).engine
             };
-            assert_eq!(
-              chosen(Some(&text), asked, command_line).engine,
-              Engine::Native,
-              "{shown}"
-            );
+            assert_eq!(after(None), Engine::Native, "{shown}: {advice}");
+            for (words, _) in &told {
+              assert_eq!(after(Some(words)), Engine::Openconnect, "{shown}: {advice}");
+            }
+            given.insert(Vec::from_iter(told.iter().map(|(words, _)| *words)));
           }
         }
       }
     }
-    for advice in [
-      Advice::ChooseInApp,
-      Advice::LeaveOutOption,
-      Advice::LeaveOutOptionAndRemoveLine,
-      Advice::RemoveLine,
-      Advice::NativeOff,
-    ] {
-      assert!(given.contains(&advice), "{advice:?}");
-    }
+    let every = [
+      vec![APP],
+      vec![APP, OFF],
+      vec![OPTION],
+      vec![OPTION, OFF],
+      vec![OPTION, LINE],
+      vec![OPTION, OFF, LINE],
+      vec![OFF],
+      vec![OFF, LINE],
+      vec![LINE],
+    ];
+    let every = every.map(|steps| Vec::from_iter(steps.into_iter().map(|(words, _)| words)));
+    assert_eq!(given, BTreeSet::from(every));
   }
 
   /// What the state of a connection says: the choice in the app is enough.

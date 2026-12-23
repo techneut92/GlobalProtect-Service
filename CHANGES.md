@@ -1843,9 +1843,10 @@ openconnect, its only engine there, and says nothing of it:
 - **`crates/tunnel-types/src/engine.rs`:** the default of `Engine` is `Native` on
   Linux.
 - **`crates/tunnel-types/src/settings_file.rs`:** `Choice::advice`, the one rule
-  for an attempt that runs on openconnect: what its user or administrator can
-  change, the line for the log, and the engine to advise to a client. With
-  `native = off` a client gets none, as no choice in it would help.
+  for an attempt that runs on openconnect: everything that its user or
+  administrator has to change, the line for the log, and the engine to advise to
+  a client. With `native = off` a client gets none, as no choice in it would
+  help. `Requested` says whether a command line made the request.
 - **`crates/tunnel-types/src/testing.rs`** (new), under the feature `testing`:
   the ways to an engine with their advice, one table for the tests of
   tunnel-types, gpservice and gpclient. `apps/gpservice/tests/shipped_features.rs`

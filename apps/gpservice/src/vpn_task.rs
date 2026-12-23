@@ -141,6 +141,7 @@ impl TunnelSpec {
         TunnelEngine::Native => Engine::Native,
       }),
       rekey: options.rekey.map(rekey_policy),
+      command_line: false,
     };
     self.hip = options.hip;
     if options.reconnect_timeout_secs > 0 {

@@ -1813,9 +1813,9 @@ The choice holds for the whole attempt, through every gpservice-level reconnect.
 | the request | choose the native engine in the app | `Native` |
 | `--engine` | leave out the option; if the file gives this gateway openconnect too, also remove that line | gpclient has no state |
 | `engine` in the file | remove that line | `Native`: the app's choice goes before the file |
-| `native = off` in the file | none, but that this line keeps the machine on openconnect | `None`: no choice of a user changes it |
+| `native = off` in the file | remove that line; if a request, `--engine` or `engine` in the file would give openconnect without it, also the step of that row | `None`: no choice in the app changes it |
 
-There is no other way to openconnect on Linux: a gateway outside `gateways`, a bad `engine` and a file that is not trusted all give the default. Whoever does what the step says gets the native engine; a test tries it for every file and request. The log has it as a warning, once per attempt: not again for a reconnect, for the next gateway of automatic mode, or for a second tunnel of one `gpclient connect`. The line also asks to report it when the native engine does not work. On a system whose default is openconnect there is no other engine, so no advice either.
+There is no other way to openconnect on Linux: a gateway outside `gateways`, a bad `engine` and a file that is not trusted all give the default. Whoever does all that the line says gets the native engine, and no part of it can be left out; a test tries both for every file and request. The log has it as a warning, once per attempt: not again for a reconnect, for the next gateway of automatic mode, or for a second tunnel of one `gpclient connect`. The line also asks to report it when the native engine does not work. On a system whose default is openconnect there is no other engine, so no advice either.
 
 ### 4.7 When the engine cannot serve a gateway
 
@@ -2255,7 +2255,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 | `esp::lzo` | the decoder's cases one by one (literal runs, long lengths, each kind of back reference, the end marker); an output of exactly the limit and one byte more; input left over; a back reference before the start; a stream cut short at every byte, with what stands behind it; openconnect's results for the captured streams. Equality with the C oracle runs in tunnel-compare (§8.7) |
 | `codec::proxy` | CONNECT with and without a password, byte for byte; 200, 407 with each scheme and several at once, a second 407, other statuses, a body, `Connection: close`; SOCKS5 with each method, a refused password, each error code and address type, names and passwords over 255 bytes; answers split at every position; bytes after the answer kept for TLS |
 | `tunnel_types::proxy` | the URL forms of §3.19, user names and passwords in a URL refused; the lengths of both kinds; no reason and no `Debug` with anything of the URL or the login |
-| `tunnel_types::settings_file` | PR 10: `engine`, `gateways`, `rekey` and `native` with their bad values (§4.5); the trust checks; the resolution of §4.6 for each source, with `native = off` against the file's `engine` and against a request. PR 13: the advice of §4.6 for each way to an engine, and that following it gives the native engine; that following the one of §4.7 gives openconnect, also with a `gateways` line for other gateways. PR 11c: `proxy`, `proxy-credentials` with its trust checks, a `Debug` without a password |
+| `tunnel_types::settings_file` | PR 10: `engine`, `gateways`, `rekey` and `native` with their bad values (§4.5); the trust checks; the resolution of §4.6 for each source, with `native = off` against the file's `engine` and against a request. PR 13: the advice of §4.6 for each way to an engine, and that following all of it gives the native engine and a part of it does not; that following the one of §4.7 gives openconnect, also with a `gateways` line for other gateways. PR 11c: `proxy`, `proxy-credentials` with its trust checks, a `Debug` without a password |
 
 ### 8.3 L2: the core in virtual time
 

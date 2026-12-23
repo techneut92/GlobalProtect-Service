@@ -14,7 +14,7 @@ use log::warn;
 use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{
   Engine,
-  settings_file::{self, Advice, Choice, Requested, Source},
+  settings_file::{self, Advice, Choice, Requested},
 };
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
@@ -62,12 +62,9 @@ impl ConnectHandler<'_> {
     let requested = Requested {
       engine: self.args.engine.map(Engine::from),
       rekey: None,
+      command_line: true,
     };
-    let mut choice = settings.choose(gateway, requested);
-    if choice.engine_from == Source::Request {
-      choice.engine_from = Source::CommandLine;
-    }
-    choice
+    settings.choose(gateway, requested)
   }
 
   /// The advice for `choice`, once: a connect whose cached cookie gives no

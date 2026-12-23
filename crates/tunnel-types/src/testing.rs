@@ -21,18 +21,26 @@ pub struct Way {
 pub fn ways(host: &str) -> Vec<Way> {
   use Engine::{Native, Openconnect};
 
-  const IN_THE_APP: &str = "To change to the native engine, choose it in the app";
-  const OPTION: &str = "To change to the native engine, leave out --engine openconnect";
-  const OPTION_AND_LINE: &str = "To change to the native engine, leave out --engine openconnect and remove engine = \
-                                 openconnect from /etc/gpservice/tunnel.conf";
-  const LINE: &str = "To change to the native engine, remove engine = openconnect from /etc/gpservice/tunnel.conf";
-  const OFF: &str = "The line native = off in /etc/gpservice/tunnel.conf keeps this machine on it";
+  const IN_THE_APP: &str = "choose it in the app";
+  const IN_THE_APP_AND_OFF: &str = "choose it in the app and remove native = off from /etc/gpservice/tunnel.conf";
+  const OPTION: &str = "leave out --engine openconnect";
+  const OPTION_AND_LINE: &str =
+    "leave out --engine openconnect and remove engine = openconnect from /etc/gpservice/tunnel.conf";
+  const OPTION_AND_OFF: &str = "leave out --engine openconnect and remove native = off from /etc/gpservice/tunnel.conf";
+  const OPTION_AND_BOTH_LINES: &str = "leave out --engine openconnect and remove native = off and engine = \
+                                       openconnect from /etc/gpservice/tunnel.conf";
+  const LINE: &str = "remove engine = openconnect from /etc/gpservice/tunnel.conf";
+  const OFF: &str = "remove native = off from /etc/gpservice/tunnel.conf";
+  const BOTH_LINES: &str = "remove native = off and engine = openconnect from /etc/gpservice/tunnel.conf";
 
   let nothing = (Native, None, None);
   let asked = (Openconnect, Some([IN_THE_APP, OPTION]), Some(Native));
   let asked_twice = (Openconnect, Some([IN_THE_APP, OPTION_AND_LINE]), Some(Native));
   let in_the_file = (Openconnect, Some([LINE, LINE]), Some(Native));
   let off = (Openconnect, Some([OFF, OFF]), None);
+  let off_and_asked = (Openconnect, Some([IN_THE_APP_AND_OFF, OPTION_AND_OFF]), None);
+  let off_and_asked_twice = (Openconnect, Some([IN_THE_APP_AND_OFF, OPTION_AND_BOTH_LINES]), None);
+  let off_and_in_the_file = (Openconnect, Some([BOTH_LINES, BOTH_LINES]), None);
   let ways = [
     (None, None, nothing),
     (None, Some(Native), nothing),
@@ -63,9 +71,15 @@ pub fn ways(host: &str) -> Vec<Way> {
     (Some("engine = quantum"), None, nothing),
     (Some("native = off"), None, off),
     (Some("native = off"), Some(Native), off),
-    (Some("native = off"), Some(Openconnect), off),
+    (Some("native = off"), Some(Openconnect), off_and_asked),
     (Some("engine = native\nnative = off"), None, off),
-    (Some("engine = openconnect\nnative = off"), None, off),
+    (Some("engine = openconnect\nnative = off"), None, off_and_in_the_file),
+    (Some("engine = openconnect\nnative = off"), Some(Native), off),
+    (
+      Some("engine = openconnect\nnative = off"),
+      Some(Openconnect),
+      off_and_asked_twice,
+    ),
     (
       Some("engine = openconnect\ngateways = other.example.com\nnative = off"),
       None,
@@ -75,8 +89,8 @@ pub fn ways(host: &str) -> Vec<Way> {
   let warnings = |step: Option<&str>| {
     let warning = step.map(|step| {
       format!(
-        "openconnect will be removed soon as a tunnel engine. {step}. If the native engine does not work, report it \
-         at {}/issues",
+        "openconnect will be removed soon as a tunnel engine. To change to the native engine, {step}. If the native \
+         engine does not work, report it at {}/issues",
         env!("CARGO_PKG_HOMEPAGE")
       )
     });
