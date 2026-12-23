@@ -9,6 +9,7 @@ pkgbase = globalprotect-openconnect-dw
 	license = GPL-3.0-only
 	license = MIT
 	license = LGPL-2.1-only
+	license = LGPL-2.1-or-later
 	license = GPL-2.0-or-later
 	makedepends = git
 	makedepends = make

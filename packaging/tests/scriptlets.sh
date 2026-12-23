@@ -163,7 +163,7 @@ for pkgbuild in packaging/pkgbuild/PKGBUILD.in packaging/aur/*/PKGBUILD packagin
   grep -qF 'make install DESTDIR="$pkgdir" LICENSEDIR="/usr/share/licenses/$pkgname"' "$pkgbuild" ||
     fail "$pkgbuild does not install the licence texts for its own package name"
 done
-spdx='GPL-3.0-only MIT LGPL-2.1-only GPL-2.0-or-later'
+spdx='GPL-3.0-only MIT LGPL-2.1-only LGPL-2.1-or-later GPL-2.0-or-later'
 for id in $spdx; do
   grep -q "^License: .*$id" packaging/rpm/globalprotect-openconnect.spec.in || fail "the rpm License lacks $id"
   grep -q "^license=.*'$id'" packaging/pkgbuild/PKGBUILD.in || fail "PKGBUILD.in lacks $id"

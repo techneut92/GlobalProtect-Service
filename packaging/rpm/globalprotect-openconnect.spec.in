@@ -7,7 +7,7 @@ Release:        @REVISION@
 Summary:        GlobalProtect VPN backend (PKCS#11 fork) powered by OpenConnect
 Group:          Productivity/Networking/PPP
 
-License:        GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later
+License:        GPL-3.0-only AND MIT AND LGPL-2.1-only AND LGPL-2.1-or-later AND GPL-2.0-or-later
 URL:            https://github.com/techneut92/GlobalProtect-openconnect-dw
 Source:         @SOURCE@
 
