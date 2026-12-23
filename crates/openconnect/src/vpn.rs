@@ -12,7 +12,7 @@ use log::info;
 use crate::command::CommandPipe;
 use crate::ffi::{self, Command};
 use crate::tunnel::TunnelState;
-use crate::vpn_utils::{check_executable, find_csd_wrapper, find_vpnc_script};
+use crate::vpn_utils::{csd_wrapper, vpnc_script};
 use tunnel_types::{
   Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport, VpnSessionInfo, VpnSessionWarning,
 };
@@ -346,7 +346,7 @@ pub struct VpnError {
 }
 
 impl VpnError {
-  fn new(message: String) -> Self {
+  pub(crate) fn new(message: String) -> Self {
     Self { message }
   }
 }
@@ -596,33 +596,6 @@ impl VpnBuilder {
     self
   }
 
-  fn determine_script(&self) -> Result<&str, VpnError> {
-    match &self.script {
-      Some(script) => {
-        check_executable(script).map_err(|e| VpnError::new(e.to_string()))?;
-        Ok(script)
-      }
-      None => find_vpnc_script().ok_or_else(|| VpnError::new(String::from("Failed to find vpnc-script"))),
-    }
-  }
-
-  fn determine_csd_wrapper(&self) -> Result<Option<&str>, VpnError> {
-    if !self.hip {
-      return Ok(None);
-    }
-
-    match &self.csd_wrapper {
-      Some(csd_wrapper) if !csd_wrapper.is_empty() => {
-        check_executable(csd_wrapper).map_err(|e| VpnError::new(e.to_string()))?;
-        Ok(Some(csd_wrapper))
-      }
-      _ => {
-        let s = find_csd_wrapper().ok_or_else(|| VpnError::new(String::from("Failed to find csd wrapper")))?;
-        Ok(Some(s))
-      }
-    }
-  }
-
   pub fn build(self) -> Result<Vpn, VpnError> {
     if ![0, 4, 6].contains(&self.gateway_ip_family) {
       return Err(VpnError::new(format!(
@@ -639,8 +612,11 @@ impl VpnBuilder {
         "The gateway's name is longer than the 255 bytes of SOCKS5",
       )));
     }
-    let script = self.determine_script()?.to_owned();
-    let csd_wrapper = self.determine_csd_wrapper()?.map(|s| s.to_owned());
+    let script = vpnc_script(self.script.as_deref())?.to_owned();
+    let csd_wrapper = match self.hip {
+      true => Some(csd_wrapper(self.csd_wrapper.as_deref())?.to_owned()),
+      false => None,
+    };
     let csd_gid = match csd_wrapper {
       Some(_) => csd_group(self.csd_uid)?,
       None => 0,

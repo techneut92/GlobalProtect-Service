@@ -2,6 +2,8 @@ use std::{io, path::Path};
 
 use is_executable::IsExecutable;
 
+use crate::vpn::VpnError;
+
 const VPNC_SCRIPT_LOCATIONS: &[&str] = &[
   "/usr/libexec/gpclient/vpnc-script",
   "/usr/lib/gpclient/vpnc-script",
@@ -49,6 +51,28 @@ pub fn find_vpnc_script() -> Option<&'static str> {
 
 pub fn find_csd_wrapper() -> Option<&'static str> {
   find_executable(CSD_WRAPPER_LOCATIONS)
+}
+
+/// `script`, or the installed vpnc-script without one.
+pub fn vpnc_script(script: Option<&str>) -> Result<&str, VpnError> {
+  match script {
+    Some(script) => checked(script),
+    None => find_vpnc_script().ok_or_else(|| VpnError::new("Failed to find vpnc-script".into())),
+  }
+}
+
+/// The program that writes the HIP report: `wrapper`, or the installed one
+/// when it is absent or empty.
+pub fn csd_wrapper(wrapper: Option<&str>) -> Result<&str, VpnError> {
+  match wrapper {
+    Some(wrapper) if !wrapper.is_empty() => checked(wrapper),
+    _ => find_csd_wrapper().ok_or_else(|| VpnError::new("Failed to find csd wrapper".into())),
+  }
+}
+
+fn checked(file: &str) -> Result<&str, VpnError> {
+  check_executable(file).map_err(|err| VpnError::new(err.to_string()))?;
+  Ok(file)
 }
 
 /// If file exists, check if it is executable

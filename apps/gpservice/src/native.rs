@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpapi::utils::pkcs11::{Pkcs11Component, TokenErrorKind, pkcs11_attribute_names};
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel};
-use openconnect::{find_csd_wrapper, find_vpnc_script};
+use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
 
 use crate::guard::{self, Credential};
@@ -102,10 +102,7 @@ impl Openconnect for Builder {
 /// it, the errors included.
 pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
   let vetted = &spec.vetted;
-  let script = match &vetted.vpnc_script {
-    Some(script) => script,
-    None => find_vpnc_script().ok_or("Failed to find vpnc-script")?,
-  };
+  let script = vpnc_script(vetted.vpnc_script.as_deref()).map_err(|err| err.to_string())?;
   let network = Network::Device {
     interface: None,
     script: script.into(),
@@ -156,10 +153,7 @@ fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
     return Ok(None);
   }
   let vetted = &spec.vetted;
-  let program = match &vetted.csd_wrapper {
-    Some(wrapper) if !wrapper.is_empty() => wrapper,
-    _ => find_csd_wrapper().ok_or("Failed to find csd wrapper")?,
-  };
+  let program = csd_wrapper(vetted.csd_wrapper.as_deref()).map_err(|err| err.to_string())?;
   Ok(Some(HipWrapper {
     program: PathBuf::from(program),
     uid: vetted.uid,
