@@ -10,7 +10,7 @@ use std::{
   env,
   fs::{self, File},
   io::Write,
-  os::unix::fs::PermissionsExt,
+  os::unix::{fs::PermissionsExt, process::CommandExt},
   path::{Path, PathBuf},
   process::{Child, Command, Stdio},
   thread,
@@ -27,7 +27,8 @@ const LOCK_FILE: &str = "/var/run/gpclient.lock";
 const LONG: Duration = Duration::from_secs(60);
 
 /// In the place of the vpnc-script. The packaged one also changes the DNS
-/// servers, which no network namespace keeps to itself.
+/// servers, which no network namespace keeps to itself. The disconnect takes
+/// as long as there is a file `hold` beside it.
 const SCRIPT: &str = r#"#!/bin/sh
 set -e
 if [ "$reason" = connect ]; then
@@ -35,17 +36,29 @@ if [ "$reason" = connect ]; then
   ip addr add "$INTERNAL_IP4_ADDRESS/32" dev "$TUNDEV"
   ip route add 10.99.0.0/16 dev "$TUNDEV"
 fi
+if [ "$reason" = disconnect ]; then
+  : > "${0%/*}/disconnecting"
+  while [ -e "${0%/*}/hold" ]; do sleep 0.1; done
+fi
 echo "$reason" >> "${0%/*}/log"
 "#;
 
+/// The names in `/proc/self/net/dev`.
+fn interfaces(text: &str) -> impl Iterator<Item = &str> {
+  let names = text.lines().filter_map(|line| line.split_once(':'));
+  names.map(|(name, _)| name.trim())
+}
+
 /// Why the test must not run here. `asked` is the value of [`VARIABLE`],
 /// `own` and `first` are the network namespaces of this process and of the
-/// first one of the machine, and `routes` is `/proc/self/net/route`.
+/// first one of the machine, and `routes` and `devices` are
+/// `/proc/self/net/route` and `/proc/self/net/dev`.
 fn refusal(
   asked: Option<&str>,
   own: Option<&Path>,
   first: Option<&Path>,
   routes: Option<&str>,
+  devices: Option<&str>,
 ) -> Option<&'static str> {
   if asked != Some(TEST) {
     return Some("nobody asked for it by its name");
@@ -55,32 +68,54 @@ fn refusal(
     (Some(_), Some(_)) => return Some("this is the network of the machine"),
     _ => return Some("it is not known whose network this is"),
   }
-  match routes.map(|routes| routes.lines().count()) {
-    Some(1) => None,
-    Some(_) => Some("this network has routes"),
-    None => Some("the routes of this network are not known"),
+  let (Some(routes), Some(devices)) = (routes, devices) else {
+    return Some("it is not known what this network has");
+  };
+  // A network that never had a route does not even have the header.
+  if routes.lines().nth(1).is_some() {
+    return Some("this network has routes");
   }
+  if !interfaces(devices).eq(["lo"]) {
+    return Some("this network has more than a loopback interface");
+  }
+  None
 }
 
 #[test]
 fn the_test_runs_only_when_asked_and_in_a_network_of_its_own() {
   let (own, first) = (Path::new("net:[4026532000]"), Path::new("net:[4026531840]"));
+  let (own, first) = (Some(own), Some(first));
   let header = "Iface\tDestination\tGateway\n";
-  let used = "Iface\tDestination\tGateway\neth0\t00000000\t0100000A\n";
-  let (own, first, header) = (Some(own), Some(first), Some(header));
-  assert_eq!(refusal(Some(TEST), own, first, header), None);
-  for (asked, own, first, routes) in [
-    (None, own, first, header),
-    (Some("1"), own, first, header),
-    (Some(TEST), first, first, header),
-    (Some(TEST), None, first, header),
-    (Some(TEST), own, None, header),
-    (Some(TEST), own, first, Some(used)),
-    (Some(TEST), own, first, None),
-  ] {
-    let refused = refusal(asked, own, first, routes);
-    assert!(refused.is_some(), "{asked:?} {own:?} {first:?} {routes:?}");
+  let used = Some("Iface\tDestination\tGateway\neth0\t00000000\t0100000A\n");
+  let devices = "Inter-|   Receive  |  Transmit\n face |bytes    |bytes\n";
+  let lo = format!("{devices}    lo:       0       0\n");
+  let more = format!("{lo}  eth0:    1500       0\n");
+  let (none, lo, more) = (Some(devices), Some(lo.as_str()), Some(more.as_str()));
+  // A new network has no text at all, and once it had a route the header.
+  for routes in ["", header] {
+    assert_eq!(refusal(Some(TEST), own, first, Some(routes), lo), None, "{routes:?}");
   }
+  let header = Some(header);
+  for (asked, own, first, routes, devices) in [
+    (None, own, first, header, lo),
+    (Some("1"), own, first, header, lo),
+    (Some(TEST), first, first, header, lo),
+    (Some(TEST), None, first, header, lo),
+    (Some(TEST), own, None, header, lo),
+    (Some(TEST), own, first, used, lo),
+    (Some(TEST), own, first, None, lo),
+    (Some(TEST), own, first, header, more),
+    (Some(TEST), own, first, Some(""), more),
+    (Some(TEST), own, first, header, none),
+    (Some(TEST), own, first, header, Some("")),
+    (Some(TEST), own, first, header, None),
+  ] {
+    let refused = refusal(asked, own, first, routes, devices);
+    assert!(refused.is_some(), "{asked:?} {own:?} {first:?} {routes:?} {devices:?}");
+  }
+  // The kernel's own text reads as the one above.
+  let devices = fs::read_to_string("/proc/self/net/dev").unwrap();
+  assert!(interfaces(&devices).any(|name| name == "lo"), "{devices}");
 }
 
 fn write_program(path: &Path, text: &str) {
@@ -88,14 +123,18 @@ fn write_program(path: &Path, text: &str) {
   fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// With a program in the place of `ip`, so that nothing changes.
+/// With a program in the place of `ip`, so that nothing changes, and one in the
+/// place of `sleep`, which ends the wait of the disconnect.
 #[test]
 fn the_script_sets_the_interface_up_at_the_connect_alone() {
   let directory = tempfile::tempdir().unwrap();
   let path = |name: &str| directory.path().join(name);
   write_program(&path("script"), SCRIPT);
   write_program(&path("ip"), "#!/bin/sh\necho \"$*\" >> \"${0%/*}/calls\"\n");
+  write_program(&path("sleep"), "#!/bin/sh\n/bin/rm \"${0%/*}/hold\"\n");
+  fs::write(path("hold"), "").unwrap();
   for reason in ["pre-init", "connect", "disconnect"] {
+    assert!(path("hold").exists() && !path("disconnecting").exists(), "{reason}");
     let status = Command::new(path("script"))
       .env_clear()
       .env("PATH", directory.path())
@@ -109,6 +148,7 @@ fn the_script_sets_the_interface_up_at_the_connect_alone() {
       .unwrap();
     assert!(status.success(), "{reason}");
   }
+  assert!(!path("hold").exists() && path("disconnecting").exists());
   assert_eq!(
     fs::read_to_string(path("calls")).unwrap(),
     "link set dev gptest0 up mtu 1400\naddr add 10.0.0.2/32 dev gptest0\nroute add 10.99.0.0/16 dev gptest0\n"
@@ -132,10 +172,8 @@ fn run(program: &str, args: &[&str]) -> String {
 }
 
 fn has_interface() -> bool {
-  let interfaces = fs::read_to_string("/proc/self/net/dev").unwrap();
-  interfaces
-    .lines()
-    .any(|line| line.trim_start().starts_with(&format!("{INTERFACE}:")))
+  let devices = fs::read_to_string("/proc/self/net/dev").unwrap();
+  interfaces(&devices).any(|name| name == INTERFACE)
 }
 
 fn routes() -> String {
@@ -152,12 +190,14 @@ impl Client {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("script");
     write_program(&script, SCRIPT);
+    fs::write(directory.path().join("hold"), "").unwrap();
     let output = File::create(directory.path().join("output")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_gpclient"))
       .args(["--ignore-tls-errors", "connect", &gateway.url(), "--as-gateway"])
       .args(["--user", "jdoe", "--passwd-on-stdin"])
       .args(["--engine", engine, "--interface", INTERFACE, "--script"])
       .arg(script)
+      .process_group(0)
       .stdin(Stdio::piped())
       .stdout(output.try_clone().unwrap())
       .stderr(output)
@@ -169,6 +209,14 @@ impl Client {
 
   fn read(&self, name: &str) -> String {
     fs::read_to_string(self.directory.path().join(name)).unwrap_or_default()
+  }
+
+  /// What a Ctrl-C in a terminal does: an interrupt for the whole group.
+  fn interrupt(&self) {
+    let group = libc::pid_t::try_from(self.child.id()).unwrap();
+    // SAFETY: the group of the client that this test has started and not
+    // waited for.
+    assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
   }
 
   fn wait<T>(&mut self, what: &str, mut found: impl FnMut(&mut Self) -> Option<T>) -> T {
@@ -204,6 +252,7 @@ fn connect_over_a_tunnel_interface() {
     namespace("self").as_deref(),
     namespace("1").as_deref(),
     fs::read_to_string("/proc/self/net/route").ok().as_deref(),
+    fs::read_to_string("/proc/self/net/dev").ok().as_deref(),
   );
   if let Some(why) = refused {
     panic!("This test does not run here: {why}");
@@ -235,9 +284,13 @@ fn connect_over_a_tunnel_interface() {
       "{output}"
     );
 
-    // SAFETY: the client that this test has started and not waited for.
-    let sent = unsafe { libc::kill(client.child.id().try_into().unwrap(), libc::SIGINT) };
-    assert_eq!(sent, 0);
+    client.interrupt();
+    client.wait("the disconnect script", |client| {
+      client.directory.path().join("disconnecting").exists().then_some(())
+    });
+    // Another one stops neither the script nor what comes after it.
+    client.interrupt();
+    fs::remove_file(client.directory.path().join("hold")).unwrap();
     let status = client.wait("the end", |client| client.child.try_wait().unwrap());
     let output = client.read("output");
     assert!(status.success(), "{engine}: {output}");
