@@ -13,7 +13,11 @@ use urlencoding::encode;
 use crate::portal::PreloginBrowserMode;
 use crate::utils::host_utils;
 use crate::utils::redact::redact_pkcs11_pin;
-use crate::utils::request::{ClientCertificateData, create_identity, create_identity_from_bytes};
+use crate::utils::request::ClientCertificateData;
+#[cfg(not(windows))]
+use crate::utils::request::{create_identity, create_identity_from_bytes};
+#[cfg(windows)]
+use crate::utils::request::{openssl_identity, read_files};
 
 /// Client OS reported to the portal/gateway and carried in connect requests.
 #[derive(Debug, Serialize, Deserialize, Clone, Type, Default)]
@@ -454,6 +458,9 @@ fn client_builder(value: &GpParams, connect_timeout: Duration, timeout: Duration
     .user_agent(&value.user_agent);
   Ok(match &value.proxy {
     Some(proxy) => builder.proxy(client_proxy(proxy)?),
+    // Else reqwest takes the proxy of the Windows settings, which the tunnel
+    // knows nothing of.
+    None if cfg!(windows) => builder.no_proxy(),
     None => builder,
   })
 }
@@ -476,6 +483,46 @@ fn client_proxy(proxy: &Proxy) -> anyhow::Result<reqwest::Proxy> {
   })
 }
 
+/// The user of this process, whose token logins are not those of another.
+fn this_user() -> u32 {
+  #[cfg(unix)]
+  return uzers::get_effective_uid();
+  #[cfg(not(unix))]
+  0
+}
+
+/// Always with rustls: reqwest would take SChannel, which the tunnel does not
+/// have and whose errors nothing here knows.
+#[cfg(windows)]
+fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<Client> {
+  let builder = client_builder(value, connect_timeout, timeout)?;
+  Ok(builder.tls_backend_preconfigured(tls_config(value)?).build()?)
+}
+
+#[cfg(windows)]
+fn tls_config(value: &GpParams) -> anyhow::Result<rustls::ClientConfig> {
+  use crate::utils::pkcs11;
+
+  let password = value.key_password.as_deref();
+  let identity = if let Some(data) = value.certificate_data.as_ref() {
+    openssl_identity(data.certificate(), data.key(), password)?
+  } else if let Some(cert) = value.certificate.as_deref() {
+    let key = value.sslkey.as_deref();
+    if pkcs11::is_pkcs11_uri(cert) {
+      info!("Using PKCS#11 (smart-card) client certificate authentication...");
+      let user = value.pkcs11_user.unwrap_or_else(this_user);
+      return pkcs11::create_pkcs11_client_config(cert, key, password, user, value.ignore_tls_errors);
+    }
+    let (cert, key) = read_files(cert, key)?;
+    openssl_identity(&cert, key.as_deref(), password)?
+  } else {
+    return pkcs11::build_client_config_without_certificate(value.ignore_tls_errors);
+  };
+  info!("Using client certificate authentication...");
+  pkcs11::build_client_config(identity.certified_key()?, value.ignore_tls_errors)
+}
+
+#[cfg(not(windows))]
 fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<Client> {
   let mut builder = client_builder(value, connect_timeout, timeout)?;
 
@@ -490,7 +537,7 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
         cert,
         value.sslkey.as_deref(),
         value.key_password.as_deref(),
-        value.pkcs11_user.unwrap_or_else(uzers::get_effective_uid),
+        value.pkcs11_user.unwrap_or_else(this_user),
         value.ignore_tls_errors,
       )?;
       builder = builder.tls_backend_preconfigured(tls);

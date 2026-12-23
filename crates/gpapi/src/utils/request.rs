@@ -11,6 +11,16 @@ use pem::{Pem, parse_many};
 use reqwest::Identity;
 
 use super::pkcs11::issued;
+#[cfg(any(test, windows))]
+use {
+  openssl::error::ErrorStack,
+  rustls::{
+    crypto::ring::sign::any_supported_type,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    sign::CertifiedKey,
+  },
+  std::sync::Arc,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RequestIdentityError {
@@ -71,12 +81,16 @@ pub fn create_identity(cert: &str, key: Option<&str>, passphrase: Option<&str>) 
     );
   }
 
+  let (cert_data, key_data) = read_files(cert, key)?;
+  create_identity_from_bytes(&cert_data, key_data.as_deref(), passphrase)
+}
+
+pub(crate) fn read_files(cert: &str, key: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<Vec<u8>>)> {
   let cert_data = fs::read(cert).map_err(|err| anyhow::anyhow!("Failed to read certificate file: {}", err))?;
   let key_data = key
     .map(|key| fs::read(key).map_err(|err| anyhow::anyhow!("Failed to read key file: {}", err)))
     .transpose()?;
-
-  create_identity_from_bytes(&cert_data, key_data.as_deref(), passphrase)
+  Ok((cert_data, key_data))
 }
 
 /// The same identity from bytes: a PEM certificate with its key in the same
@@ -112,6 +126,24 @@ impl fmt::Debug for OpenSslIdentity {
     f.debug_struct("OpenSslIdentity")
       .field("chain_len", &self.chain.len())
       .finish_non_exhaustive()
+  }
+}
+
+#[cfg(any(test, windows))]
+impl OpenSslIdentity {
+  /// The same identity for rustls, which knows fewer keys than OpenSSL.
+  pub(crate) fn certified_key(&self) -> anyhow::Result<Arc<CertifiedKey>> {
+    let certificates = std::iter::once(&self.certificate)
+      .chain(&self.chain)
+      .map(|certificate| Ok(CertificateDer::from(certificate.to_der()?)))
+      .collect::<Result<_, ErrorStack>>()?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.private_key_to_pkcs8()?));
+    let key = any_supported_type(&key).map_err(|_| {
+      anyhow!(
+        "The private key is of a kind that cannot sign in here: use RSA with 2048 to 4096 bits, P-256, P-384 or Ed25519"
+      )
+    })?;
+    Ok(Arc::new(CertifiedKey::new(certificates, key)))
   }
 }
 
@@ -441,16 +473,42 @@ mod tests {
     .unwrap()
   }
 
-  #[test]
-  fn every_kind_of_key_file_signs_in_with_both_versions_and_its_chain() {
-    let password = "correct horse";
-    for key in [
+  /// The kinds of key that sign in on every system.
+  fn keys_of_rustls() -> Vec<PKey<Private>> {
+    vec![
       rsa(),
       ec(Nid::X9_62_PRIME256V1),
       ec(Nid::SECP384R1),
-      ec(Nid::SECP521R1),
       PKey::generate_ed25519().unwrap(),
-    ] {
+    ]
+  }
+
+  #[test]
+  fn rustls_gets_the_same_identity_or_says_which_keys_it_takes() {
+    let identity = |key: PKey<Private>| {
+      let chain = chain(key);
+      let key = chain.leaf.key.private_key_to_pem_pkcs8().unwrap();
+      let identity = openssl_identity(&chain.certificates(), Some(&key), None).unwrap();
+      (chain.expected(), identity.certified_key())
+    };
+    for key in keys_of_rustls() {
+      let (expected, certified) = identity(key);
+      let certified = certified.unwrap();
+      assert!(certified.cert.iter().map(|der| der.as_ref()).eq(&expected));
+      certified.keys_match().unwrap();
+    }
+    let refused = identity(ec(Nid::SECP521R1)).1.unwrap_err().to_string();
+    assert!(refused.contains("P-256, P-384"), "{refused}");
+  }
+
+  #[test]
+  fn every_kind_of_key_file_signs_in_with_both_versions_and_its_chain() {
+    let password = "correct horse";
+    let mut keys = keys_of_rustls();
+    if !cfg!(windows) {
+      keys.push(ec(Nid::SECP521R1));
+    }
+    for key in keys {
       let chain = chain(key);
       let certificates = chain.certificates();
       let key = &chain.leaf.key;

@@ -1,4 +1,6 @@
 pub mod auth;
+// For gpclient, and private through the modes of Unix.
+#[cfg(unix)]
 pub mod cookie_store;
 pub mod credential;
 pub mod error;

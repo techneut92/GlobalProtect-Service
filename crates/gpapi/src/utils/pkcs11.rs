@@ -417,6 +417,21 @@ impl ResolvesClientCert for StaticClientCertResolver {
   }
 }
 
+#[cfg(any(test, windows))]
+#[derive(Debug)]
+struct NoClientCert;
+
+#[cfg(any(test, windows))]
+impl ResolvesClientCert for NoClientCert {
+  fn resolve(&self, _root_hint_subjects: &[&[u8]], _sigschemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+    None
+  }
+
+  fn has_certs(&self) -> bool {
+    false
+  }
+}
+
 /// Server cert verifier that accepts everything (used when `ignore_tls_errors`).
 #[derive(Debug)]
 struct NoVerifier(Arc<rustls::crypto::CryptoProvider>);
@@ -737,8 +752,16 @@ pub fn protocol_versions(identity: &dyn ResolvesClientCert) -> &'static [&'stati
 /// Build a rustls `ClientConfig` presenting `certified` as the client cert.
 /// Shared by the PKCS#11 and the Windows-exec signers.
 pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_errors: bool) -> Result<ClientConfig> {
-  let resolver = Arc::new(StaticClientCertResolver { certified });
+  client_config(Arc::new(StaticClientCertResolver { certified }), ignore_tls_errors)
+}
 
+/// The same for a sign-in without a client certificate.
+#[cfg(any(test, windows))]
+pub(crate) fn build_client_config_without_certificate(ignore_tls_errors: bool) -> Result<ClientConfig> {
+  client_config(Arc::new(NoClientCert), ignore_tls_errors)
+}
+
+fn client_config(resolver: Arc<dyn ResolvesClientCert>, ignore_tls_errors: bool) -> Result<ClientConfig> {
   // ring has no post-quantum key exchange, but keeps aws-lc-sys out of the build
   #[allow(deprecated)]
   let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -747,7 +770,7 @@ pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_error
     .context("rustls protocol versions")?;
 
   let config = if ignore_tls_errors {
-    warn!("Ignoring TLS errors for the mTLS prelogin connection");
+    warn!("Ignoring TLS errors for the connection of the sign-in");
     builder
       .dangerous()
       .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)))
@@ -771,6 +794,12 @@ mod tests {
   use secrecy::ExposeSecret;
 
   use super::*;
+
+  #[test]
+  fn a_sign_in_without_a_certificate_offers_none() {
+    let config = build_client_config_without_certificate(true).unwrap();
+    assert!(!config.client_auth_cert_resolver.has_certs());
+  }
 
   fn token(serial: &str) -> TokenId {
     TokenId([

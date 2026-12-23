@@ -1377,6 +1377,11 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`crates/tunnel-types`:** the native engine is the default on Windows, the
   only one there. `windows/trusted_file.rs` (new): there is no settings file for
   the machine, and no text advises another engine.
+- **`crates/gpapi`:** every connection of the sign-in is TLS of rustls on Windows,
+  with the certificates that Windows trusts, and takes no proxy of the Windows
+  settings. A client certificate in a file works with RSA, P-256, P-384 and
+  Ed25519 keys there, not with P-521. OpenSSL, which reads the files, is built
+  from source for Windows.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `.cargo/config.toml` (new) links the C runtime of Windows statically.

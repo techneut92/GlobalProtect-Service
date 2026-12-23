@@ -320,6 +320,7 @@ mod tests {
   /// A server that answers the ClientHello with a TLS 1.2 ServerHello
   /// without the renegotiation_info extension, as a server without secure
   /// renegotiation does.
+  #[cfg(not(windows))]
   fn serve_legacy_renegotiation() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -352,12 +353,20 @@ mod tests {
 
   /// What a client that trusts `ca` gets from `https://vpn.test` at `address`.
   async fn request(address: SocketAddr, ca: &Issued, identity: Option<&Issued>) -> reqwest::Error {
-    let ca = reqwest::Certificate::from_pem(&ca.cert.to_pem().unwrap()).unwrap();
-    let mut client = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
       .no_proxy()
       .timeout(Duration::from_secs(10))
-      .add_root_certificate(ca)
       .resolve("vpn.test", address);
+    let url = format!("https://vpn.test:{}/", address.port());
+    let client = with_tls(client, ca, identity).build().unwrap();
+    client.get(url).send().await.unwrap_err()
+  }
+
+  /// The TLS of a sign-in, which is that of OpenSSL everywhere but on Windows.
+  #[cfg(not(windows))]
+  fn with_tls(client: reqwest::ClientBuilder, ca: &Issued, identity: Option<&Issued>) -> reqwest::ClientBuilder {
+    let ca = reqwest::Certificate::from_pem(&ca.cert.to_pem().unwrap()).unwrap();
+    let mut client = client.add_root_certificate(ca);
     if let Some(identity) = identity {
       let identity = reqwest::Identity::from_pkcs8_pem(
         &identity.cert.to_pem().unwrap(),
@@ -366,8 +375,31 @@ mod tests {
       .unwrap();
       client = client.identity(identity);
     }
-    let url = format!("https://vpn.test:{}/", address.port());
-    client.build().unwrap().get(url).send().await.unwrap_err()
+    client
+  }
+
+  #[cfg(windows)]
+  fn with_tls(client: reqwest::ClientBuilder, ca: &Issued, identity: Option<&Issued>) -> reqwest::ClientBuilder {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+    let certificate = |issued: &Issued| CertificateDer::from(issued.cert.to_der().unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate(ca)).unwrap();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_root_certificates(roots);
+    client.tls_backend_preconfigured(match identity {
+      Some(identity) => {
+        let key = PrivatePkcs8KeyDer::from(identity.key.private_key_to_pkcs8().unwrap());
+        config
+          .with_client_auth_cert(vec![certificate(identity)], key.into())
+          .unwrap()
+      }
+      None => config.with_no_client_auth(),
+    })
   }
 
   fn ca() -> Issued {
@@ -468,6 +500,8 @@ mod tests {
     }
   }
 
+  /// OpenSSL refuses it. rustls never negotiates again, and does not look.
+  #[cfg(not(windows))]
   #[tokio::test]
   async fn a_server_without_secure_renegotiation_is_told_apart() {
     let refused = request(serve_legacy_renegotiation(), &ca(), None).await;

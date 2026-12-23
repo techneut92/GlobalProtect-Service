@@ -206,17 +206,25 @@ mod tests {
     }
   }
 
-  /// Three tests whose client is the sign-in's, which looks for a proxy in the
-  /// environment.
+  /// Three tests whose client is the sign-in's.
+  const OF_THE_SIGN_IN: [&str; 3] = [
+    "gp_params::tests::a_preconfigured_rustls_client_reports_the_server_certificate",
+    "gp_params::tests::a_tls_handshake_that_gets_no_answer_times_out",
+    "gp_params::tests::a_request_that_gets_no_answer_times_out",
+  ];
+
+  /// There the variables stay for the test, and the client does not ask them.
+  #[cfg(windows)]
+  #[test]
+  fn the_sign_in_asks_no_proxy_of_this_machine() {
+    assert_eq!(connections_to_a_proxy_of_the_machine(&OF_THE_SIGN_IN), 0);
+  }
+
+  /// The client of the sign-in looks for a proxy in the environment.
   #[cfg(target_os = "linux")]
   #[test]
   fn no_test_uses_the_proxy_of_this_machine() {
-    let tests = [
-      "gp_params::tests::a_preconfigured_rustls_client_reports_the_server_certificate",
-      "gp_params::tests::a_tls_handshake_that_gets_no_answer_times_out",
-      "gp_params::tests::a_request_that_gets_no_answer_times_out",
-    ];
-    assert_eq!(connections_to_a_proxy_of_the_machine(&tests), 0);
+    assert_eq!(connections_to_a_proxy_of_the_machine(&OF_THE_SIGN_IN), 0);
     let control = ["testing::tests::a_client_uses_the_proxy_that_the_environment_names"];
     assert_eq!(connections_to_a_proxy_of_the_machine(&control), 1);
   }

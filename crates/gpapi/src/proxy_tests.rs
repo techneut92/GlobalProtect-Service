@@ -4,7 +4,7 @@
 use std::{
   io::Write,
   net::{SocketAddr, TcpListener, TcpStream},
-  os::unix::fs::PermissionsExt,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
   thread,
   time::Duration,
@@ -171,6 +171,25 @@ async fn login(gateway: &str, params: &GpParams, context: Option<&GatewayLoginCo
   }
 }
 
+/// A program in `directory` that writes a report.
+fn wrapper(directory: &Path) -> PathBuf {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wrapper = directory.join("wrapper");
+    std::fs::write(&wrapper, "#!/bin/sh\necho '<hip-report/>'\n").unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+  }
+  #[cfg(windows)]
+  {
+    let wrapper = directory.join("wrapper.cmd");
+    std::fs::write(&wrapper, "@echo ^<hip-report/^>\r\n").unwrap();
+    wrapper
+  }
+}
+
 /// Every request that this crate can make to `portal`, and their paths.
 async fn sign_in(portal: &Portal, params: &GpParams) -> Vec<&'static str> {
   let url = portal.url();
@@ -186,9 +205,8 @@ async fn sign_in(portal: &Portal, params: &GpParams) -> Vec<&'static str> {
   gateway_logout(&url, COOKIE, params).await.unwrap();
 
   let directory = tempfile::tempdir().unwrap();
-  let wrapper = directory.path().join("wrapper");
-  std::fs::write(&wrapper, "#!/bin/sh\necho '<hip-report/>'\n").unwrap();
-  std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+  let wrapper = wrapper(directory.path());
+
   hip_report(&url, COOKIE, wrapper.to_str().unwrap(), params)
     .await
     .unwrap();
@@ -286,15 +304,17 @@ async fn a_login_reports_no_address_that_was_looked_up_here() {
   }
 }
 
-/// The control finds the name of 127.0.0.1 in the file with the hosts.
+/// The control finds the name that this machine has for 127.0.0.1.
 #[tokio::test]
 async fn the_internal_gateways_are_not_looked_for_past_the_proxy() {
-  let config = "<policy><internal-host-detection><ip-address>127.0.0.1</ip-address><host>localhost</host>\
-    </internal-host-detection><gateways>\
+  let host = dns_lookup::lookup_addr(&"127.0.0.1".parse().unwrap()).unwrap();
+  let gateways = "</internal-host-detection><gateways>\
     <internal><list><entry name=\"internal.gp-proxy.test\"><description>Internal</description></entry></list></internal>\
     <external><list><entry name=\"external.gp-proxy.test\"><description>External</description></entry></list></external>\
     </gateways></policy>";
-  let portal = Portal::start(None, move |_| http_response("200 OK", config));
+  let detection = format!("<internal-host-detection><ip-address>127.0.0.1</ip-address><host>{host}</host>");
+  let config = format!("<policy>{detection}{gateways}");
+  let portal = Portal::start(None, move |_| http_response("200 OK", &config));
   let gateway = async |portal: &str, params: &GpParams| {
     let config = retrieve_config(portal, &password(), params).await.unwrap();
     let PortalConfigResult::Config(config) = config else {
@@ -373,7 +393,8 @@ async fn a_certificate_that_is_refused_through_the_proxy_is_the_portals() {
 }
 
 /// reqwest drops the certificate of the server behind an HTTP proxy, so that
-/// the tunnel gets no pin of it (§3.19). A change here is good news.
+/// the tunnel gets no pin of it (§3.19). With rustls, on Windows, it does so
+/// behind each proxy. A change here is good news.
 #[tokio::test]
 async fn only_socks5_leaves_the_certificate_of_the_gateway_to_the_tunnel() {
   let certificate = certificate();
@@ -381,7 +402,8 @@ async fn only_socks5_leaves_the_certificate_of_the_gateway_to_the_tunnel() {
     let portal = Portal::answering(Some(&certificate));
     let proxy = TestProxy::start(kind, None, portal.address, ProxyDoes::Connects);
     let session = login(&portal.url(), &through(proxy.setting(None)).build(), None).await;
-    assert_eq!(session.peer_cert_pin().is_some(), kind == ProxyKind::Socks5);
+    let left = kind == ProxyKind::Socks5 && !cfg!(windows);
+    assert_eq!(session.peer_cert_pin().is_some(), left, "{kind:?}");
   }
 }
 
