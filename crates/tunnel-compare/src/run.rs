@@ -529,7 +529,7 @@ fn run_until(
     attempt.on_reconnected(move || reconnects.lock().unwrap().push(start.elapsed()));
   }
 
-  let thread_name = format!("{}{} {seed}", logs::THREAD_PREFIX, scenario.name);
+  let thread_name = logs::thread_name(&format!("{} {seed}", scenario.name));
   let (done, ended) = mpsc::channel();
   let (tun_sender, tuns) = mpsc::channel::<(UnixDatagram, Option<UnixStream>)>();
   let stop_accepting = Arc::new(AtomicBool::new(false));

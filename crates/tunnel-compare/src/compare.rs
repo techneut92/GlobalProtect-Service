@@ -209,12 +209,14 @@ fn sequences(run: &Run) -> Vec<(f64, Vec<RequestKind>)> {
 /// What `of` gives of both runs, without the times. A thing that one client
 /// did in the last second before the disconnect, and the other had yet to do,
 /// is left out: openconnect counts in whole seconds, so its timers are up to a
-/// second early (design §3.17, row 5).
+/// second early (design §3.17, row 5). Where a client ended by itself, its last
+/// second is how it ended, and stays.
 fn agreed<T: PartialEq + Clone>(theirs: &Run, ours: &Run, of: fn(&Run) -> Vec<(f64, T)>) -> (Vec<T>, Vec<T>) {
   let last = |run: &Run| run.device.until.as_secs_f64() - 1.0..run.device.until.as_secs_f64();
   let bare = |items: &[(f64, T)]| items.iter().map(|(_, item)| item.clone()).collect::<Vec<T>>();
   let (mut theirs_all, mut ours_all) = (of(theirs), of(ours));
-  while theirs_all.len() != ours_all.len() {
+  let stopped = [theirs, ours].iter().all(|run| run.measures.end.is_none());
+  while stopped && theirs_all.len() != ours_all.len() {
     let (longer, run) = if theirs_all.len() > ours_all.len() {
       (&mut theirs_all, theirs)
     } else {
@@ -487,6 +489,9 @@ mod tests {
     assert_eq!(parts(&run), []);
     run.records.connections[1].accepted = secs(8.9);
     assert_eq!(parts(&run), [Part::Requests]);
+    run.records.connections[1].accepted = secs(9.5);
+    run.measures.end = Some(("Exited(-22)".to_owned(), secs(10.0)));
+    assert_eq!(parts(&run), [Part::Requests], "how a client ends is compared");
   }
 
   /// The end of the login counts from the start of each run.
