@@ -4,6 +4,9 @@
 
 ### Added
 
+- **A second tunnel engine, `native`,** chosen with `engine = native` in
+  `/etc/gpservice/tunnel.conf`. The default stays openconnect. The README
+  describes the file under "Tunnel engine".
 - **More smart cards can sign in to the portal and gateway:** those with an
   ECDSA key (P-256, P-384 or P-521) or an Ed25519 key, with a key that asks for
   the PIN at every signature (PIV slot 9c), without RSA-PSS (over TLS 1.2), and

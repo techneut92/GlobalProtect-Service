@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 9 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, and a proxy in front of the test gateway with openconnect's baseline through it) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 10 and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`) are implemented; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -476,7 +476,7 @@ impl Spec {
 }
 
 pub enum ClientCert {
-    Pkcs11 { uri: String, key_uri: Option<String>, uid: u32 },
+    Pkcs11 { uri: String, key_uri: Option<String>, pin: Option<String>, uid: u32 },
     File { cert: Vec<u8>, key: Option<Vec<u8>>, password: Option<String> },
 }
 
@@ -1141,7 +1141,7 @@ This ports `ssl_reconnect` (`oc/ssl.c:1308-1369`) and `do_reconnect` (`oc/gpst.c
 - When the token answers with `TokenErrorKind::PinIncorrect`, `PinLocked` or `PinRejected`, while the identity opens or during a signature, the `Tunnel` keeps the token's words. From then on nothing of it asks the token again: neither a later `connect()`, nor the background check, nor the logout. Signatures take turns under the same lock, so two handshakes at once give a wrong PIN once.
 - The attempt ends with `PinRefused` (-EKEYREJECTED), at the first setup and at a reconnect, without another try. The line with the token's words stays the last error line (§6.6).
 - A background HIP check that meets it counts as out of reach, and the tunnel goes on until the next connection it needs.
-- **gpservice** builds a new link for each rebuild (`vpn_task.rs:946-1004`), and with it a new `Tunnel`. PR 10 therefore has to treat this end as final, as `TokenGone`, or the rebuild would give the wrong PIN again.
+- **gpservice** builds a new link for each rebuild (`vpn_task.rs:946-1004`), and with it a new `Tunnel`, which would give the wrong PIN again. So it treats this end as final, as `TokenGone`: `Tunnel::refused_pin()`, not the code, tells it apart. The user reads that the PIN is wrong or that the card is locked, as after a refusal at the sign-in, and automatic mode gives the PIN to no other gateway.
 
 ### 3.13 Pause
 
@@ -1323,7 +1323,7 @@ Each difference has its own test. Nothing else may differ on the wire, or in tim
 | 42 | the certificate and its key can be on two tokens (`oc/gnutls.c:1247-1342`) | "no PKCS#11 token matching ..." before any login, when their URIs name two | the signer has one session and one login, and a card holds a certificate with its key |
 | 43 | one trial signature decides whether an RSA key can do PSS (`oc/gnutls.c:1899-1922`) | the word of the token decides, and a trial only when it gives none. If the token says it has PSS and refuses it, the handshake fails with a gateway that takes PSS | each trial can ask for a touch on the card, and the sign-in opens the card again for each of its requests |
 | 44 | through a proxy: a password that is never sent again once an HTTP proxy refused it, a cookie of the proxy that goes to the gateway, a host that the proxy names in place of the gateway, and more | the points X1 to X6 of §3.19 | faults of its proxy code; each has a run in the `proxy_*` rows (§8.5) |
-| 45 | a PIN that the token refuses fails the handshake like any other error, and the reconnects go on with it (GnuTLS, not checked) | `PinRefused` ends the attempt at once, and nothing of the same `Tunnel` gives the token a PIN again (§3.12) | a card locks after a few wrong PINs |
+| 45 | a PIN that the token refuses fails the handshake like any other error, and the reconnects go on with it (GnuTLS, not checked) | `PinRefused` ends the attempt at once, and nothing of the same `Tunnel` gives the token a PIN again; gpservice builds no other for it (§3.12) | a card locks after a few wrong PINs |
 | 46 | the last error line is "Failed to parse XML server response" after a getconfig without an address, behind "No IP address received. Aborting" (`oc/library.c:677-680`, `oc/gpst.c:326-331`), and "GlobalProtect IPv6 support is experimental. ..." after one with an IPv6 address until another error (`:795-799`) | "No IP address received. Aborting" stays the last error line; the line about IPv6 does not exist | the user sees that line when a session ends, and neither of openconnect's says why it did |
 | 47 | each `100 Continue` before an answer logs its status line, however many come (`oc/http.c:271-272`, `:388-390`) | only the first before each answer (§6.3) | a gateway can send them until the deadline of the request, and must not fill the log |
 
@@ -1654,7 +1654,7 @@ The events (`attempt.rs:106-137`) and traits (`:212-234`) of `attempt.rs` do not
    ```
 
    The trait keeps its name, `Openconnect`, so the diff stays small. Renaming it is a separate mechanical change. `VpnTunnel::with` (`vpn_task.rs:448`) stays as it is for the tests, which pass an `Engines` of fakes where they test the selection.
-5. **`native.rs`** (new, about 200 lines): `TunnelSpec` to `gpst::Spec` (§4.3), `impl Link for gpst::Tunnel` with one-line forwards as in `impl Link for Vpn` (`vpn_task.rs:231-271`), and `native::Builder`. `Link` gains `fn unsupported(&self) -> Option<String>`, with `None` as its default, so `Vpn` needs no change (§4.7). The orphan rule allows the impl, because `Link` is gpservice's trait. Under `cfg(test)`, `native::Builder` has a second constructor that takes a closure giving, per build, one end of a socketpair and the `gpst::TestHooks` (§2.8); it builds `Network::Injected` with them, so no gpservice test opens `/dev/net/tun`.
+5. **`native.rs`** (new, about 200 lines): `TunnelSpec` to `gpst::Spec` (§4.3), `impl Link for gpst::Tunnel` with one-line forwards as in `impl Link for Vpn` (`vpn_task.rs:231-271`), and `native::Builder`. `Link` gains `fn unsupported(&self) -> Option<String>`, with `None` as its default, so `Vpn` needs no change (§4.7), and in the same way `fn refused_pin(&self) -> Option<TokenErrorKind>` (§3.12). The orphan rule allows the impl, because `Link` is gpservice's trait. Under `cfg(test)`, `native::Builder` has a second constructor that takes a closure giving, per build, one end of a socketpair and the `gpst::TestHooks` (§2.8); it builds `Network::Injected` with them, so no gpservice test opens `/dev/net/tun`.
 6. **`tunnel_types::settings_file`** (new, about 200 lines with its tests): the reader of `tunnel.conf`, its trust checks and the resolution of §4.6, shared with gpclient (§4.11).
 7. **Neutral wording,** because the lines name the wrong program once the engine runs:
    - "Attempt {n}: openconnect cannot take the request: {err}" (`vpn_task.rs:471`) becomes "Attempt {n}: the {engine} tunnel cannot take the request: {err}";
@@ -1683,7 +1683,7 @@ The events (`attempt.rs:106-137`) and traits (`:212-234`) of `attempt.rs` do not
 |---|---|
 | `server`, `cookie` | `spec.gateway`, `spec.cookie.expose()` |
 | `user_agent`, `client_os`, `os_version`, `client_version`, `host_id` | the spec. Missing values take the openconnect crate's defaults |
-| `client_cert` | `vetted.certificate` (`apps/gpservice/src/guard.rs:527-571`): `Credential::Pkcs11(uri)` becomes `Pkcs11 { uri, key_uri: vetted.sslkey, uid: vetted.uid }`; `Credential::File(fd)` becomes `File`, with the bytes read from the sealed copy and `key_password` |
+| `client_cert` | `vetted.certificate` (`apps/gpservice/src/guard.rs:527-571`): `Credential::Pkcs11(uri)` becomes `Pkcs11 { uri, key_uri: vetted.sslkey, pin, uid: vetted.uid }`, where `pin` is `key_password` if the URI has no `pin-value`, as openconnect takes it; `Credential::File(fd)` becomes `File`, with the bytes read from the sealed copy and `key_password` |
 | `ignore_tls_errors`, `peer_cert_pin` | `vetted.ignore_tls_errors`, `spec.peer_cert_pin` |
 | `hip` | when `spec.hip`: `vetted.csd_wrapper`, else `openconnect::find_csd_wrapper()`, with `vetted.uid` |
 | `reconnect_timeout`, `mtu`, `disable_ipv6`, `no_esp`, `dpd`, `ip_family` | the spec's fields |
@@ -1751,9 +1751,9 @@ native = allowed
 PR 10 reads every key but `proxy`, which comes with PR 11c. Before PR 13 the first comment reads "openconnect (default) or native".
 
 - **Location.** `/etc/gpservice/` already holds trusted scripts (`apps/gpservice/src/guard.rs:41-48`). A file there survives package upgrades, needs root to change, needs no service restart, and needs no D-Bus or protocol change.
-- **Trust.** The file is used only when it is a regular file owned by root and not writable by group or others. It is opened with `O_NOFOLLOW`, is at most 4 KiB, and sits in a directory that meets the same ownership rules. Otherwise gpservice warns "Ignoring /etc/gpservice/tunnel.conf: <why>" and uses the defaults.
+- **Trust.** The file is used only when it is a regular file owned by root and not writable by group or others. It is opened with `O_NOFOLLOW`, is at most 4 KiB, and sits in a directory that meets the same ownership rules. Otherwise gpservice warns "Ignoring /etc/gpservice/tunnel.conf: <why>. None of its settings count, native = off included" and uses the defaults. A file that changes while it is read is refused too, and so is a symbolic link in the place of the file or of one of its directories.
 - **Format.** `key = value` lines, `#` comments, whitespace trimmed. An unknown key or a bad value is warned about and ignored. A bad `engine` therefore gives the default engine, and a bad `rekey`, such as `rekey = 5` or `rekey = soon`, the `openconnect` policy. A bad `proxy` is different: connecting without it would send traffic where the administrator did not want it, so the attempt fails with "Cannot use the proxy in /etc/gpservice/tunnel.conf: <why>" as its error line.
-- **Hosts** match the host part of the gateway address case-insensitively, through the parser of `host_port` (`vpn_task.rs:1160`).
+- **Hosts** match the host part of the gateway address case-insensitively, through the parser of `host_port`, which PR 10 moved from gpservice to `tunnel_types::address`.
 - **When it is read:** once per attempt, in `launch`, through `Host::engine_settings`. The `proxy` line is read before the sign-in instead, and the spec carries it, so both use the same one. A change takes effect at the next connection.
 - **Scope.** It applies to every attempt gpservice starts, the v5 `Connect` included, because both paths reach `launch`, and the engine needs nothing the v5 spec lacks. A v5 GUI signs in by itself, so there `proxy` covers the tunnel only. `gpclient connect` reads the same file (§4.11).
 - **Packaging.** No package ships the file; the README documents it.
@@ -1772,6 +1772,8 @@ spec.rekey  = the request's rekey policy, if any (the GUI's from phase 2 on)
               else file `rekey`, else RekeyPolicy::Openconnect
 log "Attempt {n}: tunnel engine {engine} (from {source}), rekey {policy} (from {source})"
 ```
+
+The log line leaves the rekey policy out for openconnect, which has its own.
 
 The choice holds for the whole attempt, through every gpservice-level reconnect. No failure of one engine starts the other: openconnect runs only where a user or an administrator chose it.
 
@@ -1879,8 +1881,8 @@ There is no release with the engine before stage 1 has passed, and none with the
 | Offline tarball (`make tarball OFFLINE=1`, COPR, PPA) | the vendored crates grow by about ten small crates; `--frozen` needs the lock committed in each pull request |
 
 - **Licence expression.** PR 10 is the first to link `esp/lzo.rs` into gpservice (§2.1). It adds `LGPL-2.1-or-later` to `License` in the rpm's spec, to `license` in `PKGBUILD.in`, `APKBUILD.in` and the AUR `PKGBUILD` and `.SRCINFO` files, and to the list in `packaging/tests/scriptlets.sh` that they are checked against. `packaging/deb/copyright` has its entry since PR 5b.
-- **No new system library.** A CI step compares the `NEEDED` entries of the release `gpservice` and `gpclient` with committed lists (§8.10).
-- **Size.** The engine and RustCrypto add an estimated few hundred KiB to the stripped LTO binary. PR 10 records the real number.
+- **No new system library.** CI compares the `NEEDED` entries of the `gpservice` and `gpclient` in the packages with committed lists (§8.10).
+- **Size.** The engine and RustCrypto add 711 KiB to the stripped LTO binary of gpservice (§8.10).
 - **aarch64.** AES and GHASH use the ARMv8 instructions through runtime detection.
 
 ### 4.11 `gpclient connect`
@@ -2467,6 +2469,9 @@ The existing `FakeLink` tests stay as they are. New tests:
 | `a_reconnect_the_engine_cannot_serve_ends_at_once` | a link that was up drops, and the rebuilt one ends that way: no further rebuild and no 600 s loop |
 | `the_native_engine_logs_out_only_after_its_main_loop` | gp-testgw counts `logout.esp`: a cancel during setup gives none from the engine; a cancel after `Up` gives one within 5 s |
 | `a_removed_smart_card_ends_the_native_reconnects_at_once` | a failing test signer and a `token_present` hook that says false (§2.8), with the `Host` fake's `token_present` false too: `SmartCardRemoved` without waiting for `reconnect_timeout` |
+| `a_refused_pin_reaches_the_card_once_in_an_attempt`, `a_pin_refused_while_the_tunnel_is_up_is_not_given_again` | a signer that counts its calls: the refused PIN reaches the card once over the whole attempt, at the first setup and at a reconnect, and the failure is the one of a wrong PIN |
+| `automatic_mode_gives_a_refused_pin_to_no_other_gateway` | the walk ends at the first gateway, with that failure |
+| `the_service_runs_the_native_engine_on_a_thread_of_its_own` | the attempt as gpservice starts it, on its multi-thread runtime, with a script and a HIP wrapper as processes, a resume and a disconnect |
 | `an_nlb_gateway_connects_on_the_native_engine` | the real engine, built by the test constructor, against gp-testgw's NLB mode: `Connected`, with the VIP in `ConnectedInfo` |
 | `the_proxy_reaches_the_sign_in_and_the_tunnel` (PR 11c) | the proxy of the file, for v6 and v5; a request's before the file's (PR 12); a bad `proxy` line fails the attempt before the sign-in; the reachability probe goes to the proxy; no route pin for a loopback proxy |
 | `a_failure_of_either_engine_maps_to_the_same_failure` | `ended_failure` gives the same `Failure` for the same scenario end on both engines |
@@ -2476,11 +2481,11 @@ The existing `FakeLink` tests stay as they are. New tests:
 
 ### 8.10 CI, packaging and build cost
 
-CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `packaging/tests` (`build.yaml:91-105`). The checks on the build are part of those, so they also run on a workstation and need no change to the workflow:
+CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `packaging/tests` (`build.yaml:91-105`). The checks on the build are part of those or beside them, so they also run on a workstation:
 
 - In `apps/gpservice/tests/shipped_features.rs`: `cargo tree -e normal,build,features` without `-p`, so over the default members gpclient, gpservice and gpauth together, as a package build takes them (§2.1), must show none of `openconnect/testing`, `gpst/testing` and `gpapi/test-support`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
 - In the same file: `cargo tree -e normal -p gpst-core` must show none of `tokio`, `rustls` and `openssl`, which the same command shows for gpst. `-e normal` leaves out dev-dependencies: gpst-core's tests use gp-testgw, which pulls in gpapi and with it tokio and rustls, and a plain `cargo tree` would show them.
-- In `packaging/tests/gpservice.sh`: `readelf -d` on the gpservice and gpclient binaries must list the `NEEDED` libraries of a committed list each.
+- `packaging/tests/needed.sh`, in the jobs that install the rpm and the deb: `readelf -d` on the installed gpservice and gpclient must list the libraries of `packaging/tests/needed/`. The names there have no version, since those differ between distributions (`libhogweed.so.6` and `.so.7`), and leave out the loader, which only aarch64 names. `libm` may be missing, as on musl, and `libxml2` too, which the packages link statically. The programs of all eight rpm, deb, Arch and Alpine packages of 1.7.1, for x86_64 and aarch64, pass with the same lists.
 - The existing Alpine, arm64 and Nix builds and `packaging/tests/gpservice.sh` must pass.
 
 **Build cost.** PR 5 and PR 10 record the compile time and peak memory of `gpservice`'s release build in the build container, before and after, together with the size of the stripped binary. A rise that the container cannot take blocks the pull request.
@@ -2495,7 +2500,14 @@ CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo
 | `gpservice`, after | 55.3 s, 230 crates | 0.78 GiB | 6,315,600 bytes |
 | `gpst-core` on its own | 3.1 s, 30 crates | 0.21 GiB | |
 
-gpservice does not link gpst-core yet. Of the crates the overrides name, only `sha2` 0.10 is in its graph, so before and after differ by noise. The container's own peak, page cache included, stayed at 7.5 to 7.6 GiB of its 12. PR 10 measures again once gpservice links the engine.
+gpservice did not link gpst-core then. Of the crates the overrides name, only `sha2` 0.10 is in its graph, so before and after differed by noise. The container's own peak, page cache included, stayed at 7.5 to 7.6 GiB of its 12. PR 10 measured again:
+
+| Release build, PR 10, 2026-12-23 | Time (cargo) | Peak memory, anonymous | Stripped size |
+|---|---|---|---|
+| `gpservice`, before (PR 8) | 54.3 s, 230 crates | 0.81 GiB | 6,366,512 bytes |
+| `gpservice`, after | 62 s, 244 crates | 0.77 GiB | 7,094,512 bytes |
+
+The engine adds no library to those that gpservice links to.
 
 Throughput, 1400-byte IPv4 packets, `cargo test -p gpst-core --release --test throughput -- --ignored --nocapture`:
 

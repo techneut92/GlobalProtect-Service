@@ -315,6 +315,42 @@ connection, a connected client or an authorised call.
   running; once the connection ends it exits within a minute. On rpm-ostree,
   the reboot into the new deployment starts the new version.
 
+### Tunnel engine
+
+GP Client has two tunnel engines: openconnect, the default, and its own
+engine, `native`. `native` is new; to try it, put `engine = native` in
+`/etc/gpservice/tunnel.conf` and connect again. No package ships the file, and
+without it nothing changes.
+
+```
+# openconnect (default) or native.
+engine = native
+# Optional: only for these gateways, separated by spaces. Without this line
+# the engine is for every gateway.
+gateways = vpn1.example.com vpn2.example.com
+```
+
+| Key | Values |
+| --- | --- |
+| `engine` | `openconnect` (default) or `native` |
+| `gateways` | The hosts that `engine` is for; other gateways use the default engine |
+| `rekey` | When `native` renews the tunnel's keys: `openconnect` (default, as openconnect does), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
+| `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine` says |
+
+- `gpservice` reads the file at the start of every connection. `gpclient
+  connect` does not use it and always runs openconnect.
+- **The file must be safe:** a regular file of at most 4 KiB, owned by root and
+  not writable by group or others, in directories for which the same holds, and
+  no symbolic link. Any other file is ignored as a whole, `native = off`
+  included, and the connection uses the default engine.
+- A line with an unknown key or a bad value is ignored; the others count.
+- The journal has a warning for everything that is ignored, and names the
+  engine of each connection and where the choice comes from:
+  `journalctl _COMM=gpservice | grep tunnel`.
+- There is no automatic switch. If `native` cannot serve a gateway, the
+  connection ends and the journal says why. To go back, remove the file or set
+  `engine = openconnect`, and connect again.
+
 ## Building from source
 
 ### CLI + backend

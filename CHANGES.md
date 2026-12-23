@@ -1680,6 +1680,33 @@ the engine yet:
   range gives no end of the login; and an answer logs its status line, of
   several `100 Continue` only the first.
 
+## 2026-12-23 - gpservice, the native engine (#86)
+
+Pull request 10 of `docs/native-tunnel.md`. openconnect stays the default, and
+nothing changes on a machine without `/etc/gpservice/tunnel.conf`:
+
+- **`crates/tunnel-types`:** `settings_file` reads that file, when it and its
+  directories are safe, and chooses the engine and the rekey policy of an
+  attempt. `host_port` moved here from gpservice.
+- **`apps/gpservice/src/native.rs`** (new): gpservice's spec as gpst takes it,
+  and gpst's `Tunnel` as one of gpservice's links.
+- **`apps/gpservice/src/vpn_task.rs`:** each attempt reads the file as it
+  starts, logs the engine and what chose it, and keeps that engine through its
+  reconnects. No reconnect follows an end for a PIN that the smart card
+  refused, or for something that the engine cannot serve. The lines that named
+  openconnect now name the tunnel.
+- **`apps/gpservice/src/auth_flow.rs`:** automatic mode does not take a refused
+  PIN to the next gateway.
+- **`crates/gpst`:** `Tunnel::refused_pin`, and the PIN beside the URI in
+  `ClientCert::Pkcs11`.
+- **`crates/gpst-core`:** the interval of the dead peer detection comes from
+  `Limits::dpd`, which was not read.
+- **`scripts/tunnel-watch.py`** (new) watches the tunnel of either engine
+  through the journal and the packet counters, with the secrets masked.
+- **`packaging`:** `tests/needed.sh` compares the libraries that gpservice and
+  gpclient link to with committed lists, and the licence expressions name
+  `LGPL-2.1-or-later`, of `crates/gpst-core/src/esp/lzo.rs`.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of
