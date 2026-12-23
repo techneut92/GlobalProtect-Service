@@ -1833,6 +1833,31 @@ minute before the gateway's `<timeout>`, is called `gateway`. It was called
 - **`crates/gp-testgw`, `crates/tunnel-compare`:** the row `rekey_policy_gateway`,
   with its baseline renamed and its measures as they were recorded.
 
+## 2026-12-23 - The native engine by default (#86)
+
+Pull request 13 of `docs/native-tunnel.md`. On Linux an attempt without a
+setting runs on the native engine, in gpservice and in `gpclient connect`, and
+the openconnect engine is deprecated. gpclient on other systems keeps
+openconnect, its only engine there, and says nothing of it:
+
+- **`crates/tunnel-types/src/engine.rs`:** the default of `Engine` is `Native` on
+  Linux.
+- **`crates/tunnel-types/src/settings_file.rs`:** `Choice::advice`, the one rule
+  for an attempt that runs on openconnect: what its user or administrator can
+  change, the line for the log, and the engine to advise to a client. With
+  `native = off` a client gets none, as no choice in it would help.
+- **`crates/tunnel-types/src/testing.rs`** (new), under the feature `testing`:
+  the ways to an engine with their advice, one table for the tests of
+  tunnel-types, gpservice and gpclient. `apps/gpservice/tests/shipped_features.rs`
+  keeps the feature out of a package.
+- **`apps/gpservice/src/vpn_task.rs`, `attempt.rs`:** the advice as one warning
+  in an attempt, and in `ConnectedInfo.advised_engine`.
+- **`apps/gpclient/src/connect.rs`, `connect/native.rs`:** the same warning, once
+  in a connect. The help of `--engine` names the new default.
+- **The message about a gateway that the native engine cannot serve** still says
+  to choose openconnect, the only way to connect then. The README asks to report
+  such a gateway.
+
 ### Third-party components
 
 This program is GPL-3.0-only, a fork of

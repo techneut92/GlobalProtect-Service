@@ -241,7 +241,7 @@ gateway login); pass `--as-gateway` to connect straight to a gateway.
 | `--hip [SCRIPT]` · `--hip-user <USER>` | Host Integrity Protection reporting |
 | `-s, --script <FILE>` · `-i, --interface <IFNAME>` · `-S, --script-tun` | Tunnel routing / device |
 | `-m, --mtu <N>` · `--disable-ipv6` · `--reconnect-timeout <SECS>` | Tunnel tuning |
-| `--engine <openconnect\|native>` | The [tunnel engine](#tunnel-engine), on Linux; without it `/etc/gpservice/tunnel.conf` decides |
+| `--engine <openconnect\|native>` | The [tunnel engine](#tunnel-engine), on Linux; without it `/etc/gpservice/tunnel.conf` decides, or else it is `native`. `openconnect` is deprecated |
 | `--os <Linux\|Windows\|Mac>` · `--os-version` · `--client-version` · `--user-agent` | Reported client identity; the client version defaults to the official client of the OS: 6.3.3-619 (Linux), 6.3.3-650 (Windows), 6.3.3-915 (Mac) |
 
 `gpclient disconnect [--wait <SECS>]` tears the tunnel down.
@@ -318,17 +318,27 @@ connection, a connected client or an authorised call.
 
 ### Tunnel engine
 
-GP Client has two tunnel engines: openconnect, the default, and its own
-engine, `native`. `native` is new; to try it, choose it in the connection
-settings of an identity, or put `engine = native` in
-`/etc/gpservice/tunnel.conf` for the whole machine, and connect again. On the
-command line it is `gpclient connect --engine native`. No package ships the
-file, and without any of these nothing changes. The app shows the choice, and
-the one for `rekey`, when the installed backend has it.
+On Linux, GP Client runs the tunnel on its own engine, `native`.
+
+**The openconnect engine is deprecated** and will be removed soon. If `native`
+does not work with your gateway, you can go back to openconnect for now:
+
+- choose openconnect in the connection settings of an identity,
+- put `engine = openconnect` in `/etc/gpservice/tunnel.conf`, for every
+  identity that makes no choice,
+- or use `gpclient connect --engine openconnect` on the command line.
+
+Then connect again, and please
+[report the gateway](https://github.com/techneut92/GlobalProtect-openconnect-dw/issues):
+once openconnect is gone, only `native` is left to connect with. While a
+connection runs on openconnect, the journal says so once, with what to change.
+
+No package ships the file. The app shows the choice of the engine, and the one
+for `rekey`, when the installed backend has it.
 
 ```
-# openconnect (default) or native.
-engine = native
+# native (default) or openconnect.
+engine = openconnect
 # Optional: only for these gateways, separated by spaces. Without this line
 # the engine is for every gateway.
 gateways = vpn1.example.com vpn2.example.com
@@ -336,7 +346,7 @@ gateways = vpn1.example.com vpn2.example.com
 
 | Key | Values |
 | --- | --- |
-| `engine` | `openconnect` (default) or `native` |
+| `engine` | `native` (default) or `openconnect` (deprecated) |
 | `gateways` | The hosts that `engine` is for; other gateways use the default engine |
 | `rekey` | When `native` renews the tunnel's keys: `gateway` (default, a minute before the gateway's interval is over), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
 | `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine`, the app or `--engine` says |
@@ -359,11 +369,9 @@ gateways = vpn1.example.com vpn2.example.com
   `journalctl _COMM=gpservice | grep tunnel`. `gpclient connect` prints the
   same lines.
 - There is no automatic switch. If `native` cannot serve a gateway, the
-  connection ends, and the app and the journal say why. To go back, choose
-  openconnect in the app and connect again. If the identity makes no choice, set
-  `engine = openconnect` in the file instead. `native = off` in the file does it
-  for the whole machine, whatever an identity chose. `gpclient connect` ends
-  with an error that says why; use `--engine openconnect` there.
+  connection ends, and the app and the journal say why. `gpclient connect` ends
+  with an error that says why. `native = off` in the file goes back to
+  openconnect for the whole machine, whatever an identity or `--engine` chose.
 
 ## Building from source
 

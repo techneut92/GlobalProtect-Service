@@ -4,13 +4,13 @@
 
 ### Added
 
-- **A second tunnel engine, `native`,** chosen with `engine = native` in
-  `/etc/gpservice/tunnel.conf`. The default stays openconnect. The README
-  describes the file under "Tunnel engine".
-- **`gpclient connect --engine native`** runs the command line's tunnel on that
-  engine too, on Linux. Without the option `gpclient connect` follows
-  `/etc/gpservice/tunnel.conf`, as the service does; without that file nothing
-  changes. If `native` cannot serve a gateway, the command fails and says why.
+- **A tunnel engine of its own, `native`,** beside openconnect. `engine` in
+  `/etc/gpservice/tunnel.conf` chooses between them. The README describes the
+  file under "Tunnel engine".
+- **`gpclient connect --engine`** chooses the engine for the command line's
+  tunnel, on Linux. Without the option `gpclient connect` follows
+  `/etc/gpservice/tunnel.conf`, as the service does, or else uses the default.
+  If `native` cannot serve a gateway, the command fails and says why.
 - **An identity can choose the engine and when `native` renews the keys,** in a
   GP Client that has these settings. They go before the file, but not before
   its `native = off`. The app can show which engine a connection runs on, and
@@ -32,9 +32,22 @@
 
 ### Changed
 
+- **The `native` tunnel engine is the default on Linux,** for the service and
+  for `gpclient connect`. To go back to openconnect, choose it in the app, set
+  `engine = openconnect` in `/etc/gpservice/tunnel.conf` if the app makes no
+  choice, or use `gpclient connect --engine openconnect`. There is no automatic
+  switch.
 - **The private key of a smart card is found by its certificate** when the URI
   gives a label that only the certificate has. With several keys on the card
   the one of the certificate is used, not the first.
+
+### Deprecated
+
+- **The openconnect tunnel engine will be removed soon** on Linux. A connection
+  that still runs on it logs a warning that says how to change to `native`, and
+  a newer GP Client can show that advice too. If `native` does not work with a
+  gateway, please
+  [report it](https://github.com/techneut92/GlobalProtect-openconnect-dw/issues).
 
 ### Fixed
 

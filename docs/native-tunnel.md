@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-Issue: #86. Status: PRs 1 to 10, 11a and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`, and in `gpclient connect`) are implemented, and so are the backend's part of PR 12 without the proxy, PR 12b and the first part of PR 11c, the sign-in through a proxy; the rest is design. Every new crate is licensed GPL-3.0-only.
+Issue: #86. Status: PRs 1 to 10, 11a and 11b of §9 (`crates/tunnel-types`, `crates/gp-testgw`, `crates/tunnel-compare` with openconnect's baseline, the golden vectors and the C oracles, those of NLB included, the codecs, settings and script environment of `crates/gpst-core` with `fuzz/`, and its ESP: security associations, replay window, probes, health and LZO, and the core over ESP and TLS, with the HIP check and the rekey beside the tunnel and with NLB, and its virtual-time harness, gpapi's client identities, the driver `crates/gpst`, its comparison with openconnect, a proxy in front of the test gateway with openconnect's baseline through it, and the engine in gpservice, chosen in `tunnel.conf`, and in `gpclient connect`) are implemented, and so are the backend's part of PR 12 without the proxy, PR 12b, PR 13 and the first part of PR 11c, the sign-in through a proxy; the rest is design. Every new crate is licensed GPL-3.0-only.
 
 **Conventions.**
 
@@ -26,7 +26,7 @@ The engine runs the GlobalProtect tunnel of a gateway session in Rust, starting 
 - ESP over UDP;
 - the rekey, the reconnect and the logout.
 
-The engine is the tunnel engine of gpservice and gpclient on Linux. libopenconnect stays available as an explicit choice (§4.5). The default moves to the engine in the last pull request of the plan (PR 13, §9), after the real-gateway stage. gpservice picks one of the two per attempt, behind the seam it already has: the `Link` trait (`apps/gpservice/src/vpn_task.rs:215-229`) and the builder trait `Openconnect` (`:274-285`).
+The engine is the tunnel engine of gpservice and gpclient on Linux. The default moves to the engine in the last pull request of the plan (PR 13, §9), after the real-gateway stage. From then on libopenconnect is deprecated: an explicit choice (§4.5) until it is removed (§4.9, stage 5). gpservice picks one of the two per attempt, behind the seam it already has: the `Link` trait (`apps/gpservice/src/vpn_task.rs:215-229`) and the builder trait `Openconnect` (`:274-285`).
 
 It exists for two reasons. The tunnel's behaviour then lives in Rust that the project controls, instead of in patches against C. And every rule becomes testable without root and without a gateway.
 
@@ -578,7 +578,8 @@ The schemes on offer come from what the token says of each mechanism the signer 
 - `configuration::build`: settings to a `Configuration`, within the openconnect crate's budget of 1024 bytes per text, 256 entries and 16 KiB in total (`crates/openconnect/src/ffi/tunnel.rs:57-62`). It includes a Rust port of the route normalisation of `vpn_split_route` (`crates/openconnect/src/ffi/vpn.c:207-261`). The C function stays for openconnect. A differential test in tunnel-compare proves that both give the same routes. It reaches the C through `openconnect::testing::split_route`, a public wrapper over the private `ffi::tunnel::split_route` (`crates/openconnect/src/ffi/tunnel.rs:134-152`) that the openconnect crate's `testing` feature adds in PR 2; the crate's `ffi` module stays private (`crates/openconnect/src/lib.rs:2`).
 - `Engine { Openconnect, Native }` and `RekeyPolicy` (§3.11), which gpservice, gpclient and gpst share. `Engine::default()` is the engine of an attempt without a setting, in one place: `Openconnect` until PR 13, then `Native` on Linux and `Openconnect` elsewhere.
 - `Proxy` (§3.19), with a redacted `Debug` and a password zeroized on drop, and `proxy_credentials`, the reader of the file with its user name and password. gpapi takes the same type.
-- `settings_file` (PR 10): the reader of `tunnel.conf` with its trust checks (§4.5), over std and libc. gpservice and gpclient read the file through it. The checks are in `trusted_file` since PR 11c-1, which the reader of the credentials shares.
+- `settings_file` (PR 10): the reader of `tunnel.conf` with its trust checks (§4.5), over std and libc. gpservice and gpclient read the file through it. The checks are in `trusted_file` since PR 11c-1, which the reader of the credentials shares. `Choice::advice` (PR 13) is the one rule for the advice to leave openconnect (§4.6).
+- `testing` (PR 13), under the feature `testing`: the table of the ways to an engine, which the tests of this crate, gpservice and gpclient share.
 
 **Stays in the openconnect crate:**
 
@@ -1648,7 +1649,7 @@ A URL with a user name or password in it is refused in every place, with a line 
 
 ### 4.1 What changes in gpservice
 
-The traits of `attempt.rs` (`:212-234`) do not change, and neither does `sleep_monitor.rs`. `attempt.rs` itself changes in two places, both in PR 12: the entry it adds for a skipped gateway has the reason of §4.7 (`:1028-1031`), and `TunnelUp` (`:116-121`) names the engine of its tunnel, from which `ConnectedInfo.engine` comes.
+The traits of `attempt.rs` (`:212-234`) do not change, and neither does `sleep_monitor.rs`. `attempt.rs` itself changes in two places, both in PR 12: the entry it adds for a skipped gateway has the reason of §4.7 (`:1028-1031`), and `TunnelUp` (`:116-121`) names the engine of its tunnel, from which `ConnectedInfo.engine` comes. PR 13 adds the engine to change to, for `ConnectedInfo.advised_engine`.
 
 PR 10 changes these files beside `vpn_task.rs`:
 
@@ -1759,7 +1760,7 @@ The L5 test `the_spec_reaches_the_chosen_engine` holds `vpn_builder` (`vpn_task.
 The first switch needs no protocol change. The file is optional; without it every tunnel uses the default engine: openconnect until PR 13, the native engine from then on (§4.9).
 
 ```
-# Tunnel engine: native (default) or openconnect.
+# Tunnel engine: native (default) or openconnect (deprecated).
 engine = openconnect
 # Optional: the gateway hosts the engine setting applies to, space-separated.
 # Absent: every gateway. Other gateways use the default engine.
@@ -1805,9 +1806,20 @@ The log line leaves the rekey policy out for openconnect, which has its own.
 
 The choice holds for the whole attempt, through every gpservice-level reconnect. No failure of one engine starts the other: openconnect runs only where a user or an administrator chose it.
 
+**The advice to leave openconnect** (PR 13). `Choice::advice` decides it from the resolved choice, for gpservice and gpclient alike:
+
+| openconnect comes from | The step in the log | `ConnectedInfo.advised_engine` |
+|---|---|---|
+| the request | choose the native engine in the app | `Native` |
+| `--engine` | leave out the option; if the file gives this gateway openconnect too, also remove that line | gpclient has no state |
+| `engine` in the file | remove that line | `Native`: the app's choice goes before the file |
+| `native = off` in the file | none, but that this line keeps the machine on openconnect | `None`: no choice of a user changes it |
+
+There is no other way to openconnect on Linux: a gateway outside `gateways`, a bad `engine` and a file that is not trusted all give the default. Whoever does what the step says gets the native engine; a test tries it for every file and request. The log has it as a warning, once per attempt: not again for a reconnect, for the next gateway of automatic mode, or for a second tunnel of one `gpclient connect`. The line also asks to report it when the native engine does not work. On a system whose default is openconnect there is no other engine, so no advice either.
+
 ### 4.7 When the engine cannot serve a gateway
 
-There is no fallback to openconnect. The engine serves what openconnect serves here (§3.20), so this end should never come up. When it does, the attempt ends at once, and the user reads why and what to do.
+There is no fallback to openconnect. The engine serves what openconnect serves here (§3.20), so this end should never come up. When it does, the attempt ends at once, and the user reads why and what to do. That stays the choice of openconnect until its removal (§4.9, stage 5), as nothing else connects then. The README asks to report such a gateway.
 
 **The causes.** Every other failure, a TLS one included, keeps its own class, so a gateway that is down or refuses the session never gives this advice.
 
@@ -1860,7 +1872,7 @@ pub struct TunnelOptions {
     #[serde(default)] pub rekey: Option<TunnelRekey>,     // None: the file's, if any (§4.6)
 }
 pub struct Target { /* the 1.7.0 fields */ #[serde(default)] pub proxy: Option<ProxyOptions> }   // None: the file's, if any (§3.19)
-pub struct ConnectedInfo { /* the 1.7.0 fields */ #[serde(default)] pub engine: Option<TunnelEngine>, #[serde(default)] pub advised_engine: Option<TunnelEngine> }   // advised_engine: None until a later PR fills it
+pub struct ConnectedInfo { /* the 1.7.0 fields */ #[serde(default)] pub engine: Option<TunnelEngine>, #[serde(default)] pub advised_engine: Option<TunnelEngine> }   // advised_engine: §4.6, from PR 13 on
 pub struct Failure { /* the 1.7.0 fields */ #[serde(default)] pub unsupported: Option<String> }   // §4.7
 pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsupported: Option<String> }   // §4.7
 ```
@@ -1872,13 +1884,14 @@ pub struct SkippedGateway { /* the 1.7.0 fields */ #[serde(default)] pub unsuppo
 - On the wire it works both ways. A GUI that does not know the field omits it, which reads as `None`. A 1.7 backend ignores the field, because no type has `deny_unknown_fields` (`gp-protocol-1.7.0/src/auth.rs:106-125`).
 - In source it breaks struct-literal construction of `Target`, `TunnelOptions`, `ConnectedInfo`, `Failure` and `SkippedGateway`. So the backend's pin (`Cargo.toml:20`, `gp-protocol = "=1.7.0"`) and the GUI's pin move to `=1.8.0` together, and each construction site gets the field.
 
-**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine` and both `unsupported` fields. A request's proxy goes before the file's, and so does its rekey policy. `Seconds` outside 60 to 86400 is warned about and gives the `gateway` policy, also when the file has another one: the identity asked for something else than the file. An engine or a policy that the backend does not know, from a later GUI, is refused with `InvalidRequest`, never replaced by the default. So is a `Probe` or `ConnectAuth` that names a proxy, by `guard::vet_target`, until PR 11c: a connection past the proxy would send traffic where it was not wanted. The refusal repeats nothing of the proxy.
+**The backend** reads `TunnelOptions.engine` into the spec through `with_options` (`vpn_task.rs:120-134`), applies the precedence of §4.6 (kill switch, then request, then file, then the default), and fills `ConnectedInfo.engine`, both `unsupported` fields and, from PR 13 on, `ConnectedInfo.advised_engine` (§4.6). A v5 state has none of them, and a 1.7 GUI ignores them. A request's proxy goes before the file's, and so does its rekey policy. `Seconds` outside 60 to 86400 is warned about and gives the `gateway` policy, also when the file has another one: the identity asked for something else than the file. An engine or a policy that the backend does not know, from a later GUI, is refused with `InvalidRequest`, never replaced by the default. So is a `Probe` or `ConnectAuth` that names a proxy, by `guard::vet_target`, until PR 11c: a connection past the proxy would send traffic where it was not wanted. The refusal repeats nothing of the proxy.
 
 **The GUI** (gp-client, a pull request in that repository) gets, in one pull request:
 
 - "Tunnel engine: default / native / openconnect" in the connection settings of an identity, where the default sends no value. It shows the option only when the backend lists `tunnelEngine`, and it shows the running engine in the connection details;
 - the rekey policy beside it: "default / as the gateway says / at the session's lifetime / every N minutes / off", from 1 to 1440 minutes, where the default sends no value. Only the native engine uses it, so it is off while the identity asks for openconnect, and a line under it says so;
 - the warning of §4.7, in each of its languages, in the window and as a notification, and the notice for a gateway that automatic mode skipped for such a reason;
+- the notice for a connection whose `advised_engine` names an engine, in each of its languages: that openconnect will be removed soon, to choose the native engine in the settings, and to report it when that does not work. It comes with the release of stage 4 (§4.9), not with the rest;
 - a proxy field in the same settings, with the password beside the identity's other secrets, and the proxy for its sign-in window (§3.19). The field shows when the backend lists `proxy`, or when the identity has a proxy. An identity with a proxy does not connect through a backend that does not list it, which would connect past the proxy: the attempt ends before the first call, with a text that says to update the backend.
 
 The rekey policy started as a diagnostic for #85, and an identity can set it too, like the engine. If one policy proves better for everyone, it also becomes the engine's default.
@@ -1891,13 +1904,14 @@ The rekey policy started as a diagnostic for #85, and an identity can set it too
 | 1 | The maintainer's own thorough test of that build on a real gateway, and the #85 runs (§8.11) | `engine = openconnect` and reconnect, or the last release |
 | 2 | The first release with the engine, the new PKCS#11 signer and the proxy support. openconnect stays the default, and the release notes announce the file switch, for users who want to try the engine | per user: the file; per gateway: `gateways`; per machine: `native = off` |
 | 3 | gp-protocol 1.8.0, the backend release that reads it, and the GUI release with the warning, the engine option, the rekey policy and the proxy field (PR 12) | per identity in the GUI; per machine with `native = off` |
-| 4 | The native engine becomes the default (PR 13), only when all of these hold: stage 1 passed on a real gateway, with daily use of the engine and no problem line openconnect lacks; the L4 matrix green on the release commit; #85 explained, or the engine at least equal there; the GUI of stage 3 released. openconnect stays available as a choice | `engine = openconnect` in the file, or the GUI option |
+| 4 | The native engine becomes the default (PR 13), only when all of these hold: stage 1 passed on a real gateway, with daily use of the engine and no problem line openconnect lacks; the L4 matrix green on the release commit; #85 explained, or the engine at least equal there; the GUI of stage 3 released. In the same step openconnect becomes deprecated: an attempt that runs on it logs a warning, and the GUI shows a notice (§4.6, §4.8) | for now, `engine = openconnect` in the file, `--engine openconnect`, or the GUI option |
+| 5 | openconnect is removed (#115), one to two months after the release of stage 4, only when both of these hold: no gateway is known that only openconnect serves; and it is decided what gpclient does on macOS and Windows, which have no other engine. With it go `Engine`, `engine`, `gateways` and `native` in the file, `--engine`, and the advice of §4.6 and §4.7 | the last release with openconnect |
 
 There is no release with the engine before stage 1 has passed, and none with the new default before stage 4. PR 7 (the PKCS#11 signer) and PR 11c (the sign-in's HTTP client) change the sign-in for every user, whichever engine runs, so they wait for stage 1 as well. A fix that cannot wait is released from a branch off the last release tag, without PR 7 and what follows it. The changes to `README.md` and `changelog.md`, which users see from stage 2 on:
 
 - **PR 10,** README, under a heading "Tunnel engine": the file, its keys and the trust rules of §4.5, and "GP Client has two tunnel engines: openconnect, the default, and its own engine, `native`. `native` is new; to try it, put `engine = native` in `/etc/gpservice/tunnel.conf` and connect again." Changelog, Added: "A second tunnel engine, `native`, chosen with `engine = native` in `/etc/gpservice/tunnel.conf`. The default stays openconnect."
 - **PRs 11a and 11c** add a line each under Added: `gpclient connect --engine`, and the proxy setting for both engines.
-- **PR 13,** README: "GP Client uses its own tunnel engine. The openconnect engine stays available: choose it in the app, or, for an identity that makes no choice, with `engine = openconnect` in `/etc/gpservice/tunnel.conf`. There is no automatic switch: if the native engine cannot serve a gateway, the connection ends with a message that says so." Changelog, Changed: "The native tunnel engine is now the default. To go back to openconnect, choose it in the app, or set `engine = openconnect` in `/etc/gpservice/tunnel.conf` if the app makes no choice."
+- **PR 13,** README: the native engine is the default; openconnect is deprecated and will be removed soon; how to go back for now, in the app, in the file and with `--engine`; and to report a gateway that `native` does not work with, with a link to the issues. There is no automatic switch. Changelog, Changed: the new default and the way back; Deprecated: the openconnect engine.
 
 ### 4.10 Packaging
 
@@ -1917,7 +1931,7 @@ There is no release with the engine before stage 1 has passed, and none with the
 
 `gpclient connect` runs its tunnel in its own process, through the openconnect crate (`apps/gpclient/src/connect.rs:646-762`). On Linux it gets the engine too, in PR 11a; on macOS and Windows it keeps openconnect.
 
-- **The choice:** `--engine native|openconnect`, else the file of §4.5 with the resolution of §4.6, else the default. `native = off` in the file overrides the option, as it overrides a request in gpservice. The log line is gpservice's, "Tunnel engine native (from the command line), rekey gateway (from the default)". There is no option for `rekey`; the file's applies.
+- **The choice:** `--engine native|openconnect`, else the file of §4.5 with the resolution of §4.6, else the default. `native = off` in the file overrides the option, as it overrides a request in gpservice. The log line is gpservice's, "Tunnel engine native (from the command line), rekey gateway (from the default)". There is no option for `rekey`; the file's applies. A connect that runs on openconnect logs the advice of §4.6 once. The option, the file and the advice exist on Linux only.
 - **The options** it passes to openconnect today all reach `gpst::Spec`. `--interface` gives `Network::Device { interface }`, and `--script-tun` with `--script` gives `Network::Script` (§5.1). `--csd-wrapper`, `--hip`, `--hip-user`, `--mtu`, `--force-dpd`, `--no-dtls`, `--disable-ipv6`, `--reconnect-timeout`, `--os` and the certificate options map as in §4.3. An option that the engine has no use for gives a warning with the reason: `--interface` with `--script-tun`, `--no-xmlpost`, a `winsign:` certificate, a key without a certificate, `--hip-user` without `--hip`, and an `--mtu` below 576. Both engines raise such an MTU to 576 (`crates/openconnect/src/ffi/vpn.c:477-480`), but only the native path says so.
 - **The PIN:** `--key-password` goes before a `pin-value` in the URI, the reverse of §4.3, because gpclient's sign-in opened the card with it. The session extension logs in to the card beside the tunnel. A PIN that the card refuses there reaches the tunnel through `Tunnel::refuse_pin`, and one it refuses to the tunnel stops the extension, so neither gives it again.
 - **The ends:** today only a refused certificate becomes an error, and every other end returns success (`connect.rs:756-759`). An end that §4.7 describes becomes an error with its line. The line ends in "To connect, use --engine openconnect, or set engine = openconnect in /etc/gpservice/tunnel.conf and leave out --engine", since gpclient has no app. gpclient then logs the session out, as gpservice does, and signs in no second time. The rest stays as it is, for both engines.
@@ -2080,6 +2094,7 @@ Lines that are artefacts of openconnect's C or of GnuTLS get the engine's own te
   The SPIs are public header values, not secrets. P0020's two failure lines stay as they are. The new line gives the drop counts for every SA, not only for failed ones, so a long watch log shows silent drops before a failure. A datagram that did not leave, because the socket refused it or did not open, counts as a send error and not as sent. That holds for the last ones of an SA too: the core writes the line when the driver takes it, behind those datagrams.
 - **Rekey policy** after each configuration, and each rekey with its count, policy, reason, session age and time since the last one, at info; both lines are in §3.11.
 - **gpservice:** "Attempt {n}: tunnel engine {engine} (from {source}), rekey {policy}" (info).
+- **An attempt on openconnect,** of gpservice and of gpclient (PR 13): "openconnect will be removed soon as a tunnel engine. {step}. If the native engine does not work, report it at {issues}" (warning), with the steps of §4.6.
 - **When the engine cannot serve the gateway:** the error line of §4.7.
 - **Proxy:** "A proxy is set, so ESP is off and the tunnel runs over TLS" (info) and the refusals of §3.19 (error).
 - **The vpnc-script still runs** (§5.3).
@@ -2240,7 +2255,7 @@ Each row names the tests a module must have; the source in parentheses is what t
 | `esp::lzo` | the decoder's cases one by one (literal runs, long lengths, each kind of back reference, the end marker); an output of exactly the limit and one byte more; input left over; a back reference before the start; a stream cut short at every byte, with what stands behind it; openconnect's results for the captured streams. Equality with the C oracle runs in tunnel-compare (§8.7) |
 | `codec::proxy` | CONNECT with and without a password, byte for byte; 200, 407 with each scheme and several at once, a second 407, other statuses, a body, `Connection: close`; SOCKS5 with each method, a refused password, each error code and address type, names and passwords over 255 bytes; answers split at every position; bytes after the answer kept for TLS |
 | `tunnel_types::proxy` | the URL forms of §3.19, user names and passwords in a URL refused; the lengths of both kinds; no reason and no `Debug` with anything of the URL or the login |
-| `tunnel_types::settings_file` | PR 10: `engine`, `gateways`, `rekey` and `native` with their bad values (§4.5); the trust checks; the resolution of §4.6 for each source, with `native = off` against the file's `engine` and against a request. PR 11c: `proxy`, `proxy-credentials` with its trust checks, a `Debug` without a password |
+| `tunnel_types::settings_file` | PR 10: `engine`, `gateways`, `rekey` and `native` with their bad values (§4.5); the trust checks; the resolution of §4.6 for each source, with `native = off` against the file's `engine` and against a request. PR 13: the advice of §4.6 for each way to an engine, and that following it gives the native engine. PR 11c: `proxy`, `proxy-credentials` with its trust checks, a `Debug` without a password |
 
 ### 8.3 L2: the core in virtual time
 
@@ -2493,6 +2508,8 @@ The existing `FakeLink` tests stay as they are. New tests:
 | `the_spec_reaches_the_chosen_engine` | one table of specs, for both `vpn_builder` and the native mapping (§4.3), with the expected inputs written once. The vpnc-script and the HIP wrapper are also absent, and the wrapper empty: both engines then take the one that the openconnect crate finds, or fail with the same text |
 | `the_engine_follows_the_file` | table: file absent or present; `engine` and `gateways`; bad values; unknown keys; a host outside `gateways`; each without a value gives `Engine::default()` |
 | `the_default_engine_is_the_one_released` | one line, changed by PR 13 alone |
+| `an_attempt_on_openconnect_gets_its_advice_in_the_log` (PR 13) | the table of `tunnel_types::testing`: each way to an engine, with the engine that is built and the warning or its absence. gpclient has the same table in `a_connect_on_openconnect_gets_its_advice_once` |
+| `the_log_has_the_advice_once_in_an_attempt` (PR 13) | not again for an in-place reconnect, a rebuild or the next gateway of the attempt; again for the next attempt |
 | `a_tunnel_conf_not_owned_by_root_or_writable_by_others_is_ignored` | a temporary anchor with a fake owner, as `guard.rs` tests its anchor |
 | `a_reconnect_keeps_the_engine_of_its_attempt` | the file changes between the attempt's start and a `Worker::reconnect`: the same engine is built |
 | `a_gateway_the_engine_cannot_serve_ends_with_its_reason` | a fake native link ends with `-EOPNOTSUPP`, a reason and the line of §4.7. The state is `Disconnected` with `Failed`, kind `TunnelFailed`, the line in `detail` with the reason and the openconnect advice, and from PR 12 on the reason in `unsupported`; `Engines` built openconnect not once; gpservice logged the session out |
@@ -2502,7 +2519,7 @@ The existing `FakeLink` tests stay as they are. New tests:
 | `automatic_mode_keeps_the_reason_when_a_later_gateway_fails` (PR 12) | the first gateway unsupported, the second one with another failure, unreachable or refusing the sign-in: the reason and the address of the first one |
 | `a_reconnect_the_engine_cannot_serve_ends_at_once` | a link that was up drops, and the rebuilt one ends that way: no further rebuild and no 600 s loop, and from PR 12 on the reason in `unsupported` |
 | `the_request_goes_before_the_file_but_not_before_the_kill_switch` (PR 12) | table: the engine and the rekey policy with each source present and absent, and seconds at and outside the bounds |
-| `every_state_of_a_connection_names_the_engine_that_runs` (PR 12) | `Connected` and `Reconnecting` through a resume, another transport and a rebuild, while the file changes |
+| `every_state_of_a_connection_names_its_engine_and_the_one_to_change_to` (PR 12; the advice and its table PR 13) | `Connected` and `Reconnecting` through a resume, another transport and a rebuild, while the file changes, for each way to an engine |
 | `an_engine_or_rekey_policy_this_backend_does_not_know_is_refused` (PR 12) | `InvalidRequest`, and no attempt |
 | `a_request_with_a_proxy_is_refused` (PR 12, until PR 11c) | `Probe` and `ConnectAuth`: `InvalidRequest`, no attempt, no connection to the portal, and nothing of the proxy in the reply or the log. The same requests with `proxy: null` and without the field are taken |
 | `an_attempt_on_a_machine_with_a_proxy_fails_before_its_first_request`, `a_probe_on_a_machine_with_a_proxy_is_refused` (PR 11c-1, until 11c-3) | a `proxy` line in the file, good or bad: an attempt and a probe of either protocol end with a line that says why, without a request to the portal and without a tunnel. The same without the line go on. gpclient has the same test, `a_machine_with_a_proxy_gets_no_connection` |
@@ -2527,7 +2544,7 @@ The existing `FakeLink` tests stay as they are. New tests:
 
 CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` and `packaging/tests` (`build.yaml:91-105`). The checks on the build are part of those or beside them, so they also run on a workstation:
 
-- In `apps/gpservice/tests/shipped_features.rs`: `cargo tree -e normal,build,features` without `-p`, so over the default members gpclient, gpservice and gpauth together, as a package build takes them (§2.1), must show none of `openconnect/testing`, `gpst/testing` and `gpapi/test-support`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
+- In `apps/gpservice/tests/shipped_features.rs`: `cargo tree -e normal,build,features` without `-p`, so over the default members gpclient, gpservice and gpauth together, as a package build takes them (§2.1), must show none of `openconnect/testing`, `gpst/testing`, `tunnel-types/testing` and `gpapi/test-support`. gpservice's tests enable `gpst/testing` through a dev-dependency, which resolver 2 keeps out of every normal build.
 - In the same file: `cargo tree -e normal -p gpst-core` must show none of `tokio`, `rustls` and `openssl`, which the same command shows for gpst. `-e normal` leaves out dev-dependencies: gpst-core's tests use gp-testgw, which pulls in gpapi and with it tokio and rustls, and a plain `cargo tree` would show them.
 - `packaging/tests/needed.sh`, in the jobs that install the rpm and the deb: `readelf -d` on the installed gpservice and gpclient must list the libraries of `packaging/tests/needed/`. The names there have no version, since those differ between distributions (`libhogweed.so.6` and `.so.7`), and leave out the loader, which only aarch64 names. `libm` may be missing, as on musl, and `libxml2` too, which the packages link statically. The programs of all eight rpm, deb, Arch and Alpine packages of 1.7.1, for x86_64 and aarch64, pass with the same lists.
 - The existing Alpine, arm64 and Nix builds and `packaging/tests/gpservice.sh` must pass.
@@ -2685,7 +2702,7 @@ A make-before-break login, where gpservice signs in again before the session end
 | | maintainer | the real-gateway stage and the #85 runs (§8.11) | | the exit criteria of §8.11 |
 | 12 | `feat/86/engine-option` | gp-protocol 1.8.0 (its own repository) with the engine, the rekey policy, the proxy and `unsupported` on `Failure` and `SkippedGateway`; both pins to `=1.8.0`; the request's engine and rekey policy in the order of §4.6; the reason kept in automatic mode (§4.7); `ConnectedInfo.engine`; the `Features` property; in gp-client the warning of §4.7, the engine option, the rekey policy, the proxy field and the proxy of its sign-in window | protocol round trips both ways between 1.7 and 1.8, a 1.7 GUI reading a failure with `unsupported` included; precedence tests for the engine and the rekey policy, a value out of range included; the L5 rows of §8.9 with `unsupported`; in gp-client, the texts of the warning and the notice in each language, and that no other failure shows them | released together with the GUI |
 | 12b | `refactor/86/rekey-policy-name` | the rekey policy that follows the gateway's `<timeout>` is called `gateway`, and no longer `openconnect`: in gp-protocol (by the commit that renames it, which also has `ConnectedInfo.advised_engine` and makes a proxy a matter of the native engine only: PR 11c brings §3.19, §4.4, §4.5, §4.9, §4.11, §6.2, §7.3, §10 and its own rows, which name both engines, in line with that), `tunnel.conf`, the log lines, the code, the tests and this document | the suites as they are, under the new name; `rekey = openconnect`, which was in no release, is a bad value with its warning and the default | nothing calls the policy `openconnect`, and no behaviour changes |
-| 13 | `feat/86/native-default` | `Engine::default()` becomes `Native` on Linux; the comments of §4.5; README and changelog (§4.9) | the L5 suite, whose expectations of the default change; the full L4 matrix on the release commit | stage 4 of §4.9 holds: first of all, the maintainer's own test on a real gateway has passed |
+| 13 | `feat/86/native-default` | `Engine::default()` becomes `Native` on Linux; openconnect becomes deprecated: the advice of §4.6 in the log of gpservice and gpclient and in `ConnectedInfo.advised_engine`; the comments of §4.5; README and changelog (§4.9) | the L5 suite, whose expectations of the default change; one table of the ways to an engine with their advice, for gpservice and gpclient; that a reconnect does not repeat the warning; the full L4 matrix on the release commit | stage 4 of §4.9 holds: first of all, the maintainer's own test on a real gateway has passed. Until then it is a draft that is not merged |
 
 **Order.** The backend's part of PR 12, without the proxy, comes right after PR 10 and before PRs 11a and 11c, so that the engine can be chosen in the GUI during the tests of §8.11. `Target.proxy` and the feature name `proxy` come with PR 11c; until then a request with a proxy is refused (§4.8). The branch takes gp-protocol 1.8.0 by git rev until it is published, and `scripts/release-sources.sh` refuses a release until then.
 
@@ -2763,7 +2780,7 @@ A make-before-break login, where gpservice signs in again before the session end
 | When `tunnel.conf` is read | once per attempt, in `launch` | rebuilds reuse the stored spec (`vpn_task.rs:991`), and `tunnel_spec` runs only at the start (`:520`) |
 | The v5 path | included | both paths reach `launch`, and the engine needs nothing the v5 spec lacks |
 | Precedence | kill switch, then the request, then the file, then the default engine | the administrator's off overrides everything; an explicit choice beats a machine default |
-| Default engine | the native engine, once it has passed the real-gateway stage (PR 13); openconnect only when chosen | one engine to improve; the choice stays for a gateway where something is wrong |
+| Default engine | the native engine, once it has passed the real-gateway stage (PR 13); openconnect only when chosen, and deprecated from then on | one engine to improve; until the removal (§4.9, stage 5) the choice is there for a gateway where something is wrong, which users are asked to report |
 | Automatic fallback | none; the attempt ends with a warning that names the reason and the openconnect choice (§4.7) | a silent switch would hide the engine's faults and leave users unsure which engine runs |
 | Proxy credentials | a root-only file beside `tunnel.conf`; a file for gpclient; `Secret` in the protocol | never in logs, in a process's arguments or in a file others can read |
 
@@ -2782,7 +2799,7 @@ A make-before-break login, where gpservice signs in again before the session end
 | 7 | Timing differs by up to 1 s from openconnect's whole seconds | L4 rows on the edge | the tolerances of §8.6; exact values in L2 |
 | 8 | tokio timers stop during suspend | a late wake after resume | the core judges by the boot clock on every wake; gpservice pauses the tunnel on resume |
 | 9 | Two tokio runtimes with children in one process (SIGCHLD) | a child is not reaped | tokio's process-wide reaping; an L3 test that runs the wrapper and scripts while gpservice's runtime runs its own children |
-| 10 | Two engines to maintain | fixes needed twice | one scenario set and one gateway for both; the openconnect patches stay frozen unless a scenario fails; after PR 13, new behaviour goes into the engine only |
+| 10 | Two engines to maintain | fixes needed twice | one scenario set and one gateway for both; the openconnect patches stay frozen unless a scenario fails; after PR 13, new behaviour goes into the engine only, and stage 5 of §4.9 ends it |
 | 11 | The engine translates openconnect's logic | licence | GPL-3.0-only for every new crate, as LGPL-2.1 §3 permits; gpapi additions are new code under MIT |
 | 12 | A second session for the same user during real-gateway tests | the live session ends | only the maintainer runs them, with the VPN off; automation never connects to a real gateway |
 | 13 | The script environment differs in an untested corner | routes or DNS differ | parity against openconnect's recorder over a generated corpus (§8.7) |
