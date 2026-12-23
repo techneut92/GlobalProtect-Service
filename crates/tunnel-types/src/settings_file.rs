@@ -175,13 +175,19 @@ pub fn refuse_proxy(anchor: &Anchor) -> Result<Vec<String>, String> {
   }
 }
 
+/// A carriage return of its own ends a line too. Otherwise it would hide what
+/// follows it in a comment, a proxy or `native = off` included.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+  text.lines().flat_map(|line| line.split('\r'))
+}
+
 /// The proxy in `text`: of its last `proxy` line, as with every setting. One
 /// bad line spoils it, and so does one that starts like the setting and is not
 /// it.
 fn proxy(text: &str) -> Result<Option<Proxy>, String> {
   const NAME: &str = "proxy";
   let mut proxy = None;
-  for line in text.lines().map(str::trim_start) {
+  for line in lines(text).map(str::trim_start) {
     if !line
       .get(..NAME.len())
       .is_some_and(|start| start.eq_ignore_ascii_case(NAME))
@@ -212,7 +218,7 @@ fn parse(text: &str) -> (EngineSettings, Vec<String>) {
   let mut settings = EngineSettings::default();
   let mut warnings = Vec::new();
   let mut seen: Vec<String> = Vec::new();
-  for (number, line) in (1..).zip(text.lines()) {
+  for (number, line) in (1..).zip(lines(text)) {
     let line = line.split('#').next().unwrap_or_default().trim().to_lowercase();
     if line.is_empty() {
       continue;
@@ -442,6 +448,18 @@ mod tests {
   }
 
   #[test]
+  fn a_carriage_return_of_its_own_ends_a_line() {
+    let off = settings("# the kill switch\rnative = off\r");
+    assert!(off.native_off);
+    let (settings, warnings) = read(&Tree::with("# old\rengine = native\r\nrekey = soon\rnative = off").anchor);
+    assert_eq!((settings.engine, settings.native_off), (Some(Engine::Native), true));
+    let [warning] = &warnings[..] else {
+      panic!("{warnings:?}");
+    };
+    assert!(warning.contains(", line 3: ignored; rekey is"), "{warning}");
+  }
+
+  #[test]
   fn a_missing_or_empty_file_gives_the_defaults_without_a_warning() {
     let quiet = (EngineSettings::default(), Vec::new());
     let tree = Tree::new();
@@ -519,6 +537,11 @@ mod tests {
         "http://Proxy.example.com:3128",
       ),
       ("\u{feff}proxy = http://p:1\nengine = native", "http://p:1"),
+      // A carriage return of its own ends a line too.
+      ("# a\rproxy = http://p:1", "http://p:1"),
+      ("engine = native\rproxy = http://p:1", "http://p:1"),
+      ("proxy = http://p:1\rengine = native\r", "http://p:1"),
+      ("proxy = http://p:1\r\r\nengine = native", "http://p:1"),
       // As with every setting, the last line counts.
       ("proxy = http://a:1\nproxy = socks5://b:2", "socks5://b:2"),
     ] {
@@ -571,6 +594,7 @@ mod tests {
       // Neither a good line nor a login that is there makes up for it.
       for text in [
         bad.to_owned(),
+        format!("# the office\r{bad}"),
         format!("{bad}\n{PROXY}"),
         format!("{PROXY}\n{bad}\nengine = native"),
       ] {

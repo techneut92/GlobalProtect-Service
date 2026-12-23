@@ -1793,7 +1793,8 @@ names now works for the sign-in, which failed on it before:
 - **`crates/tunnel-types/src/trusted_file.rs`** (new): the trust checks of
   `tunnel.conf`, moved out of `settings_file.rs` and shared with it.
 - **`crates/tunnel-types/src/settings_file.rs`:** the `proxy` line. A bad one is
-  an error, and not a warning.
+  an error, and not a warning. A carriage return without a line feed ends a line
+  too, so that a comment before it hides no setting.
 - **`crates/gpapi/src/gp_params.rs`:** `GpParams` has a proxy, and every client
   goes through it, in place of the one that the environment names. The proxy
   looks the names up. reqwest gets its `socks` feature, which adds no crate.
