@@ -1697,6 +1697,12 @@ nothing changes on a machine without `/etc/gpservice/tunnel.conf`:
   openconnect now name the tunnel.
 - **`apps/gpservice/src/auth_flow.rs`:** automatic mode does not take a refused
   PIN to the next gateway.
+- **`apps/gpservice/src/client_identity.rs`:** `RefusedPin`, shared by all of an
+  attempt that opens the smart card. Once the card refused the PIN,
+  `gateway_sessions.rs` logs out without the certificate and
+  `session_runtime.rs` does not extend the session.
+- **`crates/gpapi`:** `testing::TestCard`, a smart card in memory for the tests
+  of other crates, under the feature `test-support`.
 - **`crates/gpst`:** `Tunnel::refused_pin`, and the PIN beside the URI in
   `ClientCert::Pkcs11`.
 - **`crates/gpst-core`:** the interval of the dead peer detection comes from

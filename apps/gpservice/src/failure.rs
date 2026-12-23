@@ -35,6 +35,11 @@ pub(crate) fn of(kind: FailureKind, detail: &str, server: Option<&str>) -> Failu
   }
 }
 
+/// The smart card refused the PIN, which it does not get again.
+pub(crate) fn refused_pin(refused: TokenErrorKind, server: &str) -> Failure {
+  of(token_kind(refused), "The smart card refused the PIN", Some(server))
+}
+
 /// What failed, from the most specific error in the chain: a smart card, the
 /// TLS handshake, the network, then what the portal or gateway answered.
 pub(crate) fn classify(error: &anyhow::Error) -> FailureKind {
@@ -78,7 +83,7 @@ fn said(text: &str) -> Option<FailureKind> {
   }
 }
 
-pub(crate) fn token_kind(kind: TokenErrorKind) -> FailureKind {
+fn token_kind(kind: TokenErrorKind) -> FailureKind {
   match kind {
     TokenErrorKind::PinIncorrect => FailureKind::PinIncorrect,
     TokenErrorKind::PinLocked => FailureKind::PinLocked,

@@ -9,29 +9,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::future::BoxFuture;
 use gp_protocol::Secret;
 use gpapi::gateway::gateway_logout;
-use gpapi::gp_params::GpParams;
 use log::{info, warn};
 
 use crate::attempt::LOGOUT_LIMIT;
+use crate::auth_flow::Client;
 
 /// One gateway session: the cookie and how to end it.
 pub(crate) struct Ticket {
   gateway: String,
   cookie: Secret,
-  /// `None` for a cookie the caller brought (the v5 `Connect`), which the
-  /// service did not issue and never ends.
-  params: Option<Arc<GpParams>>,
+  /// Who signed in for it. `None` for a cookie the caller brought (the v5
+  /// `Connect`), which the service did not issue and never ends.
+  client: Option<Arc<Client>>,
   handed: AtomicBool,
   ended: bool,
 }
 
 impl Ticket {
   /// A session a gateway login issued for the service.
-  pub(crate) fn issued(gateway: &str, cookie: String, params: Arc<GpParams>) -> Self {
+  pub(crate) fn issued(gateway: &str, cookie: String, client: Arc<Client>) -> Self {
     Self {
       gateway: gateway.to_string(),
       cookie: Secret::new(cookie),
-      params: Some(params),
+      client: Some(client),
       handed: AtomicBool::new(false),
       ended: false,
     }
@@ -42,7 +42,7 @@ impl Ticket {
     Self {
       gateway: gateway.to_string(),
       cookie: Secret::new(cookie),
-      params: None,
+      client: None,
       handed: AtomicBool::new(false),
       ended: false,
     }
@@ -58,7 +58,7 @@ impl Ticket {
 
   /// The tunnel connected with the cookie and now owns its logout.
   pub(crate) fn hand_over(&self) {
-    if !self.handed.swap(true, Ordering::SeqCst) && self.params.is_some() {
+    if !self.handed.swap(true, Ordering::SeqCst) && self.client.is_some() {
       info!("The session on {} now belongs to the tunnel", self.gateway);
     }
   }
@@ -78,11 +78,11 @@ impl Ticket {
   }
 
   fn ending(&self) -> Option<BoxFuture<'static, ()>> {
-    let params = Arc::clone(self.params.as_ref().filter(|_| !self.handed())?);
+    let client = Arc::clone(self.client.as_ref().filter(|_| !self.handed())?);
     let gateway = self.gateway.clone();
     let cookie = self.cookie.clone();
     Some(Box::pin(async move {
-      match gateway_logout(&gateway, cookie.expose(), &params).await {
+      match gateway_logout(&gateway, cookie.expose(), &client.logout_params()).await {
         Ok(()) => info!("Logged out the unused session on {gateway}"),
         Err(err) => warn!("Gateway logout of {gateway} failed: {err:#}"),
       }
@@ -117,7 +117,7 @@ impl std::fmt::Debug for Ticket {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("Ticket")
       .field("gateway", &self.gateway)
-      .field("issued", &self.params.is_some())
+      .field("issued", &self.client.is_some())
       .field("handed", &self.handed())
       .finish_non_exhaustive()
   }

@@ -37,7 +37,7 @@ use log::{info, warn};
 use tokio::sync::oneshot;
 
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
-use crate::client_identity::ClientIdentity;
+use crate::client_identity::{ClientIdentity, RefusedPin};
 use crate::compat_v5;
 use crate::dbus::Probing;
 use crate::failure;
@@ -292,6 +292,7 @@ fn prompt(prelogin: Prelogin, browser_allowed: bool) -> AuthPrompt {
 /// How an attempt presents itself to the portal and its gateways.
 pub(crate) struct Client {
   identity: Option<ClientIdentity>,
+  pub(crate) refused_pin: RefusedPin,
   os: ClientOs,
   os_version: Option<String>,
   user_agent: String,
@@ -340,6 +341,7 @@ impl Client {
     let external = target.sso == SsoMode::External;
     Ok(Self {
       identity,
+      refused_pin: RefusedPin::default(),
       client_version: profile
         .client_version
         .clone()
@@ -363,7 +365,18 @@ impl Client {
   }
 
   /// The parameters of a request to the portal, or to a gateway.
-  fn params(&self, is_gateway: bool) -> GpParams {
+  pub(crate) fn params(&self, is_gateway: bool) -> GpParams {
+    self.params_with(self.identity.as_ref(), is_gateway)
+  }
+
+  /// The parameters of a logout, without the certificate once the smart card
+  /// refused the PIN. A gateway that demands one lets the session expire.
+  pub(crate) fn logout_params(&self) -> GpParams {
+    let identity = self.identity.as_ref().filter(|_| self.refused_pin.get().is_none());
+    self.params_with(identity, true)
+  }
+
+  fn params_with(&self, identity: Option<&ClientIdentity>, is_gateway: bool) -> GpParams {
     let mut builder = GpParams::builder();
     builder
       .is_gateway(is_gateway)
@@ -375,7 +388,7 @@ impl Client {
       .prelogin_browser_mode(self.mode)
       .ignore_tls_errors(self.ignore_tls_errors)
       .pkcs11_user(self.uid);
-    if let Some(identity) = &self.identity {
+    if let Some(identity) = identity {
       identity.apply(&mut builder);
     }
     builder.build()
@@ -446,6 +459,7 @@ impl TunnelSession for GatewaySession {
     };
     let mut spec =
       TunnelSpec::new(self.gateway(), Secret::new(self.ticket.cookie()), vetted).with_options(&request.tunnel);
+    spec.refused_pin = client.refused_pin.clone();
     spec.user_agent = Some(client.user_agent.clone());
     spec.os = Some(client.os.to_openconnect_os().to_string());
     spec.os_version.clone_from(&client.os_version);
@@ -569,9 +583,8 @@ impl AuthFlow for GatewayAuth {
 struct Issued {
   ticket: Ticket,
   peer_cert_pin: Option<String>,
-  /// The credential and parameters it was made with, without an MFA answer.
+  /// The credential it was made with, without an MFA answer.
   credential: Credential,
-  params: GpParams,
   /// Issued for the portal's cookies, which `TakeIssuedSignIn` may then hand
   /// out (upstream-client 3.1).
   portal_cookie: bool,
@@ -763,7 +776,7 @@ impl Flow<'_> {
         Ok(GatewayLogin::Authenticated(authentication)) => {
           let peer_cert_pin = authentication.peer_cert_pin();
           let tunnel = authentication.require_tunnel();
-          let ticket = Ticket::issued(server, authentication.into_cookie(), Arc::new(base.clone()));
+          let ticket = Ticket::issued(server, authentication.into_cookie(), Arc::clone(&self.client));
           if let Err(err) = tunnel {
             warn!("The gateway {server} issued a session that is not a tunnel; logging it out");
             self.attempt.detach(ticket.logout());
@@ -774,7 +787,6 @@ impl Flow<'_> {
             ticket,
             peer_cert_pin,
             credential: credential.clone(),
-            params: base,
             portal_cookie: false,
           });
         }
@@ -1061,7 +1073,6 @@ impl Flow<'_> {
       ticket,
       peer_cert_pin,
       credential,
-      params,
       portal_cookie,
     } = issued;
     Signed {
@@ -1069,7 +1080,7 @@ impl Flow<'_> {
         ticket,
         peer_cert_pin,
         client: Some(Arc::clone(&self.client)),
-        runtime: SessionRuntime::new(portal.can_extend, Some((credential, params))),
+        runtime: SessionRuntime::new(portal.can_extend, Some((credential, Arc::clone(&self.client)))),
         next: None,
       },
       issued: portal
@@ -1228,16 +1239,16 @@ mod tests {
     AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, SecretBytes,
     ServiceState, SessionWarning, TunnelOptions, VpnState,
   };
-  use gpapi::testing::{TlsServer, connections_to_a_proxy_of_the_machine};
-  use gpapi::utils::pkcs11::TokenErrorKind;
+  use gpapi::error::TokenErrorKind;
+  use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
   use tokio::sync::mpsc;
-  use tunnel_types::Engine;
+  use tunnel_types::{ConnectEnd, Engine};
 
   use super::*;
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
   use crate::attempt::{AttemptFlags, Machine, TunnelEnd, TunnelEvent};
   use crate::vpn_task::engine_tests::{Card, Native, cannot_serve, choose, demanding, keep_log, logged};
-  use crate::vpn_task::openconnect_fake::{Act, FakeHost, FakeOpenconnect, session_from_openconnect};
+  use crate::vpn_task::openconnect_fake::{Act, FakeHost, FakeLink, FakeOpenconnect, session_from_openconnect};
   use crate::vpn_task::{Engines, Openconnect, VpnTunnel};
 
   fn current_thread() -> tokio::runtime::Runtime {
@@ -2421,17 +2432,18 @@ mod tests {
         LOGOUT => Answer::Ok(String::new()),
         _ => Answer::Refused,
       });
-      let params = Arc::new(GpParams::builder().build());
+      let target = sign_in(&gateway.url, GatewayMode::Ask).target;
+      let client = Arc::new(Client::new(&target, false, Caller { uid: CALLER }).unwrap());
       let cookie = |name: &str| format!("authcookie={name}&user=alice&portal=vpn.example.com");
-      Ticket::issued(&gateway.url, cookie("UNUSED"), Arc::clone(&params))
+      Ticket::issued(&gateway.url, cookie("UNUSED"), Arc::clone(&client))
         .logout()
         .await;
-      let handed = Ticket::issued(&gateway.url, cookie("HANDED"), Arc::clone(&params));
+      let handed = Ticket::issued(&gateway.url, cookie("HANDED"), Arc::clone(&client));
       handed.hand_over();
       assert!(handed.handed());
       handed.logout().await;
       Ticket::given(&gateway.url, &cookie("GIVEN")).logout().await;
-      drop(Ticket::issued(&gateway.url, cookie("DROPPED"), params));
+      drop(Ticket::issued(&gateway.url, cookie("DROPPED"), client));
 
       gateway.requested(LOGOUT, 2).await;
       tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2692,6 +2704,11 @@ mod tests {
           )
         })
         .await;
+      self.idle().await;
+    }
+
+    /// Neither the tunnel nor a logout runs any more.
+    async fn idle(&self) {
       let deadline = Instant::now() + Duration::from_secs(10);
       while self.rig.machine.busy() {
         assert!(Instant::now() < deadline, "the tunnel or a logout still runs");
@@ -2889,6 +2906,195 @@ mod tests {
         assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
         assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
         assert_eq!(joined.openconnect.built(), 0);
+      });
+    }
+  }
+
+  /// `request` with the client certificate on `card`.
+  fn with_card(mut request: ConnectAuthRequest, card: &TestCard) -> ConnectAuthRequest {
+    request.target.client_certificate = Some(ClientCertificate::Pkcs11 {
+      uri: card.uri(),
+      pin: Some(Secret::new(TestCard::PIN)),
+    });
+    request.target.ignore_tls_errors = true;
+    request.tunnel.vpnc_script = Some("/bin/sh".into());
+    request
+  }
+
+  /// The card stops taking the PIN between the sign-in and the tunnel. Then
+  /// the logout would be the next to give it, and in automatic mode the next
+  /// gateway.
+  #[test]
+  fn a_pin_refused_in_the_tunnel_is_given_to_the_card_no_more() {
+    for automatic in [false, true] {
+      runtime().block_on(async {
+        let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+        let portal = portal(&[&first.url, &second.url]);
+        let mode = match automatic {
+          true => GatewayMode::Auto,
+          false => GatewayMode::Fixed {
+            address: first.url.clone(),
+          },
+        };
+        let card = Arc::new(TestCard::insert());
+        let changing = Arc::clone(&card);
+        let tunnels = demanding(gp_testgw::Setup::tls_only());
+        let joined = joined_on(Native::with_identity(&tunnels, move |_, _| {
+          assert_eq!(changing.pins_given(), 1, "the sign-in's");
+          changing.change_pin();
+        }));
+        let request = with_card(sign_in(&portal.url, mode), &card);
+        joined.rig.machine.begin(input(request, false)).unwrap();
+        let failure = joined.rig.failure().await;
+        assert_eq!(failure.kind, FailureKind::PinIncorrect, "{}", failure.detail);
+        let logouts = first.requested(LOGOUT, 1).await;
+        assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
+        joined.idle().await;
+        assert_eq!(card.pins_given(), 2, "the tunnel's alone, automatic: {automatic}");
+        assert!(second.seen(LOGIN).is_empty());
+      });
+    }
+  }
+
+  /// An attempt with its certificate on `card` whose tunnel, a fake one,
+  /// starts.
+  async fn started_with(card: &TestCard, gateway: &Server) -> (Joined, Arc<FakeOpenconnect>, Arc<FakeLink>) {
+    let portal = portal(&[&gateway.url]);
+    let native = Arc::new(FakeOpenconnect::default());
+    let joined = joined_on(Arc::clone(&native) as _);
+    let request = with_card(sign_in(&portal.url, GatewayMode::Ask), card);
+    joined.rig.machine.begin(input(request, false)).unwrap();
+    let link = native.link(0).await;
+    (joined, native, link)
+  }
+
+  fn refuse(card: &TestCard, link: &FakeLink) {
+    card.change_pin();
+    *link.refused_pin.lock().unwrap() = Some(TokenErrorKind::PinIncorrect);
+  }
+
+  /// Whether the tunnel fails or the user cancels it. The controls: after any
+  /// other end the logout signs in with the certificate.
+  #[test]
+  fn a_logout_asks_the_card_unless_it_refused_the_pin() {
+    for (refused, cancelled) in [(false, false), (false, true), (true, false), (true, true)] {
+      runtime().block_on(async {
+        let card = TestCard::insert();
+        let gateway = gateway("COOKIE-1");
+        let (joined, native, link) = started_with(&card, &gateway).await;
+        let signed_in = card.logins();
+        if refused {
+          refuse(&card, &link);
+        }
+        // As the engine's own link, it is gone once the tunnel ended.
+        native.links.lock().unwrap().clear();
+        if cancelled {
+          drop(link);
+          joined.disconnect().await;
+        } else {
+          link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+          drop(link);
+          joined.rig.failure().await;
+          joined.idle().await;
+        }
+        let what = format!("refused: {refused}, cancelled: {cancelled}");
+        assert_eq!(gateway.seen(LOGOUT).len(), 1, "{what}");
+        assert_eq!(card.logins() - signed_in, usize::from(!refused), "{what}");
+        assert_eq!(card.pins_given(), 1, "{what}");
+      });
+    }
+  }
+
+  #[test]
+  fn a_dropped_session_asks_the_card_unless_it_refused_the_pin() {
+    runtime().block_on(async {
+      let card = TestCard::insert();
+      let gateway = gateway("COOKIE-1");
+      let target = with_card(sign_in(&gateway.url, GatewayMode::Ask), &card).target;
+      let client = Arc::new(Client::new(&target, false, Caller { uid: CALLER }).unwrap());
+      let issued = || Ticket::issued(&gateway.url, "authcookie=DROPPED".into(), Arc::clone(&client));
+      drop(issued());
+      gateway.requested(LOGOUT, 1).await;
+      assert_eq!(card.logins(), 1);
+      client
+        .refused_pin
+        .note(&TokenError::new(TokenErrorKind::PinIncorrect, "C_Login failed").into());
+      drop(issued());
+      gateway.requested(LOGOUT, 2).await;
+      assert_eq!(card.logins(), 1);
+    });
+  }
+
+  /// What the next extension comes to.
+  async fn extended(rig: &Rig) -> Extension {
+    let before = rig.machine.history().len();
+    let result = || {
+      let shown = rig.machine.history().split_off(before).into_iter();
+      let mut extensions = shown.filter_map(|state| match state.state {
+        VpnState::Connected { info } => info.session.map(|session| session.extension),
+        _ => None,
+      });
+      extensions.find(|extension| !matches!(extension, Extension::InProgress))
+    };
+    rig.machine.extend().unwrap();
+    rig.until("extended", |_| result().is_some()).await;
+    result().unwrap()
+  }
+
+  /// The tunnel stays up when its HIP check beside it meets the refusal, and
+  /// when the extension does.
+  #[test]
+  fn an_extension_does_not_give_a_refused_pin_again() {
+    for by_the_tunnel in [true, false] {
+      runtime().block_on(async {
+        let card = TestCard::insert();
+        let gateway = gateway("COOKIE-1");
+        let (joined, native, link) = started_with(&card, &gateway).await;
+        link.act(Act::Up(session_from_openconnect("tun0")));
+        joined
+          .rig
+          .until("connected", |state| matches!(state, VpnState::Connected { .. }))
+          .await;
+        let signed_in = card.logins();
+        let control = extended(&joined.rig).await;
+        assert!(matches!(control, Extension::Extended { .. }), "{control:?}");
+        assert_eq!((card.logins() - signed_in, gateway.seen(LOGIN).len()), (1, 2));
+
+        let given = if by_the_tunnel {
+          refuse(&card, &link);
+          1
+        } else {
+          card.change_pin();
+          2
+        };
+        for _ in 0..2 {
+          let failed = extended(&joined.rig).await;
+          let Extension::Failed { failure, .. } = failed else {
+            panic!("extended: {failed:?}");
+          };
+          assert_eq!(failure.kind, FailureKind::PinIncorrect, "{}", failure.detail);
+          assert_eq!(card.pins_given(), given);
+        }
+        assert_eq!(gateway.seen(LOGIN).len(), 2);
+
+        // Nor does a new tunnel, once this one ends.
+        link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+        let state = joined
+          .rig
+          .until("ended", |state| matches!(state, VpnState::Disconnected { .. }))
+          .await;
+        let VpnState::Disconnected {
+          reason: DisconnectReason::Dropped {
+            retries: 0,
+            failure: Some(failure),
+          },
+        } = state
+        else {
+          panic!("{state:?}");
+        };
+        assert_eq!(failure.kind, FailureKind::PinIncorrect);
+        joined.idle().await;
+        assert_eq!((native.built(), card.pins_given()), (1, given));
       });
     }
   }

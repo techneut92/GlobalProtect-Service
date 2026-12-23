@@ -61,7 +61,7 @@ impl Native {
     })
   }
 
-  fn with_identity(
+  pub(crate) fn with_identity(
     gateway: &Gateway,
     change: impl Fn(&mut Spec, &mut TestHooks) + Send + Sync + 'static,
   ) -> Arc<Native> {
@@ -812,6 +812,32 @@ fn a_refused_pin_ends_the_reconnects_of_any_link() {
     );
     assert_eq!(failure_of(reason).kind, FailureKind::PinLocked);
     assert_eq!(native.built(), 2);
+  });
+}
+
+/// By an extension that was under way when the tunnel went down.
+#[test]
+fn a_pin_refused_beside_the_link_ends_its_reconnects_too() {
+  runtime().block_on(async {
+    let native = Arc::new(FakeOpenconnect::default());
+    let rig = native_rig(Arc::clone(&native) as _);
+    rig.begin(fake::input(false));
+    let link = native.link(0).await;
+    link.act(Act::Up(session_from_openconnect("tun0")));
+    rig.reaches("connected").await;
+    rig.host.hold.store(true, Ordering::SeqCst);
+    link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+    rig.reaches("reconnecting").await;
+    let refused = TokenError::new(TokenErrorKind::PinIncorrect, "C_Login failed");
+    native.spec(0).refused_pin.note(&refused.into());
+    rig.host.hold.store(false, Ordering::SeqCst);
+    let reason = rig.disconnected().await;
+    assert!(
+      matches!(reason, DisconnectReason::Dropped { retries: 0, .. }),
+      "{reason:?}"
+    );
+    assert_eq!(failure_of(reason).kind, FailureKind::PinIncorrect);
+    assert_eq!(native.built(), 1);
   });
 }
 

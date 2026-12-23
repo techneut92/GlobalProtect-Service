@@ -29,6 +29,7 @@ use tunnel_types::{Engine, RekeyPolicy, host_port};
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
 use crate::backoff::{self, Budget};
+use crate::client_identity::RefusedPin;
 use crate::failure;
 use crate::gateway_pin::GatewayRoute;
 use crate::guard::{Credential, Vetted};
@@ -64,6 +65,8 @@ pub(crate) struct TunnelSpec {
   pub gateway: String,
   pub cookie: Secret,
   pub vetted: Vetted,
+  /// Shared with the client of the sign-in.
+  pub refused_pin: RefusedPin,
   pub user_agent: Option<String>,
   /// In openconnect's `--os` vocabulary.
   pub os: Option<String>,
@@ -105,6 +108,7 @@ impl TunnelSpec {
       gateway: gateway.into(),
       cookie,
       vetted,
+      refused_pin: RefusedPin::default(),
       user_agent: None,
       os: None,
       os_version: None,
@@ -882,6 +886,8 @@ impl Worker {
     let mut link = first;
     loop {
       let end = self.connect(&link);
+      // Kept from here on, also when the tunnel ended as asked: the logout asks.
+      let refused_pin = self.spec.refused_pin.get();
       run.up.store(false, Ordering::SeqCst);
       if run.stopping() {
         info!("Attempt {}: the tunnel ended as asked ({end:?})", run.attempt);
@@ -916,13 +922,9 @@ impl Worker {
       let failure = self.failure(end, &*link);
       // A rebuild would give the card the same PIN again, and it locks after a
       // few wrong ones; what the engine cannot serve does not pass either.
-      if link.refused_pin().is_some() || link.unsupported().is_some() {
-        warn!("Attempt {}: a reconnect cannot help; not reconnecting", run.attempt);
+      if refused_pin.is_some() || link.unsupported().is_some() {
         let retries = locked(&run.retrying).map_or(0, |retrying| retrying.retries);
-        run.emit(TunnelEvent::Ended(TunnelEnd::Dropped {
-          retries,
-          failure: Some(failure),
-        }));
+        self.cannot_reconnect(retries, failure);
         return;
       }
       match self.reconnect(failure) {
@@ -966,6 +968,8 @@ impl Worker {
   fn connect(&self, link: &Arc<dyn Link>) -> ConnectEnd {
     let weak: Weak<dyn Link> = Arc::downgrade(link);
     let run = Arc::downgrade(&self.run);
+    let asked = weak.clone();
+    self.spec.refused_pin.follow(move || asked.upgrade()?.refused_pin());
     {
       let (run, weak) = (run.clone(), weak.clone());
       link.set_on_reconnected(Box::new(move || {
@@ -1007,7 +1011,23 @@ impl Worker {
   }
 
   fn failure(&self, end: ConnectEnd, link: &dyn Link) -> Failure {
-    ended_failure(end, link, &self.run.server)
+    match self.spec.refused_pin.get() {
+      // By an extension; the end of the link says nothing of it.
+      Some(refused) if link.refused_pin().is_none() => failure::refused_pin(refused, &self.run.server),
+      _ => ended_failure(end, link, &self.run.server),
+    }
+  }
+
+  /// Ends a tunnel that was up, for a `failure` that waiting does not mend.
+  fn cannot_reconnect(&self, retries: u32, failure: Failure) {
+    warn!(
+      "Attempt {}: a reconnect cannot help; not reconnecting",
+      self.run.attempt
+    );
+    self.run.emit(TunnelEvent::Ended(TunnelEnd::Dropped {
+      retries,
+      failure: Some(failure),
+    }));
   }
 
   /// Retries with backoff inside the budget, from the run a resume started
@@ -1048,6 +1068,11 @@ impl Worker {
       if self.smart_card_removed() {
         return None;
       }
+      // An extension that was under way can have met it since.
+      if let Some(refused) = self.spec.refused_pin.get() {
+        self.cannot_reconnect(retry - 1, failure::refused_pin(refused, &run.server));
+        return None;
+      }
       if !host.reachable(&gateway, port, self.spec.gateway_ip_family) {
         info!("Attempt {}: {gateway}:{port} does not answer yet", run.attempt);
         failure = failure::of(
@@ -1081,8 +1106,11 @@ fn tunnel_failed(detail: &str, server: &str) -> Failure {
 fn ended_failure(end: ConnectEnd, link: &dyn Link, server: &str) -> Failure {
   let line = link.last_error_line();
   if let Some(refused) = link.refused_pin() {
-    let detail = line.unwrap_or_else(|| "The smart card refused the PIN".to_string());
-    return failure::of(failure::token_kind(refused), &detail, Some(server));
+    let failure = failure::refused_pin(refused, server);
+    return match line {
+      Some(line) => failure::of(failure.kind, &line, Some(server)),
+      None => failure,
+    };
   }
   match end {
     ConnectEnd::PeerCertRejected => {
