@@ -186,9 +186,10 @@ mod tests {
 
   #[test]
   fn a_program_has_the_other_end_and_ends_with_its_group() {
-    // It sends the number of a child that ignores a polite end.
+    // It sends the number of a child that ignores a polite end. bash writes it:
+    // dash, the /bin/sh of Debian, redirects to descriptors 0 to 9 only.
     const PROGRAM: &str = r#"[ -z "${TUNDEV+x}${reason+x}" ] && [ "$KEPT" = 1 ] || exit 1
-      (trap '' TERM; echo ready; exec sleep 60) & echo $! >&$VPNFD; wait"#;
+      (trap '' TERM; echo ready; exec sleep 60) & bash -c 'echo $0 >&$VPNFD' $!; wait"#;
     block_on(async {
       let env = vec![
         ("KEPT".to_owned(), Some("1".to_owned())),
@@ -196,7 +197,9 @@ mod tests {
       ];
       let (program, mut tun) = Program::start(PROGRAM, env).unwrap();
       assert_eq!(tun.name, "(script)");
-      tun.readable().await;
+      timeout(Duration::from_secs(20), tun.readable())
+        .await
+        .expect("the program sends");
       let packet = tun.read().unwrap().unwrap();
       let child: u32 = std::str::from_utf8(packet.data()).unwrap().trim().parse().unwrap();
       assert!(!program.has_ended());
