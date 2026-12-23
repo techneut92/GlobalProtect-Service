@@ -4,6 +4,8 @@
 //! protocol 5 client decodes. Also what a protocol 6 client with gp-protocol
 //! 1.7.0 reads and sends, which has none of the fields of 1.8.0.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::collections::BTreeSet;

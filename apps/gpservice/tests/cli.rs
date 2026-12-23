@@ -1,4 +1,5 @@
-//! What GP Client 1.6.1 reads from the command line of gpservice.
+//! What GP Client reads from the command line of gpservice, in the words of
+//! 1.6.1 on Linux.
 
 use std::process::Command;
 
@@ -43,11 +44,17 @@ fn backend_protocol(text: &str) -> Option<(u32, u32)> {
   Some((nums.next()?, nums.next()?))
 }
 
+/// Windows never had a client of protocol 5.
 #[test]
-fn protocol_prints_5_6() {
+fn protocol_prints_the_range() {
+  let (text, range) = if cfg!(windows) {
+    ("6 6\n", (6, 6))
+  } else {
+    ("5 6\n", (5, 6))
+  };
   let output = run("--protocol");
-  assert_eq!(output, "5 6\n");
-  assert_eq!(backend_protocol(&output), Some((5, 6)));
+  assert_eq!(output, text);
+  assert_eq!(backend_protocol(&output), Some(range));
 }
 
 #[test]

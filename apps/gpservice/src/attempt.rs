@@ -266,6 +266,7 @@ pub(crate) enum AnswerError {
 }
 
 /// The v5 answers, which name no prompt.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum V5Answer {
   Mfa(String),
@@ -735,6 +736,7 @@ impl Machine {
   /// Wait up to `limit` for a cancelled attempt to end, so a connect sent
   /// right after a disconnect starts once the teardown is done. Returns at
   /// once when no attempt runs or the one that runs is not cancelled.
+  #[cfg(unix)]
   pub(crate) async fn torn_down(&self, limit: Duration) {
     let mut states = self.shared.state.subscribe();
     let deadline = tokio::time::Instant::now() + limit;
@@ -772,6 +774,7 @@ impl Machine {
 
   /// Answer the parked prompt of the answer's kind, as v5 does; without one
   /// the answer is dropped, as 1.6.x did.
+  #[cfg(unix)]
   pub(crate) fn answer_v5(&self, answer: V5Answer) -> Result<(), AnswerError> {
     let mut slots = self.shared.slots();
     let answer = match (slots.prompt.as_ref().map(|parked| &parked.asked), answer) {
@@ -1217,17 +1220,20 @@ pub(crate) mod fake {
   //! An [`AuthFlow`] and a [`Tunnel`] a test drives step by step.
 
   use std::collections::HashSet;
-  use std::fs::{self, Permissions};
-  use std::os::unix::fs::PermissionsExt;
 
   use gp_protocol::{
     ClientCertificate, ClientOs, ClientProfile, GatewayMode, IpPreference, SsoMode, Target, TunnelOptions,
   };
-  use tempfile::TempDir;
   use tokio::sync::Mutex as AsyncMutex;
   use tunnel_types::settings_file::Anchor;
 
   use super::*;
+  #[cfg(unix)]
+  use {
+    std::fs::{self, Permissions},
+    std::os::unix::fs::PermissionsExt,
+    tempfile::TempDir,
+  };
 
   pub(crate) const SAML_SENTINEL: &str = "SAMLRequest-SENTINEL-0451";
   pub(crate) const SECRET_SENTINELS: &[&str] = &["cookie-ABCDEF", "hunter2-pw", "S3cr3t-PIN-4711"];
@@ -1241,6 +1247,7 @@ pub(crate) mod fake {
   }
 
   /// A machine with `text` as its `tunnel.conf`, which has `mode`.
+  #[cfg(unix)]
   pub(crate) fn settings_file(text: &str, mode: u32) -> (TempDir, Anchor) {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("etc/gpservice");
@@ -1985,13 +1992,22 @@ mod tests {
         address: "evil.example.com".into(),
       };
       assert_eq!(rig.machine.answer(id, unknown), Err(AnswerError::Invalid));
-      assert_eq!(
-        rig.machine.answer_v5(V5Answer::Gateway("evil.example.com".into())),
-        Err(AnswerError::Invalid)
-      );
-      assert_eq!(rig.machine.answer_v5(V5Answer::Mfa("123".into())), Ok(()), "ignored");
-      assert_eq!(rig.kind(), "gatewaySelect");
-      assert_eq!(rig.machine.answer_v5(V5Answer::Gateway(gateway(1).address)), Ok(()));
+      #[cfg(unix)]
+      {
+        assert_eq!(
+          rig.machine.answer_v5(V5Answer::Gateway("evil.example.com".into())),
+          Err(AnswerError::Invalid)
+        );
+        assert_eq!(rig.machine.answer_v5(V5Answer::Mfa("123".into())), Ok(()), "ignored");
+        assert_eq!(rig.kind(), "gatewaySelect");
+        assert_eq!(rig.machine.answer_v5(V5Answer::Gateway(gateway(1).address)), Ok(()));
+      }
+      #[cfg(windows)]
+      {
+        assert_eq!(rig.kind(), "gatewaySelect");
+        let address = gateway(1).address;
+        assert_eq!(rig.machine.answer(id, PromptAnswer::Gateway { address }), Ok(()));
+      }
       settle().await;
       assert_eq!(rig.log.lock().unwrap().answers, ["gw:gw1.example.com"]);
     });

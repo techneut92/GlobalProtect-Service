@@ -1,8 +1,9 @@
 //! Attempts with a proxy, of the request or of `tunnel.conf`: nothing goes past
-//! it, and what cannot use it asks nothing.
+//! it, and what cannot use it asks nothing. Windows has no such file.
 
 use std::fs;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -11,14 +12,14 @@ use gp_testgw::certs::HOST;
 use gp_testgw::proxy::{Access, Credentials, Exchange, ProxyKind as TestKind, ProxySetup};
 use gp_testgw::{Answer as TestAnswer, Conns, Fault, Gateway as TestGateway, RequestKind, Setup};
 use gpapi::testing::{ProxyDoes, TestProxy};
-use gpst::{HipWrapper, Network};
 use tempfile::TempDir;
 use tunnel_types::ProxyKind;
+#[cfg(unix)]
 use tunnel_types::testing::ways;
 
 use super::*;
 use crate::proxy::fake::options;
-use crate::vpn_task::engine_tests::script;
+use crate::vpn_task::engine_tests::with_programs;
 
 /// Names that no resolver has: whoever looks them up gets nowhere.
 const PORTAL: &str = "https://portal.gp-proxied.invalid";
@@ -33,20 +34,28 @@ const PASSWORD: &str = "Pr0xy=#\u{e9}%41/-0451";
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum From {
   Request,
+  #[cfg(unix)]
   File,
 }
+
+const PLACES: &[From] = &[
+  From::Request,
+  #[cfg(unix)]
+  From::File,
+];
 
 /// Each kind of proxy, without and with a login, from either place.
 fn every_way() -> impl Iterator<Item = (ProxyKind, bool, From)> {
   [ProxyKind::Http, ProxyKind::Socks5].into_iter().flat_map(|kind| {
     [false, true]
       .into_iter()
-      .flat_map(move |login| [From::Request, From::File].map(|from| (kind, login, from)))
+      .flat_map(move |login| PLACES.iter().map(move |from| (kind, login, *from)))
   })
 }
 
 /// A machine whose `tunnel.conf` has `text`, and a file with the login if
 /// there is one.
+#[cfg(unix)]
 fn machine(text: &str, login: bool) -> (TempDir, Anchor) {
   let (root, settings) = fake::settings_file(text, 0o644);
   if login {
@@ -58,17 +67,17 @@ fn machine(text: &str, login: bool) -> (TempDir, Anchor) {
 }
 
 /// The machine and the option of the request that give the proxy at `url`.
-fn given(url: &str, login: bool, from: From) -> (TempDir, Anchor, Option<ProxyOptions>) {
+fn given(url: &str, login: bool, from: From) -> (Option<TempDir>, Anchor, Option<ProxyOptions>) {
   match from {
+    #[cfg(unix)]
     From::File => {
       let (root, settings) = machine(&format!("proxy = {url}\n"), login);
-      (root, settings, None)
+      (Some(root), settings, None)
     }
     From::Request => {
-      let (root, settings) = machine("", false);
       let login = login.then_some((USER, PASSWORD));
       let options = options(url, login.map(|login| login.0), login.map(|login| login.1));
-      (root, settings, Some(options))
+      (None, fake::no_settings(), Some(options))
     }
   }
 }
@@ -186,6 +195,7 @@ fn the_sign_in_the_extension_and_the_logout_go_through_the_proxy() {
       }
       let place = match from {
         From::Request => "the request",
+        #[cfg(unix)]
         From::File => "tunnel.conf",
       };
       let line = format!("INFO Attempt 1: the sign-in and the tunnel go through the proxy {url} (from {place})");
@@ -219,20 +229,11 @@ fn the_proxy_reaches_the_sign_in_and_the_tunnel() {
       let directory = tempfile::tempdir().unwrap();
       let children = directory.path().join("children");
       let note = format!("{{ echo \"$0 $*\"; env; }} >>'{}'", children.display());
-      let vpnc_script = script(directory.path(), "vpnc-script", &note);
-      let report = format!("{note}\necho '<hip-report></hip-report>'");
-      let wrapper = script(directory.path(), "hipreport", &report);
+      let programs = directory.path().to_path_buf();
       let resolved = Arc::<Mutex<Vec<String>>>::default();
       let names = Arc::clone(&resolved);
       let native = Native::to(&gateway, move |spec, hooks| {
-        let Network::Injected { script, .. } = &mut spec.network else {
-          unreachable!();
-        };
-        *script = Some(vpnc_script.clone());
-        spec.hip = Some(HipWrapper {
-          program: wrapper.clone(),
-          uid: uzers::get_current_uid(),
-        });
+        with_programs(spec, &programs, [&note, &note]);
         let names = Arc::clone(&names);
         hooks.resolve = Some(Arc::new(move |host, port| {
           names.lock().unwrap().push(host.to_string());
@@ -261,8 +262,10 @@ fn the_proxy_reaches_the_sign_in_and_the_tunnel() {
         info.tunnel.gateway_ip, "127.0.0.2",
         "the proxy stays outside the tunnel"
       );
-      let reports = || gateway.records().count(RequestKind::HipReport) == 1;
-      wait_until(reports, "no HIP report");
+      if cfg!(unix) {
+        let reports = || gateway.records().count(RequestKind::HipReport) == 1;
+        wait_until(reports, "no HIP report");
+      }
       assert_eq!(connected("connected").await.transport, TunnelTransport::Tls);
 
       joined.resumer.resume().await;
@@ -309,11 +312,13 @@ fn the_proxy_reaches_the_sign_in_and_the_tunnel() {
         resolved.lock().unwrap().iter().all(|name| name == "127.0.0.2"),
         "{resolved:?}"
       );
-      let children = fs::read_to_string(children).unwrap();
-      for told in ["vpnc-script", "hipreport", "VPNGATEWAY=127.0.0.2"] {
-        assert!(children.contains(told), "{told}: {children}");
+      if cfg!(unix) {
+        let children = fs::read_to_string(children).unwrap();
+        for told in ["vpnc-script", "hipreport", "VPNGATEWAY=127.0.0.2"] {
+          assert!(children.contains(told), "{told}: {children}");
+        }
+        assert!(!has_the_login(&children), "{children}");
       }
-      assert!(!has_the_login(&children), "{children}");
       says_no_login(&joined.rig.machine);
     });
   }
@@ -335,12 +340,7 @@ fn an_attempt_without_a_proxy() {
   keep_log();
   runtime().block_on(async {
     let gateway = signs_in(Setup::tls_only());
-    let (_root, settings) = machine("engine = native\n", false);
-    let joined = joined_with(
-      GatewayAuth { settings },
-      Native::to(&gateway, |_, _| ()),
-      Arc::default(),
-    );
+    let joined = joined_with(unconfigured(), Native::to(&gateway, |_, _| ()), Arc::default());
     let server = format!("127.0.0.1:{}", gateway.port());
     let mut request = sign_in_through(&server, GatewayMode::Ask, None);
     request.target.as_gateway = true;
@@ -528,6 +528,7 @@ fn automatic_mode_gives_a_login_that_the_proxy_refused_to_no_other_gateway() {
 
 /// Neither protocol asks the portal, or starts a tunnel with the cookie it came
 /// with. The probes are in `dbus`.
+#[cfg(unix)]
 #[test]
 fn a_proxy_line_that_cannot_be_used_ends_an_attempt_before_its_first_request() {
   let not_one = "line 1 is not \"proxy = http://host:port\" or \"proxy = socks5://host:port\"";
@@ -558,6 +559,7 @@ fn a_proxy_line_that_cannot_be_used_ends_an_attempt_before_its_first_request() {
 }
 
 /// The v5 `Connect` of a client that signed in itself.
+#[cfg(unix)]
 fn with_a_cookie() -> AttemptInput {
   let vetted = Vetted {
     certificate: None,
@@ -586,6 +588,7 @@ fn with_a_cookie() -> AttemptInput {
 
 /// The requests at the portal and the failure, if any, of a sign-in of either
 /// protocol that asks for `engine` and one that comes with a cookie.
+#[cfg(unix)]
 fn attempts(settings: &Anchor, engine: Option<Engine>) -> Vec<(usize, Option<Failure>)> {
   runtime().block_on(async {
     let gateway = gateway("COOKIE");
@@ -626,6 +629,7 @@ fn attempts(settings: &Anchor, engine: Option<Engine>) -> Vec<(usize, Option<Fai
 
 /// Whatever chose openconnect. The proxy is one that nobody has, so an attempt
 /// that is not refused fails at it.
+#[cfg(unix)]
 #[test]
 fn an_attempt_on_openconnect_with_a_proxy_ends_before_its_first_request() {
   keep_log();
@@ -673,6 +677,7 @@ fn an_attempt_on_openconnect_with_a_proxy_ends_before_its_first_request() {
 }
 
 /// A gateway of the portal is known only after the portal answered.
+#[cfg(unix)]
 #[test]
 fn a_gateway_whose_engine_cannot_use_the_proxy_gets_no_request() {
   keep_log();
@@ -753,6 +758,7 @@ fn a_gateway_whose_engine_cannot_use_the_proxy_gets_no_request() {
 }
 
 /// It names its gateway itself, so no request goes out for it either.
+#[cfg(unix)]
 #[test]
 fn a_saved_sign_in_whose_gateway_is_on_openconnect_is_refused_with_a_proxy() {
   runtime().block_on(async {
@@ -781,6 +787,7 @@ fn a_saved_sign_in_whose_gateway_is_on_openconnect_is_refused_with_a_proxy() {
 }
 
 /// The administrator's line is not lost without a word.
+#[cfg(unix)]
 #[test]
 fn the_proxy_of_the_request_goes_before_the_one_of_the_file() {
   keep_log();
@@ -803,11 +810,12 @@ fn the_proxy_of_the_request_goes_before_the_one_of_the_file() {
   }
 }
 
-/// An HTTP proxy hides the certificate from the sign-in, so the tunnel has only
-/// the system's store to check it by.
+/// An HTTP proxy hides the certificate from the sign-in, and on Windows any
+/// proxy does, so the tunnel has only the system's store to check it by.
 #[test]
 fn the_tunnel_gets_the_proxy_and_the_pin_that_the_sign_in_could_take() {
-  for (kind, pin) in [(ProxyKind::Http, None), (ProxyKind::Socks5, Some(GATEWAY_PIN))] {
+  let behind_socks = cfg!(unix).then_some(GATEWAY_PIN);
+  for (kind, pin) in [(ProxyKind::Http, None), (ProxyKind::Socks5, behind_socks)] {
     runtime().block_on(async {
       let (_server, address) = everything();
       let login = format!("{USER}:{PASSWORD}");
@@ -826,6 +834,7 @@ fn the_tunnel_gets_the_proxy_and_the_pin_that_the_sign_in_could_take() {
   }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tunnel_with_a_cookie_of_a_v5_client_goes_through_the_proxy_of_the_machine() {
   let (_root, settings) = machine("proxy = socks5://127.0.0.1:9\n", true);

@@ -12,7 +12,7 @@ gpst = { path = "../../crates/gpst" }
 tunnel-types = { path = "../../crates/tunnel-types" }
 clap.workspace = true
 anyhow.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 futures.workspace = true
 serde.workspace = true

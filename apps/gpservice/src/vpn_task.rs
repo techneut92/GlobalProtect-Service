@@ -32,6 +32,7 @@ use crate::client_identity::RefusedPin;
 use crate::failure;
 use crate::gateway_pin::GatewayRoute;
 use crate::guard::{Credential, Vetted};
+#[cfg(unix)]
 use crate::library::Library;
 use crate::native;
 
@@ -266,11 +267,13 @@ pub(crate) trait Openconnect: Send + Sync {
 }
 
 /// Builds each connection with the engine its spec names, and no other.
+#[cfg(any(unix, test))]
 pub(crate) struct Engines {
   pub(crate) openconnect: Arc<dyn Openconnect>,
   pub(crate) native: Arc<dyn Openconnect>,
 }
 
+#[cfg(any(unix, test))]
 impl Openconnect for Engines {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
     match spec.engine {
@@ -369,6 +372,7 @@ fn in_family(address: &SocketAddr, family: u8) -> bool {
 /// in systemd-resolved, then flush its cache, so an abnormal end does not
 /// leave the corporate resolvers as the default DNS route. A vanished link or
 /// a system without resolved makes this a no-op.
+#[cfg(unix)]
 fn revert_tun_dns(interface: &str) {
   match std::process::Command::new("resolvectl")
     .args(["revert", interface])
@@ -388,6 +392,10 @@ fn revert_tun_dns(interface: &str) {
     Err(err) => log::debug!("resolvectl is not available, so no DNS revert: {err}"),
   }
 }
+
+/// Nothing sets the DNS of the tunnel on Windows yet.
+#[cfg(windows)]
+fn revert_tun_dns(_interface: &str) {}
 
 /// A stop request a tunnel's waits wake up for.
 #[derive(Default)]
@@ -455,11 +463,15 @@ pub(crate) struct VpnTunnel {
 
 impl VpnTunnel {
   pub(crate) fn new() -> Self {
-    let engines = Engines {
+    let native = Arc::new(native::Builder::default());
+    #[cfg(unix)]
+    let engine = Arc::new(Engines {
       openconnect: Arc::new(Library),
-      native: Arc::new(native::Builder::default()),
-    };
-    Self::with(Arc::new(engines), Arc::new(System))
+      native,
+    });
+    #[cfg(windows)]
+    let engine = native;
+    Self::with(engine, Arc::new(System))
   }
 
   pub(crate) fn with(openconnect: Arc<dyn Openconnect>, host: Arc<dyn Host>) -> Self {
@@ -1600,9 +1612,6 @@ pub(crate) mod engine_tests;
 
 #[cfg(test)]
 mod tests {
-  use std::fs::{self, File};
-  use std::os::fd::OwnedFd;
-
   use gp_protocol::{ClientCertificate, ConnectedInfo, DisconnectReason, ServiceState, VpnState};
 
   use super::openconnect_fake::*;
@@ -2364,8 +2373,12 @@ mod tests {
     );
   }
 
+  #[cfg(unix)]
   #[test]
   fn the_tunnel_keeps_the_checked_files_open_after_the_caller_file_is_gone() {
+    use std::fs::{self, File};
+    use std::os::fd::OwnedFd;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cert.pem");
     fs::write(&path, "cert").unwrap();

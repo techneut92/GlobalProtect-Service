@@ -48,8 +48,10 @@ use crate::proxy;
 use crate::session_runtime::SessionRuntime;
 use crate::vpn_task::{TunnelSession, TunnelSpec, requested_engine};
 
+#[cfg(unix)]
 mod probe_v5;
 
+#[cfg(unix)]
 pub(crate) use probe_v5::probe;
 
 /// How long a v6 probe may take, within the time limit of the caller.
@@ -1334,12 +1336,13 @@ mod tests {
   use std::time::Instant;
 
   use gp_protocol::{
-    AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, SecretBytes,
-    ServiceState, SessionWarning, TunnelEngine, TunnelOptions, TunnelRekey, VpnState,
+    AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, ServiceState,
+    SessionWarning, TunnelEngine, TunnelOptions, TunnelRekey, VpnState,
   };
   use gpapi::error::TokenErrorKind;
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
   use tokio::sync::mpsc;
+  use tunnel_types::settings_file::TO_USE_OPENCONNECT;
   use tunnel_types::{ConnectEnd, Engine, RekeyPolicy};
 
   use super::*;
@@ -2694,8 +2697,11 @@ mod tests {
     assert!(!debug.contains("4711") && !debug.contains("GW-COOKIE"), "{debug}");
   }
 
+  #[cfg(unix)]
   #[test]
   fn a_certificate_file_reaches_openconnect_as_a_sealed_memfd() {
+    use gp_protocol::SecretBytes;
+
     let certificate = ClientCertificate::File {
       certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
       key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
@@ -2916,11 +2922,7 @@ mod tests {
       let failure = joined.rig.failure().await;
       assert_eq!(failure.kind, FailureKind::TunnelFailed);
       assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
-      for told in [
-        "no cipher suite in common",
-        "choose the openconnect engine in the app",
-        "engine = openconnect in /etc/gpservice/tunnel.conf",
-      ] {
+      for told in ["no cipher suite in common", TO_USE_OPENCONNECT] {
         assert!(failure.detail.contains(told), "{}", failure.detail);
       }
       let logouts = gateway.requested(LOGOUT, 1).await;
@@ -2950,10 +2952,8 @@ mod tests {
       assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
       let (first, second) = (&first.url, &second.url);
       let told = format!(
-        "The native tunnel engine cannot serve {second}: no cipher suite in common. To connect, choose the openconnect \
-         engine in the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with \
-         this gateway in its gateways line if there is one. No gateway could be used: {first} (tunnel failed), \
-         {second} (tunnel failed)."
+        "The native tunnel engine cannot serve {second}: no cipher suite in common. {TO_USE_OPENCONNECT}. No gateway \
+         could be used: {first} (tunnel failed), {second} (tunnel failed)."
       );
       assert!(failure.detail.starts_with(&told), "{}", failure.detail);
       assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
@@ -2991,7 +2991,8 @@ mod tests {
           "{last}"
         );
         let first = &first.url;
-        let served = format!("The native tunnel engine cannot serve {first}: no cipher suite in common. To connect");
+        let served =
+          format!("The native tunnel engine cannot serve {first}: no cipher suite in common. {TO_USE_OPENCONNECT}");
         assert!(failure.detail.starts_with(&served), "{}", failure.detail);
         let listed = format!("{first} (tunnel failed), {second} ({last})");
         assert!(failure.detail.contains(&listed), "{}", failure.detail);
@@ -3277,6 +3278,7 @@ mod tests {
 
   /// The same path for GP Client 1.6.1's `ConnectAuth`, converted at the
   /// protocol 5 edge.
+  #[cfg(unix)]
   #[test]
   fn a_protocol_5_sign_in_runs_its_tunnel_on_the_same_path() {
     use gp_protocol::v5;

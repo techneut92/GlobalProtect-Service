@@ -20,8 +20,10 @@ use crate::caller::Caller;
 use crate::failure;
 use crate::proxy;
 
+#[cfg_attr(windows, path = "windows/files.rs")]
 mod files;
 
+#[cfg(unix)]
 use files::{FileFault, MAX_CREDENTIAL_MIB, ProgramFault, TRUSTED_PROGRAM_DIRS};
 pub(crate) use files::{Sealed, contents, sealed, vpnc_scripts};
 
@@ -66,6 +68,7 @@ fn one_line(text: &str) -> String {
 /// name what root sees, is the error's source and goes to the service log.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Rejection {
+  #[cfg(unix)]
   #[error(
     "{what} {path} is not allowed. Use an executable that only root can modify, in one of: {dirs}",
     dirs = TRUSTED_PROGRAM_DIRS.join(", ")
@@ -76,6 +79,10 @@ pub(crate) enum Rejection {
     #[source]
     fault: ProgramFault,
   },
+  #[cfg(windows)]
+  #[error("{what} {path} is not allowed. On Windows the service runs no program that a request names")]
+  Program { what: &'static str, path: String },
+  #[cfg(unix)]
   #[error(
     "{what} {path} cannot be used. Give the path of a regular file of at most {MAX_CREDENTIAL_MIB} MiB that you \
      can read, not a symbolic link"
@@ -86,6 +93,7 @@ pub(crate) enum Rejection {
     #[source]
     fault: FileFault,
   },
+  #[cfg(unix)]
   #[error(
     "{what} uses {attribute}, which is not accepted. A pkcs11: URI may only name a token and an object, \
      with pin-value as the only attribute after \"?\""
@@ -197,8 +205,11 @@ impl Refusal {
     let detail = rejection.to_string();
     let field = match &rejection {
       Rejection::Program { .. } => RejectedField::VpncScript,
+      #[cfg(unix)]
       Rejection::Pkcs11Attribute { .. } => RejectedField::Pkcs11Uri,
+      #[cfg(unix)]
       Rejection::File { what, .. } if *what == "client key" => RejectedField::Key,
+      #[cfg(unix)]
       Rejection::File { .. } => RejectedField::Certificate,
       Rejection::ControlCharacter { .. } => return Self::Invalid(detail),
     };
@@ -302,6 +313,13 @@ fn vet_sign_in_with(
   trusted: impl FnOnce(&str) -> Result<String, Rejection>,
 ) -> Result<(), Refusal> {
   vet_target(&request.target, caller)?;
+  #[cfg(windows)]
+  if request.tunnel.engine == Some(gp_protocol::TunnelEngine::Openconnect) {
+    return Err(refused(
+      FailureKind::TunnelFailed,
+      "The connection asks for the openconnect engine, which Windows does not have. Choose the native engine",
+    ));
+  }
   let texts = |request: &WireRequest| -> Result<(), Rejection> {
     match &request.credential {
       WireCredential::Password { username, password } => plain_text([
@@ -418,6 +436,21 @@ mod tests {
       address: "gw\n.example.com".to_string(),
     };
     assert!(matches!(vet_sign_in(&mut fixed, me()), Err(Refusal::Invalid(_))));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn another_engine_than_native_is_refused() {
+    use gp_protocol::TunnelEngine;
+
+    let mut request = wire_request(None, None);
+    request.tunnel.engine = Some(TunnelEngine::Openconnect);
+    let refused = vet_sign_in(&mut request, me()).unwrap_err();
+    assert_eq!(rejected_kind(refused), FailureKind::TunnelFailed);
+    for engine in [None, Some(TunnelEngine::Native)] {
+      request.tunnel.engine = engine;
+      vet_sign_in(&mut request, me()).unwrap();
+    }
   }
 
   #[test]

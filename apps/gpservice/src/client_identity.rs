@@ -187,34 +187,39 @@ impl fmt::Debug for RefusedPin {
 
 #[cfg(test)]
 mod tests {
-  use std::fs::File;
-  use std::io::{Read, Seek, Write};
-
   use gp_protocol::SecretBytes;
 
   use super::*;
+  use crate::guard::contents;
   use crate::vpn_task::openconnect_fake::FakeLink;
 
   #[test]
-  fn certificate_bytes_are_sealed_in_memory_for_openconnect() {
+  fn certificate_bytes_are_sealed_in_memory_for_the_tunnel() {
     let identity = ClientIdentity::new(&ClientCertificate::File {
       certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
       key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
       key_password: Some(Secret::new("hunter2-pw")),
     })
     .unwrap();
-    let path = identity.credential().arg();
-    assert!(path.starts_with("/proc/self/fd/"), "{path}");
-    let mut contents = String::new();
-    File::open(&path).unwrap().read_to_string(&mut contents).unwrap();
-    assert_eq!(contents, "CERTIFICATE");
-    let Some(Credential::File(key)) = identity.key_credential() else {
-      panic!("no key");
+    let (Credential::File(certificate), Some(Credential::File(key))) =
+      (identity.credential(), identity.key_credential())
+    else {
+      panic!("no certificate with a key");
     };
-    let mut copy = File::from(key.try_clone().unwrap());
-    copy.rewind().unwrap();
-    assert!(copy.write_all(b"changed").is_err(), "the key is not sealed");
-    assert!(copy.set_len(0).is_err(), "the key is not sealed");
+    assert_eq!(contents(&certificate).unwrap(), b"CERTIFICATE");
+    assert_eq!(contents(&key).unwrap(), b"KEY");
+    #[cfg(unix)]
+    {
+      use std::io::{Seek, Write};
+
+      let path = identity.credential().arg();
+      assert!(path.starts_with("/proc/self/fd/"), "{path}");
+      assert_eq!(std::fs::read(&path).unwrap(), b"CERTIFICATE");
+      let mut copy = std::fs::File::from(key.try_clone().unwrap());
+      copy.rewind().unwrap();
+      assert!(copy.write_all(b"changed").is_err(), "the key is not sealed");
+      assert!(copy.set_len(0).is_err(), "the key is not sealed");
+    }
     assert_eq!(identity.key_password(), Some("hunter2-pw"));
     let ClientIdentity::File { data, .. } = &identity else {
       panic!("not a file");

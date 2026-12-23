@@ -3,6 +3,8 @@
 //! cannot decode. The portal is a closed local port, so every sign-in
 //! fails at prelogin and no tunnel starts.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;

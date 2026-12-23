@@ -426,9 +426,10 @@ mod tests {
     );
     assert_eq!(
       failure.detail,
-      "The native tunnel engine cannot serve gw1.example.com: no cipher suite in common. To connect, choose the \
-       openconnect engine in the app. If the app makes no choice, set engine = openconnect in \
-       /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one. No gateway"
+      format!(
+        "The native tunnel engine cannot serve gw1.example.com: no cipher suite in common. {TO_USE_OPENCONNECT}. No \
+         gateway"
+      )
     );
 
     let advice = format!(". {TO_USE_OPENCONNECT}. ");

@@ -2,17 +2,22 @@ use std::io::Write;
 use std::sync::Arc;
 
 use clap::Parser;
-use gp_protocol::v5;
+#[cfg(windows)]
+use gp_protocol::PROTOCOL_MIN;
+#[cfg(unix)]
+use gp_protocol::v5::PROTOCOL_MIN;
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
-use gpapi::utils::{redact::Redaction, shutdown_signal};
-use log::{info, warn};
-use tokio::sync::mpsc;
-use tunnel_types::settings_file::Anchor;
-
-use crate::attempt::Machine;
-use crate::auth_flow::GatewayAuth;
-use crate::vpn_task::VpnTunnel;
+use gpapi::utils::redact::Redaction;
+use log::info;
+#[cfg(unix)]
+use {
+  crate::{attempt::Machine, auth_flow::GatewayAuth, vpn_task::VpnTunnel},
+  gpapi::utils::shutdown_signal,
+  log::warn,
+  tokio::sync::mpsc,
+  tunnel_types::settings_file::Anchor,
+};
 
 /// `<package version> (<short commit>)`, which `--version` and the
 /// `Version` property report.
@@ -23,6 +28,7 @@ pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("
 struct Cli {
   /// Accepted for the D-Bus system-service activation file. gpservice is now
   /// D-Bus-only, so this flag is implied.
+  #[cfg(unix)]
   #[clap(long)]
   dbus: bool,
   /// Print the wire-protocol range this build speaks ("<min> <max>") and exit.
@@ -34,6 +40,7 @@ struct Cli {
   /// starts the installed version, and exit: 0 when none is left running, 3
   /// when the running one is in use and left alone, 1 on another error.
   /// Package upgrades run this.
+  #[cfg(unix)]
   #[clap(long)]
   stop_idle: bool,
   #[command(flatten)]
@@ -43,14 +50,27 @@ struct Cli {
 impl Cli {
   async fn run(&mut self) -> anyhow::Result<u8> {
     if self.protocol {
-      println!("{} {}", v5::PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX);
+      println!("{} {}", PROTOCOL_MIN, gp_protocol::PROTOCOL_MAX);
       return Ok(0);
     }
+    #[cfg(unix)]
     if self.stop_idle {
       return Ok(crate::upgrade::stop_idle().await);
     }
     self.init_logger();
     info!("gpservice started: {}", VERSION);
+    self.serve().await?;
+    info!("gpservice stopped");
+    Ok(0)
+  }
+
+  #[cfg(windows)]
+  async fn serve(&self) -> anyhow::Result<()> {
+    anyhow::bail!("there is no way yet to call the service on Windows")
+  }
+
+  #[cfg(unix)]
+  async fn serve(&self) -> anyhow::Result<()> {
     if !self.dbus {
       info!("gpservice runs as a D-Bus system service only; the --dbus flag is implied");
     }
@@ -86,8 +106,7 @@ impl Cli {
 
     machine.shutdown().await;
     dbus_handle.abort();
-    info!("gpservice stopped");
-    Ok(0)
+    Ok(())
   }
 
   fn init_logger(&self) -> Arc<Redaction> {

@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_attribute_names};
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel};
+#[cfg(unix)]
 use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
 
 use crate::failure::to_use_openconnect;
-use crate::guard::{self, Credential};
+use crate::guard::{self, Credential, Vetted};
 use crate::vpn_task::{Link, OnConnected, Openconnect, TunnelSpec, scoped_dns_domains};
 
 impl Link for Tunnel {
@@ -107,10 +108,9 @@ impl Openconnect for Builder {
 /// leaves open has the default of [`Spec::new`].
 pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
   let vetted = &spec.vetted;
-  let script = vpnc_script(vetted.vpnc_script.as_deref()).map_err(|err| err.to_string())?;
   let network = Network::Device {
     interface: None,
-    script: script.into(),
+    script: script(vetted)?,
     dns_domains: scoped_dns_domains(&spec.dns_domains),
   };
   Ok(Spec {
@@ -160,11 +160,34 @@ fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
     return Ok(None);
   }
   let vetted = &spec.vetted;
-  let program = csd_wrapper(vetted.csd_wrapper.as_deref()).map_err(|err| err.to_string())?;
   Ok(Some(HipWrapper {
-    program: PathBuf::from(program),
+    program: wrapper(vetted)?,
     uid: vetted.uid,
   }))
+}
+
+#[cfg(unix)]
+fn script(vetted: &Vetted) -> Result<PathBuf, String> {
+  let script = vpnc_script(vetted.vpnc_script.as_deref()).map_err(|err| err.to_string())?;
+  Ok(script.into())
+}
+
+#[cfg(unix)]
+fn wrapper(vetted: &Vetted) -> Result<PathBuf, String> {
+  let wrapper = csd_wrapper(vetted.csd_wrapper.as_deref()).map_err(|err| err.to_string())?;
+  Ok(wrapper.into())
+}
+
+/// The engine has no tunnel device and no report on Windows yet. It says so
+/// itself when a tunnel gets that far, and runs no program.
+#[cfg(windows)]
+fn script(_vetted: &Vetted) -> Result<PathBuf, String> {
+  Ok(PathBuf::new())
+}
+
+#[cfg(windows)]
+fn wrapper(_vetted: &Vetted) -> Result<PathBuf, String> {
+  Ok(PathBuf::new())
 }
 
 /// The certificate with its key, both on a token or both from files. Without

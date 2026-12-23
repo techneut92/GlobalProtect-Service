@@ -2,6 +2,8 @@
 //! every check. Every member of both interfaces has a row here; a member
 //! without one fails the test.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
