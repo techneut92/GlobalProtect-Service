@@ -212,7 +212,7 @@ impl ConnectHandler<'_> {
       ),
       (
         matches!(args.mtu, Some(1..=575)),
-        "'--mtu' is raised to 576, the lowest that the native tunnel engine takes",
+        "'--mtu' is raised to 576, the lowest value there is",
       ),
       (
         certificate.is_some_and(is_winsign_uri),
