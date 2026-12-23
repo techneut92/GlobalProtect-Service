@@ -9,7 +9,6 @@ common = { path = "../../crates/common" }
 gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
 gp-protocol = { workspace = true }
 gpst = { path = "../../crates/gpst" }
-openconnect = { path = "../../crates/openconnect" }
 tunnel-types = { path = "../../crates/tunnel-types" }
 clap.workspace = true
 anyhow.workspace = true
@@ -20,13 +19,16 @@ serde.workspace = true
 serde_json.workspace = true
 env_logger.workspace = true
 log.workspace = true
+libc = "0.2"
+thiserror.workspace = true
+urlencoding.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+openconnect = { path = "../../crates/openconnect" }
 # D-Bus system-service front-end (Flatpak transport) + polkit authorization.
 zbus = "6"
 zbus_polkit = "7"
-libc = "0.2"
-thiserror.workspace = true
 uzers.workspace = true
-urlencoding.workspace = true
 
 [dev-dependencies]
 gpapi = { path = "../../crates/gpapi", features = ["test-support"] }

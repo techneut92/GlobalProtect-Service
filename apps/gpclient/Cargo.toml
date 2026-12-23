@@ -9,7 +9,6 @@ license.workspace = true
 [dependencies]
 common = { path = "../../crates/common" }
 gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
-openconnect = { path = "../../crates/openconnect" }
 
 anyhow.workspace = true
 askama.workspace = true
@@ -29,6 +28,9 @@ reqwest.workspace = true
 compile-time.workspace = true
 netdev.workspace = true
 xmltree.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+openconnect = { path = "../../crates/openconnect" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpst = { path = "../../crates/gpst" }

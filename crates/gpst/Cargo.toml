@@ -20,8 +20,10 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 socket2 = "0.6"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
-uzers.workspace = true
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+uzers.workspace = true
 
 [dev-dependencies]
 gpst = { path = ".", features = ["testing"] }

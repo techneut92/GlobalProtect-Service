@@ -32,7 +32,6 @@ chacha20poly1305 = "0.11"
 redact-engine.workspace = true
 url.workspace = true
 regex.workspace = true
-uzers.workspace = true
 serde_urlencoded.workspace = true
 md5.workspace = true
 sha256.workspace = true
@@ -47,6 +46,9 @@ clap-verbosity-flag = { workspace = true, optional = true }
 
 env_logger = { workspace = true, optional = true }
 log-reload = { version = "0.1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+uzers.workspace = true
 
 # Dependencies for macOS and Windows only
 [target.'cfg(any(target_os="macos", target_os="windows"))'.dependencies]
