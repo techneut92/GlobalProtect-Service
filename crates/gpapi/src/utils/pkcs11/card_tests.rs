@@ -18,7 +18,7 @@ use openssl::{
 use rustls::{ClientConfig, sign::SigningKey};
 
 use super::{
-  fake::{DIGESTS, FakeReader, FakeSession, HASHING, Object, PIN, ec, rsa},
+  fake::{self, DIGESTS, FakeReader, FakeSession, HASHING, Object, PIN, ec, rsa},
   token::{OpenToken, Reader, TokenSession},
   *,
 };
@@ -939,4 +939,30 @@ fn the_card_of_these_tests_is_not_more_lenient_than_a_module() {
     Err(Pkcs11Error::Pkcs11(RvError::SessionHandleInvalid, _))
   ));
   client.session();
+}
+
+#[test]
+fn the_card_of_a_test_goes_before_the_module_also_once_it_is_dropped() {
+  let (card, other) = (TestCard::insert(), TestCard::insert());
+  let uri = card.uri();
+  let open = |pin| client_cert_resolver(&uri, None, Some(pin), 1000);
+  open(TestCard::PIN).unwrap();
+  create_pkcs11_client_config(&format!("{uri}?pin-value={PIN}"), None, None, 1000, true).unwrap();
+  assert_eq!((card.logins(), card.pins_given()), (2, 1), "one login is shared");
+  assert!(token_present(&uri));
+
+  card.change_pin();
+  let refused = open(TestCard::PIN).unwrap_err();
+  assert_eq!(token_error(&refused).kind, TokenErrorKind::PinIncorrect);
+  assert_eq!((card.logins(), card.pins_given()), (3, 2));
+  assert_eq!(other.logins(), 0);
+
+  assert!(
+    fake::reader_of("pkcs11:token=PIV;id=%01").is_none(),
+    "without its serial"
+  );
+  drop(card);
+  assert!(fake::reader_of(&uri).is_some());
+  assert!(!token_present(&uri));
+  assert!(open(TestCard::PIN).is_err());
 }

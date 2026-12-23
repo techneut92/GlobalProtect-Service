@@ -24,6 +24,8 @@ use openssl::{
   },
 };
 
+pub use crate::utils::pkcs11::TestCard;
+
 const DAY: i64 = 86_400;
 
 /// Every form in which programs and libraries look for a proxy.

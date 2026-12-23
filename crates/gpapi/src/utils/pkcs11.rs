@@ -44,10 +44,14 @@ use token::{Login, Reader, Which};
 
 #[cfg(test)]
 mod card_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "the tests of other crates use a part of it"))]
 mod fake;
 #[cfg(test)]
 mod softhsm;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::TestCard;
 
 /// Library directories searched for a PKCS#11 module, across common distros
 /// (Fedora/openSUSE multilib, Debian/Ubuntu/Arch multiarch, Alpine, /usr/local).
@@ -92,7 +96,7 @@ pub enum TokenErrorKind {
 
 impl TokenErrorKind {
   /// The token refused the PIN, so trying it again could lock the token.
-  fn is_pin(self) -> bool {
+  pub fn is_pin(self) -> bool {
     matches!(self, Self::PinIncorrect | Self::PinLocked | Self::PinRejected)
   }
 
@@ -374,6 +378,10 @@ pub fn token_present(cert_uri: &str) -> bool {
     by: &[&parsed.token],
     certificate: &[],
   };
+  #[cfg(any(test, feature = "test-support"))]
+  if let Some(reader) = fake::reader_of(cert_uri) {
+    return reader.has_card();
+  }
   Module
     .tokens()
     .and_then(|tokens| {
@@ -636,7 +644,7 @@ pub fn create_pkcs11_client_config(
   user: u32,
   ignore_tls_errors: bool,
 ) -> Result<ClientConfig> {
-  let certified = certified_key(Module, system_authorities, cert_uri, key_uri, pin, user)?;
+  let certified = open_identity(cert_uri, key_uri, pin, user)?;
   build_client_config(certified, ignore_tls_errors)
 }
 
@@ -655,8 +663,16 @@ pub fn client_cert_resolver(
   pin: Option<&str>,
   user: u32,
 ) -> Result<Arc<dyn ResolvesClientCert>> {
-  let certified = certified_key(Module, system_authorities, cert_uri, key_uri, pin, user)?;
+  let certified = open_identity(cert_uri, key_uri, pin, user)?;
   Ok(Arc::new(StaticClientCertResolver { certified }))
+}
+
+fn open_identity(cert_uri: &str, key_uri: Option<&str>, pin: Option<&str>, user: u32) -> Result<Arc<CertifiedKey>> {
+  #[cfg(any(test, feature = "test-support"))]
+  if let Some(reader) = fake::reader_of(cert_uri) {
+    return certified_key(reader, Vec::new, cert_uri, key_uri, pin, user);
+  }
+  certified_key(Module, system_authorities, cert_uri, key_uri, pin, user)
 }
 
 fn certified_key<R: Reader>(

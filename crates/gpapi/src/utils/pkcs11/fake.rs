@@ -3,7 +3,7 @@
 
 use std::{
   cell::{Cell, RefCell},
-  sync::{Arc, Mutex, MutexGuard},
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
   thread,
 };
 
@@ -31,10 +31,11 @@ use openssl::{
 use secrecy::ExposeSecret;
 
 use super::{
-  TokenError, TokenId,
+  TokenError, TokenId, parse_pkcs11_uri,
   signer::Mechanisms,
   token::{OpenToken, Reader, TokenSession},
 };
+use crate::testing::issue;
 
 pub(super) struct Object {
   class: ObjectClass,
@@ -118,6 +119,8 @@ pub(super) struct Card {
   /// The sessions of an earlier insertion are gone.
   insertion: u32,
   logged_in: bool,
+  /// Every login it was asked for, one that it had already included.
+  logins: usize,
   /// Every PIN that was tried, and whether for one signature.
   pub(super) pins_tried: Vec<(String, bool)>,
   pub(super) signed_with: Vec<MechanismType>,
@@ -170,6 +173,7 @@ impl FakeReader {
       present: true,
       insertion: 0,
       logged_in: false,
+      logins: 0,
       pins_tried: Vec::new(),
       signed_with: Vec::new(),
       signing: 0,
@@ -195,8 +199,73 @@ impl FakeReader {
     card.insertion += 1;
   }
 
+  pub(super) fn has_card(&self) -> bool {
+    self.card().present
+  }
+
   pub(super) fn put_back(&self) {
     self.card().present = true;
+  }
+}
+
+/// Every card a test of this process inserted, also those taken out again: a
+/// late use of their URIs must not reach the module either.
+static TEST_CARDS: Mutex<Vec<FakeReader>> = Mutex::new(Vec::new());
+
+/// The reader of the test's card with the serial number in `uri`. It goes
+/// before the module, which a test must not load: it could reach a real card.
+pub(super) fn reader_of(uri: &str) -> Option<FakeReader> {
+  let [_, _, serial, _] = parse_pkcs11_uri(uri).ok()?.token.0;
+  let serial = serial?;
+  let cards = TEST_CARDS.lock().unwrap_or_else(PoisonError::into_inner);
+  cards.iter().find(|card| card.card().id.0[2] == serial).cloned()
+}
+
+/// A smart card in memory with a client certificate, for tests of all that
+/// signs in with one: its URI opens it everywhere in this process, in the
+/// place of the PKCS#11 module. A drop takes it out of the reader.
+pub struct TestCard(FakeReader);
+
+impl TestCard {
+  /// What it takes until [`change_pin`](Self::change_pin).
+  pub const PIN: &str = PIN;
+
+  pub fn insert() -> Self {
+    let client = issue("client", (-1, 1), None, false);
+    let reader = FakeReader::new(vec![
+      Object::certificate(&client.cert, &[1], "client"),
+      Object::key(&client.key, &[1], "client"),
+    ]);
+    let mut cards = TEST_CARDS.lock().unwrap_or_else(PoisonError::into_inner);
+    cards.push(reader.clone());
+    Self(reader)
+  }
+
+  pub fn uri(&self) -> String {
+    format!("pkcs11:serial={};object=client", self.0.card().id.0[2])
+  }
+
+  /// Refuse [`PIN`](Self::PIN) from now on, and end the login made with it.
+  pub fn change_pin(&self) {
+    let mut card = self.0.card();
+    card.pin = Some("another".to_string());
+    card.logged_in = false;
+  }
+
+  /// How often it was asked for a login, one that it had already included.
+  pub fn logins(&self) -> usize {
+    self.0.card().logins
+  }
+
+  /// How often it was given a PIN: once for each login that it did not have.
+  pub fn pins_given(&self) -> usize {
+    self.0.card().pins_tried.len()
+  }
+}
+
+impl Drop for TestCard {
+  fn drop(&mut self) {
+    self.0.pull();
   }
 }
 
@@ -276,6 +345,7 @@ fn index(object: ObjectHandle) -> usize {
 impl TokenSession for FakeSession {
   fn login(&self, user: UserType, pin: &AuthPin) -> Pkcs11Result<()> {
     let mut card = self.card(Function::Login)?;
+    card.logins += 1;
     let for_one = matches!(user, UserType::ContextSpecific);
     if for_one && let Some(rv) = card.context_login_gives {
       return refused(rv, Function::Login);
