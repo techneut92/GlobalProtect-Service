@@ -978,11 +978,17 @@ fn refused(kind: FailureKind, detail: &str) -> Refusal {
   Refusal::Rejected(failure::of(kind, detail, None))
 }
 
-/// The target of a v6 `Probe` or `ConnectAuth`: plain texts and a client
-/// certificate the service can use. Certificate and key are bytes, at most
+/// The target of a v6 `Probe` or `ConnectAuth`: plain texts, a client
+/// certificate the service can use, and no proxy, which it cannot use yet.
+/// Certificate and key are bytes, at most
 /// [`gp_protocol::SecretBytes::MAX_LEN`] each, which the request's parser
 /// already enforced.
 pub(crate) fn vet_target(target: &Target, caller: Caller) -> Result<(), Refusal> {
+  // A connection past the proxy would send traffic where nobody wanted it.
+  if target.proxy.is_some() {
+    warn!("rejected a request from uid {}: it names a proxy", caller.uid);
+    return Err(Refusal::Invalid("This backend cannot use a proxy".to_string()));
+  }
   let profile = &target.profile;
   plain("server", &target.server)
     .and_then(|()| {

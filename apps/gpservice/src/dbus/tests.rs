@@ -2,7 +2,9 @@
 //! errors of each member, and both on one private bus (R9).
 
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,7 @@ use crate::attempt::fake::{self, Received, Rig, SAML_SENTINEL, Step, settle};
 use crate::attempt::{TunnelEvent, TunnelUp};
 use crate::auth_flow::{ProbeSlots, probe_within};
 use crate::compat_v5::tests::v5_request;
+use crate::vpn_task::engine_tests::{keep_log, logged};
 
 const UID: u32 = 4242;
 const SENDER: &str = ":1.42";
@@ -871,6 +874,89 @@ fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
       front.rig.step(Step::Fail(FailureKind::PortalRejected));
       settle().await;
     }
+  });
+}
+
+/// Never a connection past the proxy the request names.
+#[test]
+fn a_request_with_a_proxy_is_refused() {
+  keep_log();
+  block_on(async {
+    let front = front(Some(UID));
+    let msg = call("ConnectAuth");
+    let portal = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = portal.local_addr().unwrap().to_string();
+    let with = |proxy: Option<serde_json::Value>| {
+      let mut request = serde_json::to_value(fake::request()).unwrap();
+      let target = request["target"].as_object_mut().unwrap();
+      target.insert("server".into(), address.as_str().into());
+      target.insert("clientCertificate".into(), json!(null));
+      match proxy {
+        Some(proxy) => target.insert("proxy".into(), proxy),
+        None => target.remove("proxy"),
+      };
+      let probe = json!({"target": target});
+      (request.to_string(), probe.to_string())
+    };
+
+    portal.set_nonblocking(true).unwrap();
+    for proxy in [
+      json!({"url": "http://canary-host.example.com:3128"}),
+      json!({"url": "socks5://canary-host.example.com:1080", "username": "canary-user", "password": "canary-pw"}),
+      json!({"url": "http://canary-user:canary-pw@canary-host.example.com:3128", "username": null, "password": null}),
+      json!({"url": ""}),
+    ] {
+      let (sign_in, probe) = with(Some(proxy.clone()));
+      let signed_in = front.v6.connect_auth(msg.header(), sign_in).await.map(drop);
+      let probed = front.v6.probe(msg.header(), probe).await.map(drop);
+      for refused in [signed_in, probed] {
+        let Err(V6Error::InvalidRequest(said)) = refused else {
+          panic!("{proxy}: {refused:?}");
+        };
+        assert_eq!(said, "This backend cannot use a proxy");
+      }
+      assert_eq!(front.rig.machine.current().attempt, 0, "{proxy}");
+      assert!(portal.accept().is_err(), "{proxy}: the portal was asked");
+    }
+    assert_eq!(logged("canary-"), [""; 0]);
+
+    // Nor one that it cannot read.
+    for proxy in [json!("http://canary-host.example.com:3128"), json!({})] {
+      let (sign_in, probe) = with(Some(proxy.clone()));
+      let signed_in = front.v6.connect_auth(msg.header(), sign_in).await.map(drop);
+      let probed = front.v6.probe(msg.header(), probe).await.map(drop);
+      for refused in [signed_in, probed] {
+        let Err(V6Error::InvalidRequest(said)) = refused else {
+          panic!("{proxy}: {refused:?}");
+        };
+        assert!(!said.contains("canary-"), "{said}");
+      }
+      assert_eq!(front.rig.machine.current().attempt, 0, "{proxy}");
+    }
+
+    // The same requests without one are taken, and the probe asks the portal,
+    // which hangs up.
+    let (asked, done) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+    let (count, stop) = (Arc::clone(&asked), Arc::clone(&done));
+    let portal = std::thread::spawn(move || {
+      while !stop.load(Ordering::SeqCst) {
+        match portal.accept() {
+          Ok(_) => drop(count.fetch_add(1, Ordering::SeqCst)),
+          Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+      }
+    });
+    for (attempt, proxy) in [(1, None), (2, Some(json!(null)))] {
+      let (sign_in, probe) = with(proxy);
+      assert_eq!(front.v6.connect_auth(msg.header(), sign_in).await.unwrap(), attempt);
+      front.rig.step(Step::Fail(FailureKind::PortalRejected));
+      settle().await;
+      let before = asked.load(Ordering::SeqCst);
+      let reply = front.v6.probe(msg.header(), probe).await.unwrap();
+      assert!(asked.load(Ordering::SeqCst) > before, "{reply}");
+    }
+    done.store(true, Ordering::SeqCst);
+    portal.join().unwrap();
   });
 }
 

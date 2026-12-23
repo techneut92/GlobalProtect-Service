@@ -1740,6 +1740,8 @@ proxy. The default stays openconnect:
   first.
 - **`apps/gpservice/src/dbus/v6.rs`:** the property `Features`, with
   `tunnelEngine`.
+- **`apps/gpservice/src/guard.rs`:** a request that names a proxy is refused, as
+  the backend cannot use one yet and would connect past it.
 
 ### Third-party components
 
