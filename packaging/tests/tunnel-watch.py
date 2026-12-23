@@ -52,7 +52,7 @@ SCENARIOS = {
         ],
         [
             ("Tunnel timeout (rekey interval) is 180 minutes.", None),
-            ("Session lifetime is 1440 minutes; rekey policy openconnect: next rekey in 10740 s", "own"),
+            ("Session lifetime is 1440 minutes; rekey policy gateway: next rekey in 10740 s", "own"),
             ("GlobalProtect rekey due; preparing it beside the tunnel", "event"),
             ("GlobalProtect rekey due", "event"),
             ("Tunnel re-established", "event"),

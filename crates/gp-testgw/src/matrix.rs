@@ -54,7 +54,7 @@ pub const ROWS: &[&str] = &[
   "bad_credentials_at_a_reconnect",
   "unauthorized_at_a_reconnect",
   "pause_during_the_reconnect_loop",
-  "rekey_policy_openconnect",
+  "rekey_policy_gateway",
   "lzo_from_the_gateway",
   "nlb_on_esp",
   "nlb_answer_lost_twice",
@@ -462,7 +462,7 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
       });
       vec![with_actions(scenario(row, 30, setup), &[(15, ClientAction::Pause)])]
     }
-    "rekey_policy_openconnect" => vec![with_rekey_policy(row, RekeyPolicy::Openconnect)],
+    "rekey_policy_gateway" => vec![with_rekey_policy(row, RekeyPolicy::Gateway)],
     "rekey_policy_lifetime" => vec![with_rekey_policy(row, RekeyPolicy::Lifetime)],
     "rekey_policy_interval" => vec![with_rekey_policy(row, RekeyPolicy::Interval(secs(12)))],
     "rekey_policy_off" => vec![with_rekey_policy(row, RekeyPolicy::Off)],
@@ -549,7 +549,7 @@ fn with_rekey_policy(row: &str, policy: RekeyPolicy) -> Scenario {
   });
   let mut scenario = with_hip(scenario(row, 55, setup), 20);
   scenario.client.rekey = policy;
-  if policy != RekeyPolicy::Openconnect {
+  if policy != RekeyPolicy::Gateway {
     scenario.client.rekey_floor = Some(10);
   }
   scenario
@@ -646,14 +646,14 @@ mod tests {
   }
 
   #[test]
-  fn openconnect_runs_no_policy_but_its_own() {
+  fn openconnect_runs_no_policy_but_gateway() {
     let policies = |rows: &[&str]| -> Vec<bool> {
       let scenarios = rows.iter().flat_map(|row| scenarios(row));
-      let own = scenarios.map(|scenario| scenario.client.rekey == RekeyPolicy::Openconnect);
-      own.collect()
+      let gateway = scenarios.map(|scenario| scenario.client.rekey == RekeyPolicy::Gateway);
+      gateway.collect()
     };
-    assert!(policies(ROWS).into_iter().all(|own| own));
-    assert!(!policies(ENGINE_ROWS).into_iter().any(|own| own));
+    assert!(policies(ROWS).into_iter().all(|gateway| gateway));
+    assert!(!policies(ENGINE_ROWS).into_iter().any(|gateway| gateway));
   }
 
   #[test]

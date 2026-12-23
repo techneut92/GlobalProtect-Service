@@ -583,7 +583,7 @@ pub(super) fn run(data: &[u8]) -> Reached {
       interval: Duration::from_secs(if flags & 64 == 0 { 3600 } else { 30 }),
     }),
     rekey: if flags & 32 == 0 {
-      RekeyPolicy::Openconnect
+      RekeyPolicy::Gateway
     } else {
       RekeyPolicy::Interval(Duration::from_secs(60))
     },

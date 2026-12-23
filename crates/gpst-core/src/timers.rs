@@ -175,7 +175,7 @@ pub fn rekey_after(
   lines: &mut Vec<Line>,
 ) -> Option<Duration> {
   let (name, given) = match policy {
-    RekeyPolicy::Openconnect => ("timeout", timeout?),
+    RekeyPolicy::Gateway => ("timeout", timeout?),
     RekeyPolicy::Lifetime => ("lifetime", lifetime?),
     RekeyPolicy::Interval(every) => {
       if every < floor {
@@ -198,8 +198,8 @@ pub fn rekey_after(
   let every = secs(seconds.saturating_sub(REKEY_AHEAD));
   match policy {
     // The one interval of openconnect's own, however short.
-    RekeyPolicy::Openconnect if seconds > REKEY_AHEAD => Some(every),
-    RekeyPolicy::Openconnect => {
+    RekeyPolicy::Gateway if seconds > REKEY_AHEAD => Some(every),
+    RekeyPolicy::Gateway => {
       lines.push(Line::warning(format!(
         "The gateway's <{name}> of {given} s leaves no time for a rekey; rekeying every {} s",
         floor.as_secs()
@@ -400,7 +400,7 @@ mod tests {
   }
 
   #[test]
-  fn openconnects_policy_rekeys_a_minute_before_the_timeout() {
+  fn the_gateway_policy_rekeys_a_minute_before_the_timeout() {
     // Text that is not a number reads as 0.
     let cases = [
       (Some(10_800), Some(10_740), 0),
@@ -416,7 +416,7 @@ mod tests {
       (None, None, 0),
     ];
     for (timeout, every, warnings) in cases {
-      let (got, lines) = rekey(RekeyPolicy::Openconnect, timeout, Some(86_400));
+      let (got, lines) = rekey(RekeyPolicy::Gateway, timeout, Some(86_400));
       assert_eq!((got, lines), (every, warnings), "<timeout> {timeout:?}");
     }
   }

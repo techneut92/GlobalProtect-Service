@@ -233,7 +233,7 @@ impl Tools {
     let knobs = &scenario.client;
     assert_eq!(
       knobs.rekey,
-      RekeyPolicy::Openconnect,
+      RekeyPolicy::Gateway,
       "{}: a policy openconnect does not have",
       scenario.name
     );

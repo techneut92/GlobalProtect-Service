@@ -654,7 +654,7 @@ mod tests {
       "USER_AGENT: PAN GlobalProtect",
       "HOST_ID: (not set)",
       "SCRIPT_TUN: 0",
-      "REKEY: openconnect",
+      "REKEY: gateway",
       "CLIENT_CERT: pkcs11:id=%01?pin-value=[**********]",
     ] {
       assert!(lines.iter().any(|have| have == line), "{line} is not in {lines:#?}");

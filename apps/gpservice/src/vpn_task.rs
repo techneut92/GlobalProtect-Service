@@ -160,17 +160,17 @@ impl TunnelSpec {
 
 fn rekey_policy(rekey: TunnelRekey) -> RekeyPolicy {
   match rekey {
-    TunnelRekey::Gateway => RekeyPolicy::Openconnect,
+    TunnelRekey::Gateway => RekeyPolicy::Gateway,
     TunnelRekey::Lifetime => RekeyPolicy::Lifetime,
     TunnelRekey::Off => RekeyPolicy::Off,
     TunnelRekey::Seconds(seconds) => RekeyPolicy::every(seconds.into()).unwrap_or_else(|| {
       warn!(
         "The request asks for new tunnel keys every {seconds} seconds, which is not from {} to {}; using the \
-         openconnect policy",
+         gateway policy",
         RekeyPolicy::SECONDS.start(),
         RekeyPolicy::SECONDS.end()
       );
-      RekeyPolicy::Openconnect
+      RekeyPolicy::Gateway
     }),
   }
 }

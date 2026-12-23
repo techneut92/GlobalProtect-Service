@@ -112,7 +112,7 @@ impl DerefMut for Tunnel {
 
 impl Tunnel {
   /// Up over ESP or TLS, with a rekey `rekey` seconds after each
-  /// configuration by openconnect's policy.
+  /// configuration by the policy `gateway`.
   fn up(over: Over, config: CoreConfig, rekey: u32) -> Tunnel {
     let timeout = rekey + 60;
     Tunnel::up_with(over, config, timeout, &configuration(over, 1, timeout))
@@ -415,8 +415,8 @@ fn a_rekey_is_prepared_beside_the_tunnel() {
     tunnel.script_done(script);
     tunnel.leaves_the_tunnel();
     tunnel.sets_up(conn);
-    assert!(tunnel.logged("Rekey 1 by policy openconnect (timer): 108 s after the start"));
-    assert!(tunnel.logged("Rekey 2 by policy openconnect (timer): 208 s after the start, 100 s after the one before"));
+    assert!(tunnel.logged("Rekey 1 by policy gateway (timer): 108 s after the start"));
+    assert!(tunnel.logged("Rekey 2 by policy gateway (timer): 208 s after the start, 100 s after the one before"));
   }
 }
 
@@ -1147,12 +1147,7 @@ fn the_policies_give_the_time_of_the_rekey_and_say_so() {
   let every = |secs| RekeyPolicy::Interval(Duration::from_secs(secs));
   // `<timeout>` 160 and `<lifetime>` 86400, unless said otherwise.
   let rows: [(RekeyPolicy, &str, Option<u64>, &str); 6] = [
-    (
-      RekeyPolicy::Openconnect,
-      "",
-      Some(100),
-      "openconnect: next rekey in 100 s",
-    ),
+    (RekeyPolicy::Gateway, "", Some(100), "gateway: next rekey in 100 s"),
     (
       RekeyPolicy::Lifetime,
       "",
@@ -1168,10 +1163,10 @@ fn the_policies_give_the_time_of_the_rekey_and_say_so() {
       "lifetime: no timed rekey",
     ),
     (
-      RekeyPolicy::Openconnect,
+      RekeyPolicy::Gateway,
       "<timeout>160</timeout>",
       None,
-      "openconnect: no timed rekey",
+      "gateway: no timed rekey",
     ),
   ];
   for over in ALL {
@@ -1237,7 +1232,7 @@ fn sequence_number(tunnel: &mut Tunnel, next: u64) {
 #[test]
 fn the_sequence_numbers_never_wrap() {
   let policies = [
-    RekeyPolicy::Openconnect,
+    RekeyPolicy::Gateway,
     RekeyPolicy::Lifetime,
     RekeyPolicy::Interval(Duration::from_secs(5000)),
     RekeyPolicy::Off,

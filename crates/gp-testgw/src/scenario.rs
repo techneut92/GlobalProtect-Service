@@ -460,7 +460,7 @@ pub struct ClientKnobs {
   pub hip_interval: Option<u32>,
   pub reconnect_timeout: u32,
   pub no_esp: bool,
-  /// openconnect has only its own.
+  /// openconnect has only `Gateway`.
   pub rekey: RekeyPolicy,
   /// The shortest timed rekey of the other policies, in seconds; `None` for
   /// the client's own.
@@ -481,7 +481,7 @@ impl Default for ClientKnobs {
       hip_interval: None,
       reconnect_timeout: 300,
       no_esp: false,
-      rekey: RekeyPolicy::Openconnect,
+      rekey: RekeyPolicy::Gateway,
       rekey_floor: None,
       cookie: None,
       host: None,

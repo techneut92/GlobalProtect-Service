@@ -857,21 +857,21 @@ fn started_with(settings: EngineSettings, options: &TunnelOptions) -> (Engine, R
 #[test]
 fn the_engine_follows_the_file() {
   let every_hour = RekeyPolicy::Interval(Duration::from_secs(3600));
-  let default = (Engine::default(), RekeyPolicy::Openconnect);
+  let default = (Engine::default(), RekeyPolicy::Gateway);
   for (text, expected) in [
     (None, default),
     (Some(""), default),
     (Some("# engine = native\n"), default),
-    (Some("engine = native\n"), (Engine::Native, RekeyPolicy::Openconnect)),
+    (Some("engine = native\n"), (Engine::Native, RekeyPolicy::Gateway)),
     (
       Some("engine = openconnect\n"),
-      (Engine::Openconnect, RekeyPolicy::Openconnect),
+      (Engine::Openconnect, RekeyPolicy::Gateway),
     ),
     (Some("engine = nativ\n"), default),
     (Some("motor = native\n"), default),
     (
       Some("engine = native\ngateways = gw.example.com other.example.com\n"),
-      (Engine::Native, RekeyPolicy::Openconnect),
+      (Engine::Native, RekeyPolicy::Gateway),
     ),
     (
       Some("engine = native\ngateways = GW.Example.COM\nrekey = 3600\n"),
@@ -881,7 +881,7 @@ fn the_engine_follows_the_file() {
     (Some("engine = native\ngateways =\n"), default),
     (
       Some("engine = native\nrekey = soon\n"),
-      (Engine::Native, RekeyPolicy::Openconnect),
+      (Engine::Native, RekeyPolicy::Gateway),
     ),
     (
       Some("engine = native\nrekey = off\nunknown = 1\n"),
@@ -889,7 +889,7 @@ fn the_engine_follows_the_file() {
     ),
     (
       Some("engine = native\nnative = off\n"),
-      (Engine::Openconnect, RekeyPolicy::Openconnect),
+      (Engine::Openconnect, RekeyPolicy::Gateway),
     ),
   ] {
     assert_eq!(started(settings_in(text, 0o644, false)), expected, "{text:?}");
@@ -905,8 +905,8 @@ fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
   let seconds = |seconds| Some(TunnelRekey::Seconds(seconds));
   let every = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
   for (text, engine, rekey, expected) in [
-    (None, None, None, (Engine::Openconnect, RekeyPolicy::Openconnect)),
-    (None, native_engine, None, (Engine::Native, RekeyPolicy::Openconnect)),
+    (None, None, None, (Engine::Openconnect, RekeyPolicy::Gateway)),
+    (None, native_engine, None, (Engine::Native, RekeyPolicy::Gateway)),
     (
       None,
       native_engine,
@@ -920,7 +920,7 @@ fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
       native,
       None,
       Some(TunnelRekey::Gateway),
-      (Engine::Native, RekeyPolicy::Openconnect),
+      (Engine::Native, RekeyPolicy::Gateway),
     ),
     (
       native,
@@ -944,20 +944,10 @@ fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
     // The bounds of the file, and what is outside them does not go on to it.
     (native, None, seconds(60), (Engine::Native, every(60))),
     (native, None, seconds(86_400), (Engine::Native, every(86_400))),
-    (native, None, seconds(0), (Engine::Native, RekeyPolicy::Openconnect)),
-    (native, None, seconds(59), (Engine::Native, RekeyPolicy::Openconnect)),
-    (
-      native,
-      None,
-      seconds(86_401),
-      (Engine::Native, RekeyPolicy::Openconnect),
-    ),
-    (
-      native,
-      None,
-      seconds(u32::MAX),
-      (Engine::Native, RekeyPolicy::Openconnect),
-    ),
+    (native, None, seconds(0), (Engine::Native, RekeyPolicy::Gateway)),
+    (native, None, seconds(59), (Engine::Native, RekeyPolicy::Gateway)),
+    (native, None, seconds(86_401), (Engine::Native, RekeyPolicy::Gateway)),
+    (native, None, seconds(u32::MAX), (Engine::Native, RekeyPolicy::Gateway)),
   ] {
     let started = started_with(settings_in(text, 0o644, false), &asking(engine, rekey));
     assert_eq!(started, expected, "{text:?} {engine:?} {rekey:?}");
@@ -972,10 +962,10 @@ fn a_request_of_a_1_7_client_leaves_the_engine_to_the_file() {
   let request = sections.find_map(|section| section.strip_prefix("ConnectAuthRequest\n"));
   let request: ConnectAuthRequest = serde_json::from_str(request.unwrap()).unwrap();
   for (text, expected) in [
-    (None, (Engine::default(), RekeyPolicy::Openconnect)),
+    (None, (Engine::default(), RekeyPolicy::Gateway)),
     (
       Some("engine = openconnect\n"),
-      (Engine::Openconnect, RekeyPolicy::Openconnect),
+      (Engine::Openconnect, RekeyPolicy::Gateway),
     ),
     (
       Some("engine = native\nrekey = lifetime\n"),
@@ -983,7 +973,7 @@ fn a_request_of_a_1_7_client_leaves_the_engine_to_the_file() {
     ),
     (
       Some("engine = native\nnative = off\n"),
-      (Engine::Openconnect, RekeyPolicy::Openconnect),
+      (Engine::Openconnect, RekeyPolicy::Gateway),
     ),
   ] {
     let started = started_with(settings_in(text, 0o644, false), &request.tunnel);
@@ -1001,7 +991,7 @@ fn a_rekey_interval_out_of_range_is_warned_about() {
     let expected = warned.then(|| {
       format!(
         "WARN The request asks for new tunnel keys every {seconds} seconds, which is not from 60 to 86400; using the \
-         openconnect policy"
+         gateway policy"
       )
     });
     let lines = logged(&format!("new tunnel keys every {seconds} seconds"));

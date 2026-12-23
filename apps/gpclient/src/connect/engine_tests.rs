@@ -265,7 +265,7 @@ fn either_engine_carries_the_tunnel_until_a_signal_and_logs_out() {
     (
       &["--engine", "native"],
       None,
-      "native (from the command line), rekey openconnect (from the default)",
+      "native (from the command line), rekey gateway (from the default)",
       libc::SIGINT,
     ),
     (

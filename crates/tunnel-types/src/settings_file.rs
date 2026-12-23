@@ -273,12 +273,12 @@ fn gateways(value: &str) -> (Vec<String>, bool) {
 }
 
 fn rekey(value: &str) -> Result<RekeyPolicy, &'static str> {
-  let named = [RekeyPolicy::Openconnect, RekeyPolicy::Lifetime, RekeyPolicy::Off]
+  let named = [RekeyPolicy::Gateway, RekeyPolicy::Lifetime, RekeyPolicy::Off]
     .into_iter()
     .find(|policy| policy.to_string() == value);
   named
     .or_else(|| RekeyPolicy::every(value.parse().ok()?))
-    .ok_or("rekey is openconnect, lifetime, off or a number of seconds from 60 to 86400")
+    .ok_or("rekey is gateway, lifetime, off or a number of seconds from 60 to 86400")
 }
 
 fn native_off(value: &str) -> Result<bool, &'static str> {
@@ -433,7 +433,7 @@ mod tests {
     assert!(settings("native = OFF # for now").native_off);
     let seconds = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
     for (value, policy) in [
-      ("openconnect", RekeyPolicy::Openconnect),
+      ("gateway", RekeyPolicy::Gateway),
       ("lifetime", RekeyPolicy::Lifetime),
       ("off", RekeyPolicy::Off),
       ("60", seconds(60)),
@@ -485,6 +485,7 @@ mod tests {
       "rekey = -60",
       "rekey = 18446744073709551616",
       "rekey = soon\u{1b}[31m",
+      "rekey = openconnect",
       "native = no",
       "native\0= off",
     ] {
@@ -843,7 +844,7 @@ mod tests {
       );
       assert_eq!(
         (choice.rekey, choice.rekey_from),
-        (RekeyPolicy::Openconnect, Source::Default)
+        (RekeyPolicy::Gateway, Source::Default)
       );
     }
   }
@@ -852,14 +853,14 @@ mod tests {
   fn the_rekey_policy_of_the_request_goes_before_the_file_and_the_default() {
     let (lifetime, off) = (RekeyPolicy::Lifetime, RekeyPolicy::Off);
     for (file, asked, rekey, from) in [
-      (None, None, RekeyPolicy::Openconnect, Source::Default),
+      (None, None, RekeyPolicy::Gateway, Source::Default),
       (Some(lifetime), None, lifetime, Source::File),
       (None, Some(off), off, Source::Request),
       (Some(lifetime), Some(off), off, Source::Request),
       (
         Some(lifetime),
-        Some(RekeyPolicy::Openconnect),
-        RekeyPolicy::Openconnect,
+        Some(RekeyPolicy::Gateway),
+        RekeyPolicy::Gateway,
         Source::Request,
       ),
     ] {
@@ -901,7 +902,7 @@ mod tests {
       (
         &native(),
         requested(None, None),
-        "native (from tunnel.conf), rekey openconnect (from the default)",
+        "native (from tunnel.conf), rekey gateway (from the default)",
       ),
       (&nothing, requested(None, None), "openconnect (from the default)"),
       (
@@ -926,7 +927,7 @@ mod tests {
     choice.engine_from = Source::CommandLine;
     assert_eq!(
       choice.to_string(),
-      "native (from the command line), rekey openconnect (from the default)"
+      "native (from the command line), rekey gateway (from the default)"
     );
   }
 

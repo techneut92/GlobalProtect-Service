@@ -1521,7 +1521,7 @@ fn pause_during_the_reconnect_loop(runs: &[Run]) {
   }
 }
 
-fn rekey_policy_openconnect(runs: &[Run]) {
+fn rekey_policy_gateway(runs: &[Run]) {
   assert_running(runs);
   assert_no_gap(runs);
   for run in runs {
@@ -2478,7 +2478,7 @@ rows! {
   bad_credentials_at_a_reconnect: "L4, 40 s",
   unauthorized_at_a_reconnect: "L4, 40 s",
   pause_during_the_reconnect_loop: "L4, 30 s",
-  rekey_policy_openconnect: "L4, 55 s",
+  rekey_policy_gateway: "L4, 55 s",
   lzo_from_the_gateway: "L4, 20 s",
   nlb_on_esp: "L4, 2 x 15 s",
   nlb_answer_lost_twice: "L4, 15 s",

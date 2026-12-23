@@ -11,9 +11,9 @@ pub enum Engine {
 /// When the native engine fetches new keys while the tunnel runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RekeyPolicy {
-  /// The gateway's `<timeout>` minus 60 s, as openconnect.
+  /// At the interval the gateway gives: its `<timeout>` minus 60 s.
   #[default]
-  Openconnect,
+  Gateway,
   /// The gateway's `<lifetime>` minus 60 s.
   Lifetime,
   /// A fixed interval, whatever the gateway says.
@@ -48,7 +48,7 @@ impl fmt::Display for Engine {
 impl fmt::Display for RekeyPolicy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      RekeyPolicy::Openconnect => f.write_str("openconnect"),
+      RekeyPolicy::Gateway => f.write_str("gateway"),
       RekeyPolicy::Lifetime => f.write_str("lifetime"),
       RekeyPolicy::Interval(every) => write!(f, "{}", every.as_secs()),
       RekeyPolicy::Off => f.write_str("off"),
@@ -63,7 +63,7 @@ mod tests {
   #[test]
   fn a_policy_reads_as_in_tunnel_conf() {
     let policies = [
-      (RekeyPolicy::default(), "openconnect"),
+      (RekeyPolicy::default(), "gateway"),
       (RekeyPolicy::Lifetime, "lifetime"),
       (RekeyPolicy::Interval(Duration::from_secs(7200)), "7200"),
       (RekeyPolicy::Off, "off"),

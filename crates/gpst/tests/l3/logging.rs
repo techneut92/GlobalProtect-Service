@@ -250,7 +250,7 @@ fn the_lines_keep_openconnects_words_and_levels() {
   let ended = run.disconnect();
   for line in [
     "ENGINE: native",
-    "REKEY: openconnect",
+    "REKEY: gateway",
     "ESP tunnel connected; exiting HTTPS mainloop.",
     "GlobalProtect HIP check due; doing it beside the tunnel",
     "GlobalProtect HIP check done",

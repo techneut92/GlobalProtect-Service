@@ -873,8 +873,8 @@ fn rekey_policy(name: &str, rekeys: &[u64], checks: &[u64], every: Option<u64>) 
 }
 
 #[test]
-fn rekey_policy_openconnect() {
-  rekey_policy("rekey_policy_openconnect", &[15, 30, 45], &[], Some(15));
+fn rekey_policy_gateway() {
+  rekey_policy("rekey_policy_gateway", &[15, 30, 45], &[], Some(15));
 }
 
 #[test]
