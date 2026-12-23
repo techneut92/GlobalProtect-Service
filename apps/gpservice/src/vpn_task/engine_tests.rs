@@ -21,7 +21,7 @@ use gp_testgw::{Answer, CertKind, Certificates, Conns, Fault, Gateway, Nlb, Part
 use gpapi::testing::issue;
 use gpapi::utils::pkcs11::TokenError;
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, TestHooks};
-use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
+use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
@@ -169,14 +169,23 @@ impl Signer for Card {
 
 /// A gateway that demands a client certificate, whoever issued it.
 pub(crate) fn demanding(setup: Setup) -> Gateway {
+  gateway_with(setup, demand)
+}
+
+fn demand(acceptor: &mut SslAcceptorBuilder) {
+  let mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+  acceptor.set_verify_callback(mode, |_, _| true);
+}
+
+/// A gateway with `change` on the TLS side of its connections.
+fn gateway_with(setup: Setup, change: impl Fn(&mut SslAcceptorBuilder) + Send + Sync + 'static) -> Gateway {
   let certificates = Arc::new(Certificates::issue());
   let issued = Arc::clone(&certificates);
   let acceptor = move |_| {
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
     acceptor.set_private_key(&issued.valid.key).unwrap();
     acceptor.set_certificate(&issued.valid.cert).unwrap();
-    let mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
-    acceptor.set_verify_callback(mode, |_, _| true);
+    change(&mut acceptor);
     acceptor.build()
   };
   let parts = Parts {
@@ -1188,6 +1197,62 @@ fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
   });
 }
 
+/// From the engine itself: the fakes of the tests around this one say what
+/// they are told to.
+#[test]
+fn the_native_engine_names_what_it_cannot_serve() {
+  // One suite, for a certificate of another kind.
+  let nothing_in_common = |acceptor: &mut SslAcceptorBuilder| {
+    acceptor.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+    acceptor.set_cipher_list("ECDHE-RSA-AES128-GCM-SHA256").unwrap();
+  };
+  // The card signs with SHA-256 only.
+  let no_scheme = |acceptor: &mut SslAcceptorBuilder| {
+    acceptor.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+    acceptor.set_sigalgs_list("ECDSA+SHA384").unwrap();
+    demand(acceptor);
+  };
+  type Change = fn(&mut SslAcceptorBuilder);
+  for (change, on_a_card, reason) in [
+    (nothing_in_common as Change, false, Some("handshake failure")),
+    (nothing_in_common, true, Some("HandshakeFailure")),
+    (
+      no_scheme,
+      true,
+      Some("client key: no signature scheme the gateway accepts"),
+    ),
+    // The control: the gateway wants a certificate, and there is none.
+    (demand, false, None),
+  ] {
+    runtime().block_on(async {
+      let gateway = gateway_with(Setup::tls_only(), change);
+      let card = Card::refusing_after(usize::MAX, TokenErrorKind::PinIncorrect);
+      let resolver = on_a_card.then(|| card.resolver());
+      let native = Native::to(&gateway, move |_, hooks| hooks.client_cert = resolver.clone());
+      let rig = native_rig(Arc::clone(&native) as _);
+      rig.begin(fake::input(false));
+      let ended = rig.disconnected().await;
+      assert!(matches!(ended, DisconnectReason::Failed { .. }), "{ended:?}");
+      let failure = failure_of(ended);
+      assert_eq!(failure.kind, FailureKind::TunnelFailed);
+      match reason {
+        Some(reason) => {
+          let told = failure.unsupported.expect(reason);
+          assert!(told.contains(reason), "{told}");
+          let line = format!("The native tunnel engine cannot serve this gateway: {told}. {TO_USE_OPENCONNECT}");
+          assert_eq!(failure.detail, line);
+        }
+        None => {
+          assert_eq!(failure.unsupported, None);
+          assert!(!failure.detail.contains(TO_USE_OPENCONNECT), "{}", failure.detail);
+        }
+      }
+      assert_eq!((native.built(), rig.openconnect.built()), (1, 0));
+      assert_eq!(locked(&rig.sessions).logged_out, [1], "the service ends the session");
+    });
+  }
+}
+
 /// openconnect ends with the same code for other reasons, which can pass.
 #[test]
 fn the_code_alone_ends_no_reconnect() {
@@ -1605,6 +1670,7 @@ fn a_failure_of_either_engine_maps_to_the_same_failure() {
     let shown = [openconnect_link(&spec), native_link(&gateway, &spec)].map(shown_for);
     for failure in &shown {
       assert_eq!(failure.kind, kind, "{setup:?}: {shown:?}");
+      assert_eq!(failure.unsupported, None, "{setup:?}");
       assert!(!failure.detail.is_empty(), "{setup:?}");
     }
     assert_eq!(shown[0].server, shown[1].server);
