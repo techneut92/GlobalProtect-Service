@@ -1,4 +1,5 @@
-//! The choice of the way to the gateway outside the tunnel.
+//! The choice of the way to the gateway, and to other networks, outside the
+//! tunnel.
 
 #![deny(
   clippy::unwrap_used,
@@ -8,12 +9,12 @@
   clippy::arithmetic_side_effects
 )]
 
-use std::{cmp::Reverse, net::IpAddr};
+use std::{cmp::Reverse, collections::BTreeSet, net::IpAddr};
 
 use ipnet::IpNet;
 
 /// What the system knows a route by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
   pub to: IpNet,
   /// All zeros for a network on the interface itself.
@@ -36,24 +37,52 @@ pub struct Row {
   pub loopback: bool,
 }
 
-/// The route that keeps `gateway` outside the tunnel: the way that the system
-/// takes without the interface `tunnel`. `ours` are the routes that we made on
-/// other interfaces, which say nothing about the network of now. When the result
-/// is one of them, there is nothing to do. None without a way, or when the
-/// gateway is this machine.
-pub fn pin(rows: &[Row], gateway: IpNet, tunnel: u64, ours: &[Route]) -> Option<Route> {
-  let best = rows
-    .iter()
-    .filter(|row| row.connected && row.route.interface != tunnel)
-    .filter(|row| row.route.to.contains(&gateway) && !ours.contains(&row.route))
-    .min_by_key(|row| {
+/// Where a network is outside the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+  /// No route leads there.
+  None,
+  /// It is this machine, which needs no route.
+  Here,
+  /// `route` keeps it outside the tunnel. With `present` it is in the table,
+  /// whoever made it, and there is nothing to do.
+  Over { route: Route, present: bool },
+}
+
+/// The routing table without the tunnel.
+pub struct Table {
+  /// What the network of now gave.
+  rows: Vec<Row>,
+  present: BTreeSet<Route>,
+}
+
+impl Table {
+  /// `ours` are the routes that we made on other interfaces than `tunnel`. They
+  /// say nothing about the network of now, and one of them can be gone from
+  /// `rows`: Windows drops the routes of an adapter that goes down.
+  pub fn new(mut rows: Vec<Row>, tunnel: u64, ours: &BTreeSet<Route>) -> Table {
+    let present = rows.iter().map(|row| row.route).collect();
+    rows.retain(|row| row.connected && row.route.interface != tunnel && !ours.contains(&row.route));
+    Table { rows, present }
+  }
+
+  /// The way that the system takes to `to` without the tunnel.
+  pub fn way(&self, to: IpNet) -> Way {
+    let matching = self.rows.iter().filter(|row| row.route.to.contains(&to));
+    let best = matching.min_by_key(|row| {
       let metric = u64::from(row.metric).saturating_add(row.interface_metric.into());
       (Reverse(row.route.to.prefix_len()), metric)
-    })?;
-  (!best.loopback).then_some(Route {
-    to: gateway,
-    ..best.route
-  })
+    });
+    match best {
+      None => Way::None,
+      Some(best) if best.loopback => Way::Here,
+      Some(best) => {
+        let route = Route { to, ..best.route };
+        let present = self.present.contains(&route);
+        Way::Over { route, present }
+      }
+    }
+  }
 }
 
 #[cfg(test)]
@@ -83,8 +112,17 @@ mod tests {
     }
   }
 
-  fn chosen(rows: &[Row], ours: &[Route]) -> Option<Route> {
-    pin(rows, "192.0.2.10/32".parse().unwrap(), TUNNEL, ours)
+  fn chosen(rows: &[Row], ours: &[Route]) -> Way {
+    let ours = ours.iter().copied().collect();
+    Table::new(rows.to_vec(), TUNNEL, &ours).way("192.0.2.10/32".parse().unwrap())
+  }
+
+  /// A route that is not there yet.
+  fn new(to: &str, via: &str, interface: u64) -> Way {
+    Way::Over {
+      route: route(to, via, interface),
+      present: false,
+    }
   }
 
   #[test]
@@ -94,12 +132,12 @@ mod tests {
       row("0.0.0.0/0", "10.2.0.1", WIFI, (0, 50)),
       row("::/0", "fe80::1", CABLE, (0, 0)),
     ];
-    assert_eq!(chosen(&rows, &[]), Some(route("192.0.2.10/32", "10.2.0.1", WIFI)));
+    assert_eq!(chosen(&rows, &[]), new("192.0.2.10/32", "10.2.0.1", WIFI));
     let largest = [
       row("0.0.0.0/0", "10.1.0.1", CABLE, (u32::MAX, u32::MAX)),
       row("0.0.0.0/0", "10.2.0.1", WIFI, (u32::MAX, 0)),
     ];
-    assert_eq!(chosen(&largest, &[]), Some(route("192.0.2.10/32", "10.2.0.1", WIFI)));
+    assert_eq!(chosen(&largest, &[]), new("192.0.2.10/32", "10.2.0.1", WIFI));
   }
 
   #[test]
@@ -110,8 +148,7 @@ mod tests {
       row("192.0.2.0/24", "0.0.0.0", WIFI, (900, 50)),
       row("192.0.3.0/24", "10.1.0.9", CABLE, (0, 0)),
     ];
-    let on_link = route("192.0.2.10/32", "0.0.0.0", WIFI);
-    assert_eq!(chosen(&rows, &[]), Some(on_link));
+    assert_eq!(chosen(&rows, &[]), new("192.0.2.10/32", "0.0.0.0", WIFI), "on the link");
   }
 
   #[test]
@@ -123,9 +160,9 @@ mod tests {
       row("0.0.0.0/0", "10.2.0.1", WIFI, (0, 50)),
     ];
     rows[2].connected = false;
-    assert_eq!(chosen(&rows, &[]), Some(route("192.0.2.10/32", "10.2.0.1", WIFI)));
-    assert_eq!(chosen(&rows[..3], &[]), None);
-    assert_eq!(chosen(&[], &[]), None);
+    assert_eq!(chosen(&rows, &[]), new("192.0.2.10/32", "10.2.0.1", WIFI));
+    assert_eq!(chosen(&rows[..3], &[]), Way::None);
+    assert_eq!(chosen(&[], &[]), Way::None);
   }
 
   #[test]
@@ -140,16 +177,18 @@ mod tests {
     let with = |rows: &[Row]| chosen(&[&ours_in_the_table, rows].concat(), &ours);
 
     let same = row("0.0.0.0/0", "10.1.0.1", CABLE, (0, 25));
-    assert_eq!(with(&[same]), Some(pinned), "nothing to do");
+    let there = |present| Way::Over { route: pinned, present };
+    assert_eq!(with(&[same]), there(true), "nothing to do");
+    assert_eq!(chosen(&[same], &ours), there(false), "ours is gone from the table");
     let other_network = row("0.0.0.0/0", "10.3.0.1", CABLE, (0, 25));
     assert_eq!(
       with(&[other_network]),
-      Some(route("192.0.2.10/32", "10.3.0.1", CABLE)),
+      new("192.0.2.10/32", "10.3.0.1", CABLE),
       "the same adapter"
     );
     let other_adapter = row("0.0.0.0/0", "10.2.0.1", WIFI, (0, 50));
-    assert_eq!(with(&[other_adapter]), Some(route("192.0.2.10/32", "10.2.0.1", WIFI)));
-    assert_eq!(with(&[]), None);
+    assert_eq!(with(&[other_adapter]), new("192.0.2.10/32", "10.2.0.1", WIFI));
+    assert_eq!(with(&[]), Way::None);
   }
 
   #[test]
@@ -158,7 +197,8 @@ mod tests {
       row("0.0.0.0/0", "10.1.0.1", CABLE, (0, 25)),
       row("192.0.2.10/32", "10.2.0.1", WIFI, (0, 50)),
     ];
-    assert_eq!(chosen(&rows, &[]), Some(rows[1].route));
+    let route = rows[1].route;
+    assert_eq!(chosen(&rows, &[]), Way::Over { route, present: true });
   }
 
   #[test]
@@ -169,19 +209,16 @@ mod tests {
       row("192.0.2.10/32", "0.0.0.0", CABLE, (256, 25)),
     ];
     rows[2].loopback = true;
-    assert_eq!(chosen(&rows, &[]), None);
+    assert_eq!(chosen(&rows, &[]), Way::Here);
   }
 
   #[test]
   fn ipv6_goes_over_a_link_local_next_hop() {
-    let rows = [
+    let rows = vec![
       row("0.0.0.0/0", "10.1.0.1", CABLE, (0, 0)),
       row("::/0", "fe80::1", WIFI, (0, 50)),
     ];
-    let gateway = "2001:db8::10/128".parse().unwrap();
-    assert_eq!(
-      pin(&rows, gateway, TUNNEL, &[]),
-      Some(route("2001:db8::10/128", "fe80::1", WIFI))
-    );
+    let way = Table::new(rows, TUNNEL, &BTreeSet::new()).way("2001:db8::10/128".parse().unwrap());
+    assert_eq!(way, new("2001:db8::10/128", "fe80::1", WIFI));
   }
 }

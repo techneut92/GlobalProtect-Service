@@ -44,16 +44,26 @@ pub struct Plan {
 
 type Vars<'a> = HashMap<&'a str, &'a str>;
 
+/// The least MTU that IPv6 works with.
+const IPV6_MTU: u32 = 1280;
+
 /// The address and the prefix length of each route in the list whose number of
-/// routes is in `count`.
-fn routes<'a>(vars: &Vars<'a>, count: &str) -> Vec<(&'a str, &'a str)> {
-  let get = |name: String| vars.get(name.as_str()).copied();
-  let number: usize = vars.get(count).and_then(|number| number.parse().ok()).unwrap_or(0);
-  (0..number)
-    .map_while(|index| {
-      let length = get(format!("{count}_{index}_MASKLEN"))?;
-      Some((get(format!("{count}_{index}_ADDR")).unwrap_or_default(), length))
-    })
+/// routes is in `count`, empty where one is missing.
+fn routes<'a>(vars: &Vars<'a>, count: &str, left_out: &mut Vec<String>) -> Vec<(&'a str, &'a str)> {
+  let Some(text) = vars.get(count) else {
+    return Vec::new();
+  };
+  let Ok(number) = text.parse::<usize>() else {
+    left_out.push(format!("the routes of {count}, of which there are {text:?}"));
+    return Vec::new();
+  };
+  let get = |index: usize, part: &str| {
+    let name = format!("{count}_{index}_{part}");
+    vars.get(name.as_str()).copied().unwrap_or_default()
+  };
+  // There are no more than this, whatever the number says.
+  (0..number.min(vars.len()))
+    .map(|index| (get(index, "ADDR"), get(index, "MASKLEN")))
     .collect()
 }
 
@@ -103,15 +113,25 @@ impl Plan {
 
     let gateway: Option<IpAddr> = get("VPNGATEWAY").and_then(|text| text.parse().ok());
     let mtu = get("INTERNAL_IP4_MTU").and_then(|text| text.parse().ok());
+    let mtu: u32 = mtu.filter(|mtu| *mtu > 0).ok_or("the tunnel has no MTU")?;
     let no_address = |text: &str| format!("{text:?} is no address for the tunnel");
     let v4 = get("INTERNAL_IP4_ADDRESS")
       .map(|text| text.parse::<Ipv4Addr>().map_err(|_| no_address(text)))
       .transpose()?;
     // The first has the address with its prefix length, in spite of its name.
-    let v6 = get("INTERNAL_IP6_NETMASK")
-      .or(get("INTERNAL_IP6_ADDRESS"))
-      .map(|text| ipv6_address(text).ok_or_else(|| no_address(text)))
-      .transpose()?;
+    let v6 = get("INTERNAL_IP6_NETMASK").or(get("INTERNAL_IP6_ADDRESS")).map(|text| {
+      let address = ipv6_address(text).ok_or_else(|| no_address(text))?;
+      (mtu >= IPV6_MTU)
+        .then_some(address)
+        .ok_or_else(|| format!("an MTU of {mtu} is too small for it"))
+    });
+    // Beside IPv4 it is left out, as the script goes on without it too. IPv4
+    // never is: the tunnel would look fine with most of the traffic beside it.
+    let (v6, without_v6) = match v6.transpose() {
+      Ok(v6) => (v6, None),
+      Err(why) if v4.is_some() => (None, Some(why)),
+      Err(why) => return Err(why),
+    };
     let addresses: Vec<IpAddr> = [v4.map(IpAddr::from), v6.map(|v6| v6.addr().into())]
       .into_iter()
       .flatten()
@@ -122,7 +142,7 @@ impl Plan {
 
     let mut plan = Plan {
       gateway: gateway.ok_or("the address of the gateway is not known")?.to_canonical(),
-      mtu: mtu.filter(|mtu| *mtu > 0).ok_or("the tunnel has no MTU")?,
+      mtu,
       addresses,
       exclusions: Vec::new(),
       inclusions: Vec::new(),
@@ -136,7 +156,7 @@ impl Plan {
     };
 
     for list in ["CISCO_SPLIT_EXC", "CISCO_IPV6_SPLIT_EXC"] {
-      for (address, length) in routes(&vars, list) {
+      for (address, length) in routes(&vars, list, &mut plan.left_out) {
         match network(address, length) {
           Ok(IpNet::V4(network)) if matches!(network.addr().octets(), [0 | 127, ..] | [169, 254, ..]) => {
             plan
@@ -159,7 +179,7 @@ impl Plan {
       plan.include(Ok(v6.trunc().into()));
     }
     for list in ["CISCO_SPLIT_INC", "CISCO_IPV6_SPLIT_INC"] {
-      for (address, length) in routes(&vars, list) {
+      for (address, length) in routes(&vars, list, &mut plan.left_out) {
         // The script takes this address for the default route, whatever the length.
         let length = if address == "0.0.0.0" { "0" } else { length };
         plan.include(network(address, length));
@@ -175,7 +195,21 @@ impl Plan {
     plan.search = plan.domains(get("CISCO_DEF_DOMAIN").unwrap_or_default());
     // A choice of which no domain is left never comes to mean every name.
     plan.scope = get("GP_DNS_DOMAINS").map(|text| plan.domains(text));
+    if let Some(why) = without_v6 {
+      plan.without_ipv6();
+      plan.left_out.push(format!("IPv6: {why}"));
+    }
     Ok(plan)
+  }
+
+  /// Leaves IPv6 beside the tunnel, as it is with a gateway that gives no
+  /// address of it.
+  pub fn without_ipv6(&mut self) {
+    self.addresses.retain(IpAddr::is_ipv4);
+    self.exclusions.retain(|network| network.addr().is_ipv4());
+    self.inclusions.retain(|network| network.addr().is_ipv4());
+    self.servers.retain(IpAddr::is_ipv4);
+    self.default_v6 = false;
   }
 
   fn include(&mut self, network: Result<IpNet, String>) {
@@ -231,7 +265,7 @@ impl Plan {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
   use std::{collections::BTreeMap, path::Path};
 
@@ -537,7 +571,77 @@ mod tests {
     assert_eq!(netmask6("fd00::2/128"), Ok((v4_and_2.clone(), nets(list))));
     assert_eq!(netmask6("fd00::2"), Ok((v4_and_2, nets(list))));
     assert_eq!(netmask6(""), Ok((ips("10.0.0.2 fd00::9"), nets(list))));
-    assert!(netmask6("fd00::2/129").is_err());
+    assert_eq!(netmask6("fd00::2/129"), Ok((ips("10.0.0.2"), Vec::new())));
+  }
+
+  #[test]
+  fn an_ipv6_that_does_not_work_is_left_out_beside_ipv4() {
+    let dual = [
+      ("INTERNAL_IP6_ADDRESS", "fd00::2"),
+      ("INTERNAL_IP4_DNS", "10.0.0.53 fd00::53"),
+      ("CISCO_SPLIT_INC", "1"),
+      ("CISCO_SPLIT_INC_0_ADDR", "10.20.0.0"),
+      ("CISCO_SPLIT_INC_0_MASKLEN", "16"),
+      ("CISCO_IPV6_SPLIT_INC", "2"),
+      ("CISCO_IPV6_SPLIT_INC_0_ADDR", "fd00:20::"),
+      ("CISCO_IPV6_SPLIT_INC_0_MASKLEN", "48"),
+      ("CISCO_IPV6_SPLIT_INC_1_ADDR", "::"),
+      ("CISCO_IPV6_SPLIT_INC_1_MASKLEN", "0"),
+      ("CISCO_IPV6_SPLIT_EXC", "1"),
+      ("CISCO_IPV6_SPLIT_EXC_0_ADDR", "fd00:20:5::"),
+      ("CISCO_IPV6_SPLIT_EXC_0_MASKLEN", "64"),
+    ];
+    let with = |change: (&str, &str)| changed(&[&dual[..], &[change]].concat());
+    let both = changed(&dual).unwrap();
+    assert_eq!((both.addresses.len(), both.default_v6), (2, true));
+    assert_eq!(with(("INTERNAL_IP4_MTU", "1280")).unwrap().addresses.len(), 2);
+    for (name, value, why) in [
+      (
+        "INTERNAL_IP6_ADDRESS",
+        "fd00::x",
+        "IPv6: \"fd00::x\" is no address for the tunnel",
+      ),
+      ("INTERNAL_IP4_MTU", "1279", "IPv6: an MTU of 1279 is too small for it"),
+    ] {
+      let plan = with((name, value)).unwrap();
+      let expected = Plan {
+        mtu: plan.mtu,
+        addresses: ips("10.0.0.2"),
+        exclusions: Vec::new(),
+        inclusions: nets("10.20.0.0/16"),
+        default_v6: false,
+        servers: ips("10.0.0.53"),
+        left_out: vec![why.to_owned()],
+        ..both.clone()
+      };
+      assert_eq!(plan, expected);
+      let alone = [&dual[..], &[(name, value), ("INTERNAL_IP4_ADDRESS", "")]].concat();
+      assert!(changed(&alone).is_err(), "{name}={value}");
+    }
+  }
+
+  #[test]
+  fn an_incomplete_route_hides_none_behind_it() {
+    let plan = changed(&[
+      ("CISCO_SPLIT_INC", "4000000000"),
+      ("CISCO_SPLIT_INC_0_ADDR", "10.1.0.0"),
+      ("CISCO_SPLIT_INC_0_MASKLEN", "16"),
+      ("CISCO_SPLIT_INC_1_ADDR", "10.2.0.0"),
+      ("CISCO_SPLIT_INC_2_ADDR", "10.3.0.0"),
+      ("CISCO_SPLIT_INC_2_MASKLEN", "16"),
+      ("CISCO_SPLIT_EXC", "x"),
+    ])
+    .unwrap();
+    assert_eq!(plan.inclusions, nets("10.1.0.0/16 10.3.0.0/16"));
+    assert!(!plan.default_v4);
+    assert_eq!(
+      plan.left_out[..3],
+      [
+        "the routes of CISCO_SPLIT_EXC, of which there are \"x\"",
+        "the route \"10.2.0.0\" with the prefix length \"\"",
+        "the route \"\" with the prefix length \"\"",
+      ]
+    );
   }
 
   #[test]
@@ -611,7 +715,6 @@ mod tests {
     for (name, value) in [
       ("INTERNAL_IP4_ADDRESS", ""),
       ("INTERNAL_IP4_ADDRESS", "10.0.0.x"),
-      ("INTERNAL_IP6_ADDRESS", "fd00::x"),
       ("INTERNAL_IP4_MTU", ""),
       ("INTERNAL_IP4_MTU", "0"),
       ("INTERNAL_IP4_MTU", "-1"),
