@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::poll;
-use gp_protocol::{FailureKind, RejectedField, Secret, TunnelRekey};
+use gp_protocol::{FailureKind, Gateway, RejectedField, Secret, TunnelRekey};
 
 use super::*;
 use crate::attempt::TunnelEvent;
@@ -425,20 +425,53 @@ fn answers_come_from_the_controller_and_name_the_current_prompt() {
     assert!(is_not_controller(api.answer(OTHER_APP, me(), id, mfa())));
     assert!(is_not_controller(api.answer(OTHERS_APP, root(), id, mfa())));
     assert!(is_stale(api.answer(APP, me(), id + 1, mfa())));
-    for unfit in [
-      PromptAnswer::GatewayAuto,
-      PromptAnswer::Gateway {
-        address: "gw1.example.com\n".into(),
-      },
-    ] {
-      let refused = api.answer(APP, me(), id, unfit);
-      assert!(matches!(refused, Err(Error::InvalidRequest(_))), "{refused:?}");
-    }
+    let unfit = api.answer(APP, me(), id, PromptAnswer::GatewayAuto);
+    assert!(matches!(unfit, Err(Error::InvalidRequest(_))), "{unfit:?}");
     api.answer(APP, me(), id, mfa()).unwrap();
     assert!(is_stale(api.answer(APP, me(), id, mfa())));
     settle().await;
     assert_eq!(rig.log.lock().unwrap().answers, ["mfa:123456"]);
     assert_eq!(kind(&rig), "authenticating");
+  });
+}
+
+/// Each answer fits its prompt but for that character.
+#[test]
+fn an_answer_with_a_control_character_leaves_the_prompt_as_it_is() {
+  let bad = "gw1.example.com\n";
+  let offered = vec![Gateway {
+    name: "GW 1".into(),
+    address: bad.into(),
+  }];
+  let sign_in = |username: &str| PromptAnswer::Credential {
+    credential: AuthCredential::Password {
+      username: username.into(),
+      password: Secret::new("x"),
+    },
+  };
+  block_on(async {
+    for (step, field, answer, plain) in [
+      (Step::AuthRequired, "username", sign_in("alice\n"), sign_in("alice")),
+      (
+        Step::Choose(bad.into(), offered),
+        "gateway",
+        PromptAnswer::Gateway { address: bad.into() },
+        PromptAnswer::GatewayAuto,
+      ),
+    ] {
+      let (api, rig) = api(false);
+      connect(&api, APP, me()).await.unwrap();
+      rig.step(step);
+      settle().await;
+      let id = rig.prompt_id().unwrap();
+      let refused = api.answer(APP, me(), id, answer);
+      let Err(Error::InvalidRequest(said)) = refused else {
+        panic!("{refused:?}");
+      };
+      assert!(said.contains(field) && said.contains("control character"), "{said}");
+      assert_eq!(rig.prompt_id(), Some(id));
+      api.answer(APP, me(), id, plain).unwrap();
+    }
   });
 }
 
