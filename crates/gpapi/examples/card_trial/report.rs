@@ -111,6 +111,10 @@ impl Report {
       if let Some(why) = &part.stopped {
         add(&format!("  STOPPED: {why}"));
       }
+      if part.unproven() {
+        add("  The card got the PIN and no signature came of it, so the PIN can be wrong.");
+        add("  DO NOT RUN THIS AGAIN before the PIN worked elsewhere: the card locks.");
+      }
     }
     add(&format!("\n{}", conclusion(self.user.as_ref(), self.service.as_ref())));
     text

@@ -382,16 +382,13 @@ impl Trial {
       most_pins: most,
     };
     let part = sign_all(card, work, self.limits.user, true);
-    let (worked, refused, hung) = (part.worked(), part.refused, part.hung);
+    let (worked, hung) = (part.worked(), part.hung);
     self.report.user = Some(part);
     self.save()?;
     if !worked {
       drop(pin);
       self.look_for_the_pin(masked.as_ref().filter(|_| !hung));
       println!("\nIt ends here. The PIN goes to the card no more, and no service is made.");
-      if refused {
-        println!("The card refused the PIN, or may have. Do not run this again before it worked elsewhere.");
-      }
       self.end()?;
       // A call that hangs would keep the process.
       exit(1);

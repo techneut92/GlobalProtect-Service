@@ -40,8 +40,6 @@ pub struct Part {
   pub session: u32,
   /// Why it ended before its end.
   pub stopped: Option<String>,
-  /// The card refused the PIN, or may have done so.
-  pub refused: bool,
   /// A call did not come back in time.
   pub hung: bool,
   /// How often the PIN was still in the memory of a dry run.
@@ -51,6 +49,11 @@ pub struct Part {
 impl Part {
   pub fn worked(&self) -> bool {
     self.stopped.is_none() && self.signatures > 0
+  }
+
+  /// The card got the PIN, and nobody knows whether it is right.
+  pub fn unproven(&self) -> bool {
+    self.pins > 0 && self.signatures == 0
   }
 
   pub fn failed(why: impl Into<String>) -> Self {
@@ -116,9 +119,9 @@ pub fn sign_all(calls: impl Calls, work: Work, limit: Duration, shown: bool) -> 
       most_pins: work.most_pins,
     };
     if let Err(error) = signatures(recorded, &work, &own) {
-      let part = &mut own.lock().part;
-      part.refused = error.kind.is_pin();
-      part.stopped = Some(error.to_string());
+      // The words of the trial itself come before those of the library.
+      let stopped = &mut own.lock().part.stopped;
+      stopped.get_or_insert_with(|| error.to_string());
     }
   });
   log.part(ended.is_some())
@@ -282,12 +285,9 @@ impl<C: Calls> Calls for Recorded<C> {
     let proven = self.log.lock().part.signatures > 0;
     let most = if proven { self.most_pins } else { self.most_pins.min(1) };
     if self.log.lock().part.pins >= most {
-      let why = if proven {
-        "NOT given: that would be more often than promised"
-      } else {
-        "NOT given again: no signature came of it yet"
-      };
-      self.log.note("give the PIN", false, why);
+      self.log.note("give the PIN", false, "NOT given");
+      let why = "the card would get the PIN more often than promised, so the trial ended itself";
+      self.log.lock().part.stopped = Some(why.into());
       return Err(Code::CANCELLED_BY_USER);
     }
     self.log.lock().part.pins += 1;
@@ -410,7 +410,7 @@ mod tests {
     let part = run(Algorithm::Rsa, Some(Fault::Refuse), 2);
     assert!(!part.worked());
     assert_eq!((part.pins, part.signatures, part.steps.len()), (1, 0, 2), "{part:?}");
-    assert!(part.refused && part.stopped.unwrap().contains("SCARD_W_WRONG_CHV"));
+    assert!(part.unproven() && part.stopped.unwrap().contains("SCARD_W_WRONG_CHV"));
   }
 
   #[test]
@@ -453,6 +453,45 @@ mod tests {
     let part = sign_all(card.clone(), work(&card), Duration::from_secs(60), false);
     assert_eq!((part.pins, part.worked()), (1, false), "{part:?}");
     assert_eq!(card.card().pins_given, 1);
+  }
+
+  /// Whoever runs it again with a wrong PIN is on the way to a locked card.
+  #[test]
+  fn a_pin_that_no_signature_came_of_gets_a_warning_whatever_the_reason() {
+    let warned = |part: Part| {
+      let report = crate::report::Report {
+        user: Some(part),
+        ..Default::default()
+      };
+      report.text().contains("the PIN can be wrong")
+    };
+    for says in [
+      Code::WRONG_CHV,
+      Code::NOT_AUTHENTICATED,
+      Code::PIN_CACHE_EXPIRED,
+      Code::NO_PIN_CACHE,
+      Code::RESET_CARD,
+      Code::REMOVED_CARD,
+      Code::NO_SERVICE,
+      Code::SILENT_CONTEXT,
+    ] {
+      let card = FakeCard::new();
+      card.card().pin = "another".into();
+      card.card().late = true;
+      card.card().says = says;
+      let part = sign_all(card.clone(), work(&card), Duration::from_secs(60), false);
+      assert_eq!((part.pins, card.card().wrong_tries), (1, 1), "{says}");
+      assert!(warned(part), "{says}");
+    }
+    assert!(warned(run(Algorithm::Rsa, Some(Fault::Hang), 2)), "no answer in time");
+    assert!(!warned(run(Algorithm::P256, None, 2)));
+    assert!(!warned(run(Algorithm::P256, None, 0)), "the card got no PIN");
+  }
+
+  #[test]
+  fn the_trial_says_in_its_own_words_that_it_stopped_by_itself() {
+    let stopped = run(Algorithm::P256, None, 0).stopped.unwrap();
+    assert!(stopped.contains("more often than promised"), "{stopped}");
   }
 
   /// `card` with its right PIN.
