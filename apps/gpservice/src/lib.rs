@@ -30,6 +30,9 @@ mod native;
 #[path = "windows/network.rs"]
 mod network;
 #[cfg(windows)]
+#[path = "windows/other_vpn.rs"]
+mod other_vpn;
+#[cfg(windows)]
 #[path = "windows/pipe.rs"]
 mod pipe;
 mod proxy;

@@ -42,8 +42,10 @@
   gets an adapter of its own and nothing outside 198.18.0.0/15, and a gateway that
   asks for more is refused. Only the option `--real-network` gives it the network
   of the computer. There is no service to install yet.
-- **On Windows the service says before the sign-in** that `wintun.dll` is missing
-  or is another version.
+- **On Windows the service says why no tunnel can start before it signs in:**
+  `wintun.dll` is missing or is another version, or another VPN is up. It does not
+  connect beside that one and names its adapter. A connection of the VPN client
+  of Windows itself is not recognised.
 - **What the service has to take back on Windows** is in
   `%ProgramData%\GP Client\state`, a folder that only administrators can change.
   When others can, the service does not start and says so.

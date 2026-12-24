@@ -11,8 +11,9 @@ use anyhow::anyhow;
 use gpst::Setup;
 use gpst_windows::machine::{Machine, Reach, TestNetwork, WholeMachine};
 use gpst_windows::wintun;
+use log::warn;
 
-use crate::folder;
+use crate::{folder, other_vpn};
 
 /// What the service itself asks of a [`Machine`], beside the engine.
 pub(crate) trait Network: Setup {
@@ -51,6 +52,7 @@ impl TunnelNetwork {
   pub(crate) fn for_tests(folder: &Path) -> anyhow::Result<Self> {
     fs::create_dir_all(folder).map_err(|err| anyhow!("the folder {}: {err}", folder.display()))?;
     let reach = TestNetwork { cards: Vec::new() };
+    // It leaves the network of another VPN alone.
     Self::start(folder, reach, wintun::TEST, || None)
   }
 
@@ -103,7 +105,15 @@ impl TunnelNetwork {
 }
 
 fn why_not_now() -> Option<String> {
-  wintun::check().err().map(|err| err.to_string())
+  if let Err(err) = wintun::check() {
+    return Some(err.to_string());
+  }
+  let other = other_vpn::find(wintun::find(wintun::PRODUCT)).unwrap_or_else(|err| {
+    warn!("Windows does not tell whether another VPN is up: {err}");
+    None
+  })?;
+  // Refused here and nowhere else: to let the user go on, log it in place of this.
+  Some(format!("Another VPN is up on the adapter {other}. Disconnect it first"))
 }
 
 #[cfg(test)]
