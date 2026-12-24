@@ -143,7 +143,25 @@ unsafe extern "system" fn create_adapter(_name: PCWSTR, _kind: PCWSTR, _guid: *c
 unsafe extern "system" fn close_adapter(adapter: Handle) {
   // SAFETY: `Fake::device` gave it one count, which goes here.
   let state = unsafe { Arc::from_raw(adapter.cast::<Mutex<State>>()) };
-  state.lock().unwrap().calls.push("close");
+  let mut state = state.lock().unwrap();
+  // Of a session that nobody ended.
+  let event = state.event as HANDLE;
+  // SAFETY: that session has its event still.
+  let unwatched = event.is_null() || unsafe { unwatched(event) };
+  state.calls.push(if unwatched { "close" } else { "close with a wait" });
+}
+
+/// Whether nobody waits for `event` any more: only then it stays set.
+///
+/// # Safety
+/// It is open.
+unsafe fn unwatched(event: HANDLE) -> bool {
+  // SAFETY: as the caller says.
+  unsafe {
+    SetEvent(event);
+    thread::sleep(Duration::from_millis(20));
+    WaitForSingleObject(event, 0) == WAIT_OBJECT_0
+  }
 }
 
 unsafe extern "system" fn adapter_luid(_adapter: Handle, luid: *mut NET_LUID_LH) {
@@ -168,11 +186,9 @@ unsafe extern "system" fn end_session(session: Handle) {
   unsafe {
     let mut state = state(session);
     let event = std::mem::take(&mut state.event) as HANDLE;
-    // It stays set only when nobody waits for it any more.
-    SetEvent(event);
-    thread::sleep(Duration::from_millis(20));
-    let unwatched = WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
-    state.calls.push(if unwatched { "end" } else { "end with a wait" });
+    state
+      .calls
+      .push(if unwatched(event) { "end" } else { "end with a wait" });
     assert!(CloseHandle(event) != 0, "the event was closed");
   }
 }

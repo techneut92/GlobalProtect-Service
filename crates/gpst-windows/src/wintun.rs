@@ -378,6 +378,10 @@ impl Session {
 }
 
 impl Drop for Session {
+  /// When the adapter was disabled or removed, the driver has closed the handle
+  /// of the session in this process. Wintun 0.14.1 would close the same number
+  /// again, which can be that of a socket or file by now. So that session is not
+  /// ended, and the memory of its rings stays until the process goes.
   #[expect(unsafe_code, reason = "calls a DLL, and ends the wait for its event")]
   fn drop(&mut self) {
     // SAFETY: first the wait with its last call, which only a wait that is none
@@ -386,7 +390,10 @@ impl Drop for Session {
       if !self.wait.is_null() {
         UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE);
       }
-      (self.wintun.end_session)(self.handle);
+      let taken_away = matches!(self.receive(), Err(ERROR_HANDLE_EOF));
+      if !taken_away {
+        (self.wintun.end_session)(self.handle);
+      }
     }
   }
 }

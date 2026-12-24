@@ -162,6 +162,21 @@ fn an_adapter_that_goes_wakes_who_waits_and_is_gone() {
   });
 }
 
+/// The driver has closed its handle by then, and the number can be that of
+/// another one.
+#[test]
+fn the_session_of_an_adapter_that_was_taken_away_is_not_ended() {
+  for noticed in [true, false] {
+    let (mut device, fake) = Fake::device();
+    fake.fails(ERROR_HANDLE_EOF);
+    if noticed {
+      device.read(MTU, |_| ()).unwrap_err();
+    }
+    drop(device);
+    assert_eq!(fake.calls(), ["start", "close"], "noticed: {noticed}");
+  }
+}
+
 #[test]
 fn a_damaged_ring_gets_a_new_session_but_not_twice_in_a_second() {
   block_on(async {
