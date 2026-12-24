@@ -8,6 +8,9 @@
   there yet.
 - **The routes and DNS settings of a tunnel on Windows are worked out** from what
   the gateway sends. Nothing sets them yet.
+- **A tunnel adapter for Windows,** with the signed `wintun.dll` of wintun.net,
+  version 0.14.1. The file is not part of this repository and has to lie beside
+  the program.
 
 ## [1.8.0] - 2026-12-24
 

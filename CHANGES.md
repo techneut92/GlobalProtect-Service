@@ -1404,7 +1404,9 @@ on openconnect is refused, and nothing goes past the proxy:
   from the environment of the vpnc-script what to set for a tunnel: the address,
   the MTU, the routes, the DNS servers and the domains. `route.rs` chooses the way
   to the gateway outside the tunnel, and `dns.rs` gives the values of the DNS
-  settings and of the rules for names. Nothing sets them yet.
+  settings and of the rules for names. Nothing sets them yet. `wintun.rs` makes a
+  tun adapter with the signed `wintun.dll` of version 0.14.1, which lies beside the
+  program and not in the repository, and `examples/adapter.rs` tries it alone.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,

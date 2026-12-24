@@ -1172,8 +1172,14 @@ dependencies = [
 name = "gpst-windows"
 version = "1.8.0"
 dependencies = [
+ "env_logger",
  "gpst-core",
+ "gpst-windows",
  "ipnet",
+ "log",
+ "sha2 0.11.3",
+ "tokio",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

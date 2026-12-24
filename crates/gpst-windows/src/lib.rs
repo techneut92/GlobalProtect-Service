@@ -4,3 +4,5 @@
 pub mod dns;
 pub mod plan;
 pub mod route;
+#[cfg(windows)]
+pub mod wintun;

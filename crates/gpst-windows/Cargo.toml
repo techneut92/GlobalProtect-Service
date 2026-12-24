@@ -10,8 +10,35 @@ license.workspace = true
 [dependencies]
 ipnet = "2.12"
 
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+sha2 = "0.11"
+tokio = { workspace = true, features = ["sync"] }
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 gpst-core = { path = "../gpst-core" }
+gpst-windows = { path = ".", features = ["testing"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+env_logger.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "signal", "time"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
+
+[[example]]
+name = "adapter"
+test = true
+
+[features]
+# An adapter without a driver. No shipped crate enables it.
+testing = ["windows-sys/Win32_Security"]
 
 [lints.rust]
 unsafe_code = "deny"
