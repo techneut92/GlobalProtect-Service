@@ -1555,6 +1555,8 @@ on openconnect is refused, and nothing goes past the proxy:
   the service. A panic goes to the log, without the secrets in it, in place of the
   error stream (`cli.rs`). The console reads two words, to do what a wake-up does
   and to panic.
+- **`apps/gpservice`, on Windows:** the installed service looks for missing
+  updates at its start and once a day, for the HIP report (`windows/service.rs`).
 
 ### Third-party components
 

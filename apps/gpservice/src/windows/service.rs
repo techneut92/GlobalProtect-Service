@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, thread};
 
 use anyhow::{anyhow, bail, ensure};
@@ -76,6 +76,10 @@ const LEFTOVERS: Duration = Duration::from_secs(2);
 /// An adapter goes a moment after its process.
 const ADAPTER_GOES: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+/// How old the list of missing updates gets, and how often that is looked at: a
+/// computer that sleeps does not count its nights.
+const UPDATES_LAST: Duration = Duration::from_secs(24 * 60 * 60);
+const UPDATES_LOOK: Duration = Duration::from_secs(60 * 60);
 /// How long after a crash the service starts again: the first time, the second
 /// and each later one. The count begins again after an hour without a crash.
 const STARTS_AGAIN: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(60)];
@@ -219,11 +223,35 @@ fn serve(installation: &Installation, manager: &Manager, asked: mpsc::UnboundedR
     manager
       .tell(ServiceState::Running, ServiceExitCode::NO_ERROR)
       .map_err(|err| told("the service manager takes no state", err))?;
+    if !installation.for_tests {
+      thread::spawn(look_for_updates);
+    }
     server.run(until_stopped(asked, resumer)).await;
     Ok(())
   });
   runtime.shutdown_timeout(LEFTOVERS);
   served
+}
+
+/// Without this a HIP report does not say which updates are missing: the search
+/// takes minutes, so it cannot wait for a gateway that asks. The end of the
+/// process ends it.
+fn look_for_updates() {
+  let mut found = None;
+  loop {
+    if is_old(found, SystemTime::now()) {
+      match hip_report::search_updates() {
+        Ok(()) => found = Some(SystemTime::now()),
+        Err(err) => warn!("{err}. A HIP report leaves the missing updates out"),
+      }
+    }
+    thread::sleep(UPDATES_LOOK);
+  }
+}
+
+/// Also when the clock was set back since.
+fn is_old(found: Option<SystemTime>, now: SystemTime) -> bool {
+  found.is_none_or(|found| now.duration_since(found).map_or(true, |age| age >= UPDATES_LAST))
 }
 
 /// What serves each caller with tunnels in `network`, and what a wake-up of the
@@ -382,7 +410,7 @@ fn take_back(installation: &Installation) -> anyhow::Result<()> {
   let network = TunnelNetwork::of(installation)?;
   ensure!(
     network.repair(),
-    "a route of an earlier tunnel is still there. It goes when the computer restarts"
+    "a route or a DNS rule of an earlier tunnel is still there, see above. Try it again"
   );
   let limit = Instant::now() + ADAPTER_GOES;
   while network.has_adapter() {
@@ -564,6 +592,21 @@ mod tests {
     // Its end waits for what was begun.
     drop(runtime);
     assert_eq!(network.asked(), ["repair", "repair"]);
+  }
+
+  #[test]
+  fn the_missing_updates_are_searched_again_after_a_day_by_the_clock() {
+    let now = SystemTime::now();
+    let hour = Duration::from_secs(60 * 60);
+    for (found, old) in [
+      (None, true),
+      (Some(now), false),
+      (Some(now - 23 * hour), false),
+      (Some(now - 24 * hour), true),
+      (Some(now + hour), true),
+    ] {
+      assert_eq!(is_old(found, now), old, "{found:?}");
+    }
   }
 
   #[test]

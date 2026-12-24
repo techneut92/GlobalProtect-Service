@@ -11,7 +11,8 @@
   Windows that gave no answer, but not a single value that is missing. With
   `--updates` it looks for missing updates first. The report for a client that
   only calls itself Windows is made up, and no part of a build for Windows. The
-  service sends the true one to a gateway that asks for it.
+  service sends the true one to a gateway that asks for it, and looks for missing
+  updates at its start and once a day, in what Windows knows already.
 - **The address, the MTU and the routes of a tunnel can be set on Windows** from
   what the gateway sends, and are taken back at the end, or at the next start
   after a crash. What cannot be used is left out, and the rest stays. After a
