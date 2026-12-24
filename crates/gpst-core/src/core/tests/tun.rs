@@ -125,8 +125,20 @@ fn a_script_that_fails_is_logged_and_nothing_more() {
     task,
     status: ScriptStatus::Killed(15),
   });
-  assert!(rig.logged("The vpnc-script returned error 1 (pre-init)"));
-  assert!(rig.logged("The vpnc-script exited abnormally, signal 15 (connect)"));
+  let expected = if cfg!(windows) {
+    [
+      "The setup of the network failed in part (pre-init)",
+      "The setup of the network failed in part (connect)",
+    ]
+  } else {
+    [
+      "The vpnc-script returned error 1 (pre-init)",
+      "The vpnc-script exited abnormally, signal 15 (connect)",
+    ]
+  };
+  for line in expected {
+    assert!(rig.logged(line), "{line}");
+  }
   assert!(rig.is_running());
   assert!(matches!(rig.events.last(), Some(Event::TunnelUp(_))));
 }
@@ -149,7 +161,12 @@ fn a_script_that_cannot_start_ends_the_attempt_with_a_logout() {
     rig.serve_logout(reason == ScriptReason::Connect);
     assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(1));
     assert!(!rig.ended().never_up);
-    let line = format!("Failed to run the vpnc-script ({}): Permission denied", reason.name());
+    let what = if cfg!(windows) {
+      "The network cannot be set up"
+    } else {
+      "Failed to run the vpnc-script"
+    };
+    let line = format!("{what} ({}): Permission denied", reason.name());
     assert_eq!(rig.last_error(), Some(line.as_str()));
   }
 }
@@ -196,7 +213,11 @@ fn a_device_that_cannot_be_created_ends_the_attempt_with_a_logout() {
   assert_eq!(rig.ended().connect_end(), ConnectEnd::Exited(1));
   assert_eq!(
     rig.last_error(),
-    Some("Failed to open the tun device: Operation not permitted")
+    Some(if cfg!(windows) {
+      "The adapter of the tunnel cannot be opened: Operation not permitted"
+    } else {
+      "Failed to open the tun device: Operation not permitted"
+    })
   );
 }
 

@@ -1514,6 +1514,12 @@ on openconnect is refused, and nothing goes past the proxy:
   the sign-in, since the engine has no device there. `zeroize` is a direct
   dependency now.
 
+## 2026-12-24: The service on Windows gives each tunnel its network
+
+- **`crates/gpst-core`, on Windows:** the lines about the device and about what
+  sets up the network name no tun device and no vpnc-script, which Windows does
+  not have (`core/tun.rs`).
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

@@ -299,11 +299,12 @@ fn a_script_that_fails_is_told_and_no_more() {
   let device = run.ping(&gateway, Duration::from_millis(1));
   run.wait("an answer", || (!device.log().answers.is_empty()).then_some(()));
   let ended = run.disconnect();
-  assert!(
-    ended.has(Level::Warn, "The vpnc-script returned error 3 (connect)"),
-    "{:#?}",
-    ended.lines
-  );
+  let line = if cfg!(windows) {
+    "The setup of the network failed in part (connect)"
+  } else {
+    "The vpnc-script returned error 3 (connect)"
+  };
+  assert!(ended.has(Level::Warn, line), "{:#?}", ended.lines);
 }
 
 #[test]
@@ -349,7 +350,7 @@ fn a_setup_that_cannot_ends_the_attempt() {
     let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
     let ended = run.ended();
     assert_eq!(ended.end, ConnectEnd::Exited(1), "{:#?}", ended.lines);
-    let line = format!("Failed to run the vpnc-script ({}): no address", stops_at.name());
+    let line = format!("The network cannot be set up ({}): no address", stops_at.name());
     assert_eq!(ended.tunnel.last_error_line(), Some(line));
     assert_eq!(script.read("log"), runs);
     assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
