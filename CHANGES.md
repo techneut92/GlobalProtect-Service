@@ -1497,6 +1497,11 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`apps/gpservice`, on Windows:** the log line about a refused certificate of a
   gateway names the certificates of Windows (`vpn_task.rs`).
 
+## 2026-12-24: The service on Windows answers on a named pipe
+
+- **`crates/gpapi`, on Windows:** `shutdown_signal` ends its wait at Ctrl+Break
+  too, and when the window of the console is closed.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from
