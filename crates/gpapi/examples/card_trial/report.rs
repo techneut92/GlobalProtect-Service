@@ -2,7 +2,7 @@
 
 use std::{fmt::Write as _, fs, io, path::Path};
 
-use gpapi::utils::cng::PinCache;
+use gpapi::utils::cng::{Code, PinCache};
 use rustls::SignatureScheme;
 
 use crate::part::{Part, Step};
@@ -15,11 +15,36 @@ pub struct Report {
   /// The kind of the key and the provider that the certificate names.
   pub key: String,
   pub cache: Option<PinCache>,
+  /// The user sits at another machine, and so does the card.
+  pub remote: bool,
   /// The key opened without a PIN.
   pub opened: Vec<Step>,
   pub user: Option<Part>,
   pub service: Option<Part>,
+  /// The same as `opened` by the user, after the service failed.
+  pub after: Vec<Step>,
+  pub still_there: bool,
 }
+
+/// What a service can run into and a program of the user not: it does not see
+/// the card, may not use the key, or cannot give the PIN without a window. Other
+/// codes come of a passing failure too.
+const OF_A_SERVICE: [Code; 14] = [
+  Code::NO_SMARTCARD,
+  Code::NO_READERS,
+  Code::READER_UNAVAILABLE,
+  Code::UNKNOWN_READER,
+  Code::UNKNOWN_CARD,
+  Code::NO_SERVICE,
+  Code::BAD_KEYSET,
+  Code::NO_KEY,
+  Code::NOT_FOUND,
+  Code::NO_KEY_CONTAINER,
+  Code::PERM,
+  Code::NO_ACCESS,
+  Code::SECURITY_VIOLATION,
+  Code::SILENT_CONTEXT,
+];
 
 pub fn scheme(scheme: SignatureScheme) -> &'static str {
   use SignatureScheme as S;
@@ -50,28 +75,51 @@ fn cache(cache: Option<PinCache>) -> String {
   }
 }
 
-/// What the result means for the choice between the two designs. Only a service
-/// that ran and could not use the key speaks for B.
-pub fn conclusion(user: Option<&Part>, service: Option<&Part>) -> &'static str {
-  match (user, service) {
-    (Some(user), _) if !user.worked() => {
-      "NOT KNOWN. The user could not sign either, so this says nothing about a service."
-    }
-    (Some(_), Some(service)) if service.worked() => {
-      "DESIGN A WORKS. A service signs with the card of the user, without a window."
-    }
-    (Some(_), Some(service)) if service.steps.is_empty() => {
-      "NOT KNOWN. The user can sign, and the service did not come as far as the card."
-    }
-    (Some(_), Some(_)) => {
-      "DESIGN B, if the card was in its reader all the time and got its touch.\n\
-       The user can sign and the service cannot: a program of the user has to do it."
-    }
-    _ => "NOT KNOWN. The trial ended before both had their turn.",
-  }
-}
-
 impl Report {
+  /// What the result means for the choice between the two designs. B is much
+  /// more work, so only what speaks of a service itself speaks for it.
+  pub fn conclusion(&self) -> String {
+    let unknown = |why: &str| format!("NOT KNOWN. {why}");
+    let Some(user) = &self.user else {
+      return unknown("The trial ended before anybody signed.");
+    };
+    if user.signatures == 0 {
+      return unknown("The user could not sign either, so this says nothing about a service.");
+    }
+    let Some(service) = &self.service else {
+      return unknown("The user signed, and the service had no turn.");
+    };
+    if service.worked() {
+      let pin = if service.pins > 1 {
+        "Windows lost its PIN on the way: it has to give it again at a later connection."
+      } else {
+        "Windows kept its PIN through the pause."
+      };
+      return format!("DESIGN A WORKS. A service signs with the card of the user, without a window.\n{pin}");
+    }
+    if service.signatures > 0 {
+      return "DESIGN A WORKS IN PART. A service signed with the card of the user, and failed later.\n\
+              Send the file: the last step says at what."
+        .into();
+    }
+    let Some(code) = service.code.map(Code) else {
+      return unknown("The user signed, and the service stopped before the card gave it an answer.");
+    };
+    let why = if !OF_A_SERVICE.contains(&code) {
+      "That can happen to anybody, so it does not speak against a service."
+    } else if self.remote {
+      "It has to in a Remote Desktop session, whose card is at the other machine.\nRun this at the machine itself."
+    } else if !self.still_there {
+      "The user could not open the key any more either. Was the card taken out?"
+    } else {
+      return format!(
+        "DESIGN B. The service failed with {code}, while the card was there and\n\
+         the user signs with it. A program of the user has to sign."
+      );
+    };
+    unknown(&format!("The service failed with {code}.\n{why}"))
+  }
+
   pub fn text(&self) -> String {
     let mut text = String::new();
     let mut add = |line: &str| {
@@ -84,6 +132,11 @@ impl Report {
     add(&format!("Version {}, {}", env!("CARGO_PKG_VERSION"), os()));
     add(&format!("Key: {}", self.key));
     add(&format!("PIN: {}", cache(self.cache)));
+    add(if self.remote {
+      "User: in a Remote Desktop session"
+    } else {
+      "User: at the machine itself"
+    });
     if !self.opened.is_empty() {
       add("\nWithout a PIN");
       self.opened.iter().for_each(|step| add(&format!("  {}", line(step))));
@@ -116,7 +169,11 @@ impl Report {
         add("  DO NOT RUN THIS AGAIN before the PIN worked elsewhere: the card locks.");
       }
     }
-    add(&format!("\n{}", conclusion(self.user.as_ref(), self.service.as_ref())));
+    if !self.after.is_empty() {
+      add("\nThe user again, after the service and without a PIN");
+      self.after.iter().for_each(|step| add(&format!("  {}", line(step))));
+    }
+    add(&format!("\n{}", self.conclusion()));
     text
   }
 
@@ -151,17 +208,35 @@ mod tests {
   #[test]
   fn only_a_service_that_came_to_the_card_decides() {
     let works = part(3, 2, None);
-    let refused = part(1, 0, Some("no"));
+    let failed = part(1, 0, Some("no"));
+    let sees_no_card = Part {
+      code: Some(Code::NO_READERS.0),
+      ..failed.clone()
+    };
     let never_ran = part(0, 0, Some("no answer"));
     for (user, service, start) in [
-      (Some(&works), Some(&works), "DESIGN A"),
-      (Some(&works), Some(&refused), "DESIGN B"),
+      (Some(&works), Some(&works), "DESIGN A WORKS."),
+      (Some(&works), Some(&sees_no_card), "DESIGN B"),
+      (Some(&works), Some(&failed), "NOT KNOWN"),
       (Some(&works), Some(&never_ran), "NOT KNOWN"),
       (Some(&works), None, "NOT KNOWN"),
-      (Some(&refused), None, "NOT KNOWN"),
+      (Some(&failed), None, "NOT KNOWN"),
       (None, None, "NOT KNOWN"),
     ] {
-      assert!(conclusion(user, service).starts_with(start), "{user:?}, {service:?}");
+      let report = |remote, still_there| Report {
+        user: user.cloned(),
+        service: service.cloned(),
+        remote,
+        still_there,
+        ..Report::default()
+      };
+      let conclusion = report(false, true).conclusion();
+      assert!(conclusion.starts_with(start), "{user:?}, {service:?}: {conclusion}");
+      // A card that is not at this machine, or was taken out, says nothing.
+      for (remote, still_there) in [(true, true), (false, false)] {
+        let conclusion = report(remote, still_there).conclusion();
+        assert!(!conclusion.starts_with("DESIGN B"), "{conclusion}");
+      }
     }
   }
 
@@ -173,14 +248,17 @@ mod tests {
       cache: Some(PinCache::Normal),
       user: Some(part(1, 2, None)),
       service: Some(part(1, 0, Some("0x8010001D"))),
+      after: part(1, 0, None).steps,
       ..Report::default()
     };
     let text = report.text();
     for wanted in [
       "DRY RUN",
+      "User: at the machine itself",
       "open the key           ok       12 ms",
       "STOPPED: 0x8010001D",
-      "DESIGN B",
+      "after the service and without a PIN",
+      "NOT KNOWN",
     ] {
       assert!(text.contains(wanted), "{wanted}: {text}");
     }

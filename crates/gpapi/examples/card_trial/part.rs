@@ -38,6 +38,8 @@ pub struct Part {
   pub signatures: u32,
   /// What Windows runs it in: 0 is that of the services.
   pub session: u32,
+  /// What the card gave the last time that a call failed since a signature.
+  pub code: Option<i32>,
   /// Why it ended before its end.
   pub stopped: Option<String>,
   /// A call did not come back in time.
@@ -153,7 +155,9 @@ fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenErro
       return Err(TokenError::new(TokenErrorKind::TokenError, wrong));
     }
     log.note("check the signature", true, "right");
-    log.lock().part.signatures += 1;
+    let part = &mut log.lock().part;
+    part.signatures += 1;
+    part.code = None;
   }
   Ok(())
 }
@@ -203,6 +207,7 @@ impl Log {
         self.add(&mut entries, what, false, "NO ANSWER", start);
       }
       entries.part.hung = true;
+      entries.part.code = None;
       entries.part.stopped = Some("Windows or the card did not answer in time".into());
     }
     entries.part.clone()
@@ -245,6 +250,9 @@ impl Log {
     // Without it nobody waits for the call any more.
     if entries.pending.take().is_some() {
       let text = result.as_ref().err().map_or("ok".into(), Code::to_string);
+      if let Err(code) = &result {
+        entries.part.code = Some(code.0);
+      }
       self.add(entries, what.into(), result.is_ok(), &text, start);
     }
     result
@@ -370,9 +378,12 @@ impl Calls for DryCard {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::VecDeque;
+
   use gpapi::utils::cng::FakeCard;
 
   use super::*;
+  use crate::report::Report;
 
   const PIN: &str = "dry-run";
 
@@ -456,15 +467,16 @@ mod tests {
   }
 
   /// Whoever runs it again with a wrong PIN is on the way to a locked card.
+  fn warned(part: Part) -> bool {
+    let report = Report {
+      user: Some(part),
+      ..Report::default()
+    };
+    report.text().contains("the PIN can be wrong")
+  }
+
   #[test]
   fn a_pin_that_no_signature_came_of_gets_a_warning_whatever_the_reason() {
-    let warned = |part: Part| {
-      let report = crate::report::Report {
-        user: Some(part),
-        ..Default::default()
-      };
-      report.text().contains("the PIN can be wrong")
-    };
     for says in [
       Code::WRONG_CHV,
       Code::NOT_AUTHENTICATED,
@@ -483,9 +495,92 @@ mod tests {
       assert_eq!((part.pins, card.card().wrong_tries), (1, 1), "{says}");
       assert!(warned(part), "{says}");
     }
-    assert!(warned(run(Algorithm::Rsa, Some(Fault::Hang), 2)), "no answer in time");
     assert!(!warned(run(Algorithm::P256, None, 2)));
     assert!(!warned(run(Algorithm::P256, None, 0)), "the card got no PIN");
+  }
+
+  /// What the trial says when the user signs, the card is still there at the
+  /// end, and that of the service gives `codes` for its first signatures.
+  fn verdict(codes: &[Option<Code>]) -> String {
+    let card = FakeCard::new();
+    let calls = Failing(card.clone(), Mutex::new(codes.to_vec().into()));
+    let service = sign_all(calls, work(&card), Duration::from_secs(60), false);
+    let report = Report {
+      user: Some(Part {
+        signatures: 2,
+        ..Part::default()
+      }),
+      service: Some(service),
+      still_there: true,
+      ..Report::default()
+    };
+    report.conclusion()
+  }
+
+  /// The card of `0`, whose signatures give these codes first.
+  struct Failing(FakeCard, Mutex<VecDeque<Option<Code>>>);
+
+  impl Calls for Failing {
+    type Key = <FakeCard as Calls>::Key;
+
+    fn open(&self) -> Result<Self::Key, Code> {
+      self.0.open()
+    }
+
+    fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
+      self.0.pin_cache(key)
+    }
+
+    fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code> {
+      self.0.give_pin(key, pin)
+    }
+
+    fn sign(&self, key: &Self::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
+      match self.1.lock().unwrap().pop_front().flatten() {
+        Some(code) => Err(code),
+        None => self.0.sign(key, scheme, digest),
+      }
+    }
+  }
+
+  #[test]
+  fn a_passing_failure_of_the_service_does_not_speak_for_design_b() {
+    for code in [
+      Code::RESET_CARD,
+      Code::REMOVED_CARD,
+      Code::NOT_AUTHENTICATED,
+      Code::PIN_CACHE_EXPIRED,
+      Code::NO_PIN_CACHE,
+      Code::SHARING_VIOLATION,
+      Code::COMM_ERROR,
+      Code::WRONG_CHV,
+      Code(0x1234),
+    ] {
+      let verdict = verdict(&[Some(code)]);
+      assert!(verdict.starts_with("NOT KNOWN"), "{code}: {verdict}");
+      assert!(verdict.contains(&code.to_string()), "{code}: {verdict}");
+    }
+  }
+
+  #[test]
+  fn a_service_that_signed_once_speaks_for_design_a() {
+    let failed = verdict(&[None, Some(Code::COMM_ERROR)]);
+    assert!(failed.starts_with("DESIGN A WORKS IN PART"), "{failed}");
+    let worked = verdict(&[]);
+    assert!(worked.starts_with("DESIGN A WORKS."), "{worked}");
+    assert!(worked.contains("Windows kept its PIN"), "{worked}");
+    let lost = verdict(&[None, Some(Code::NOT_AUTHENTICATED)]);
+    assert!(lost.starts_with("DESIGN A WORKS."), "{lost}");
+    assert!(lost.contains("Windows lost its PIN"), "{lost}");
+  }
+
+  #[test]
+  fn what_only_a_service_runs_into_speaks_for_design_b() {
+    for code in [Code::SILENT_CONTEXT, Code::PERM, Code::SECURITY_VIOLATION] {
+      let verdict = verdict(&[Some(code)]);
+      assert!(verdict.starts_with("DESIGN B"), "{code}: {verdict}");
+      assert!(verdict.contains(&code.to_string()), "{code}: {verdict}");
+    }
   }
 
   #[test]
@@ -526,6 +621,7 @@ mod tests {
       (&*last.what, last.ok, &*last.result),
       ("give the PIN", false, "NO ANSWER")
     );
+    assert!(warned(part));
     assert_eq!(within(Duration::from_secs(60), || 1), Some(1));
   }
 

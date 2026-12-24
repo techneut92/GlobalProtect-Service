@@ -10,16 +10,17 @@ use std::{
 };
 
 use gpapi::utils::cng::{
-  Algorithm, Calls, PinCache, SmartCard, look_at,
+  Algorithm, Calls, Code, PinCache, SmartCard, look_at,
   store::{Certificate, Store, Unfit},
 };
 use openssl::{nid::Nid, x509::X509};
 use secrecy::zeroize::Zeroizing;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
 use crate::{
   console::ask,
   memory::Masked,
-  part::{DryCard, Fault, Log, PAUSE, Part, Recorded, Work, most_pins, schemes, sign_all, within},
+  part::{DryCard, Fault, Log, PAUSE, Part, Recorded, Step, Work, most_pins, schemes, sign_all, within},
   pipe::{self, Request},
   report::Report,
   service,
@@ -267,6 +268,7 @@ fn real(number: usize, out: PathBuf) -> Result<(), String> {
   let provider = certificate.key.as_ref().map(|key| key.provider.clone());
   let report = Report {
     key: format!("{}, {}", key_of(&parsed), provider.unwrap_or_default()),
+    remote: is_remote(),
     ..Report::default()
   };
   let trial = Trial {
@@ -277,7 +279,13 @@ fn real(number: usize, out: PathBuf) -> Result<(), String> {
     leaf,
     fault: None,
   };
-  trial.run(card()?, card()?)
+  trial.run(card)
+}
+
+#[expect(unsafe_code, reason = "asks Windows for the kind of the session")]
+fn is_remote() -> bool {
+  // SAFETY: it takes a number and gives one.
+  unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
 fn dry(out: PathBuf, user: Option<Fault>, service: Option<Fault>) -> Result<(), String> {
@@ -296,7 +304,7 @@ fn dry(out: PathBuf, user: Option<Fault>, service: Option<Fault>) -> Result<(), 
     leaf,
     fault: service,
   };
-  trial.run(card.clone(), card)
+  trial.run(|| Ok(card.clone()))
 }
 
 struct Trial {
@@ -327,23 +335,26 @@ impl Trial {
     Ok(())
   }
 
-  /// `look` and `card` are the same key, the first one for a look without a PIN.
-  fn run(mut self, look: impl Calls, card: impl Calls) -> Result<(), String> {
+  /// Opens the key and closes it again, without a PIN.
+  fn look(&self, card: impl Calls) -> (Vec<Step>, Option<Result<Option<PinCache>, Code>>) {
+    let log = Log::new(true);
+    let look = Recorded {
+      calls: card,
+      log: log.clone(),
+      most_pins: 0,
+    };
+    let looked = within(self.limits.user, move || look_at(look));
+    (log.part(looked.is_some()).steps, looked)
+  }
+
+  /// `card` gives the same key each time.
+  fn run<C: Calls>(mut self, card: impl Fn() -> Result<C, String>) -> Result<(), String> {
     // Before the card is used, so that no result is lost.
     self.save()?;
 
     println!("1. The key is opened, without a PIN.");
-    let log = Log::new(true);
-    let looked = {
-      let look = Recorded {
-        calls: look,
-        log: log.clone(),
-        most_pins: 0,
-      };
-      within(self.limits.user, move || look_at(look))
-    };
-    let opened = log.part(looked.is_some());
-    self.report.opened = opened.steps;
+    let (opened, looked) = self.look(card()?);
+    self.report.opened = opened;
     let cache = match looked {
       Some(Ok(cache)) => cache,
       Some(Err(code)) => {
@@ -381,7 +392,7 @@ impl Trial {
       pin: pin.clone(),
       most_pins: most,
     };
-    let part = sign_all(card, work, self.limits.user, true);
+    let part = sign_all(card()?, work, self.limits.user, true);
     let (worked, hung) = (part.worked(), part.hung);
     self.report.user = Some(part);
     self.save()?;
@@ -414,6 +425,12 @@ impl Trial {
     };
     println!("   It has the same pause. If the key blinks, touch it.");
     let (part, removed) = self.second(request);
+    if part.signatures == 0 && part.code.is_some() {
+      println!("   Is the card still there? You open the key once more, without a PIN.");
+      let (after, looked) = self.look(card()?);
+      self.report.after = after;
+      self.report.still_there = matches!(looked, Some(Ok(_)));
+    }
     self.report.service = Some(part);
     self.look_for_the_pin(masked.as_ref());
     self.end()?;
@@ -436,6 +453,10 @@ impl Trial {
     println!("If a wrong PIN was given to this card lately, press Esc and first use the right one elsewhere.");
     if self.report.dry {
       println!("DRY RUN: do not type your PIN. Any 6 to 8 letters will do.");
+    }
+    if self.report.remote {
+      println!("THIS IS A REMOTE DESKTOP SESSION, and a service does not see its card.");
+      println!("Press Esc, and run this at the machine itself.");
     }
     println!();
   }
