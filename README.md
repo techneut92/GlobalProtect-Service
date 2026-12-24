@@ -504,5 +504,3 @@ GlobalProtect-openconnect contributors. See [LICENSE](./LICENSE) and
 The rpm, deb, Arch, AUR, apk and binary packages carry the licence texts of
 the backend and gpapi: in `/usr/share/licenses/<package>`, and for the deb in
 `/usr/share/doc/globalprotect-openconnect-dw/copyright`.
-</content>
-</invoke>
