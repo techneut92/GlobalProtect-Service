@@ -795,6 +795,8 @@ A missing element means no timed rekey and no warning.
 4. **One loss gives one rekey.** Its keys are on trial like those of a timed one (§3.8), and if ESP does not come up with them, nothing more is asked for. A new configuration takes back a rekey that was asked for.
 5. **After two tries in a row that were in vain** nothing is asked for until the next reconnect. In vain is a rekey after which ESP is lost again within the 10 minutes of the trial, whatever the cause: §3.8 counts no receive error. So is a preparation that succeeded, but whose connection the gateway closed before the tunnel moved to it. A path that refuses ESP a while after each configuration, or a gateway that closes each connection after its answer, would else cost a try every two minutes. A loss that comes later, or with the keys of a reconnect, starts the count again.
 
+**The `<timeout>` is most likely no age of the keys.** The vendor's manual describes an "Inactivity Logout" of a gateway, 180 minutes by default: it logs a user out when no traffic or no HIP check came for that long. The HIP check of each hour starts that time again. A gateway with a `<timeout>` of 180 minutes kept one set of keys for 12 hours (§8.11).
+
 **What the default costs** depends on what the gateway does at its `<timeout>` without a rekey:
 
 - It keeps the keys: nothing. One set of keys lasts for the session.
@@ -1477,7 +1479,7 @@ Tests: §8.4 gives each cause its reason and each neighbouring failure its class
 
 ### 4.8 gp-protocol 1.8.0 and the app
 
-The workspace pins `gp-protocol = "=1.8.0"`. Until that version is on crates.io, a `[patch.crates-io]` entry in `Cargo.toml` takes it from a git revision; no release is built from that. For the engine it has:
+The workspace pins `gp-protocol = "=1.8.0"`. For the engine it has:
 
 | Type | Field | Meaning |
 |---|---|---|
@@ -2307,9 +2309,8 @@ Known limits of B to D:
 
 ## 9. What is left
 
-- **The real-gateway stage of §8.11.** There is no release with the engine before it has passed. The release notes then say that NLB is confirmed by no real gateway; the entries under `[Unreleased]` of `changelog.md` have no word of it yet.
+- **The rest of the real-gateway stage of §8.11.** 1.8.0 came before all of it had run. On one gateway there were sign-ins with a smart card, connects after a disconnect, and sessions of up to 12 hours on ESP with the HIP check of each hour. A resume from sleep, another network, a card that is taken out, NLB and a proxy have not been tried there. `changelog.md` says so of NLB and the proxy.
 - **A second long session without timed rekeys** (#85, §8.11). It has to show what run C showed, before `on-loss` counts as settled.
-- **gp-protocol 1.8.0 from crates.io.** The workspace takes it by a git revision until then, and `scripts/release-sources.sh` refuses a release tag with that, but not a release candidate.
 - **#115: the other engine goes,** under the conditions of §4.9 and with what is named there. The last part of §8.6 and the tests of §8.9 about the choice of the engine go with it. Before that, the checks of the rows that only `engine::<row>` makes move to `engine_alone::<row>`, so that L4 stays.
 
 ## 10. Decisions that can be reopened
@@ -2365,7 +2366,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | Under any policy but `gateway`, the default included, the gateway may end the keys or the session at `<timeout>` | a gap and some minutes over TLS each time, or the end of the session | `on-loss` fetches new keys; the README names `rekey = gateway` for the other case (§3.11) |
 | A redirect moves the session to a host that gpservice pinned no route for | after a reconnect, the traffic to the new gateway may go into the tunnel | the new host is logged |
 | Two TLS libraries behind one interface | a rule holds on one and not on the other | one function gives the verdict for both (§3.16), and the tests of §8.4 run on both |
-| The engine is the default for everyone, and there is no automatic switch | a fault reaches every user at once | no release before §8.11 has passed; until #115 the way back of §4.6 |
+| The engine is the default for everyone, and there is no automatic switch | a fault reaches every user at once | until #115 the way back of §4.6, which the README and the changelog name |
 | Two engines, until #115 | a fault needs two fixes | one set of scenarios and one test gateway for both (§8.6); new behaviour goes into the native engine only |
 | A relay on the same machine as the proxy, with a full tunnel | the relay's own traffic goes into the tunnel, which then stops | the engine's warning and the advice of §3.19: a route of its own for the relay's server |
 | A proxy password in the wrong place | it leaks through a log, a list of processes or a file | refused in a URL everywhere; the rules of §7.5 and §7.6; tests that search logs, arguments and the environment of scripts |

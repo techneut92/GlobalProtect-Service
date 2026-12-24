@@ -323,7 +323,9 @@ connection, a connected client or an authorised call.
 
 ### Tunnel engine
 
-On Linux, GP Client runs the tunnel on its own engine, `native`.
+On Linux, GP Client runs the tunnel on its own engine, `native`. Network load
+balancing (NLB) and a proxy have not been tried on a real gateway yet, only
+against one built for tests.
 
 **The openconnect engine is deprecated** and will be removed soon. If `native`
 does not work with your gateway, you can go back to openconnect for now:

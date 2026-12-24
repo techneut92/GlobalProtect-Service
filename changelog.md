@@ -1,12 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [1.8.0] - 2026-12-24
 
 ### Added
 
 - **A tunnel engine of its own, `native`,** beside openconnect. `engine` in
   `/etc/gpservice/tunnel.conf` chooses between them. The README describes the
-  file under "Tunnel engine".
+  file under "Tunnel engine". On a real gateway it has carried sessions of up to
+  12 hours, with a smart card. Network load balancing (NLB) and a proxy have
+  been tried only against a gateway built for tests.
 - **`gpclient connect --engine`** chooses the engine for the command line's
   tunnel, on Linux. Without the option `gpclient connect` follows
   `/etc/gpservice/tunnel.conf`, as the service does, or else uses the default.

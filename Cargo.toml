@@ -13,7 +13,7 @@ default-members = ["apps/gpclient", "apps/gpservice", "apps/gpauth"]
 
 [workspace.package]
 rust-version = "1.95"
-version = "1.7.1"
+version = "1.8.0"
 authors = ["Dylan Westra <dylanwestra@gmail.com>"]
 homepage = "https://github.com/techneut92/GlobalProtect-Service"
 edition = "2024"
@@ -64,10 +64,6 @@ netdev = "0.48"
 machine-uid = "0.6"
 jiff = "1"
 specta = "=2.0.0-rc.29"
-
-# Until gp-protocol 1.8.0 is on crates.io; remove it then. No release is built from it.
-[patch.crates-io]
-gp-protocol = { git = "https://github.com/techneut92/gp-protocol", rev = "63ce28547ff3e562fe5f1b8bc33ee72db8691656" }
 
 [profile.release]
 opt-level = 'z'   # Optimize for size
