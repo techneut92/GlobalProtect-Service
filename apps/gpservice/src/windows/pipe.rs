@@ -133,13 +133,18 @@ impl Server {
       api,
       identify,
       path: format!(r"\\.\pipe\{name}"),
-      access: access(&own.to_string(), own.privileged()),
+      access: access(own.sid(), own.privileged()),
       silent: Mutex::default(),
       users: Mutex::default(),
       stopping: CancellationToken::new(),
     };
     let free = shared.pipe(true)?;
-    info!("gpservice serves {} as {own}", shared.path);
+    let who = match own.sid() {
+      SYSTEM => "the system",
+      _ if own.privileged() => "an administrator",
+      _ => "a normal user",
+    };
+    info!("gpservice serves {} as {who}", shared.path);
     Ok(Self {
       shared: Arc::new(shared),
       free,

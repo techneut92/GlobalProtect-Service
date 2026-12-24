@@ -270,11 +270,11 @@ mod tests {
     let token = own_token(false);
     let whole = identify(|| act_with(&token)).unwrap();
     assert_is_itself();
-    assert_eq!((whole.to_string(), whole.privileged()), (own_sid(), elevated));
+    assert_eq!((whole.sid(), whole.privileged()), (&*own_sid(), elevated));
 
     let filtered = identify(|| act_with(&own_token(true))).unwrap();
     assert_is_itself();
-    assert_eq!((filtered.to_string(), filtered.privileged()), (own_sid(), false));
+    assert_eq!((filtered.sid(), filtered.privileged()), (&*own_sid(), false));
     assert_eq!(filtered.uid, whole.uid, "it is the same user");
 
     let own = own().unwrap();
@@ -326,7 +326,7 @@ mod tests {
       server.read_exact(&mut [0; 5]).await.unwrap();
       let caller = client_of(&server).unwrap();
       assert_is_itself();
-      assert_eq!(caller.to_string(), own_sid());
+      assert_eq!(caller.sid(), own_sid());
     }
   }
 

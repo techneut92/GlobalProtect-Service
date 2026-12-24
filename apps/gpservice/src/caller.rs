@@ -49,6 +49,13 @@ impl Caller {
     }
   }
 
+  /// The SID of the user, in its text form. It names a person, so it goes into
+  /// no log.
+  #[cfg(windows)]
+  pub(crate) fn sid(self) -> &'static str {
+    self.sid
+  }
+
   /// Whether the caller may see and end the attempt of any user: root, or on
   /// Windows an elevated administrator.
   pub(crate) fn privileged(self) -> bool {
@@ -59,13 +66,17 @@ impl Caller {
   }
 }
 
-/// For the log.
+/// For the log. On Windows the number tells users apart, and only until the
+/// service starts again.
 impl fmt::Display for Caller {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     #[cfg(unix)]
     return write!(f, "uid {}", self.uid);
     #[cfg(windows)]
-    f.write_str(self.sid)
+    {
+      let rights = if self.admin { " (administrator)" } else { "" };
+      write!(f, "user {}{rights}", self.uid)
+    }
   }
 }
 
@@ -74,8 +85,8 @@ mod tests {
   use super::*;
 
   #[test]
-  fn the_log_names_the_user_as_the_system_does() {
-    let expected = if cfg!(unix) { "uid 4242" } else { "S-1-5-21-1-2-3-4242" };
+  fn the_log_has_a_number_for_the_user() {
+    let expected = if cfg!(unix) { "uid 4242" } else { "user 4242" };
     assert_eq!(Caller::fake(4242).to_string(), expected);
     assert!(!Caller::fake(4242).privileged());
     assert!(Caller::fake(0).privileged());
@@ -92,6 +103,8 @@ mod tests {
     assert_ne!(normal.uid, other.uid);
     assert!(normal.uid != 0 && other.uid != 0);
     assert_eq!((normal.privileged(), elevated.privileged()), (false, true));
-    assert_eq!((elevated.to_string(), other.to_string()), (alice.into(), bob.into()));
+    assert_eq!((elevated.sid(), other.sid()), (alice, bob));
+    assert_eq!(elevated.to_string(), format!("{normal} (administrator)"));
+    assert!(!elevated.to_string().contains("S-1"), "{elevated}");
   }
 }

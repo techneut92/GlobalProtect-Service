@@ -1540,6 +1540,11 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`apps/gpservice`, on Windows:** the engine gets the HIP report of
   `crates/hip-report` from this process, and no program runs for it (`native.rs`).
 
+## 2026-12-24: gpservice is a service of Windows
+
+- **`apps/gpservice`, on Windows:** the log has a number for a user, and no SID
+  (`caller.rs`, `windows/pipe.rs`).
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

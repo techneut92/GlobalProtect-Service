@@ -1113,7 +1113,7 @@ fn the_access_list_gives_users_no_right_to_make_a_pipe() {
       LIST.to_owned()
     } else {
       println!("Not elevated, so the pipe has the list of a test");
-      format!("{LIST}(A;;FA;;;{own})")
+      format!("{LIST}(A;;FA;;;{})", own.sid())
     };
     let front = front();
     let first = front.open().await;
