@@ -262,6 +262,23 @@ fn a_guess_from_before_the_first_signature_does_not_go_on_after_it() {
   sign(&ready(&card)).unwrap();
 }
 
+/// Windows has the guess, and the card refused only that way to sign. After the
+/// first signature Windows would sign for it with the other PIN.
+#[test]
+fn a_guess_that_no_signature_came_of_does_not_go_on_after_one() {
+  let card = FakeCard::new();
+  card.card().late = true;
+  card.card().sign_gives = [Code::UNSUPPORTED_FEATURE].into();
+  let guess = open(&card, "guess").unwrap();
+  assert!(sign(&guess).unwrap_err().unsupported_algorithm().is_some());
+
+  sign(&ready(&card)).unwrap();
+  let answer = refused(ANOTHER, &card, "another guess");
+  assert_eq!(sign(&guess).unwrap_err(), answer);
+  sign(&ready(&card)).unwrap();
+  assert_eq!(card.card().wrong_tries, 0);
+}
+
 #[test]
 fn a_wrong_pin_costs_one_try_whatever_windows_says_of_it() {
   for says in OTHER_WORDS {

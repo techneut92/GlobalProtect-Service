@@ -445,10 +445,13 @@ impl<C: Calls> Inner<C> {
     let Some((scheme, digest)) = what else {
       return Ok(Vec::new());
     };
+    // Without a signature of its own, Windows may sign with the PIN of another key.
+    if (!open.given || *unproven)
+      && let Some(known) = lock(&KNOWN).get_mut(&self.certificate)
+    {
+      known.allow(self.user, &self.pin).map_err(Failed::Other)?;
+    }
     if !open.given {
-      if let Some(known) = lock(&KNOWN).get_mut(&self.certificate) {
-        known.allow(self.user, &self.pin).map_err(Failed::Other)?;
-      }
       if mem::replace(unproven, true) {
         return Err(Failed::Unproven);
       }
