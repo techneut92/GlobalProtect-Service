@@ -513,21 +513,27 @@ impl Writer {
   }
 
   /// Writes the state after a change: that of now, which can be a later one, so
-  /// that a slow client gets no row of old ones. `None`: changes were missed.
+  /// that a slow client gets no row of old ones. `None`: changes were missed, and
+  /// the ones after them still come.
   ///
   /// The end of an attempt that the client was shown goes out all the same, when
   /// another attempt has begun since. The client would wait for it, and cannot
-  /// ask for it any more.
+  /// ask for it any more. So the state of a later attempt waits for the change
+  /// that began it. What another user does is shown as attempt 0, which no
+  /// change is about.
   async fn changed(&mut self, event: Option<ServiceState>) -> io::Result<()> {
-    if let Some(event) = event
-      && matches!(event.state, VpnState::Disconnected { .. })
+    let Some(event) = event else { return Ok(()) };
+    if matches!(event.state, VpnState::Disconnected { .. })
       && self.last.as_ref().is_some_and(|last| last.attempt == event.attempt)
     {
-      self.show(event).await?;
+      return self.show(event).await;
     }
     let now = self.client.state();
-    // Without an attempt there is no change, only one of another user.
-    if now.attempt != 0 { self.show(now).await } else { Ok(()) }
+    if now.attempt == event.attempt {
+      self.show(now).await
+    } else {
+      Ok(())
+    }
   }
 
   async fn show(&mut self, state: ServiceState) -> io::Result<()> {

@@ -240,6 +240,18 @@ impl App {
     }
   }
 
+  /// The states that come before the last of `replies`.
+  async fn states_among(&mut self, mut replies: u64) -> Vec<ServiceState> {
+    let mut states = Vec::new();
+    while replies > 0 {
+      match self.next().await.unwrap() {
+        ServiceMessage::Reply(_) => replies -= 1,
+        ServiceMessage::Event(event) => states.push(serde_json::from_value(event.data).unwrap()),
+      }
+    }
+    states
+  }
+
   /// Nothing more comes before the end of the pipe.
   async fn assert_ended(&mut self) {
     let end = within(self.pipe.read_u8()).await.unwrap_err();
@@ -802,17 +814,77 @@ fn the_end_of_an_attempt_is_sent_also_when_another_user_connects_at_once() {
     let mut other = front.app(another()).await;
     assert_eq!(other.sign_in().await.unwrap(), json!(2));
 
-    let mut replies = 0;
-    let mut states = Vec::new();
-    while replies < sent - 1 {
-      match app.next().await.unwrap() {
-        ServiceMessage::Reply(_) => replies += 1,
-        ServiceMessage::Event(event) => states.push(serde_json::from_value::<ServiceState>(event.data).unwrap()),
-      }
-    }
+    let states = app.states_among(sent - 1).await;
     assert_eq!(states.len(), 1, "{states:?}");
     assert_eq!(states[0].attempt, 1);
     assert!(matches!(reason(&states[0]), DisconnectReason::Dropped { .. }));
+  });
+}
+
+/// The same for who may see the next attempt too, with more changes that wait
+/// than the channel of the states holds.
+#[test]
+fn the_end_of_an_attempt_is_sent_before_the_next_one_that_the_client_sees() {
+  for caller in [me(), Caller::fake(0)] {
+    block_on(async {
+      let front = front();
+      let _controller = front.connected().await;
+      let mut app = front.app(caller).await;
+      assert_eq!(app.state().await.attempt, 1);
+      let sent = stuff(&mut app).await;
+      for n in 1..=100 {
+        front.retry(n);
+      }
+      wait_until("the changes are not made", || {
+        retry(&front.rig.machine.current().state) == 100
+      })
+      .await;
+      let mut second = front.app(me()).await;
+      second.call(Method::Disconnect, Value::Null).await.unwrap();
+      wait_until("the attempt goes on", || !front.rig.machine.busy()).await;
+      assert_eq!(second.sign_in().await.unwrap(), json!(2));
+
+      let states = app.states_among(sent - 1).await;
+      let seen: Vec<_> = states
+        .iter()
+        .map(|state| (state.attempt, fake::kind(&state.state)))
+        .collect();
+      assert_eq!(seen, [(1, "disconnected".to_owned()), (2, "authenticating".to_owned())]);
+    });
+  }
+}
+
+/// A call can make a change after the writer looked for one and before it takes
+/// the reply.
+#[test]
+fn a_reply_goes_out_after_the_states_that_wait() {
+  block_on(async {
+    let front = front();
+    let mut app = front.app(me()).await;
+    let path = path(&name());
+    let server = ServerOptions::new().create(&path).unwrap();
+    let mut client = App {
+      pipe: ClientOptions::new().open(&path).unwrap(),
+      calls: 0,
+      states: Vec::new(),
+    };
+    server.connect().await.unwrap();
+    let mut writer = Writer {
+      client: Arc::new(Client {
+        shared: Arc::clone(&front.shared),
+        name: "test".into(),
+        connection: front.shared.api.connection("test"),
+        caller: me(),
+        _place: front.shared.place(UID).unwrap(),
+      }),
+      pipe: tokio::io::split(server).1,
+      events: front.rig.machine.events(),
+      last: None,
+    };
+    app.sign_in().await.unwrap();
+    writer.reply(Content::Ready(reply(1, Ok(())))).await.unwrap();
+    assert_eq!(client.reply(1).await.unwrap(), Value::Null);
+    assert_eq!(client.states, [front.rig.machine.current()]);
   });
 }
 
