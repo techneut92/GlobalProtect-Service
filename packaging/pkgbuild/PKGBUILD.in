@@ -9,7 +9,7 @@ pkgrel=@REVISION@
 pkgdesc="GlobalProtect VPN. Smart-card / SSO / certificate auth."
 arch=('x86_64' 'aarch64')
 url="https://github.com/techneut92/GlobalProtect-Service"
-license=('GPL-3.0-only' 'MIT' 'LGPL-2.1-only' 'GPL-2.0-or-later')
+license=('GPL-3.0-only' 'MIT' 'GPL-2.0-or-later')
 makedepends=('make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
 
 source=("${_pkgname}-${_srcver}.tar.gz")

@@ -7,7 +7,7 @@ Release:        @REVISION@
 Summary:        GlobalProtect VPN backend
 Group:          Productivity/Networking/PPP
 
-License:        GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later
+License:        GPL-3.0-only AND MIT AND GPL-2.0-or-later
 URL:            https://github.com/techneut92/GlobalProtect-Service
 Source:         @SOURCE@
 
@@ -84,7 +84,7 @@ make build
 
 %dir %{_libexecdir}/gpclient
 
-# The backend's licence and those of gpapi, OpenConnect and libxml2.
+# The backend's licence and the one of gpapi.
 %license %{_licensedir}/%{name}
 
 %changelog

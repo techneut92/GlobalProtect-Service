@@ -357,7 +357,6 @@ mod tests {
     assert_eq!(configuration.split_dns, ["corp.example.com"]);
   }
 
-  /// `crates/openconnect` holds its own function to the same cases.
   #[test]
   fn split_routes_are_what_the_vpnc_script_gets() {
     for (given, expected) in [

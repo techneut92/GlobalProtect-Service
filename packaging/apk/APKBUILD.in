@@ -7,7 +7,7 @@ pkgrel=@REVISION@
 pkgdesc="GlobalProtect VPN backend. Smart-card / SSO / certificate auth."
 url="https://github.com/techneut92/GlobalProtect-Service"
 arch="x86_64 aarch64"
-license="GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later"
+license="GPL-3.0-only AND MIT AND GPL-2.0-or-later"
 depends="
 	dbus
 	iproute2

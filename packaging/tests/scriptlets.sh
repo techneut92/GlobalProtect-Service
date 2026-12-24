@@ -162,8 +162,7 @@ done
 
 # Every package ships the licence texts of the backend and of the code built
 # into it, and names their SPDX identifiers.
-for text in LICENSE crates/gpapi/LICENSE crates/openconnect/deps/openconnect/COPYING.LGPL \
-  crates/openconnect/deps/libxml2/Copyright; do
+for text in LICENSE crates/gpapi/LICENSE; do
   [ -s "$text" ] || fail "$text is missing"
   grep -qF "install -Dm644 $text \$(DESTDIR)\$(LICENSEDIR)/" Makefile || fail "make install does not install $text"
 done
@@ -176,7 +175,7 @@ for pkgbuild in packaging/pkgbuild/PKGBUILD.in packaging/aur/*/PKGBUILD packagin
   grep -qF 'make install DESTDIR="$pkgdir" LICENSEDIR="/usr/share/licenses/$pkgname"' "$pkgbuild" ||
     fail "$pkgbuild does not install the licence texts for its own package name"
 done
-spdx='GPL-3.0-only MIT LGPL-2.1-only GPL-2.0-or-later'
+spdx='GPL-3.0-only MIT GPL-2.0-or-later'
 for id in $spdx; do
   grep -q "^License: .*$id" packaging/rpm/globalprotect-openconnect.spec.in || fail "the rpm License lacks $id"
   grep -q "^license=.*'$id'" packaging/pkgbuild/PKGBUILD.in || fail "PKGBUILD.in lacks $id"
@@ -186,6 +185,9 @@ for id in $spdx; do
   done
   grep -q "^license=\".*$id" packaging/apk/APKBUILD.in || fail "APKBUILD.in lacks $id"
 done
+if grep -rIl LGPL --exclude-dir=tests packaging Makefile; then
+  fail "a packaging file still names the licence of a library that is gone"
+fi
 grep -q '^license = "GPL-3.0-only"$' Cargo.toml || fail "Cargo.toml's licence is not GPL-3.0-only"
 grep -q '^Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/' packaging/deb/copyright ||
   fail "packaging/deb/copyright is not a machine-readable copyright file"

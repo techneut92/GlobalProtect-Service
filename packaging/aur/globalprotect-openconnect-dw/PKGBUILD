@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="GlobalProtect VPN backend and CLI (gpservice, gpclient, gpauth) with smart-card (PKCS#11), SAML and certificate sign-in"
 arch=('x86_64' 'aarch64')
 url="https://github.com/techneut92/GlobalProtect-Service"
-license=('GPL-3.0-only' 'MIT' 'LGPL-2.1-only' 'GPL-2.0-or-later')
+license=('GPL-3.0-only' 'MIT' 'GPL-2.0-or-later')
 
 makedepends=('git' 'make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
 depends=('iproute2' 'opensc' 'pcsclite' 'polkit' 'dbus' 'libsecret' 'openssl')

@@ -202,6 +202,7 @@ fn openssl_error(result: X509VerifyResult) -> CertError {
 mod tests {
   use gpapi::{gateway::peer_cert_pin, testing::issue};
   use gpst_core::verify::pin;
+  use tunnel_types::{CertificateProblem, PeerCertRejection};
 
   use super::*;
 
@@ -226,22 +227,48 @@ mod tests {
   }
 
   #[test]
-  fn both_libraries_give_the_same_reasons() {
-    for (webpki, openssl, reason) in [
-      (CertificateError::UnknownIssuer, 20, "signer not found"),
-      (CertificateError::Expired, 10, "certificate expired"),
-      (CertificateError::NotValidYet, 9, "certificate not yet activated"),
+  fn both_libraries_give_the_same_reasons_and_each_names_its_problem() {
+    for (webpki, openssl, reason, problem) in [
+      (
+        CertificateError::UnknownIssuer,
+        20,
+        "signer not found",
+        CertificateProblem::Untrusted,
+      ),
+      (
+        CertificateError::Expired,
+        10,
+        "certificate expired",
+        CertificateProblem::Expired,
+      ),
+      (
+        CertificateError::NotValidYet,
+        9,
+        "certificate not yet activated",
+        CertificateProblem::NotYetValid,
+      ),
       (
         CertificateError::NotValidForName,
         62,
         "certificate does not match hostname",
+        CertificateProblem::HostnameMismatch,
       ),
-      (CertificateError::BadSignature, 7, "certificate invalid"),
+      (
+        CertificateError::BadSignature,
+        7,
+        "certificate invalid",
+        CertificateProblem::Invalid,
+      ),
     ] {
       assert_eq!(webpki_error(&Error::InvalidCertificate(webpki)).reason(), reason);
       // SAFETY: any number is a valid verify result.
       let openssl = unsafe { X509VerifyResult::from_raw(openssl) };
       assert_eq!(openssl_error(openssl).reason(), reason);
+      let rejection = PeerCertRejection {
+        pin: String::new(),
+        reason: reason.to_owned(),
+      };
+      assert_eq!(rejection.problem(), problem, "{reason}");
     }
   }
 }

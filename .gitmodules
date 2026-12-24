@@ -1,7 +1,0 @@
-[submodule "crates/openconnect/deps/openconnect"]
-	path = crates/openconnect/deps/openconnect
-	url = https://github.com/yuezk/openconnect.git
-	branch = globalprotect
-[submodule "crates/openconnect/deps/libxml2"]
-	path = crates/openconnect/deps/libxml2
-	url = https://github.com/GNOME/libxml2.git

@@ -12,16 +12,6 @@ Files: crates/gpapi/*
 Copyright: 2024 Kevin Yue
 License: Expat
 
-Files: crates/openconnect/deps/openconnect/*
-Copyright: 2008-2016 Intel Corporation
-           David Woodhouse, Daniel Lenski and the OpenConnect contributors
-License: LGPL-2.1
-
-Files: crates/openconnect/deps/libxml2/*
-Copyright: 1998-2012 Daniel Veillard
-           The Libxml2 Contributors
-License: Expat
-
 Files: packaging/files/usr/libexec/gpclient/vpnc-script
 Copyright: 2005-2012 Maurice Massar, Jörg Mayer, Antonio Borneo et al.
            2009-2022 David Woodhouse, Daniel Lenski et al.
@@ -43,14 +33,6 @@ License: GPL-2+
  .
  On Debian systems, the complete text of the GNU General Public License
  version 2 can be found in "/usr/share/common-licenses/GPL-2".
-
-License: LGPL-2.1
- This library is free software; you can redistribute it and/or modify it
- under the terms of the GNU Lesser General Public License version 2.1, as
- published by the Free Software Foundation.
- .
- On Debian systems, the complete text of the GNU Lesser General Public
- License version 2.1 can be found in "/usr/share/common-licenses/LGPL-2.1".
 
 License: Expat
  Permission is hereby granted, free of charge, to any person obtaining a copy

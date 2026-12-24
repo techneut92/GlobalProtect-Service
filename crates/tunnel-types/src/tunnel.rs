@@ -82,10 +82,10 @@ pub struct PeerCertRejection {
 impl PeerCertRejection {
   pub fn problem(&self) -> CertificateProblem {
     match self.reason.as_str() {
-      "signer not found" | "signer not a CA certificate" => CertificateProblem::Untrusted,
+      "signer not found" => CertificateProblem::Untrusted,
       "certificate expired" => CertificateProblem::Expired,
       "certificate not yet activated" => CertificateProblem::NotYetValid,
-      "certificate does not match hostname" | "certificate does not match SNI" => CertificateProblem::HostnameMismatch,
+      "certificate does not match hostname" => CertificateProblem::HostnameMismatch,
       _ => CertificateProblem::Invalid,
     }
   }
@@ -104,17 +104,15 @@ mod tests {
   }
 
   #[test]
-  fn certificate_problems_are_named_from_openconnects_reasons() {
+  fn certificate_problems_are_named_from_the_reasons() {
     for (reason, expected) in [
       ("signer not found", CertificateProblem::Untrusted),
-      ("signer not a CA certificate", CertificateProblem::Untrusted),
       ("certificate expired", CertificateProblem::Expired),
       ("certificate not yet activated", CertificateProblem::NotYetValid),
       (
         "certificate does not match hostname",
         CertificateProblem::HostnameMismatch,
       ),
-      ("certificate does not match SNI", CertificateProblem::HostnameMismatch),
     ] {
       assert_eq!(problem(reason), expected, "{reason}");
     }

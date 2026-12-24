@@ -81,10 +81,6 @@
             { ... }:
             {
               postPatch = ''
-                substituteInPlace crates/openconnect/src/vpn_utils.rs \
-                  --replace-fail /usr/libexec/gpclient/vpnc-script $out/libexec/gpclient/vpnc-script \
-                  --replace-fail /usr/libexec/gpclient/hipreport.sh $out/libexec/gpclient/hipreport.sh
-
                 substituteInPlace crates/gpst/src/programs.rs \
                   --replace-fail /usr/libexec/gpclient/vpnc-script $out/libexec/gpclient/vpnc-script \
                   --replace-fail /usr/libexec/gpclient/hipreport.sh $out/libexec/gpclient/hipreport.sh

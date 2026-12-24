@@ -18,12 +18,12 @@ import time
 EVENT = re.compile(
     r"HIP check (due|done)|HIP report submitted|rekey due|rekey policy|fetching new keys|ESP tunnel connected"
     r"|ESP keys .* retired|ESP carried the tunnel|Since few packets|Few ESP packets|until the next (login|reconnect)"
-    r"|Tunnel re-established|mainloop returned 0|Resuming after a pause|remaining timeout|trying again in"
+    r"|Tunnel re-established|Resuming after a pause|remaining timeout|trying again in"
     r"|tunnel engine|Attempt \d+ (started|ended)"
 )
 PROBLEM = re.compile(
     r"dead peer|loses most packets|using HTTPS instead|HIP check (or report )?failed|Reconnect failed"
-    r"|connect failed|Failed select|did not answer .* within|Failed to (re)?connect|Logout failed"
+    r"|connect failed|did not answer .* within|Failed to (re)?connect|Logout failed"
     r"|ESP receive error|Rejecting the server certificate|no longer valid|cannot serve this gateway"
     r"|NLB tunnel.control (failed|did not complete)|The proxy .* (refused|asks for|did not connect)"
     r"|Ignoring /etc/gpservice/tunnel\.conf|panicked|Attempt \d+ ended: (?!User)"
