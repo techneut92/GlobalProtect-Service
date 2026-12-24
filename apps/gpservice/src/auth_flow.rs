@@ -1420,6 +1420,7 @@ mod tests {
   };
   use gpapi::error::TokenErrorKind;
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
+  use tokio::net::TcpSocket;
   use tokio::sync::mpsc;
   use tunnel_types::{ConnectEnd, Engine, RekeyPolicy};
 
@@ -1715,10 +1716,14 @@ mod tests {
     )
   }
 
-  /// The address of a port nothing listens on.
+  /// The address of a port nothing listens on. It stays bound, or the server of
+  /// another test could get it.
   fn closed() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    std::mem::forget(socket);
+    format!("http://{address}")
   }
 
   /// The certificate and key the TLS gateway presents, and the
