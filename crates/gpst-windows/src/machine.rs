@@ -15,6 +15,25 @@
 //! | when a reconnect puts new routes in the place of old ones | some of both | deletes both, as both are in the journal |
 //! | when `Disconnect` deletes them | the rest of them | deletes the rest: the journal is emptied last |
 //! | with a restart of the machine | nothing, since Windows does not keep such routes (not tested) | finds nothing to delete, unless somebody else made the same route since |
+//! | when names go to the DNS servers of the tunnel, or while that is set or taken back | our rules for names. Those names, or every name of the machine, go to servers that nobody reaches | deletes the rules, and lets the DNS client of Windows read them again |
+//!
+//! So the rules are worse to leave behind than a route, and a service that does not
+//! start again helps nobody:
+//!
+//! - They lie in keys of the registry that Windows does not keep over a restart of
+//!   the machine. A shutdown with fast startup is none, and there the process goes
+//!   on where it was.
+//! - Their keys have fixed names. [`Machine::start`] and each `Disconnect` delete
+//!   all of those, whatever the journal says. An uninstaller that starts a
+//!   [`Machine`] and drops it takes back the routes and the rules; without the
+//!   program it can delete the [keys](crate::dns::rule_keys) by name.
+//!
+//! The servers and the search list of the adapter go with that.
+//!
+//! The rules of an organization and of other programs are read and never changed.
+//! Where a policy has any place for rules, also an empty one, Windows ignores the
+//! rules of the machine, so there are none of ours then: see
+//! [`Dns::without_rules`].
 //!
 //! A route that is there already is not made, and does not come into the journal.
 //! But a line of the journal only says that we made such a route once, and the
@@ -54,6 +73,7 @@ use ipnet::{IpNet, Ipv4Net};
 use log::{Level, info, log, warn};
 
 use crate::{
+  dns::{Dns, Rule, rule_keys},
   journal::Journal,
   plan::Plan,
   route::{Route, Row, Table, Way},
@@ -76,6 +96,30 @@ pub(crate) trait System: Send + Sync {
   /// Deletes the route that has exactly this network, next hop and interface.
   /// False when there is none.
   fn delete_route(&self, route: &Route) -> io::Result<bool>;
+  /// What decides over names on this machine and is not ours.
+  fn others(&self) -> io::Result<Others>;
+  /// The DNS servers and the search list of one family on the interface, each
+  /// separated by commas, in the place of those that it has.
+  fn set_dns(&self, interface: u64, v6: bool, servers: &str, search: &str) -> io::Result<()>;
+  /// Makes a rule for names, which a restart of the machine takes away.
+  fn add_rule(&self, rule: &Rule) -> io::Result<()>;
+  /// Deletes the rule with this key, one of [`rule_keys`]. False when there is
+  /// none.
+  fn delete_rule(&self, key: &str) -> io::Result<bool>;
+  /// Lets the DNS client of Windows read its settings again and forget the
+  /// answers that it has.
+  fn refresh_dns(&self) -> io::Result<()>;
+}
+
+/// The settings for names of the organization and of other programs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Others {
+  /// A policy has a place for rules, so Windows ignores those of the machine.
+  pub policy: bool,
+  /// The machine has a search list, so Windows does not take that of an adapter.
+  pub search: bool,
+  /// What the rules of other programs are for.
+  pub names: Vec<String>,
 }
 
 /// How much of the machine a [`Machine`] may change. It is a part of its type
@@ -87,6 +131,8 @@ pub trait Reach: Send + Sync {
   fn allows_tunnel(&self, adapter: &str) -> bool;
   /// Whether `route`, which is not one of the tunnel, may be made or deleted.
   fn allows(&self, route: &Route) -> bool;
+  /// Whether the DNS settings may change, those of the adapter of the tunnel too.
+  fn allows_dns(&self) -> bool;
 }
 
 /// Everything that a gateway asks for: the default route, the DNS settings and
@@ -105,11 +151,15 @@ impl Reach for WholeMachine {
   fn allows(&self, _route: &Route) -> bool {
     true
   }
+
+  fn allows_dns(&self) -> bool {
+    true
+  }
 }
 
 /// Only 198.18.0.0/15, which is set apart for tests of networks (RFC 2544), and
 /// only on the adapter named [`TUNNEL`](Self::TUNNEL). Anything else is refused
-/// before the first call.
+/// before the first call, each DNS server among it.
 pub struct TestNetwork {
   /// The LUIDs of the adapters of the test that stand for a network card. No
   /// route outside the tunnel lies on any other.
@@ -135,6 +185,10 @@ impl Reach for TestNetwork {
   fn allows(&self, route: &Route) -> bool {
     Self::RANGE.contains(&route.to) && self.cards.contains(&route.interface)
   }
+
+  fn allows_dns(&self) -> bool {
+    false
+  }
 }
 
 /// The network of this machine, for one tunnel at a time. It lives as long as the
@@ -159,6 +213,7 @@ struct Tunnel {
   /// What we set on its adapter.
   addresses: Vec<IpAddr>,
   routes: Vec<Route>,
+  dns: bool,
 }
 
 /// Logs `texts` behind `what`, one line for all that are the same: a gateway can
@@ -213,7 +268,8 @@ impl<R: Reach> Machine<R> {
   /// Takes the network of Windows in hand, and takes back what an earlier process
   /// left. `folder` holds the journal: always the same one, that exists and that
   /// only administrators can write, as the routes in it are deleted. Only one
-  /// process at a time can use it.
+  /// process at a time can use it, which also keeps the rules for names of a
+  /// tunnel that is up.
   #[cfg(windows)]
   pub fn start(folder: &Path, reach: R) -> io::Result<Machine<R>> {
     Machine::with(Box::new(crate::net::IpHelper), folder, reach)
@@ -222,8 +278,9 @@ impl<R: Reach> Machine<R> {
   fn with(system: Box<dyn System>, folder: &Path, reach: R) -> io::Result<Machine<R>> {
     let journal = Journal::open(folder)?;
     let left = journal.routes().len();
-    if left > 0 {
-      info!(target: "gpst", "Taking back what an earlier run left: {left} routes");
+    if left > 0 || journal.dns() {
+      let dns = if journal.dns() { " and the DNS settings" } else { "" };
+      info!(target: "gpst", "Taking back what an earlier run left: {left} routes{dns}");
     }
     let machine = Machine {
       reach,
@@ -308,6 +365,7 @@ impl<R: Reach> Machine<R> {
       exclusions: Vec::new(),
       addresses: Vec::new(),
       routes: Vec::new(),
+      dns: false,
     });
     let (pinned, mut failed) = self.make(journal, &pin);
     failed.extend(no_pin);
@@ -364,14 +422,9 @@ impl<R: Reach> Machine<R> {
       }
     }
 
-    // The DNS settings of `dns.rs` come here, as the last. `undo` takes them back
-    // as the first.
-    if !plan.servers.is_empty() {
-      warn!(
-        target: "gpst",
-        "The DNS servers of the gateway ({}) are not set: this version cannot do that on Windows",
-        plan.servers.len()
-      );
+    // As the last, when the servers can be reached. `undo` begins with them.
+    if let Some(dns) = Dns::of(&plan) {
+      failed.extend(self.set_dns(journal, tunnel, dns, &plan));
     }
 
     log_each(Level::Info, "The gateway stays outside the tunnel", &places(&pinned));
@@ -387,14 +440,100 @@ impl<R: Reach> Machine<R> {
     Ok(failed.is_empty())
   }
 
+  /// Sends names into the tunnel, and returns what failed.
+  fn set_dns(&self, journal: &mut Journal, tunnel: &mut Tunnel, mut dns: Dns, plan: &Plan) -> Vec<String> {
+    // The plan of such a run is refused before, as it has servers.
+    if !self.reach.allows_dns() {
+      return vec!["this run is not allowed to set the DNS".to_owned()];
+    }
+    let mut failed = Vec::new();
+    let others = self.system.others().unwrap_or_else(|error| {
+      failed.push(format!("the rules for names of others: {error}"));
+      Others::default()
+    });
+    if others.policy {
+      let what = match plan.scope {
+        None => "Windows can ask other DNS servers than those of the tunnel too",
+        Some(_) => "the chosen domains do not go to the DNS servers of the tunnel",
+      };
+      warn!(
+        target: "gpst",
+        "A policy of the organization has the rules for names of this machine, and Windows ignores all others: {what}"
+      );
+      dns = dns.without_rules();
+    }
+    if dns == Dns::default() {
+      return failed;
+    }
+    // Nothing is set that nobody would find again.
+    if let Err(error) = journal.set_dns(true) {
+      failed.push(format!("the journal of the DNS settings: {error}"));
+      return failed;
+    }
+    tunnel.dns = true;
+    failed.extend(self.set_adapter_dns(tunnel, &dns));
+    for rule in &dns.rules {
+      if let Err(error) = self.system.add_rule(rule) {
+        failed.push(format!("a rule for names: {error}"));
+      }
+    }
+    if let Err(error) = self.system.refresh_dns() {
+      failed.push(format!("the DNS client of Windows: {error}"));
+    }
+
+    let names = || dns.rules.iter().flat_map(|rule| &rule.names);
+    let what = match plan.scope {
+      None => "every name".to_owned(),
+      Some(_) => format!(
+        "the names in {} domains",
+        names().filter(|name| name.starts_with('.')).count()
+      ),
+    };
+    info!(target: "gpst", "The DNS servers of the tunnel ({}) get {what}", plan.servers.len());
+    let shared = names().filter(|name| others.names.iter().any(|other| other.eq_ignore_ascii_case(name)));
+    let shared = shared.count();
+    let mut limits = Vec::new();
+    if dns.left_out > 0 {
+      limits.push(format!("{} names have no room in the rules", dns.left_out));
+    }
+    if shared > 0 {
+      // Microsoft says so of the rules of two policies.
+      limits.push(format!(
+        "{shared} names have a rule of another program too, and Windows may follow neither"
+      ));
+    }
+    if others.search && !dns.search.is_empty() {
+      limits.push("this machine has a search list, so short names do not get the domains of the tunnel".to_owned());
+    }
+    log_each(Level::Warn, "The DNS settings of the tunnel do not all work", &limits);
+    failed
+  }
+
+  /// Sets the servers and the search list of the adapter, for the families that it
+  /// has, and returns what failed.
+  fn set_adapter_dns(&self, tunnel: &Tunnel, dns: &Dns) -> Vec<String> {
+    let mut failed = Vec::new();
+    for v6 in tunnel.addresses.iter().map(IpAddr::is_ipv6) {
+      let servers = if v6 { &dns.servers_v6 } else { &dns.servers_v4 };
+      if let Err(error) = self.system.set_dns(tunnel.interface, v6, servers, &dns.search) {
+        failed.push(format!("the DNS settings of {} on the adapter: {error}", family(v6)));
+      }
+    }
+    failed
+  }
+
   /// Gives the gateway and the exclusions the way that the network of now has for
   /// them, without the tunnel. When that did not change, nothing is done. The
-  /// service calls it too, when the machine wakes up.
+  /// service calls it too, when the machine wakes up. Without a tunnel it tries
+  /// again to take back what is still there of an earlier one.
   pub fn repair(&self) -> bool {
     let mut state = self.state();
-    let State { journal, tunnel } = &mut *state;
-    let Some(tunnel) = tunnel else {
-      return true;
+    let State {
+      journal,
+      tunnel: Some(tunnel),
+    } = &mut *state
+    else {
+      return self.undo(&mut state);
     };
     let rows = match self.system.rows() {
       Ok(rows) => rows,
@@ -432,19 +571,69 @@ impl<R: Reach> Machine<R> {
   }
 
   /// Takes back all that we made, also when it is done twice or when the adapter
-  /// is gone. A route outside the tunnel that could not be deleted is tried again
-  /// the next time. What could not be taken from the adapter of the tunnel goes
-  /// with that, which the engine closes after each attempt.
+  /// is gone. A route outside the tunnel or a rule for names that could not be
+  /// deleted is tried again the next time. What could not be taken from the
+  /// adapter of the tunnel goes with that, which the engine closes after each
+  /// attempt.
   pub fn take_back(&self) -> bool {
     self.undo(&mut self.state())
   }
 
-  fn undo(&self, state: &mut State) -> bool {
+  /// Gives the machine its names back, and leaves the rest of the tunnel. For the
+  /// time before the logout, which can wait for a gateway that is gone. It can be
+  /// done twice, and when the adapter is gone. It can take some seconds.
+  pub fn revert_dns(&self) -> bool {
+    let failed = self.undo_dns(&mut self.state());
+    log_each(Level::Error, "Failed to take back a part of the network", &failed);
+    failed.is_empty()
+  }
+
+  /// Returns what failed.
+  fn undo_dns(&self, state: &mut State) -> Vec<String> {
+    let State { journal, tunnel } = state;
+    let mut changed = journal.dns();
+    if !self.reach.allows_dns() {
+      let left = changed.then(|| "this run is not allowed to take back the DNS".to_owned());
+      return left.into_iter().collect();
+    }
     let mut failed = Vec::new();
+    // Each that there can be. They are ours, whatever the journal says.
+    for key in rule_keys() {
+      match self.system.delete_rule(&key) {
+        Ok(there) => changed |= there,
+        Err(error) => failed.push(format!("a rule for names: {error}")),
+      }
+    }
+    if let Some(tunnel) = tunnel.as_mut().filter(|tunnel| tunnel.dns) {
+      if self.is_there(tunnel) {
+        failed.extend(self.set_adapter_dns(tunnel, &Dns::default()));
+      }
+      tunnel.dns = !failed.is_empty();
+    }
+    if !changed {
+      return failed;
+    }
+    if let Err(error) = self.system.refresh_dns() {
+      failed.push(format!("the DNS client of Windows: {error}"));
+    }
+    // What failed is tried again the next time, also by the next process.
+    if let Err(error) = journal.set_dns(!failed.is_empty()) {
+      failed.push(format!("the journal of the DNS settings: {error}"));
+    }
+    failed
+  }
+
+  /// When the adapter is gone, all that lies on it is too, and its LUID can be that
+  /// of an adapter of another program by now.
+  fn is_there(&self, tunnel: &Tunnel) -> bool {
+    let now = self.system.interface(&tunnel.adapter);
+    now.is_ok_and(|now| now == tunnel.interface)
+  }
+
+  fn undo(&self, state: &mut State) -> bool {
+    let mut failed = self.undo_dns(state);
     if let Some(tunnel) = state.tunnel.take()
-      // When the adapter is gone, all of this is too, and its LUID can be that of
-      // an adapter of another program by now.
-      && self.system.interface(&tunnel.adapter).is_ok_and(|now| now == tunnel.interface)
+      && self.is_there(&tunnel)
     {
       for route in tunnel.routes.iter().rev() {
         if let Err(error) = self.system.delete_route(route) {
@@ -599,6 +788,14 @@ mod tests {
     /// Routes that are there and that `rows` does not show.
     hidden: Vec<Route>,
     addresses: Vec<(u64, IpAddr)>,
+    /// The servers and the search list of the adapters, for each family.
+    dns: BTreeMap<(u64, bool), (String, String)>,
+    /// Those of other programs too.
+    rules: Vec<Rule>,
+    /// What the DNS client of the system read the last time.
+    known: Vec<Rule>,
+    policy: bool,
+    search: bool,
     /// Each change that was asked for.
     calls: Vec<String>,
     /// What happens at the change with this number.
@@ -676,6 +873,60 @@ mod tests {
         rows.len() < before
       })
     }
+
+    fn others(&self) -> io::Result<Others> {
+      let net = self.net();
+      let theirs = net.rules.iter().filter(|rule| !is_ours(&rule.key));
+      Ok(Others {
+        policy: net.policy,
+        search: net.search,
+        names: theirs.flat_map(|rule| rule.names.clone()).collect(),
+      })
+    }
+
+    fn set_dns(&self, interface: u64, v6: bool, servers: &str, search: &str) -> io::Result<()> {
+      let family = if v6 { "IPv6" } else { "IPv4" };
+      let call = format!("{family} of interface {interface}: DNS [{servers}], search [{search}]");
+      self.change(call, |net| {
+        assert!(net.adapters.contains(&(ADAPTER, interface)), "it is not ours");
+        if servers.is_empty() && search.is_empty() {
+          net.dns.remove(&(interface, v6));
+        } else {
+          net.dns.insert((interface, v6), (servers.into(), search.into()));
+        }
+      })
+    }
+
+    fn add_rule(&self, rule: &Rule) -> io::Result<()> {
+      let number = rule_keys().position(|key| key == rule.key).unwrap();
+      let call = format!("+ rule {number}: {} to {}", rule.names.join(" "), rule.servers);
+      self.change(call, |net| {
+        assert!(net.rules.iter().all(|other| other.key != rule.key), "it is there");
+        net.rules.push(rule.clone());
+      })
+    }
+
+    /// One that is not there is no change.
+    fn delete_rule(&self, key: &str) -> io::Result<bool> {
+      let number = rule_keys().position(|ours| ours == key).unwrap();
+      if !self.net().rules.iter().any(|rule| rule.key == key) {
+        return Ok(false);
+      }
+      self.change(format!("- rule {number}"), |net| {
+        net.rules.retain(|rule| rule.key != key);
+        true
+      })
+    }
+
+    fn refresh_dns(&self) -> io::Result<()> {
+      self.change("the DNS client reads".to_owned(), |net| {
+        net.known.clone_from(&net.rules)
+      })
+    }
+  }
+
+  fn is_ours(key: &str) -> bool {
+    rule_keys().any(|ours| ours == key)
   }
 
   fn route(to: &str, via: &str, interface: u64) -> Route {
@@ -743,6 +994,7 @@ mod tests {
       let mut net = self.fake.net();
       net.adapters.clear();
       net.addresses.clear();
+      net.dns.clear();
       net.rows.as_mut().unwrap().retain(|row| row.route.interface != TUNNEL);
     }
 
@@ -773,11 +1025,17 @@ mod tests {
       std::mem::take(&mut self.fake.net().calls)
     }
 
-    /// Whether nothing is left of us, on any adapter.
+    /// Whether nothing is left of us, on any adapter and in the names.
     fn is_clean(&self) -> bool {
       let net = self.fake.net();
       let sorted = |rows: &[Row]| rows.iter().map(|row| row.route).collect::<BTreeSet<_>>();
-      net.addresses.is_empty() && sorted(net.rows.as_ref().unwrap()) == sorted(&net.given)
+      let on_adapters = net.addresses.is_empty() && net.dns.is_empty();
+      on_adapters && sorted(net.rows.as_ref().unwrap()) == sorted(&net.given) && self.has_its_names(&net)
+    }
+
+    /// Whether the DNS client follows no rule of ours, and no other is lost.
+    fn has_its_names(&self, net: &Net) -> bool {
+      !net.rules.iter().any(|rule| is_ours(&rule.key)) && net.known == net.rules
     }
   }
 
@@ -788,8 +1046,11 @@ mod tests {
       ("INTERNAL_IP4_ADDRESS", "10.0.0.2"),
       ("INTERNAL_IP4_MTU", "1400"),
     ];
-    let mut env = Env::new();
-    for (name, value) in always.iter().chain(more) {
+    changed(changed(Env::new(), &always), more)
+  }
+
+  fn changed(mut env: Env, changes: &[(&str, &str)]) -> Env {
+    for (name, value) in changes {
       env.retain(|(set, _)| set != name);
       env.push((name.to_string(), Some(value.to_string())));
     }
@@ -818,6 +1079,25 @@ mod tests {
       ("CISCO_IPV6_SPLIT_EXC_0_ADDR", "fd00:20:5::"),
       ("CISCO_IPV6_SPLIT_EXC_0_MASKLEN", "64"),
     ])
+  }
+
+  /// All traffic and every name go into the tunnel.
+  fn full_names() -> Env {
+    let names = [
+      ("INTERNAL_IP4_DNS", "10.0.0.53 fd00::53"),
+      ("CISCO_DEF_DOMAIN", "example.com"),
+    ];
+    changed(full(), &names)
+  }
+
+  /// Some networks, and the names in the domains of the gateway and the user.
+  fn split_names() -> Env {
+    let names = [
+      ("INTERNAL_IP4_DNS", "10.20.0.53 fd00:20::53"),
+      ("CISCO_DEF_DOMAIN", "example.com"),
+      ("GP_DNS_DOMAINS", "corp.example"),
+    ];
+    changed(split(), &names)
   }
 
   const DONE: ScriptStatus = Exited(0);
@@ -876,6 +1156,276 @@ mod tests {
     );
   }
 
+  #[test]
+  fn names_go_into_the_tunnel_last_and_come_back_first() {
+    let laptop = Laptop::new(home());
+    let machine = laptop.machine();
+    let last = |env: &Env, count: usize| {
+      assert_eq!(machine.run(PreInit, env), DONE);
+      assert_eq!(laptop.calls(), [""; 0]);
+      assert_eq!(machine.run(Connect, env), DONE);
+      let calls = laptop.calls();
+      assert_eq!(machine.run(AttemptReconnect, env), DONE);
+      assert_eq!(machine.run(Reconnect, env), DONE);
+      assert_eq!(laptop.calls(), [""; 0], "the names stay as they are");
+      calls[calls.len() - count..].to_vec()
+    };
+    assert_eq!(
+      last(&split_names(), 6),
+      [
+        "+ 10.20.0.53/32 on interface 9",
+        "+ fd00:20::53/128 on interface 9",
+        "IPv4 of interface 9: DNS [], search [example.com]",
+        "IPv6 of interface 9: DNS [], search [example.com]",
+        "+ rule 0: .corp.example .example.com corp.example example.com to 10.20.0.53;fd00:20::53",
+        "the DNS client reads",
+      ]
+    );
+    assert_eq!(machine.run(Disconnect, &split_names()), DONE);
+    assert_eq!(
+      laptop.calls()[..5],
+      [
+        "- rule 0",
+        "IPv4 of interface 9: DNS [], search []",
+        "IPv6 of interface 9: DNS [], search []",
+        "the DNS client reads",
+        "- fd00:20::53/128 on interface 9",
+      ]
+    );
+    assert!(laptop.is_clean());
+
+    assert_eq!(
+      last(&full_names(), 6),
+      [
+        "+ 0.0.0.0/0 on interface 9",
+        "+ ::/0 on interface 9",
+        "IPv4 of interface 9: DNS [10.0.0.53], search [example.com]",
+        "IPv6 of interface 9: DNS [fd00::53], search [example.com]",
+        "+ rule 0: . to 10.0.0.53;fd00::53",
+        "the DNS client reads",
+      ]
+    );
+    assert_eq!(machine.run(Disconnect, &full_names()), DONE);
+    assert!(laptop.is_clean());
+
+    // The gateway names no server, or none that is one, and then no other setting
+    // of it counts.
+    laptop.calls();
+    for servers in ["", "0.0.0.0 dns.example.com"] {
+      let env = changed(split_names(), &[("INTERNAL_IP4_DNS", servers)]);
+      for reason in [Connect, Disconnect] {
+        assert_eq!(machine.run(reason, &env), DONE);
+        assert!(!laptop.calls().iter().any(|call| is_of_names(call)), "{servers}");
+      }
+    }
+  }
+
+  fn is_of_names(call: &str) -> bool {
+    ["DNS", "rule", "search"].iter().any(|word| call.contains(word))
+  }
+
+  #[test]
+  fn names_come_back_alone_and_only_once() {
+    for env in [split_names(), full_names()] {
+      let laptop = Laptop::new(home());
+      let machine = laptop.machine();
+      assert!(machine.revert_dns(), "there is no tunnel");
+      assert_eq!(laptop.calls(), [""; 0]);
+      assert_eq!(machine.run(Connect, &env), DONE);
+      laptop.calls();
+      assert!(machine.revert_dns());
+      let calls = laptop.calls();
+      assert_eq!(calls.len(), 4);
+      assert!(calls.iter().all(|call| is_of_names(call)), "{calls:?}");
+      assert!(laptop.has_its_names(&laptop.fake.net()));
+      assert!(machine.revert_dns());
+      assert_eq!(laptop.calls(), [""; 0]);
+      assert_eq!(machine.run(Disconnect, &env), DONE);
+      assert!(!laptop.calls().iter().any(|call| is_of_names(call)));
+      assert!(laptop.is_clean());
+
+      // The adapter is gone, and another program has its number.
+      assert_eq!(machine.run(Connect, &env), DONE);
+      laptop.no_adapter();
+      laptop.fake.net().adapters.push(("other", TUNNEL));
+      laptop.calls();
+      assert!(machine.revert_dns());
+      assert_eq!(laptop.calls(), ["- rule 0", "the DNS client reads"]);
+      assert_eq!(machine.run(Disconnect, &env), DONE);
+      assert!(laptop.is_clean());
+    }
+  }
+
+  #[test]
+  fn names_that_did_not_come_back_are_tried_again() {
+    for number in 0..4 {
+      let laptop = Laptop::new(home());
+      let machine = laptop.machine();
+      assert_eq!(machine.run(Connect, &full_names()), DONE);
+      laptop.calls();
+      laptop.trouble(Some((number, Trouble::Fails)));
+      assert!(!machine.revert_dns());
+      assert_eq!(laptop.calls().len(), 4, "the rest is done");
+      laptop.trouble(None);
+      if number == 0 {
+        assert!(machine.revert_dns());
+        assert_eq!(laptop.calls().len(), 4);
+      } else {
+        assert_eq!(machine.run(Disconnect, &full_names()), DONE);
+      }
+      assert!(laptop.has_its_names(&laptop.fake.net()), "{number}");
+      assert!(machine.revert_dns());
+
+      // At a wake-up without a tunnel.
+      assert_eq!(machine.run(Connect, &full_names()), DONE);
+      laptop.calls();
+      laptop.trouble(Some((number, Trouble::Fails)));
+      assert_eq!(machine.run(Disconnect, &full_names()), Exited(1));
+      laptop.trouble(None);
+      laptop.no_adapter();
+      assert!(machine.repair());
+      assert!(laptop.is_clean(), "{number}");
+    }
+  }
+
+  #[test]
+  fn a_policy_for_names_is_followed_and_told() {
+    keep_lines();
+    let laptop = Laptop::new(home());
+    laptop.fake.net().policy = true;
+    let machine = laptop.machine();
+    let told = |what: &str| {
+      let lines = LINES.take();
+      assert!(
+        lines
+          .iter()
+          .any(|line| line.contains("A policy of the organization") && line.contains(what)),
+        "{lines:?}"
+      );
+    };
+    LINES.take();
+    assert_eq!(machine.run(Connect, &split_names()), DONE);
+    told("the chosen domains do not go");
+    assert!(!laptop.calls().iter().any(|call| is_of_names(call)));
+    assert_eq!(machine.run(Disconnect, &split_names()), DONE);
+    assert!(laptop.is_clean());
+
+    laptop.calls();
+    assert_eq!(machine.run(Connect, &full_names()), DONE);
+    told("Windows can ask other DNS servers");
+    let calls = laptop.calls();
+    assert_eq!(
+      calls[calls.len() - 3..],
+      [
+        "IPv4 of interface 9: DNS [10.0.0.53], search [example.com]",
+        "IPv6 of interface 9: DNS [fd00::53], search [example.com]",
+        "the DNS client reads",
+      ]
+    );
+    assert_eq!(machine.run(Disconnect, &full_names()), DONE);
+    assert!(laptop.is_clean());
+
+    assert_eq!(machine.run(Connect, &full()), DONE);
+    assert!(
+      !LINES.take().iter().any(|line| line.contains("policy")),
+      "it changes nothing"
+    );
+  }
+
+  /// Rules of another program, one of them for a name that ours are for too.
+  fn theirs() -> Vec<Rule> {
+    let rule = |key: &str, names: &[&str]| Rule {
+      key: key.to_owned(),
+      names: names.iter().map(|name| name.to_string()).collect(),
+      servers: "10.9.0.53".to_owned(),
+    };
+    vec![
+      rule(
+        "{00000000-0000-4000-8000-000000000001}",
+        &[".Example.com", ".example.net"],
+      ),
+      rule("another program", &[]),
+    ]
+  }
+
+  #[test]
+  fn the_rules_of_other_programs_stay() {
+    keep_lines();
+    for env in [split_names(), full_names()] {
+      let laptop = Laptop::new(home());
+      laptop.fake.net().rules = theirs();
+      laptop.fake.net().known = theirs();
+      let machine = laptop.machine();
+      LINES.take();
+      assert_eq!(machine.run(Connect, &env), DONE);
+      let shared = "1 names have a rule of another program too";
+      let told = LINES.take().iter().any(|line| line.contains(shared));
+      assert_eq!(told, env == split_names());
+      // Killed.
+      drop(machine);
+      laptop.no_adapter();
+      assert_eq!(laptop.fake.net().known.len(), 3);
+      let machine = laptop.machine();
+      assert_eq!(laptop.fake.net().rules, theirs());
+      assert!(laptop.is_clean());
+      laptop.adapter();
+      assert_eq!(machine.run(Connect, &env), DONE);
+      assert_eq!(machine.run(Disconnect, &env), DONE);
+      assert_eq!(laptop.fake.net().rules, theirs());
+      assert!(laptop.is_clean());
+    }
+  }
+
+  #[test]
+  fn a_search_list_of_the_machine_is_told() {
+    keep_lines();
+    let laptop = Laptop::new(home());
+    laptop.fake.net().search = true;
+    let machine = laptop.machine();
+    for (env, told) in [
+      (split_names(), true),
+      (changed(split_names(), &[("CISCO_DEF_DOMAIN", "")]), false),
+    ] {
+      LINES.take();
+      assert_eq!(machine.run(Connect, &env), DONE);
+      let lines = LINES.take();
+      assert_eq!(
+        lines.iter().any(|line| line.contains("has a search list")),
+        told,
+        "{lines:?}"
+      );
+    }
+  }
+
+  /// Rules are kept over a crash, and not over a restart of the machine.
+  #[test]
+  fn names_come_back_without_the_journal_and_after_a_restart() {
+    for (journal_is_there, restart) in [(true, true), (false, false), (false, true)] {
+      let laptop = Laptop::new(home());
+      assert_eq!(laptop.machine().run(Connect, &full_names()), DONE);
+      laptop.no_adapter();
+      laptop.moves(home(), true);
+      if !journal_is_there {
+        fs::write(laptop.folder.path().join("routes.journal"), "?").unwrap();
+      }
+      if restart {
+        laptop.fake.net().rules.clear();
+        laptop.fake.net().known.clear();
+      }
+      laptop.calls();
+      laptop.machine();
+      assert!(laptop.is_clean());
+      let calls = laptop.calls();
+      match (journal_is_there, restart) {
+        (true, _) => assert_eq!(calls.last().unwrap(), "- 192.0.2.10/32 over 10.1.0.1 on interface 1"),
+        (_, false) => assert_eq!(calls, ["- rule 0", "the DNS client reads"]),
+        _ => assert_eq!(calls, [""; 0]),
+      }
+      laptop.machine();
+      assert_eq!(laptop.calls(), [""; 0], "once is enough");
+    }
+  }
+
   /// How many changes `Connect` makes.
   fn changes(env: &Env) -> usize {
     let laptop = Laptop::new(home());
@@ -889,6 +1439,11 @@ mod tests {
     for (env, starts) in [
       (split(), "yes no no yes yes yes yes yes yes"),
       (full(), "no no no yes yes no yes"),
+      (
+        split_names(),
+        "yes no no yes yes yes yes yes yes yes yes yes yes yes yes",
+      ),
+      (full_names(), "no no no yes yes yes yes no yes yes yes yes yes"),
     ] {
       let starts: Vec<bool> = starts.split(' ').map(|starts| starts == "yes").collect();
       assert_eq!(changes(&env), starts.len());
@@ -918,32 +1473,33 @@ mod tests {
 
   #[test]
   fn what_a_disconnect_could_not_take_back_goes_later() {
-    let deletes = changes(&split()) - 2;
-    for number in 0..deletes {
-      for again in ["disconnect", "connect", "the next process"] {
-        let laptop = Laptop::new(home());
-        let machine = laptop.machine();
-        assert_eq!(machine.run(Connect, &split()), DONE);
-        laptop.calls();
-        laptop.trouble(Some((number, Trouble::Fails)));
-        assert_eq!(machine.run(Disconnect, &split()), Exited(1));
-        assert_eq!(laptop.calls().len(), deletes, "the rest is done");
-        laptop.trouble(None);
-        // As the engine does after each attempt.
-        laptop.no_adapter();
-        match again {
-          "disconnect" => assert_eq!(machine.run(Disconnect, &split()), DONE),
-          "connect" => {
-            laptop.adapter();
-            assert_eq!(machine.run(Connect, &split()), DONE);
-            assert_eq!(machine.run(Disconnect, &split()), DONE);
+    for (env, deletes) in [(split(), 7), (split_names(), 13), (full_names(), 11)] {
+      for number in 0..deletes {
+        for again in ["disconnect", "connect", "the next process"] {
+          let laptop = Laptop::new(home());
+          let machine = laptop.machine();
+          assert_eq!(machine.run(Connect, &env), DONE);
+          laptop.calls();
+          laptop.trouble(Some((number, Trouble::Fails)));
+          assert_eq!(machine.run(Disconnect, &env), Exited(1));
+          assert_eq!(laptop.calls().len(), deletes, "the rest is done");
+          laptop.trouble(None);
+          // As the engine does after each attempt.
+          laptop.no_adapter();
+          match again {
+            "disconnect" => assert_eq!(machine.run(Disconnect, &env), DONE),
+            "connect" => {
+              laptop.adapter();
+              assert_eq!(machine.run(Connect, &env), DONE);
+              assert_eq!(machine.run(Disconnect, &env), DONE);
+            }
+            _ => {
+              drop(machine);
+              laptop.machine();
+            }
           }
-          _ => {
-            drop(machine);
-            laptop.machine();
-          }
+          assert!(laptop.is_clean(), "{number}, {again}");
         }
-        assert!(laptop.is_clean(), "{number}, {again}");
       }
     }
   }
@@ -1005,7 +1561,7 @@ mod tests {
 
   #[test]
   fn the_next_start_takes_back_what_a_killed_process_left() {
-    for env in [split(), full()] {
+    for env in [split(), full(), split_names(), full_names()] {
       for trouble in [Trouble::KilledBefore, Trouble::KilledAfter] {
         for drops in [true, false] {
           let number = (0..).take_while(|number| killed(&env, *number, trouble, drops)).count();
@@ -1324,12 +1880,70 @@ mod tests {
   }
 
   #[test]
+  fn a_run_for_tests_never_changes_the_names() {
+    let laptop = Laptop::new(home());
+    let ours = Dns::of(&Plan::read(&full_names()).unwrap()).unwrap().rules;
+    laptop.fake.net().rules.clone_from(&ours);
+    let machine = laptop.start(TestNetwork { cards: vec![CABLE] });
+    let domains = [
+      ("CISCO_DEF_DOMAIN", "example.com . -"),
+      ("GP_DNS_DOMAINS", "corp.example,~."),
+    ];
+    for servers in [
+      "",
+      "0.0.0.0",
+      "nonsense",
+      "198.18.0.53",
+      "10.0.0.53 198.18.0.53",
+      "::ffff:198.18.0.53",
+      "fd00::53",
+    ] {
+      for domains in [&[][..], &domains] {
+        let env = inside(&[&[("INTERNAL_IP4_DNS", servers)], domains].concat());
+        let refused = Plan::read(&env).is_ok_and(|plan| !plan.servers.is_empty());
+        for reason in [PreInit, Connect, AttemptReconnect, Reconnect, Disconnect] {
+          let status = machine.run(reason, &env);
+          let starts = !refused || !matches!(reason, PreInit | Connect);
+          assert_eq!(status == DONE, starts, "{servers}: {status:?}");
+        }
+        assert!(machine.revert_dns() && machine.repair() && machine.take_back());
+        assert!(!laptop.calls().iter().any(|call| is_of_names(call)), "{servers}");
+      }
+    }
+    assert_eq!(laptop.fake.net().rules, ours);
+    drop(machine);
+
+    /// Lets a plan with servers through.
+    struct Careless;
+    impl Reach for Careless {
+      fn refused(&self, _plan: &Plan) -> Vec<String> {
+        Vec::new()
+      }
+      fn allows_tunnel(&self, _adapter: &str) -> bool {
+        true
+      }
+      fn allows(&self, _route: &Route) -> bool {
+        true
+      }
+      fn allows_dns(&self) -> bool {
+        false
+      }
+    }
+    let machine = laptop.start(Careless);
+    assert_eq!(machine.run(Connect, &full_names()), Exited(1));
+    assert_eq!(machine.run(Disconnect, &full_names()), DONE);
+    assert!(!laptop.calls().iter().any(|call| is_of_names(call)));
+  }
+
+  #[test]
   fn a_run_for_tests_takes_nothing_back_of_the_service() {
     let laptop = Laptop::new(home());
-    assert_eq!(laptop.machine().run(Connect, &full()), DONE);
+    assert_eq!(laptop.machine().run(Connect, &full_names()), DONE);
     laptop.no_adapter();
     laptop.calls();
-    drop(laptop.start(TestNetwork { cards: vec![CABLE] }));
+    let machine = laptop.start(TestNetwork { cards: vec![CABLE] });
+    assert!(!machine.revert_dns() && !machine.take_back());
+    drop(machine);
     assert_eq!(laptop.calls(), [""; 0]);
     laptop.machine();
     assert!(laptop.is_clean());
@@ -1363,9 +1977,12 @@ mod tests {
     let mut said = vec![format!("{:?}", Laptop::new(home()).machine().run(PreInit, &refused))];
     refused.retain(|(name, _)| name != "INTERNAL_IP4_ADDRESS");
     refused.push(("INTERNAL_IP4_ADDRESS".into(), Some("10.0.0.2".into())));
-    for env in [refused, split(), full()] {
+    for env in [refused, split(), full(), split_names(), full_names()] {
       for number in 0..20 {
         let laptop = Laptop::new(home());
+        laptop.fake.net().rules = theirs();
+        laptop.fake.net().search = true;
+        laptop.fake.net().policy = number % 2 == 1;
         let machine = laptop.machine();
         laptop.trouble(Some((number, Trouble::Fails)));
         for reason in [Connect, AttemptReconnect, Disconnect] {

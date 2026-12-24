@@ -15,6 +15,7 @@ gpst-core = { path = "../gpst-core" }
 log.workspace = true
 sha2 = "0.11"
 tokio = { workspace = true, features = ["sync", "time"] }
+windows-registry = "0.101"
 windows-sys = { version = "0.101", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
@@ -23,6 +24,8 @@ windows-sys = { version = "0.101", features = [
   "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_LibraryLoader",
+  "Win32_System_Services",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 

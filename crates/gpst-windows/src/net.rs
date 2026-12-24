@@ -1,5 +1,5 @@
-//! The calls of IP Helper that read and change the network of Windows. A change
-//! needs an administrator.
+//! The calls that read and change the network of Windows, most of IP Helper. A
+//! change needs an administrator.
 
 #![deny(
   clippy::unwrap_used,
@@ -36,9 +36,12 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-  machine::System,
+  dns::Rule,
+  machine::{Others, System},
   route::{Route, Row},
 };
+
+mod dns;
 
 /// How long the IP part of a new adapter is waited for, and how often it is
 /// asked for.
@@ -279,6 +282,26 @@ impl System for IpHelper {
       ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(false),
       result => done(result).map(|()| true),
     }
+  }
+
+  fn others(&self) -> io::Result<Others> {
+    dns::others()
+  }
+
+  fn set_dns(&self, interface: u64, v6: bool, servers: &str, search: &str) -> io::Result<()> {
+    dns::set_adapter(interface, v6, servers, search)
+  }
+
+  fn add_rule(&self, rule: &Rule) -> io::Result<()> {
+    dns::add_rule(rule)
+  }
+
+  fn delete_rule(&self, key: &str) -> io::Result<bool> {
+    dns::delete_rule(key)
+  }
+
+  fn refresh_dns(&self) -> io::Result<()> {
+    dns::refresh()
   }
 }
 

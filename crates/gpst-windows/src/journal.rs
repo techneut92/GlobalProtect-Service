@@ -1,5 +1,5 @@
-//! The routes that we made and that stay when the process dies: a file that
-//! names each of them before it is made.
+//! What we changed that stays when the process dies: a file that names each
+//! route before it is made, and says that there are DNS settings of ours.
 
 #![deny(
   clippy::unwrap_used,
@@ -25,18 +25,29 @@ use crate::route::Route;
 const NAME: &str = "routes.journal";
 /// Where a journal goes that cannot be read, for somebody to look at.
 const UNREADABLE: &str = "routes.unreadable";
-/// The first line, with the version of the ones below it. Raise the number with
-/// each change of them, and go on reading the older ones: a process that dies
-/// during an update leaves one.
+/// The first line, with the version of the ones below it. Raise the number when a
+/// line comes to mean something else, and go on reading the older ones: a process
+/// that dies during an update leaves one. Another kind of line needs no other
+/// number, as a version that does not know it lays the file aside.
 const HEADER: &str = "gpst-windows routes 1\n";
+/// In the place of a route: the DNS settings.
+const DNS: &str = "dns";
 
-/// Each line behind the first adds a route (`+`) or takes one out (`-`).
+/// Each line behind the first adds a route or the DNS settings (`+`), or takes
+/// one out (`-`).
 pub struct Journal {
   /// Locked, so that no other process undoes what this one still uses.
   file: File,
   /// Where the next line goes. What is behind it was never finished.
   end: u64,
+  left: Left,
+}
+
+/// What all lines together say.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Left {
   routes: BTreeSet<Route>,
+  dns: bool,
 }
 
 impl Journal {
@@ -59,15 +70,15 @@ impl Journal {
     let mut journal = Journal {
       file,
       end: 0,
-      routes: BTreeSet::new(),
+      left: Left::default(),
     };
     // A line without its end was being written when the process died, so what it
     // names was not done yet.
     let whole = text.iter().rposition(|byte| *byte == b'\n');
     let whole = whole.and_then(|at| text.get(..=at)).unwrap_or_default();
-    if let Some(routes) = read(whole) {
+    if let Some(left) = read(whole) {
       journal.end = u64::try_from(whole.len()).map_err(io::Error::other)?;
-      journal.routes = routes;
+      journal.left = left;
     } else {
       let aside = folder.join(UNREADABLE);
       fs::write(&aside, &text)?;
@@ -82,15 +93,36 @@ impl Journal {
   }
 
   pub fn routes(&self) -> &BTreeSet<Route> {
-    &self.routes
+    &self.left.routes
+  }
+
+  /// Whether DNS settings of ours can be there, or the DNS client of Windows may
+  /// not know yet that they are gone.
+  pub fn dns(&self) -> bool {
+    self.left.dns
+  }
+
+  /// Says so before the first change of them (true), or once all of it is taken
+  /// back. An error is as with the routes.
+  pub fn set_dns(&mut self, dns: bool) -> io::Result<()> {
+    if dns == self.left.dns {
+      return Ok(());
+    }
+    if dns {
+      self.append(&format!("+ {DNS}\n"))?;
+      self.left.dns = true;
+      return Ok(());
+    }
+    self.left.dns = false;
+    self.take_out(&format!("- {DNS}\n"))
   }
 
   /// Adds `routes`, and returns once they are on the disk. Gives those that
   /// were not in it.
   pub fn add(&mut self, routes: &BTreeSet<Route>) -> io::Result<BTreeSet<Route>> {
-    let new: BTreeSet<Route> = routes.difference(&self.routes).copied().collect();
-    self.append('+', &new)?;
-    self.routes.extend(&new);
+    let new: BTreeSet<Route> = routes.difference(&self.left.routes).copied().collect();
+    self.append(&lines('+', &new))?;
+    self.left.routes.extend(&new);
     Ok(new)
   }
 
@@ -100,27 +132,27 @@ impl Journal {
     if routes.is_empty() {
       return Ok(());
     }
-    self.routes.retain(|route| !routes.contains(route));
-    if self.routes.is_empty() {
-      return self.clear();
-    }
-    self.append('-', routes)
+    self.left.routes.retain(|route| !routes.contains(route));
+    self.take_out(&lines('-', routes))
   }
 
-  fn append(&mut self, sign: char, routes: &BTreeSet<Route>) -> io::Result<()> {
-    if routes.is_empty() {
+  /// Writes `lines`, unless nothing is left after them: then the file is empty
+  /// again.
+  fn take_out(&mut self, lines: &str) -> io::Result<()> {
+    if self.left == Left::default() {
+      return self.clear();
+    }
+    self.append(lines)
+  }
+
+  fn append(&mut self, lines: &str) -> io::Result<()> {
+    if lines.is_empty() {
       return Ok(());
     }
-    let mut text = String::new();
-    if self.end == 0 {
-      text.push_str(HEADER);
-    }
-    for Route { to, via, interface } in routes {
-      let _ = writeln!(text, "{sign} {to} {via} {interface}");
-    }
+    let header = if self.end == 0 { HEADER } else { "" };
     self.file.set_len(self.end)?;
     self.file.seek(SeekFrom::Start(self.end))?;
-    self.file.write_all(text.as_bytes())?;
+    self.file.write_all(format!("{header}{lines}").as_bytes())?;
     self.file.sync_data()?;
     self.end = self.file.stream_position()?;
     Ok(())
@@ -133,14 +165,26 @@ impl Journal {
   }
 }
 
-/// The routes that are left after all lines, or None when a line is not ours.
-fn read(text: &[u8]) -> Option<BTreeSet<Route>> {
-  let mut routes = BTreeSet::new();
+fn lines(sign: char, routes: &BTreeSet<Route>) -> String {
+  let mut text = String::new();
+  for Route { to, via, interface } in routes {
+    let _ = writeln!(text, "{sign} {to} {via} {interface}");
+  }
+  text
+}
+
+/// What is left after all lines, or None when a line is not ours.
+fn read(text: &[u8]) -> Option<Left> {
+  let mut left = Left::default();
   if text.is_empty() {
-    return Some(routes);
+    return Some(left);
   }
   let lines = std::str::from_utf8(text).ok()?.strip_prefix(HEADER)?;
   for line in lines.lines() {
+    if let Some((sign @ ("+" | "-"), DNS)) = line.split_once(' ') {
+      left.dns = sign == "+";
+      continue;
+    }
     let mut parts = line.split(' ');
     let sign = parts.next()?;
     let route = Route {
@@ -153,12 +197,12 @@ fn read(text: &[u8]) -> Option<BTreeSet<Route>> {
       return None;
     }
     match sign {
-      "+" => routes.insert(route),
-      "-" => routes.remove(&route),
+      "+" => left.routes.insert(route),
+      "-" => left.routes.remove(&route),
       _ => return None,
     };
   }
-  Some(routes)
+  Some(left)
 }
 
 #[cfg(test)]
@@ -229,6 +273,38 @@ mod tests {
   }
 
   #[test]
+  fn the_next_process_finds_that_there_are_dns_settings() {
+    let folder = TempDir::new().unwrap();
+    let mut journal = opened(&folder);
+    assert!(!journal.dns());
+    journal.set_dns(false).unwrap();
+    journal.set_dns(true).unwrap();
+    journal.set_dns(true).unwrap();
+    drop(journal);
+    assert_eq!(text(&folder), format!("{HEADER}+ dns\n"));
+
+    // Beside a route, whichever goes first.
+    let mut journal = opened(&folder);
+    assert!(journal.dns() && journal.routes().is_empty());
+    journal.add(&routes(&[EXCLUDED])).unwrap();
+    journal.remove(&routes(&[EXCLUDED])).unwrap();
+    drop(journal);
+    let mut journal = opened(&folder);
+    assert!(journal.dns() && journal.routes().is_empty());
+    journal.add(&routes(&[GATEWAY])).unwrap();
+    journal.set_dns(false).unwrap();
+    drop(journal);
+    let mut journal = opened(&folder);
+    assert!(!journal.dns());
+    assert_eq!(*journal.routes(), routes(&[GATEWAY]));
+    journal.set_dns(true).unwrap();
+    journal.remove(&routes(&[GATEWAY])).unwrap();
+    journal.set_dns(false).unwrap();
+    drop(journal);
+    assert_eq!(text(&folder), "", "it does not grow for ever");
+  }
+
+  #[test]
   fn a_line_that_was_not_finished_counts_for_nothing() {
     let whole = format!("{HEADER}+ {EXCLUDED}\n+ {GATEWAY}\n- {EXCLUDED}\n");
     let after = |lines: usize| match lines {
@@ -265,6 +341,8 @@ mod tests {
       format!("gpst-windows routes 2\n+ {GATEWAY}\n"),
       format!("+ {GATEWAY}\n"),
       format!("{HEADER}+ {GATEWAY}\nx {EXCLUDED}\n"),
+      format!("{HEADER}+ {GATEWAY}\nx dns\n"),
+      format!("{HEADER}+ {GATEWAY}\n+ dns 1\n"),
       format!("{HEADER}+ {GATEWAY} 5\n"),
       format!("{HEADER}+ {GATEWAY}\n\n"),
       format!("{HEADER}+ 10.20.5.0 0.0.0.0 7\n"),

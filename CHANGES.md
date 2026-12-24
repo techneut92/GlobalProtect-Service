@@ -1410,11 +1410,14 @@ on openconnect is refused, and nothing goes past the proxy:
   that cannot be used is left out, and the rest stays. `route.rs` chooses the way
   to the gateway outside the tunnel, and tells whether that route is there. A
   route that another program made does not count as an address of this machine.
-  `dns.rs` gives the values of the DNS settings and of the rules for names, which
-  nothing sets yet. Each DNS server gets a route into the tunnel. One of a family
-  that the tunnel does not have is left out, and so is an address as a domain.
+  `dns.rs` gives the values of the DNS settings and of the rules for names. Each
+  DNS server gets a route into the tunnel. One of a family that the tunnel does
+  not have is left out, and so is an address as a domain.
   `machine.rs` sets the address, the MTU and the routes with IP Helper (`net.rs`),
-  and takes them back. `journal.rs` names the routes outside the tunnel in a file
+  then the DNS settings (`net/dns.rs`), and takes them back. The rules for names
+  lie in volatile keys of the registry with fixed names, so that a restart, the
+  next start or an uninstaller removes them. There are none where a policy makes
+  Windows ignore them. `journal.rs` names the routes outside the tunnel in a file
   before they are made, so that the next start can take back what a process that
   died left. After a change of network an old one goes only when the one in its
   place is there. When IPv6 fails on the adapter, its exclusions are not made

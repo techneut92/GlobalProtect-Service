@@ -10,7 +10,13 @@
   what the gateway sends, and are taken back at the end, or at the next start
   after a crash. What cannot be used is left out, and the rest stays. After a
   change of network the old way to the gateway stays until the new one is there.
-  The DNS settings are worked out, but nothing sets them yet.
+- **On Windows names go to the DNS servers of the tunnel**: every name, or those in
+  the chosen domains and the ones of the gateway. Each server gets a route into the
+  tunnel. The names come back first at the end, or at the next start after a
+  crash, and also with a restart of the machine. The rules of an organization and
+  of other programs stay as they are. **When a policy has such rules, Windows
+  ignores those of a VPN client**, and the log says what does not work then. This
+  has not run on a real machine yet.
 - **A tunnel adapter for Windows,** with the signed `wintun.dll` of wintun.net,
   version 0.14.1. The file is not part of this repository and has to lie beside
   the program. No other version of it is loaded. A packet that this version
