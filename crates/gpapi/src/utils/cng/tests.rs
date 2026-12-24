@@ -97,6 +97,56 @@ fn a_pin_that_was_changed_meanwhile_is_tried_once_by_every_key_together() {
   assert_eq!(card.card().wrong_tries, 1);
 }
 
+/// What Windows can say of a wrong PIN when it does not say that it is one.
+const OTHER_WORDS: [Code; 12] = [
+  Code::NOT_AUTHENTICATED,
+  Code::PIN_CACHE_EXPIRED,
+  Code::NO_PIN_CACHE,
+  Code::RESET_CARD,
+  Code::REMOVED_CARD,
+  Code::NO_SMARTCARD,
+  Code::NO_SERVICE,
+  Code::SILENT_CONTEXT,
+  Code::SECURITY_VIOLATION,
+  Code::COMM_ERROR,
+  Code::CANCELLED_BY_USER,
+  Code(0x1234),
+];
+
+#[test]
+fn a_wrong_pin_costs_one_try_whatever_windows_says_of_it() {
+  for says in OTHER_WORDS {
+    let card = FakeCard::new();
+    card.card().late = true;
+    card.card().says = says;
+    let key = open(&card, "wrong").unwrap();
+    for _ in 0..6 {
+      assert!(sign(&key).is_err(), "{says}");
+    }
+    assert_eq!(card.card().wrong_tries, 1, "{says}");
+  }
+}
+
+/// Windows still has the old PIN, and a passing failure looks the same. So it
+/// goes to the card once more, and then it is a refused one.
+#[test]
+fn a_pin_that_became_wrong_costs_two_tries_at_most() {
+  for says in OTHER_WORDS {
+    let card = FakeCard::new();
+    card.card().late = true;
+    card.card().says = says;
+    let key = ready(&card);
+    sign(&key).unwrap();
+    card.card().pin = "another".into();
+    let kinds: Vec<_> = (0..6).map(|_| sign(&key).unwrap_err().kind).collect();
+    let tries = card.card().wrong_tries;
+    assert!(tries <= 2, "{says}: {tries}");
+    if says != Code::CANCELLED_BY_USER {
+      assert_eq!(kinds[5], TokenErrorKind::PinRejected, "{says}");
+    }
+  }
+}
+
 /// What a code leads to: the kind of the error, how often the card got the PIN
 /// in all, and whether the key asks the card again afterwards.
 type Row = (Code, Option<TokenErrorKind>, usize, bool);
@@ -136,10 +186,9 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
       (Code::WRONG_CHV, Some(K::PinIncorrect), 1, false),
       (Code::INVALID_CHV, Some(K::PinIncorrect), 1, false),
       (Code::CHV_BLOCKED, Some(K::PinLocked), 1, false),
-      // The next signature gives it again.
-      (Code::NO_SMARTCARD, Some(K::TokenRemoved), 2, true),
-      (Code::NO_READERS, Some(K::TokenRemoved), 2, true),
-      (Code::NO_SERVICE, Some(K::TokenRemoved), 2, true),
+      (Code::NO_SMARTCARD, Some(K::TokenRemoved), 1, false),
+      (Code::NO_READERS, Some(K::TokenRemoved), 1, false),
+      (Code::NO_SERVICE, Some(K::TokenRemoved), 1, false),
       (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
       (Code::SILENT_CONTEXT, Some(K::PinRejected), 1, false),
       (Code::NOT_AUTHENTICATED, Some(K::PinRejected), 1, false),
@@ -147,9 +196,8 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
       (Code::UNSUPPORTED_FEATURE, Some(K::PinRejected), 1, false),
       (Code::SECURITY_VIOLATION, Some(K::PinRejected), 1, false),
       (Code(0x1234), Some(K::PinRejected), 1, false),
-      // The card said nothing of the PIN, so it gets it once more.
-      (Code::REMOVED_CARD, None, 2, true),
-      (Code::RESET_CARD, None, 2, true),
+      (Code::REMOVED_CARD, Some(K::PinRejected), 1, false),
+      (Code::RESET_CARD, Some(K::PinRejected), 1, false),
     ],
   );
 }
@@ -158,54 +206,70 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
 fn until_the_first_signature_an_unknown_code_is_a_refusal() {
   use TokenErrorKind as K;
   let gives = |card: &FakeCard, code| card.card().sign_gives.push_back(code);
-  let rows = |unknown, asks_again: bool| {
-    let pins = 1 + usize::from(asks_again);
+  // What a code says wherever it comes. A card that is back gets no PIN that no
+  // signature came of.
+  let rows = |proven: bool| {
     [
       (Code::WRONG_CHV, Some(K::PinIncorrect), 1, false),
       (Code::INVALID_CHV, Some(K::PinIncorrect), 1, false),
       (Code::CHV_BLOCKED, Some(K::PinLocked), 1, false),
-      // The next signature opens the key again, and gives the PIN with it.
-      (Code::NO_SMARTCARD, Some(K::TokenRemoved), 2, true),
-      (Code::NO_READERS, Some(K::TokenRemoved), 2, true),
-      (Code::NO_SERVICE, Some(K::TokenRemoved), 2, true),
+      (
+        Code::NO_SMARTCARD,
+        Some(K::TokenRemoved),
+        1 + usize::from(proven),
+        proven,
+      ),
+      (Code::NO_READERS, Some(K::TokenRemoved), 1 + usize::from(proven), proven),
+      (Code::NO_SERVICE, Some(K::TokenRemoved), 1 + usize::from(proven), proven),
       (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
       (Code::UNSUPPORTED_FEATURE, Some(K::TokenError), 1, true),
       (Code::NOT_SUPPORTED, Some(K::TokenError), 1, true),
-      (Code::REMOVED_CARD, None, 2, true),
-      (Code::RESET_CARD, None, 2, true),
-      (Code::NOT_AUTHENTICATED, None, 2, true),
-      (Code::PIN_CACHE_EXPIRED, None, 2, true),
-      // From then on it gets the PIN for each signature.
-      (Code::NO_PIN_CACHE, None, 3, true),
-      (Code::SILENT_CONTEXT, Some(unknown), pins, asks_again),
-      (Code::SECURITY_VIOLATION, Some(unknown), pins, asks_again),
-      (Code::COMM_ERROR, Some(unknown), pins, asks_again),
-      (Code(0x1234), Some(unknown), pins, asks_again),
     ]
   };
-  check("for the first signature", gives, false, &rows(K::PinRejected, false));
-  check("for a later signature", gives, true, &rows(K::TokenError, true));
+  check("for the first signature", gives, false, &rows(false));
+  check("for a later signature", gives, true, &rows(true));
+
+  let lost = [
+    Code::REMOVED_CARD,
+    Code::RESET_CARD,
+    Code::NOT_AUTHENTICATED,
+    Code::PIN_CACHE_EXPIRED,
+    Code::SILENT_CONTEXT,
+    Code::NO_PIN_CACHE,
+  ];
+  let unknown = [Code::SECURITY_VIOLATION, Code::COMM_ERROR, Code(0x1234)];
+  for code in lost.into_iter().chain(unknown) {
+    let refused = [(code, Some(K::PinRejected), 1, false)];
+    check("for the first signature", gives, false, &refused);
+  }
+  for code in lost {
+    // From NO_PIN_CACHE on the card gets the PIN for each signature.
+    let pins = 2 + usize::from(code == Code::NO_PIN_CACHE);
+    check("for a later signature", gives, true, &[(code, None, pins, true)]);
+  }
+  for code in unknown {
+    let failed = [(code, Some(K::TokenError), 2, true)];
+    check("for a later signature", gives, true, &failed);
+  }
 }
 
 #[test]
-fn the_card_gets_the_pin_once_more_and_not_again() {
-  for code in [Code::NOT_AUTHENTICATED, Code::PIN_CACHE_EXPIRED] {
-    for proven in [false, true] {
-      let card = FakeCard::new();
-      let key = ready(&card);
-      if proven {
-        sign(&key).unwrap();
-      }
-      card.card().sign_gives = [code; 9].into();
-      let error = sign(&key).unwrap_err();
-      assert_eq!(card.card().pins_given, 2, "{code}, proven: {proven}");
-      let kind = match proven {
-        true => TokenErrorKind::TokenError,
-        // Twice with a PIN that nobody knows to be right is enough.
-        false => TokenErrorKind::PinRejected,
-      };
-      assert_eq!(error.kind, kind, "{code}, proven: {proven}");
+fn a_pin_that_windows_lost_is_given_once_more_and_not_again() {
+  for code in [
+    Code::NOT_AUTHENTICATED,
+    Code::PIN_CACHE_EXPIRED,
+    Code::NO_PIN_CACHE,
+    Code::SILENT_CONTEXT,
+    Code::RESET_CARD,
+  ] {
+    let card = FakeCard::new();
+    let key = ready(&card);
+    sign(&key).unwrap();
+    card.card().sign_gives = [code; 9].into();
+    for _ in 0..3 {
+      assert_eq!(sign(&key).unwrap_err().kind, TokenErrorKind::PinRejected, "{code}");
     }
+    assert_eq!(card.card().pins_given, 2, "{code}");
   }
 }
 
@@ -380,6 +444,14 @@ fn the_trial_of_pss_is_made_once_and_decides_the_version_of_tls() {
   }
   assert_eq!(card.card().signed_for, [SignatureScheme::RSA_PKCS1_SHA256; 3]);
   assert_eq!(card.card().asked, 4, "one trial and three signatures");
+
+  // This card looks at the PIN each time, also when it cannot sign that way.
+  let card = FakeCard::with_rsa();
+  card.card().pss_gives = Some(Code::UNSUPPORTED_FEATURE);
+  card.card().cache = Some(PinCache::None);
+  let config = client_config(resolver(&card).unwrap(), true).unwrap();
+  sign_in_with(config, &card.ca, |_| {}).unwrap();
+  assert_eq!(card.card().pins_given, 2);
 
   // Nobody knows whether this PIN is right, so nothing more goes to the card.
   let card = FakeCard::with_rsa();

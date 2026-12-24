@@ -37,6 +37,8 @@ pub struct Card {
   pub cache: Option<PinCache>,
   /// The PIN goes to the card with the first signature, not when it is given.
   pub late: bool,
+  /// The words for a wrong PIN at a signature.
+  pub says: Code,
   pub present: bool,
   /// What the next calls give, in the place of what they would do.
   pub open_gives: VecDeque<Code>,
@@ -87,6 +89,7 @@ impl FakeCard {
         pin: Self::PIN.into(),
         cache: Some(PinCache::Normal),
         late: false,
+        says: Code::WRONG_CHV,
         present: true,
         open_gives: VecDeque::new(),
         pin_gives: VecDeque::new(),
@@ -200,7 +203,7 @@ impl Calls for FakeCard {
         return Err(code);
       }
       match card.kept.clone() {
-        Some(pin) => card.try_pin(&pin)?,
+        Some(pin) => card.try_pin(&pin).map_err(|_| card.says)?,
         None if std::mem::take(&mut card.for_one) => {}
         None => return Err(Code::NOT_AUTHENTICATED),
       }

@@ -5,9 +5,9 @@
 //! No call can show a window, so the PIN comes from the caller. A card locks
 //! after a few wrong PINs. Therefore a PIN that it refused is not given again,
 //! and the key signs nothing more: Windows keeps the PIN of a process by itself,
-//! and could offer the wrong one once more. Until the first signature nobody
-//! knows whether the PIN is right, so a failure that does not explain itself
-//! counts as a refusal.
+//! and could offer the wrong one once more. Nobody knows whether a PIN is right
+//! until a signature came of it. Before that the card does not get it again, and
+//! a failure that does not explain itself counts as a refusal.
 
 use std::{
   collections::HashMap,
@@ -207,8 +207,15 @@ struct Inner<C: Calls> {
 
 struct State<K> {
   session: KeySession<Open<K>>,
-  /// A signature came of this PIN, so the card takes it.
-  proven: bool,
+  /// The card got the PIN, and no signature came of it since.
+  unproven: bool,
+}
+
+/// Why there is no signature.
+enum Failed {
+  At(Call, Code),
+  /// The card would get the PIN again while it is unproven.
+  Unproven,
 }
 
 struct Open<K> {
@@ -237,7 +244,7 @@ impl<C: Calls> CardKey<C> {
         .map_or(0, |known| known.refusals),
       state: Mutex::new(State {
         session: KeySession::Lost,
-        proven: false,
+        unproven: false,
       }),
     }));
     let inner = Arc::clone(&key.0);
@@ -303,7 +310,8 @@ fn kind(certificate: &X509) -> Result<KeyKind, TokenError> {
 
 impl<C: Calls> Inner<C> {
   /// Opens the key, where that has to be, and gives the PIN and signs `what`.
-  /// Of one call the card gets the PIN twice at most, and never after a refusal.
+  /// The card never gets the PIN after a refusal, nor twice without a signature
+  /// in between.
   fn run(&self, what: Option<(SignatureScheme, &[u8])>) -> Result<Vec<u8>, TokenError> {
     let state = &mut *lock(&self.state);
     if let Some(error) = self.refused_elsewhere() {
@@ -320,21 +328,21 @@ impl<C: Calls> Inner<C> {
     let mut first_try = true;
     let mut removed = None;
     loop {
-      let (call, code) = match self.attempt(&mut open, what) {
+      let (call, code) = match self.attempt(&mut open, &mut state.unproven, what) {
         Ok(signature) => {
-          state.proven |= what.is_some();
           state.session = open.map_or(KeySession::Lost, KeySession::Open);
           return Ok(signature);
         }
-        Err(failed) => failed,
+        Err(Failed::At(call, code)) => (call, code),
+        Err(Failed::Unproven) => {
+          let why = "no signature came of it, so the card does not get it again";
+          return Err(self.refuse(state, TokenError::new(TokenErrorKind::PinRejected, why)));
+        }
       };
       warn!("{call} failed: {code}");
       let error = |kind| TokenError::new(kind, detail(call, code));
-      if let Some(kind) = refusal(call, code, state.proven, first_try) {
-        let error = error(kind);
-        self.note(&error);
-        state.session = KeySession::Refused(error.clone());
-        return Err(error);
+      if let Some(kind) = refusal(call, code, state.unproven) {
+        return Err(self.refuse(state, error(kind)));
       }
       let once_more = mem::take(&mut first_try);
       match code {
@@ -344,7 +352,10 @@ impl<C: Calls> Inner<C> {
           open = None;
         }
         Code::RESET_CARD if once_more => open = None,
-        Code::NOT_AUTHENTICATED | Code::PIN_CACHE_EXPIRED | Code::NO_PIN_CACHE if once_more => {
+        // Windows has the PIN no more.
+        Code::NOT_AUTHENTICATED | Code::PIN_CACHE_EXPIRED | Code::NO_PIN_CACHE | Code::SILENT_CONTEXT
+          if once_more && call == Call::Sign =>
+        {
           if let Some(open) = &mut open {
             open.given = false;
             open.each_time |= code == Code::NO_PIN_CACHE;
@@ -357,6 +368,9 @@ impl<C: Calls> Inner<C> {
           return Err(error);
         }
         Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED if call == Call::Sign => {
+          // A card that gets the PIN each time has looked at it, and refused no
+          // more than this way to sign.
+          state.unproven &= open.as_ref().is_some_and(|open| open.given);
           state.session = open.map_or(KeySession::Lost, KeySession::Open);
           let what = what.map_or("signing".to_string(), |(scheme, _)| {
             format!("{} with {scheme:?}", self.kind)
@@ -369,37 +383,44 @@ impl<C: Calls> Inner<C> {
     }
   }
 
+  /// Every PIN goes to the card here.
   fn attempt(
     &self,
     slot: &mut Option<Open<C::Key>>,
+    unproven: &mut bool,
     what: Option<(SignatureScheme, &[u8])>,
-  ) -> Result<Vec<u8>, (Call, Code)> {
+  ) -> Result<Vec<u8>, Failed> {
     let open = slot.take().map_or_else(|| self.open_key(), Ok)?;
     let open = slot.insert(open);
     let Some((scheme, digest)) = what else {
       return Ok(Vec::new());
     };
     if !open.given {
+      if mem::replace(unproven, true) {
+        return Err(Failed::Unproven);
+      }
       match self.calls.give_pin(&open.key, self.pin.expose_secret()) {
         Ok(()) => {}
         Err(Code::NO_PIN_CACHE) => open.each_time = true,
-        Err(code) => return Err((Call::GivePin, code)),
+        Err(code) => return Err(Failed::At(Call::GivePin, code)),
       }
     }
     open.given = !open.each_time;
-    self
+    let signature = self
       .calls
       .sign(&open.key, scheme, digest)
-      .map_err(|code| (Call::Sign, code))
+      .map_err(|code| Failed::At(Call::Sign, code))?;
+    *unproven = false;
+    Ok(signature)
   }
 
-  fn open_key(&self) -> Result<Open<C::Key>, (Call, Code)> {
-    let key = self.calls.open().map_err(|code| (Call::Open, code))?;
+  fn open_key(&self) -> Result<Open<C::Key>, Failed> {
+    let key = self.calls.open().map_err(|code| Failed::At(Call::Open, code))?;
     let cache = self.calls.pin_cache(&key);
     debug!("The PIN policy of the smart card: {cache:?}");
     if cache == Some(PinCache::AlwaysPrompt) {
       // Windows would take the PIN, ask nobody whether it is right, and fail.
-      return Err((Call::PinCache, Code::SILENT_CONTEXT));
+      return Err(Failed::At(Call::PinCache, Code::SILENT_CONTEXT));
     }
     Ok(Open {
       key,
@@ -416,33 +437,31 @@ impl<C: Calls> Inner<C> {
     (known.refusals != self.refusals).then(|| known.last.clone())?
   }
 
-  fn note(&self, refused: &TokenError) {
+  /// Nothing more goes to the card, from this key or another user of it.
+  fn refuse(&self, state: &mut State<C::Key>, error: TokenError) -> TokenError {
     let mut known = lock(&KNOWN);
     let known = known.entry(self.certificate).or_default();
     known.refusals = known.refusals.wrapping_add(1);
-    known.last = Some(refused.clone());
+    known.last = Some(error.clone());
+    state.session = KeySession::Refused(error.clone());
+    error
   }
 }
 
-/// How the card refused the PIN, when it did or may have done so. `proven` says
-/// that a signature came of this PIN before.
-fn refusal(call: Call, code: Code, proven: bool, first_try: bool) -> Option<TokenErrorKind> {
+/// How the card refused the PIN, when it did or may have done so.
+fn refusal(call: Call, code: Code, unproven: bool) -> Option<TokenErrorKind> {
   match code {
     Code::WRONG_CHV | Code::INVALID_CHV => return Some(TokenErrorKind::PinIncorrect),
     Code::CHV_BLOCKED => return Some(TokenErrorKind::PinLocked),
     // Nothing came to the card, or it says something else than a refusal.
-    Code::RESET_CARD | Code::CANCELLED_BY_USER => return None,
+    Code::CANCELLED_BY_USER => return None,
     code if code.is_removed() => return None,
     _ => {}
   }
   let open_question = match call {
     Call::Open | Call::PinCache => false,
     Call::GivePin => true,
-    Call::Sign => match code {
-      Code::NO_PIN_CACHE | Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED => false,
-      Code::NOT_AUTHENTICATED | Code::PIN_CACHE_EXPIRED if first_try => false,
-      _ => !proven,
-    },
+    Call::Sign => unproven && !matches!(code, Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED),
   };
   open_question.then_some(TokenErrorKind::PinRejected)
 }
