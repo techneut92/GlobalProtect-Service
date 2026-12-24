@@ -9,9 +9,8 @@ use gpapi::{
   clap::args::Os,
   utils::{pkcs11::is_pkcs11_uri, winsign::is_winsign_uri},
 };
-use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec};
+use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec, csd_wrapper, vpnc_script};
 use log::warn;
-use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{
   Engine,
   settings_file::{self, Advice, Choice, Requested, TO_USE_OPENCONNECT_WITHOUT_PROXY},

@@ -1333,7 +1333,7 @@ The log lines of an attempt:
 
 `crates/tunnel-types` has what an engine takes and gives, so gpservice, gpclient and `gpst` name no engine for it (§2.9): `Transport`, `Configuration`, `Statistics`, `PeerCertRejection`, `ConnectEnd`, `VpnSessionInfo` and the limit of a logout; the budget and the normal form of the gateway's routes (§7.1); `Proxy` with its login (§3.19); and `Engine`, `RekeyPolicy` and the reader of `tunnel.conf` with its trust rules, `Choice`, its advice and its refusal (§4.5, §4.6).
 
-The paths of the packaged vpnc-script and HIP wrapper are in `crates/openconnect/src/vpn_utils.rs`, also for the native engine: `vpnc_script` and `csd_wrapper` give the program of the request, or else the packaged one, and refuse one that is not executable. **Rule:** `flake.nix` rewrites the paths in exactly that file (`substituteInPlace` with `--replace-fail`), so a change that moves them updates `flake.nix` in the same commit, or the Nix build breaks.
+The paths of the packaged vpnc-script and HIP wrapper are in `crates/gpst/src/programs.rs`: `vpnc_script` and `csd_wrapper` give the program of the request, or else the packaged one, and refuse one that is not executable. The openconnect engine has its own copy in `crates/openconnect/src/vpn_utils.rs`. **Rule:** `flake.nix` rewrites the paths in exactly these files (`substituteInPlace` with `--replace-fail`), so a change that moves them updates `flake.nix` in the same commit, or the Nix build breaks.
 
 ### 4.3 From TunnelSpec to gpst::Spec
 
@@ -1503,7 +1503,7 @@ What the product has of it now:
 - it takes no proxy, and it reports neither a refused PIN nor a reason of §4.7;
 - `crates/tunnel-compare` compares this engine with it (§8.6).
 
-#115 removes it, once no gateway is known that only openconnect serves and it is decided what gpclient does on macOS and Windows. With it go `crates/openconnect`, `Engine`, the keys `engine`, `gateways` and `native` of the file, `--engine`, the advice and the refusal of §4.6, and the advice of §4.7. `crates/openconnect/src/vpn_utils.rs` has to move first, since the native engine uses it (§4.2).
+#115 removes it, once no gateway is known that only openconnect serves and it is decided what gpclient does on macOS and Windows. With it go `crates/openconnect`, `Engine`, the keys `engine`, `gateways` and `native` of the file, `--engine`, the advice and the refusal of §4.6, and the advice of §4.7.
 
 ### 4.10 Packaging
 

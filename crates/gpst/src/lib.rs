@@ -8,6 +8,7 @@ mod driver;
 mod hip;
 mod hooks;
 mod identity;
+mod programs;
 mod proxy;
 mod script;
 mod shared;
@@ -24,6 +25,7 @@ pub use gpst_core::Limits;
 pub use gpst_core::{ClientOs, IpFamily, core::EspCounts as EspCounters};
 #[cfg(feature = "testing")]
 pub use hooks::TestHooks;
+pub use programs::{csd_wrapper, find_csd_wrapper, find_vpnc_script, vpnc_script};
 pub use spec::{ClientCert, HipWrapper, Network, Spec, SpecError};
 pub use tunnel_types::{
   Configuration, ConnectEnd, PeerCertRejection, Proxy, ProxyLogin, RekeyPolicy, Statistics, Transport, VpnSessionInfo,

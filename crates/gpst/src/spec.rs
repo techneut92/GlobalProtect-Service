@@ -1,13 +1,6 @@
 //! What a tunnel is made from, and its checks.
 
-use std::{
-  fmt, fs,
-  net::Ipv6Addr,
-  os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
-  path::{Path, PathBuf},
-  sync::Arc,
-  time::Duration,
-};
+use std::{fmt, net::Ipv6Addr, os::fd::OwnedFd, path::PathBuf, sync::Arc, time::Duration};
 
 use gpapi::utils::{
   pkcs11::{client_cert_resolver, token_present},
@@ -20,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::{
   hip::{Wrapper, shown},
   identity::Source,
+  programs::check_executable,
 };
 
 /// The version of the client when none is set.
@@ -349,16 +343,6 @@ fn without_nul(setting: &str, value: Option<&str>) -> Result<(), SpecError> {
     Some(value) if value.contains('\0') => Err(contains_nul(setting)),
     _ => Ok(()),
   }
-}
-
-/// A script that is there must be executable. One that is not fails when it
-/// runs, and may be a command line.
-fn check_executable(path: &Path) -> Result<(), SpecError> {
-  let refused = |meta: fs::Metadata| !meta.is_file() || meta.permissions().mode() & 0o111 == 0;
-  if fs::metadata(path).is_ok_and(refused) {
-    return Err(SpecError::new(format!("{} is not executable", path.display())));
-  }
-  Ok(())
 }
 
 /// A whole SHA-256, not a part of one.

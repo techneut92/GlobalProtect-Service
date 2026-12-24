@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_attribute_names};
-use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel};
-use openconnect::{csd_wrapper, vpnc_script};
+use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel, csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
 
 use crate::failure::to_use_openconnect;

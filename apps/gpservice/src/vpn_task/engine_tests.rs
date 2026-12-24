@@ -573,11 +573,11 @@ impl Told {
       .no_xmlpost(self.no_xmlpost)
   }
 
-  /// The programs as the openconnect crate finds them, or its error.
+  /// The programs as gpst finds them, or its error.
   fn programs(&self) -> Result<(&'static str, Option<&'static str>), &'static str> {
-    let script = self.script.or_else(openconnect::find_vpnc_script);
+    let script = self.script.or_else(gpst::find_vpnc_script);
     let given = self.wrapper.filter(|wrapper| !wrapper.is_empty());
-    let wrapper = given.or_else(openconnect::find_csd_wrapper);
+    let wrapper = given.or_else(gpst::find_csd_wrapper);
     match (script, self.hip.then_some(wrapper)) {
       (None, _) => Err("Failed to find vpnc-script"),
       (_, Some(None)) => Err("Failed to find csd wrapper"),
