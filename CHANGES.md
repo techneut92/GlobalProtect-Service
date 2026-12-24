@@ -1573,7 +1573,8 @@ asks for openconnect gets it too, with a warning:
   `%ProgramData%\GP Client`, and refuses one that is a link, that somebody else
   owns or that others can change. Before the engine reconnects after a wake-up,
   the service gives the gateway its way outside the tunnel again, and without a
-  tunnel it takes back what one left (`vpn_task.rs`). The route that Linux keeps
+  tunnel it takes back what one left (`vpn_task.rs`). It waits for a network only
+  as long as the gateway has no way, and not for an exclusion that has none. The route that Linux keeps
   for that is not there on Windows (`gateway_pin.rs`). `windows/other_vpn.rs`
   (new) finds the adapter of another VPN that is up, by its type and by the names
   of two drivers, and then the service does not connect. A test with a

@@ -17,6 +17,8 @@
   what the gateway sends, and are taken back at the end, or at the next start
   after a crash. What cannot be used is left out, and the rest stays. After a
   change of network the old way to the gateway stays until the new one is there.
+  After a sleep the tunnel is back as soon as the gateway can be reached, also on a
+  network with IPv4 only.
 - **On Windows names go to the DNS servers of the tunnel**: every name, or those in
   the chosen domains and the ones of the gateway. Each server gets a route into the
   tunnel, and one that the tunnel does not reach gets no names. The names come back

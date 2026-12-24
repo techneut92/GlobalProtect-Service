@@ -210,6 +210,14 @@ struct State {
   tunnel: Option<Tunnel>,
 }
 
+/// What came of a [`Machine::repair`].
+struct Repaired {
+  /// The gateway has its way outside the tunnel.
+  gateway: bool,
+  /// And so has each exclusion, and the old ways are gone.
+  all: bool,
+}
+
 /// A tunnel that is up, or on its way.
 struct Tunnel {
   adapter: String,
@@ -350,7 +358,7 @@ impl<R: Reach> Machine<R> {
       // Before there is an adapter. Nothing is left behind.
       ScriptReason::PreInit => self.plan(env).map(|_| true),
       ScriptReason::Connect => self.connect(env),
-      ScriptReason::AttemptReconnect => Ok(self.repair()),
+      ScriptReason::AttemptReconnect => Ok(self.repaired().all),
       ScriptReason::Reconnect => Ok(true),
       ScriptReason::Disconnect => Ok(self.take_back()),
     };
@@ -601,27 +609,40 @@ impl<R: Reach> Machine<R> {
 
   /// Gives the gateway and the exclusions the way that the network of now has for
   /// them, without the tunnel. When that did not change, nothing is done. The
-  /// service calls it too, when the machine wakes up. Without a tunnel it tries
-  /// again to take back what is still there of an earlier one.
+  /// service calls it too, when the machine wakes up.
+  ///
+  /// False when the gateway has no way, so that it is worth waiting for a network.
+  /// An exclusion does not count: a network with only IPv4 never gets a way for one
+  /// of IPv6. Without a tunnel it tries again to take back what is still there of an
+  /// earlier one, and false means that a part of that stays.
   pub fn repair(&self) -> bool {
+    self.repaired().gateway
+  }
+
+  fn repaired(&self) -> Repaired {
     let mut state = self.state();
     let State {
       journal,
       tunnel: Some(tunnel),
     } = &mut *state
     else {
-      return self.undo(&mut state);
+      let all = self.undo(&mut state);
+      return Repaired { gateway: all, all };
     };
     let rows = match self.system.rows() {
       Ok(rows) => rows,
       Err(error) => {
         log_each(Level::Error, "Failed to read the routing table", &[error.to_string()]);
-        return false;
+        return Repaired {
+          gateway: false,
+          all: false,
+        };
       }
     };
     let table = Table::new(rows, tunnel.interface, journal.routes());
     let [(pin, no_pin), (exclusions, no_way)] = outside(&table, tunnel.gateway, &tunnel.exclusions);
-    let all = pin.into_iter().chain(exclusions);
+    let has_way = no_pin.is_empty();
+    let all = pin.iter().chain(&exclusions).copied();
     let (new, refused): (BTreeSet<Route>, BTreeSet<Route>) = all.partition(|route| self.reach.allows(route));
     let mut failed = [no_pin, no_way].concat();
     failed.extend(
@@ -644,7 +665,10 @@ impl<R: Reach> Machine<R> {
 
     log_each(Level::Info, "A new way outside the tunnel", &places(&made));
     log_each(Level::Error, "Failed to repair the way outside the tunnel", &failed);
-    failed.is_empty()
+    Repaired {
+      gateway: has_way && pin.is_subset(&made),
+      all: failed.is_empty(),
+    }
   }
 
   /// Takes back all that we made, also when it is done twice or when the adapter
@@ -1855,6 +1879,45 @@ mod tests {
     assert_eq!(laptop.calls().len(), 6);
     assert_eq!(machine.run(Disconnect, &split()), DONE);
     assert!(laptop.is_clean());
+  }
+
+  /// A split tunnel of both families wakes up on a network with IPv4 only.
+  #[test]
+  fn an_exclusion_without_a_way_is_no_reason_to_wait_for_a_network() {
+    let mut v4_only = away();
+    v4_only.retain(|row| row.route.to.addr().is_ipv4());
+    let laptop = Laptop::new(home());
+    let machine = laptop.machine();
+    assert_eq!(machine.run(Connect, &split()), DONE);
+    laptop.moves(v4_only, true);
+    assert!(machine.repair());
+    let rows = laptop.fake.net().rows.clone().unwrap();
+    for to in ["192.0.2.10/32", "10.20.5.0/24"] {
+      let way = route(to, "10.2.0.1", WIFI);
+      assert!(rows.iter().any(|row| row.route == way), "{to}");
+    }
+    assert_eq!(machine.run(AttemptReconnect, &split()), Exited(1), "the engine is told");
+
+    laptop.moves(Vec::new(), true);
+    assert!(!machine.repair(), "the gateway has no way");
+    laptop.fake.net().rows = None;
+    assert!(!machine.repair(), "nobody knows");
+  }
+
+  #[test]
+  fn only_a_change_that_the_gateway_needs_counts_as_no_network() {
+    // Three routes are made, the one to the gateway as the second, and then three
+    // are deleted.
+    for number in 0..6 {
+      let laptop = Laptop::new(home());
+      let machine = laptop.machine();
+      assert_eq!(machine.run(Connect, &split()), DONE);
+      laptop.moves(away(), false);
+      laptop.calls();
+      laptop.trouble(Some((number, Trouble::Fails)));
+      let there = machine.repair();
+      assert_eq!(there, number != 1, "{:?}", laptop.calls());
+    }
   }
 
   #[test]
