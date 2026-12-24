@@ -22,6 +22,9 @@
   `cargo run -p gp-testgw --example serve`. It listens on this machine only, and
   a tunnel to it changes no route but that of 198.18.0.0/15. Rekeys, faults and
   the end of the session come at the times that its options give.
+- **A whole tunnel on Windows to that test gateway,** for developers:
+  `cargo run -p gpst --example console`. It connects to this machine only, sets
+  nothing outside 198.18.0.0/15, and takes all of it back at the end.
 
 ## [1.8.0] - 2026-12-24
 

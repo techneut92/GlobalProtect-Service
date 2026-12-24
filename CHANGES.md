@@ -1431,6 +1431,8 @@ on openconnect is refused, and nothing goes past the proxy:
   open: the DLL would close a handle that the driver has closed.
   After a kill of the process Windows keeps the interface but not its device, so
   the next adapter is made when the device is gone.
+  `crates/gpst/examples/console.rs` (new) runs a whole tunnel on that adapter,
+  against `serve` on the same machine and against nothing else.
   `apps/gpservice/tests/shipped_features.rs` looks for test features in the
   builds for Linux and for Windows, on either system.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are

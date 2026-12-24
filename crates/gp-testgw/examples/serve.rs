@@ -15,10 +15,12 @@
 //!
 //! - `--suite none` gives no ESP, so the tunnel goes over HTTPS.
 //! - `--sign-in` takes any name and password, once.
-//! - `--rekey` is the time between two rekeys.
+//! - `--rekey` is the time between two rekeys of a client that renews its keys at
+//!   the interval of the gateway. By default the client does not.
 //! - `--esp-for` is how long the gateway takes ESP after each configuration. ESP
-//!   comes back with the next one, so give `--rekey` too. After two rekeys whose
-//!   ESP failed within 10 minutes the client stays on HTTPS, as it should.
+//!   comes back with the next one: by default 120 s after the client lost it, and
+//!   else at the time of `--rekey`. After two rekeys whose ESP failed within 10
+//!   minutes the client stays on HTTPS, as it should.
 //! - `--silent` stops all answers and new connections for a time.
 //! - `--cut` closes the HTTPS connection of the tunnel. There is none while ESP
 //!   carries it, and then nothing happens.
