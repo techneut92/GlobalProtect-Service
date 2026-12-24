@@ -9,15 +9,19 @@ use gp_testgw::{
   records::Records,
 };
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
+#[cfg(windows)]
+use gpst::HipWrapper;
 use gpst::{ClientCert, ConnectEnd, Transport};
 use log::Level;
 use rustls::{Error, OtherError};
 
+#[cfg(unix)]
+use crate::support::Script;
 use crate::{
   logs::Line,
   proxy::{self, through},
   signer::{Token, demanding},
-  support::{Run, Script, limits, quick},
+  support::{Run, idle_wrapper, limits, quick},
   udp::{ping_of, sealing},
 };
 
@@ -129,6 +133,7 @@ fn secrets_never_reach_the_log() {
     } else {
       Gateway::start(setup)
     };
+    #[cfg(unix)]
     let wrapper = Script::new("echo '<hip-report>very private</hip-report>'");
     let proxy = by_proxy.map(|kind| {
       let setup = ProxySetup::new(kind).access(Access::Password(proxy::login()));
@@ -138,7 +143,11 @@ fn secrets_never_reach_the_log() {
       if let Some(proxy) = &proxy {
         through(proxy, Some(&proxy::login()), spec, hooks);
       }
-      spec.hip = Some(wrapper.hip());
+      #[cfg(unix)]
+      let wrapper = wrapper.hip();
+      #[cfg(windows)]
+      let wrapper: HipWrapper = Arc::new(|_| Ok(b"<hip-report>very private</hip-report>".to_vec()));
+      spec.hip = Some(wrapper);
       spec.hip_interval = Duration::from_millis(100);
       hooks.limits = limits(quick);
       if on_a_token {
@@ -265,9 +274,8 @@ fn with_mtu(setup: Setup) -> Setup {
 #[test]
 fn the_lines_keep_their_words_and_levels() {
   let gateway = Gateway::start(with_mtu(Setup::esp(Suite::Aes128CbcSha1)).strict());
-  let wrapper = Script::new("echo report");
   let run = Run::start(&gateway, |spec, _| {
-    spec.hip = Some(wrapper.hip());
+    spec.hip = Some(idle_wrapper());
     spec.hip_interval = Duration::from_millis(100);
   });
   run.carries(Transport::Esp);

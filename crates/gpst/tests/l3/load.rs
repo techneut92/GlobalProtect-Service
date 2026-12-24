@@ -1,11 +1,11 @@
 //! A gateway that sends more than the client takes, and what the driver
 //! carries.
 
+#[cfg(unix)]
+use std::fs;
 use std::{
-  fs,
   io::Read as _,
   net::SocketAddr,
-  os::unix::net::UnixDatagram,
   sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,8 +14,13 @@ use std::{
   time::{Duration, Instant},
 };
 
-use gp_testgw::Suite;
+use gp_testgw::{
+  Suite,
+  device::{TunSocket, pair},
+};
 use gpst::{Network, Spec, TestHooks, Transport, Tunnel};
+#[cfg(windows)]
+use gpst::{ScriptReason, ScriptStatus};
 
 use crate::{
   mini::{Esp, Mini, burst, flood, number_of, numbered},
@@ -24,8 +29,8 @@ use crate::{
 };
 
 /// A client of `gateway`, and its device.
-pub fn client(gateway: &Mini) -> (Spec, TestHooks, UnixDatagram) {
-  let (ours, theirs) = UnixDatagram::pair().unwrap();
+pub fn client(gateway: &Mini) -> (Spec, TestHooks, TunSocket) {
+  let (ours, theirs) = pair().unwrap();
   let network = Network::Injected {
     fd: ours.into(),
     script: None,
@@ -42,8 +47,16 @@ pub fn client(gateway: &Mini) -> (Spec, TestHooks, UnixDatagram) {
 /// An attempt whose device is not up until its script finds `go`, and the
 /// script.
 fn held_back(gateway: &Mini) -> (Run, Script) {
+  #[cfg(unix)]
   let script =
     Script::new("[ $reason != connect ] || while [ -d \"$DIR\" ] && [ ! -e \"$DIR/go\" ]; do sleep 0.01; done");
+  #[cfg(windows)]
+  let script = Script::new(|script, reason, _| {
+    if reason == ScriptReason::Connect {
+      script.wait_for("go");
+    }
+    ScriptStatus::Exited(0)
+  });
   let (mut spec, hooks, device) = client(gateway);
   script.beside(&mut spec.network);
   let run = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device);
@@ -58,28 +71,35 @@ fn stands_still(run: &Run, gateway: &Mini, sent: &AtomicU64) -> u64 {
   let (mut last, mut since) = (0, Instant::now());
   run.wait("the client stops reading", || {
     let now = sent.load(Ordering::SeqCst);
-    if now != last || unread(gateway.port) == 0 {
+    if now != last || unread(gateway.port) == Some(0) {
       (last, since) = (now, Instant::now());
     }
-    (since.elapsed() > Duration::from_millis(200)).then_some(())
+    (last > 0 && since.elapsed() > Duration::from_millis(200)).then_some(())
   });
   assert_eq!(run.tunnel.statistics().unwrap().rx_packets, 0);
   last
 }
 
+/// Windows tells the bytes that wait in a socket to an administrator only.
+#[cfg(windows)]
+fn unread(_: u16) -> Option<usize> {
+  None
+}
+
 /// The bytes that wait in the client's socket to `port` of this machine. Only
 /// an open connection counts: one of an earlier test, on the same port by
 /// chance, is in this list for a minute after its end.
-fn unread(port: u16) -> usize {
+#[cfg(unix)]
+fn unread(port: u16) -> Option<usize> {
   const ESTABLISHED: &str = "01";
   let table = fs::read_to_string("/proc/self/net/tcp").unwrap();
   let to = format!("0100007F:{port:04X}");
   let sockets = table.lines().map(|line| line.split_whitespace().collect::<Vec<_>>());
   let mut sockets = sockets.filter(|fields| fields.get(2..4) == Some(&[to.as_str(), ESTABLISHED]));
-  sockets.next().map_or(0, |socket| {
+  Some(sockets.next().map_or(0, |socket| {
     let (_, unread) = socket[4].split_once(':').unwrap();
     usize::from_str_radix(unread, 16).unwrap()
-  })
+  }))
 }
 
 /// What comes before the device is up waits in the socket, but for 64 KiB.

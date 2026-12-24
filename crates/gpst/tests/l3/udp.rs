@@ -17,6 +17,8 @@ use gpst::Transport;
 use log::Level;
 use openssl::symm::{Cipher, encrypt_aead};
 
+#[cfg(windows)]
+use crate::support::value_of;
 use crate::support::{LONG, Run, Script, limits, quick};
 
 /// The gateway's ESP, but for the datagrams that `seal` makes itself.
@@ -189,7 +191,13 @@ fn the_first_address_that_connects_is_kept() {
     } else {
       (gateway(), None)
     };
+    #[cfg(unix)]
     let script = Script::new("echo \"$VPNGATEWAY\" >> \"$DIR/gateway\"");
+    #[cfg(windows)]
+    let script = Script::new(|script, _, env| {
+      script.append("gateway", &format!("{}\n", value_of(env, "VPNGATEWAY")));
+      gpst::ScriptStatus::Exited(0)
+    });
     let asked = Arc::new(Mutex::new(0));
     let run = Run::start(&gateway, |spec, hooks| {
       hooks.limits = limits(quick);

@@ -1,16 +1,23 @@
 //! The native engine as a [`Link`] (design 4.1): what a [`TunnelSpec`] is for
 //! gpst, and a [`Tunnel`] behind gpservice's trait.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpapi::gp_params;
 use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_attribute_names};
-use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel, csd_wrapper, vpnc_script};
+use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel};
+#[cfg(unix)]
+use gpst::{csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
 
+#[cfg(unix)]
+use crate::guard::Vetted;
 use crate::guard::{self, Credential};
+#[cfg(windows)]
+use crate::network::TunnelNetwork;
 use crate::vpn_task::{Link, LinkBuilder, OnConnected, TunnelSpec, scoped_dns_domains};
 
 impl Link for Tunnel {
@@ -68,8 +75,11 @@ impl Link for Tunnel {
 }
 
 /// Builds the tunnels of the native engine.
-#[derive(Default)]
+#[cfg_attr(unix, derive(Default))]
 pub(crate) struct Builder {
+  /// Chosen as the service starts, never by a request.
+  #[cfg(windows)]
+  network: TunnelNetwork,
   /// Gives each tunnel of a test its hooks, and one end of a socketpair for
   /// its tun device. Without it a test gets no tunnel.
   #[cfg(test)]
@@ -80,15 +90,29 @@ pub(crate) struct Builder {
 pub(crate) type Inject = Box<dyn Fn(&mut Spec) -> gpst::TestHooks + Send + Sync>;
 
 impl Builder {
+  #[cfg(windows)]
+  pub(crate) fn new(network: TunnelNetwork) -> Self {
+    Self {
+      network,
+      #[cfg(test)]
+      inject: None,
+    }
+  }
+
   #[cfg(test)]
-  pub(crate) fn injected(inject: Inject) -> Self {
-    Self { inject: Some(inject) }
+  pub(crate) fn injected(mut self, inject: Inject) -> Self {
+    self.inject = Some(inject);
+    self
   }
 }
 
 impl LinkBuilder for Builder {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
-    let spec = gpst_spec(spec)?;
+    let spec = gpst_spec(
+      spec,
+      #[cfg(windows)]
+      &self.network,
+    )?;
     #[cfg(test)]
     let tunnel = {
       let mut spec = spec;
@@ -104,12 +128,15 @@ impl LinkBuilder for Builder {
 
 /// `spec` for gpst (design 4.3), or why no tunnel can start with it. What it
 /// leaves open has the default of [`Spec::new`].
-pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
+pub(crate) fn gpst_spec(spec: &TunnelSpec, #[cfg(windows)] network: &TunnelNetwork) -> Result<Spec, String> {
   let vetted = &spec.vetted;
-  let script = vpnc_script(vetted.vpnc_script.as_deref()).map_err(|err| err.to_string())?;
+  #[cfg(unix)]
+  let (interface, script) = (None, script(vetted)?);
+  #[cfg(windows)]
+  let (interface, script) = (Some(network.adapter().to_owned()), network.setup());
   let network = Network::Device {
-    interface: None,
-    script: script.into(),
+    interface,
+    script,
     dns_domains: scoped_dns_domains(&spec.dns_domains),
   };
   Ok(Spec {
@@ -151,16 +178,38 @@ fn ip_family(family: u8) -> Result<IpFamily, String> {
   }
 }
 
+#[cfg(unix)]
 fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
   if !spec.hip {
     return Ok(None);
   }
   let vetted = &spec.vetted;
-  let program = csd_wrapper(vetted.csd_wrapper.as_deref()).map_err(|err| err.to_string())?;
   Ok(Some(HipWrapper {
-    program: PathBuf::from(program),
+    program: wrapper(vetted)?,
     uid: vetted.uid,
   }))
+}
+
+#[cfg(unix)]
+fn script(vetted: &Vetted) -> Result<PathBuf, String> {
+  let script = vpnc_script(vetted.vpnc_script.as_deref()).map_err(|err| err.to_string())?;
+  Ok(script.into())
+}
+
+#[cfg(unix)]
+fn wrapper(vetted: &Vetted) -> Result<PathBuf, String> {
+  let wrapper = csd_wrapper(vetted.csd_wrapper.as_deref()).map_err(|err| err.to_string())?;
+  Ok(wrapper.into())
+}
+
+/// The report comes from this process. A program for it is not run on Windows.
+#[cfg(windows)]
+fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
+  let report: HipWrapper = Arc::new(|options: &[String]| {
+    let report = hip_report::report_for(options).map_err(|err| err.to_string())?;
+    Ok(report.into_bytes())
+  });
+  Ok(spec.hip.then_some(report))
 }
 
 /// The certificate with its key, both on a token or both from files. Without
@@ -188,6 +237,8 @@ fn client_cert(spec: &TunnelSpec) -> Result<Option<ClientCert>, String> {
         uid: vetted.uid,
       }
     }
+    #[cfg(windows)]
+    (Some(Credential::Card(card)), None) => ClientCert::Card(card.clone()),
     (Some(Credential::File(cert)), key @ (None | Some(Credential::File(_)))) => {
       let read = |what: &str, file| {
         guard::contents(file).map_err(|err| format!("The client {what} cannot be read from its copy: {err}"))

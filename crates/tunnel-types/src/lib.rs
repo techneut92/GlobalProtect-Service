@@ -8,6 +8,7 @@ pub mod proxy_credentials;
 mod rekey;
 mod session;
 pub mod settings_file;
+#[cfg_attr(windows, path = "windows/trusted_file.rs")]
 mod trusted_file;
 mod tunnel;
 

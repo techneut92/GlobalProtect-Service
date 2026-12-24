@@ -21,8 +21,8 @@ use log::{info, warn};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::caller::Caller;
 use crate::failure;
-use crate::guard::Caller;
 use crate::session_runtime::DEFAULT_WARNING_SECS;
 use crate::vpn_task::TunnelSpec;
 
@@ -52,6 +52,7 @@ pub(crate) enum Request {
   SignIn(Box<ConnectAuthRequest>),
   /// The v5 `Connect`: the caller signed in to the gateway itself, and its
   /// checked request is what the engine starts from.
+  #[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "only protocol 5 has it"))]
   GatewayCookie {
     portal: String,
     gateway: Gateway,
@@ -226,6 +227,12 @@ pub(crate) trait Tunnel<S>: Send + Sync + 'static {
   /// outlasted [`STOP_LIMIT`]. The service counts it as busy: it keeps other
   /// users out and does not exit.
   fn busy(&self) -> bool;
+
+  /// Why no tunnel can start on this machine now, whatever the gateway. Asked
+  /// before the sign-in, which would be for nothing, and again after it.
+  fn refusal(&self) -> Option<String> {
+    None
+  }
 }
 
 /// A started tunnel.
@@ -265,6 +272,7 @@ pub(crate) enum AnswerError {
 }
 
 /// The v5 answers, which name no prompt.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum V5Answer {
   Mfa(String),
@@ -705,11 +713,19 @@ impl Machine {
     Ok(id)
   }
 
-  /// End the active attempt with `reason`; `false` when none is active. The
-  /// attempt shows `Disconnecting` at once, and its prompt is no longer
-  /// answerable.
+  /// End the active attempt, whichever it is, as [`end`](Self::end) does.
   pub(crate) async fn disconnect(&self, reason: DisconnectReason) -> bool {
-    let Some(attempt) = self.shared.slots().current.clone() else {
+    match self.active() {
+      Some(attempt) => self.end(attempt, reason).await,
+      None => false,
+    }
+  }
+
+  /// End `attempt` with `reason`; `false` when it is no longer the active one.
+  /// It shows `Disconnecting` at once, and its prompt is no longer answerable.
+  pub(crate) async fn end(&self, attempt: u64, reason: DisconnectReason) -> bool {
+    let current = self.shared.slots().current.clone();
+    let Some(attempt) = current.filter(|current| current.id == attempt) else {
       return false;
     };
     let _gate = attempt.gate.lock().await;
@@ -734,6 +750,7 @@ impl Machine {
   /// Wait up to `limit` for a cancelled attempt to end, so a connect sent
   /// right after a disconnect starts once the teardown is done. Returns at
   /// once when no attempt runs or the one that runs is not cancelled.
+  #[cfg(unix)]
   pub(crate) async fn torn_down(&self, limit: Duration) {
     let mut states = self.shared.state.subscribe();
     let deadline = tokio::time::Instant::now() + limit;
@@ -771,6 +788,7 @@ impl Machine {
 
   /// Answer the parked prompt of the answer's kind, as v5 does; without one
   /// the answer is dropped, as 1.6.x did.
+  #[cfg(unix)]
   pub(crate) fn answer_v5(&self, answer: V5Answer) -> Result<(), AnswerError> {
     let mut slots = self.shared.slots();
     let answer = match (slots.prompt.as_ref().map(|parked| &parked.asked), answer) {
@@ -825,16 +843,17 @@ impl Machine {
     attempt.extend.send(()).map_err(|_| ExtendError::NotConnected)
   }
 
-  /// The tunnel's counters while it is up or reconnecting, sampled at most
-  /// every [`STATISTICS_EVERY`].
-  pub(crate) fn statistics(&self) -> Option<TunnelStatistics> {
+  /// The counters of the tunnel of `attempt` while it is up or reconnecting,
+  /// sampled at most every [`STATISTICS_EVERY`].
+  pub(crate) fn statistics(&self, attempt: u64) -> Option<TunnelStatistics> {
     let run = {
       let mut slots = self.shared.slots();
       let up = matches!(
         self.shared.state.borrow().state,
         VpnState::Connected { .. } | VpnState::Reconnecting { .. }
       );
-      let run = slots.current.as_ref().filter(|_| up)?.current_run()?;
+      let current = slots.current.as_ref().filter(|current| up && current.id == attempt);
+      let run = current?.current_run()?;
       if let Some((at, sample)) = slots.statistics
         && at.elapsed() < STATISTICS_EVERY
       {
@@ -844,13 +863,16 @@ impl Machine {
       run
     };
     let sample = run.statistics();
-    self.shared.slots().statistics = Some((Instant::now(), sample));
+    let mut slots = self.shared.slots();
+    if slots.is_current(attempt) {
+      slots.statistics = Some((Instant::now(), sample));
+    }
     sample
   }
 
-  /// An attempt is active.
-  pub(crate) fn active(&self) -> bool {
-    self.shared.slots().current.is_some()
+  /// The attempt that is active.
+  pub(crate) fn active(&self) -> Option<u64> {
+    self.shared.slots().current.as_ref().map(|current| current.id)
   }
 
   /// An attempt is active, a logout still runs, or a tunnel that outlived
@@ -963,6 +985,16 @@ where
   A: AuthFlow,
   T: Tunnel<A::Session>,
 {
+  let refused = |server: &str| {
+    let refusal = tunnel.refusal()?;
+    warn!("Attempt {} is refused: {refusal}", attempt.id());
+    Some(DisconnectReason::Failed {
+      failure: tunnel_failed(&refusal, server),
+    })
+  };
+  if let Some(reason) = refused(&attempt.portal) {
+    return reason;
+  }
   let signed = tokio::select! {
     biased;
     () = attempt.token.cancelled() => return attempt.ended_by(),
@@ -983,6 +1015,10 @@ where
       if attempt.token.is_cancelled() {
         attempt.detach(auth.logout(signed.session));
         return attempt.ended_by();
+      }
+      if let Some(reason) = refused(&signed.gateway.address) {
+        attempt.detach(auth.logout(signed.session));
+        return reason;
       }
       attempt.set(VpnState::Connecting {
         portal: attempt.portal.clone(),
@@ -1215,17 +1251,20 @@ pub(crate) mod fake {
   //! An [`AuthFlow`] and a [`Tunnel`] a test drives step by step.
 
   use std::collections::HashSet;
-  use std::fs::{self, Permissions};
-  use std::os::unix::fs::PermissionsExt;
 
   use gp_protocol::{
     ClientCertificate, ClientOs, ClientProfile, GatewayMode, IpPreference, SsoMode, Target, TunnelOptions,
   };
-  use tempfile::TempDir;
   use tokio::sync::Mutex as AsyncMutex;
   use tunnel_types::settings_file::Anchor;
 
   use super::*;
+  #[cfg(unix)]
+  use {
+    std::fs::{self, Permissions},
+    std::os::unix::fs::PermissionsExt,
+    tempfile::TempDir,
+  };
 
   pub(crate) const SAML_SENTINEL: &str = "SAMLRequest-SENTINEL-0451";
   pub(crate) const SECRET_SENTINELS: &[&str] = &["cookie-ABCDEF", "hunter2-pw", "S3cr3t-PIN-4711"];
@@ -1239,6 +1278,7 @@ pub(crate) mod fake {
   }
 
   /// A machine with `text` as its `tunnel.conf`, which has `mode`.
+  #[cfg(unix)]
   pub(crate) fn settings_file(text: &str, mode: u32) -> (TempDir, Anchor) {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("etc/gpservice");
@@ -1271,6 +1311,7 @@ pub(crate) mod fake {
     AuthRequired,
     Succeed,
     /// Signed in to a gateway of an offer.
+    #[cfg_attr(windows, expect(dead_code, reason = "a test on D-Bus uses it"))]
     SignedIn(Gateway, Vec<Gateway>),
     Fail(FailureKind),
   }
@@ -1494,6 +1535,7 @@ pub(crate) mod fake {
     pub events: Events,
     log: SharedLog,
     pub refuse: Arc<AtomicBool>,
+    pub refusal: Arc<Mutex<Option<String>>>,
     /// How long a stop takes.
     pub stop_delay: Arc<Mutex<Duration>>,
     /// A tunnel still tearing down after its attempt ended.
@@ -1506,6 +1548,7 @@ pub(crate) mod fake {
         events: Arc::default(),
         log,
         refuse: Arc::default(),
+        refusal: Arc::default(),
         stop_delay: Arc::default(),
         lingering: Arc::default(),
       }
@@ -1566,6 +1609,10 @@ pub(crate) mod fake {
 
     fn busy(&self) -> bool {
       self.lingering.load(Ordering::SeqCst)
+    }
+
+    fn refusal(&self) -> Option<String> {
+      self.refusal.lock().unwrap().clone()
     }
   }
 
@@ -1642,7 +1689,7 @@ pub(crate) mod fake {
     AttemptInput {
       request: Request::SignIn(Box::new(request())),
       flags: AttemptFlags { v5 },
-      caller: Caller { uid: 4242 },
+      caller: Caller::fake(4242),
     }
   }
 
@@ -1652,6 +1699,7 @@ pub(crate) mod fake {
     pub steps: Steps,
     pub events: Events,
     pub refuse: Arc<AtomicBool>,
+    pub refusal: Arc<Mutex<Option<String>>>,
     pub stop_delay: Arc<Mutex<Duration>>,
     pub lingering: Arc<AtomicBool>,
     pub log: SharedLog,
@@ -1664,6 +1712,7 @@ pub(crate) mod fake {
     let tunnel = FakeTunnel::new(Arc::clone(&log));
     let events = Arc::clone(&tunnel.events);
     let refuse = Arc::clone(&tunnel.refuse);
+    let refusal = Arc::clone(&tunnel.refusal);
     let stop_delay = Arc::clone(&tunnel.stop_delay);
     let lingering = Arc::clone(&tunnel.lingering);
     Rig {
@@ -1671,6 +1720,7 @@ pub(crate) mod fake {
       steps,
       events,
       refuse,
+      refusal,
       stop_delay,
       lingering,
       log,
@@ -1689,6 +1739,22 @@ pub(crate) mod fake {
         .unwrap()
         .as_ref()
         .is_some_and(|events| events.send(event).is_ok())
+    }
+
+    /// Holds the gate of the attempt, as its runner does while it starts the
+    /// tunnel, until what this returns is dropped.
+    #[cfg(windows)]
+    pub(crate) async fn hold_gate(&self) -> tokio::sync::oneshot::Sender<()> {
+      let attempt = self.machine.shared.slots().current.clone().expect("an attempt runs");
+      let (go_on, held) = tokio::sync::oneshot::channel();
+      let (locked, is_locked) = tokio::sync::oneshot::channel();
+      tokio::spawn(async move {
+        let _gate = attempt.gate.lock().await;
+        let _ = locked.send(());
+        let _ = held.await;
+      });
+      is_locked.await.expect("the gate is free");
+      go_on
     }
 
     pub(crate) fn kind(&self) -> String {
@@ -1789,7 +1855,7 @@ mod tests {
       assert!(rig.tunnel(up("tun0")));
       settle().await;
       assert_eq!(rig.kind(), "connected");
-      assert!(rig.machine.statistics().is_some());
+      assert!(rig.machine.statistics(1).is_some());
 
       assert!(rig.machine.disconnect(DisconnectReason::User).await);
       settle().await;
@@ -1820,7 +1886,7 @@ mod tests {
       assert!(log.logged_out.is_empty(), "a handed session was logged out");
       drop(log);
       assert!(!rig.machine.busy());
-      assert_eq!(rig.machine.statistics(), None);
+      assert_eq!(rig.machine.statistics(1), None);
     });
   }
 
@@ -1982,13 +2048,22 @@ mod tests {
         address: "evil.example.com".into(),
       };
       assert_eq!(rig.machine.answer(id, unknown), Err(AnswerError::Invalid));
-      assert_eq!(
-        rig.machine.answer_v5(V5Answer::Gateway("evil.example.com".into())),
-        Err(AnswerError::Invalid)
-      );
-      assert_eq!(rig.machine.answer_v5(V5Answer::Mfa("123".into())), Ok(()), "ignored");
-      assert_eq!(rig.kind(), "gatewaySelect");
-      assert_eq!(rig.machine.answer_v5(V5Answer::Gateway(gateway(1).address)), Ok(()));
+      #[cfg(unix)]
+      {
+        assert_eq!(
+          rig.machine.answer_v5(V5Answer::Gateway("evil.example.com".into())),
+          Err(AnswerError::Invalid)
+        );
+        assert_eq!(rig.machine.answer_v5(V5Answer::Mfa("123".into())), Ok(()), "ignored");
+        assert_eq!(rig.kind(), "gatewaySelect");
+        assert_eq!(rig.machine.answer_v5(V5Answer::Gateway(gateway(1).address)), Ok(()));
+      }
+      #[cfg(windows)]
+      {
+        assert_eq!(rig.kind(), "gatewaySelect");
+        let address = gateway(1).address;
+        assert_eq!(rig.machine.answer(id, PromptAnswer::Gateway { address }), Ok(()));
+      }
       settle().await;
       assert_eq!(rig.log.lock().unwrap().answers, ["gw:gw1.example.com"]);
     });
@@ -2184,7 +2259,7 @@ mod tests {
       rig.machine.disconnect(DisconnectReason::User).await;
       settle().await;
       assert_eq!(rig.kind(), "disconnected");
-      assert!(!rig.machine.active());
+      assert_eq!(rig.machine.active(), None);
       assert!(rig.machine.busy());
       rig.lingering.store(false, Ordering::SeqCst);
       assert!(!rig.machine.busy());
@@ -2259,6 +2334,40 @@ mod tests {
         );
         assert_eq!(rig.log.lock().unwrap().logged_out, [1]);
       }
+    });
+  }
+
+  /// Before it, nobody types a password for nothing. After it, the machine can
+  /// be another one than before.
+  #[test]
+  fn a_machine_that_can_have_no_tunnel_refuses_before_the_sign_in_and_after_it() {
+    const WHY: &str = "another VPN is up";
+    let failed = |rig: &Rig| match rig.machine.current().state {
+      VpnState::Disconnected {
+        reason: DisconnectReason::Failed { failure },
+      } => (failure.kind, failure.detail, failure.server),
+      state => panic!("{state:?}"),
+    };
+    runtime().block_on(async {
+      let rig = rig(false);
+      *rig.refusal.lock().unwrap() = Some(WHY.to_string());
+      rig.machine.begin(input(false)).unwrap();
+      settle().await;
+      let portal = Some("vpn.example.com".to_string());
+      assert_eq!(failed(&rig), (FailureKind::TunnelFailed, WHY.to_string(), portal));
+      assert!(rig.log.lock().unwrap().inputs.is_empty(), "it signed in");
+
+      rig.refusal.lock().unwrap().take();
+      rig.machine.begin(input(false)).unwrap();
+      settle().await;
+      assert_eq!(rig.log.lock().unwrap().inputs.len(), 1);
+      *rig.refusal.lock().unwrap() = Some(WHY.to_string());
+      rig.step(Step::Succeed);
+      settle().await;
+      let gateway = Some(gateway(1).address);
+      assert_eq!(failed(&rig), (FailureKind::TunnelFailed, WHY.to_string(), gateway));
+      let log = rig.log.lock().unwrap();
+      assert_eq!((&log.logged_out[..], &log.starts[..]), (&[1][..], &[][..]));
     });
   }
 
@@ -2363,13 +2472,13 @@ mod tests {
       rig.machine.begin(input(false)).unwrap();
       rig.step(Step::Succeed);
       settle().await;
-      assert_eq!(rig.machine.statistics(), None, "not up yet");
+      assert_eq!(rig.machine.statistics(1), None, "not up yet");
       rig.tunnel(up("tun0"));
       settle().await;
-      let first = rig.machine.statistics();
+      let first = rig.machine.statistics(1);
       assert!(first.is_some());
       let at = rig.machine.shared.slots().statistics.unwrap().0;
-      assert_eq!(rig.machine.statistics(), first);
+      assert_eq!(rig.machine.statistics(1), first);
       assert_eq!(rig.machine.shared.slots().statistics.unwrap().0, at, "sampled again");
     });
   }

@@ -975,8 +975,8 @@ name = "gp-testgw"
 version = "1.8.0"
 dependencies = [
  "gpapi",
- "libc",
  "openssl",
+ "socket2",
  "tunnel-types",
 ]
 
@@ -993,6 +993,7 @@ dependencies = [
  "cryptoki",
  "dns-lookup",
  "env_logger",
+ "gpapi",
  "jiff",
  "log",
  "log-reload",
@@ -1022,6 +1023,8 @@ dependencies = [
  "uzers",
  "version-compare",
  "whoami",
+ "windows-service",
+ "windows-sys 0.101.0",
  "xmltree",
 ]
 
@@ -1049,7 +1052,6 @@ name = "gpclient"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "askama",
  "clap",
  "common",
  "compile-time",
@@ -1057,23 +1059,19 @@ dependencies = [
  "gp-testgw",
  "gpapi",
  "gpst",
+ "hip-report",
  "inquire",
- "jiff",
  "libc",
  "log",
- "netdev",
  "openssl",
  "reqwest",
- "serde",
  "serde_json",
- "serde_urlencoded",
  "sysinfo",
  "tempfile",
  "tokio",
  "tunnel-types",
  "uzers",
  "whoami",
- "xmltree",
 ]
 
 [[package]]
@@ -1090,6 +1088,8 @@ dependencies = [
  "gp-testgw",
  "gpapi",
  "gpst",
+ "gpst-windows",
+ "hip-report",
  "libc",
  "log",
  "openssl",
@@ -1103,8 +1103,11 @@ dependencies = [
  "tunnel-types",
  "urlencoding",
  "uzers",
+ "windows-service",
+ "windows-sys 0.101.0",
  "zbus",
  "zbus_polkit",
+ "zeroize",
 ]
 
 [[package]]
@@ -1117,6 +1120,8 @@ dependencies = [
  "gpapi",
  "gpst",
  "gpst-core",
+ "gpst-windows",
+ "hip-report",
  "libc",
  "log",
  "openssl",
@@ -1127,6 +1132,7 @@ dependencies = [
  "tokio",
  "tunnel-types",
  "uzers",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
@@ -1145,8 +1151,25 @@ dependencies = [
  "sha1",
  "sha2 0.11.3",
  "tunnel-types",
+ "windows-sys 0.101.0",
  "xml",
  "zeroize",
+]
+
+[[package]]
+name = "gpst-windows"
+version = "1.8.0"
+dependencies = [
+ "env_logger",
+ "gpst-core",
+ "gpst-windows",
+ "ipnet",
+ "log",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "windows-registry 0.101.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1185,6 +1208,28 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hip-report"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "askama",
+ "clap",
+ "gpapi",
+ "jiff",
+ "log",
+ "netdev",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "tokio",
+ "whoami",
+ "windows",
+ "wmi",
+ "xmltree",
+]
 
 [[package]]
 name = "hmac"
@@ -2159,6 +2204,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "openssl-src"
+version = "300.6.1+3.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "openssl-sys"
 version = "0.9.118"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2166,6 +2220,7 @@ checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
 dependencies = [
  "cc",
  "libc",
+ "openssl-src",
  "pkg-config",
  "vcpkg",
 ]
@@ -3556,6 +3611,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3713,6 +3774,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
 dependencies = [
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "windows-service"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "857224b3b211c6f3616921f081ee54721ee3ad2ace2fac6a6337e032f7b4dcf2"
+dependencies = [
+ "bitflags",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3913,6 +3985,20 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wmi"
+version = "0.18.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c81b85c57a57500e56669586496bf2abd5cf082b9d32995251185d105208b64"
+dependencies = [
+ "futures",
+ "log",
+ "serde",
+ "thiserror 2.0.21",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "writeable"

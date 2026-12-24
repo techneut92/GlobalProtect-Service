@@ -5,15 +5,16 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use gp_protocol::{ClientCertificate, Secret};
 use gpapi::error::{TokenError, TokenErrorKind};
 use gpapi::gp_params::GpParamsBuilder;
+#[cfg(windows)]
+use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::request::ClientCertificateData;
 
-use crate::guard::{Credential, sealed};
+use crate::guard::{Credential, Sealed, sealed};
 use crate::vpn_task::Link;
 
 pub(crate) enum ClientIdentity {
@@ -21,10 +22,12 @@ pub(crate) enum ClientIdentity {
     uri: String,
     pin: Option<Secret>,
   },
+  #[cfg(windows)]
+  Card(CardIdentity),
   File {
     data: ClientCertificateData,
-    certificate: Arc<OwnedFd>,
-    key: Option<Arc<OwnedFd>>,
+    certificate: Arc<Sealed>,
+    key: Option<Arc<Sealed>>,
     key_password: Option<Secret>,
   },
 }
@@ -36,6 +39,8 @@ impl fmt::Debug for ClientIdentity {
         .debug_struct("Pkcs11")
         .field("pin", &pin.is_some())
         .finish_non_exhaustive(),
+      #[cfg(windows)]
+      Self::Card(card) => card.fmt(f),
       Self::File { data, key_password, .. } => f
         .debug_struct("File")
         .field("data", data)
@@ -54,6 +59,14 @@ impl ClientIdentity {
         uri: uri.trim().to_string(),
         pin: pin.clone(),
       },
+      #[cfg(windows)]
+      ClientCertificate::SmartCard { container, chain, pin } => Self::Card(CardIdentity::new(
+        container.clone(),
+        chain.iter().map(|certificate| certificate.expose().to_vec()).collect(),
+        pin.as_ref().map_or("", Secret::expose),
+      )),
+      #[cfg(not(windows))]
+      ClientCertificate::SmartCard { .. } => return Err(io::ErrorKind::Unsupported.into()),
       ClientCertificate::File {
         certificate,
         key,
@@ -70,26 +83,21 @@ impl ClientIdentity {
     })
   }
 
-  /// The certificate as gpapi takes it, in this process only: the PKCS#11 URI
-  /// with the PIN as `pin-value`, or the path of the sealed file.
-  pub(crate) fn certificate_arg(&self) -> String {
-    self.credential().arg()
-  }
-
   pub(crate) fn key_password(&self) -> Option<&str> {
     match self {
       Self::File { key_password, .. } => key_password.as_ref().map(Secret::expose),
       Self::Pkcs11 { .. } => None,
+      #[cfg(windows)]
+      Self::Card(_) => None,
     }
   }
 
   /// The certificate as the tunnel's checked request carries it.
   pub(crate) fn credential(&self) -> Credential {
     match self {
-      Self::Pkcs11 { uri, pin: Some(pin) } => {
-        Credential::Pkcs11(format!("{uri}?pin-value={}", urlencoding::encode(pin.expose())))
-      }
-      Self::Pkcs11 { uri, pin: None } => Credential::Pkcs11(uri.clone()),
+      Self::Pkcs11 { uri, pin } => Credential::Pkcs11(uri_with(uri, pin.as_ref())),
+      #[cfg(windows)]
+      Self::Card(card) => Credential::Card(card.clone()),
       Self::File { certificate, .. } => Credential::File(Arc::clone(certificate)),
     }
   }
@@ -106,8 +114,12 @@ impl ClientIdentity {
   /// or through the token.
   pub(crate) fn apply(&self, builder: &mut GpParamsBuilder) {
     match self {
-      Self::Pkcs11 { .. } => {
-        builder.certificate(self.certificate_arg());
+      Self::Pkcs11 { uri, pin } => {
+        builder.certificate(uri_with(uri, pin.as_ref()));
+      }
+      #[cfg(windows)]
+      Self::Card(card) => {
+        builder.card(card.clone());
       }
       Self::File { data, key_password, .. } => {
         builder
@@ -115,6 +127,14 @@ impl ClientIdentity {
           .key_password(key_password.as_ref().map(|password| password.expose().to_string()));
       }
     }
+  }
+}
+
+/// The URI with the PIN as `pin-value`, for this process only.
+fn uri_with(uri: &str, pin: Option<&Secret>) -> String {
+  match pin {
+    Some(pin) => format!("{uri}?pin-value={}", urlencoding::encode(pin.expose())),
+    None => uri.to_string(),
   }
 }
 
@@ -189,12 +209,10 @@ impl fmt::Debug for RefusedPin {
 
 #[cfg(test)]
 mod tests {
-  use std::fs::File;
-  use std::io::{Read, Seek, Write};
-
   use gp_protocol::SecretBytes;
 
   use super::*;
+  use crate::guard::contents;
   use crate::vpn_task::fake_engine::FakeLink;
 
   #[test]
@@ -205,18 +223,25 @@ mod tests {
       key_password: Some(Secret::new("hunter2-pw")),
     })
     .unwrap();
-    let path = identity.certificate_arg();
-    assert!(path.starts_with("/proc/self/fd/"), "{path}");
-    let mut contents = String::new();
-    File::open(&path).unwrap().read_to_string(&mut contents).unwrap();
-    assert_eq!(contents, "CERTIFICATE");
-    let Some(Credential::File(key)) = identity.key_credential() else {
-      panic!("no key");
+    let (Credential::File(certificate), Some(Credential::File(key))) =
+      (identity.credential(), identity.key_credential())
+    else {
+      panic!("no certificate with a key");
     };
-    let mut copy = File::from(key.try_clone().unwrap());
-    copy.rewind().unwrap();
-    assert!(copy.write_all(b"changed").is_err(), "the key is not sealed");
-    assert!(copy.set_len(0).is_err(), "the key is not sealed");
+    assert_eq!(contents(&certificate).unwrap(), b"CERTIFICATE");
+    assert_eq!(contents(&key).unwrap(), b"KEY");
+    #[cfg(unix)]
+    {
+      use std::io::{Seek, Write};
+
+      let path = identity.credential().arg();
+      assert!(path.starts_with("/proc/self/fd/"), "{path}");
+      assert_eq!(std::fs::read(&path).unwrap(), b"CERTIFICATE");
+      let mut copy = std::fs::File::from(key.try_clone().unwrap());
+      copy.rewind().unwrap();
+      assert!(copy.write_all(b"changed").is_err(), "the key is not sealed");
+      assert!(copy.set_len(0).is_err(), "the key is not sealed");
+    }
     assert_eq!(identity.key_password(), Some("hunter2-pw"));
     let ClientIdentity::File { data, .. } = &identity else {
       panic!("not a file");
@@ -235,10 +260,11 @@ mod tests {
       pin: Some(Secret::new("S3cr3t-PIN-4711&x")),
     })
     .unwrap();
-    assert_eq!(
-      identity.certificate_arg(),
-      "pkcs11:token=PIV;id=%01?pin-value=S3cr3t-PIN-4711%26x"
-    );
+    let uri = |identity: &ClientIdentity| match identity.credential() {
+      Credential::Pkcs11(uri) => uri,
+      _ => panic!("no URI"),
+    };
+    assert_eq!(uri(&identity), "pkcs11:token=PIV;id=%01?pin-value=S3cr3t-PIN-4711%26x");
     assert!(identity.key_credential().is_none());
     assert!(!format!("{identity:?}").contains("S3cr3t"));
     let without = ClientIdentity::new(&ClientCertificate::Pkcs11 {
@@ -246,7 +272,30 @@ mod tests {
       pin: None,
     })
     .unwrap();
-    assert_eq!(without.certificate_arg(), "pkcs11:id=%01");
+    assert_eq!(uri(&without), "pkcs11:id=%01");
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_smart_card_of_windows_goes_on_as_one_and_shows_no_pin() {
+    let identity = ClientIdentity::new(&ClientCertificate::SmartCard {
+      container: "the-key-of-the-card".to_string(),
+      chain: vec![SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap()],
+      pin: Some(Secret::new("S3cr3t-PIN-4711")),
+    })
+    .unwrap();
+    assert!(matches!(identity.credential(), Credential::Card(_)));
+    assert!(identity.key_credential().is_none() && identity.key_password().is_none());
+    let mut builder = gpapi::gp_params::GpParams::builder();
+    identity.apply(&mut builder);
+    for shown in [
+      format!("{identity:?}"),
+      format!("{:?}", identity.credential()),
+      format!("{:?}", builder.build()),
+    ] {
+      assert!(shown.contains("CardIdentity(1 certificates)"), "{shown}");
+      assert!(!shown.contains("S3cr3t") && !shown.contains("the-key"), "{shown}");
+    }
   }
 
   #[test]

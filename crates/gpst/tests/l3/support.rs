@@ -1,11 +1,12 @@
-//! An attempt against gp-testgw on loopback, with one end of a socketpair for
-//! its tun device.
+//! An attempt against gp-testgw on loopback, with one end of a pair of sockets
+//! for its tun device.
 
+#[cfg(windows)]
+use std::collections::{BTreeMap, HashMap};
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 use std::{
-  fs,
   net::SocketAddr,
-  os::unix::{fs::PermissionsExt as _, net::UnixDatagram},
-  path::PathBuf,
   sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -14,8 +15,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use gp_testgw::{Device, Gateway, RequestKind, certs::HOST, scenario::DeviceKnobs};
+use gp_testgw::{
+  Device, Gateway, RequestKind,
+  certs::HOST,
+  device::{TunSocket, pair},
+  scenario::DeviceKnobs,
+};
 use gpst::{ConnectEnd, HipWrapper, Limits, Network, Spec, TestHooks, Transport, Tunnel, VpnSessionInfo};
+#[cfg(windows)]
+use gpst::{Env, ScriptReason, ScriptStatus, Setup};
 use log::Level;
 use rustls::pki_types::CertificateDer;
 
@@ -26,6 +34,10 @@ pub const LONG: Duration = Duration::from_secs(30);
 
 pub const CODE_IO: ConnectEnd = ConnectEnd::Exited(-libc::EIO);
 pub const CODE_INVALID: ConnectEnd = ConnectEnd::Exited(-libc::EINVAL);
+/// These two are numbers of Linux on every system: Windows has another one for
+/// the first, and none for the second.
+pub const CODE_NOT_SUPPORTED: ConnectEnd = ConnectEnd::Exited(-95);
+pub const CODE_PIN_REFUSED: ConnectEnd = ConnectEnd::Exited(-129);
 
 /// A cookie as gpapi builds it, no secret of anyone.
 pub const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=\
@@ -43,7 +55,7 @@ pub enum Seen {
 pub struct Run {
   pub tunnel: Arc<Tunnel>,
   /// The other end of the tun device.
-  pub device: UnixDatagram,
+  pub device: TunSocket,
   name: String,
   thread: Option<JoinHandle<ConnectEnd>>,
   seen: Arc<Mutex<Vec<Seen>>>,
@@ -72,13 +84,17 @@ pub fn wait<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
 
 /// A client of the gateway that listens on `port`, by its name, which only
 /// trusts the CA of `gateway`. A script is run only when `change` gives one.
-pub fn client(gateway: &Gateway, port: u16) -> (Spec, TestHooks, UnixDatagram) {
-  let (ours, theirs) = UnixDatagram::pair().unwrap();
+pub fn client(gateway: &Gateway, port: u16) -> (Spec, TestHooks, TunSocket) {
+  let (ours, theirs) = pair().unwrap();
   let network = Network::Injected {
     fd: ours.into(),
     script: None,
   };
-  let spec = Spec::new(format!("{HOST}:{port}"), COOKIE, network);
+  let mut spec = Spec::new(format!("{HOST}:{port}"), COOKIE, network);
+  if cfg!(windows) {
+    // Loopback there names an MTU beyond any packet.
+    spec.mtu = 1400;
+  }
   let hooks = TestHooks {
     roots: Some(vec![CertificateDer::from(gateway.certificates().ca_der())]),
     resolve: Some(Arc::new(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]))),
@@ -94,12 +110,12 @@ impl Run {
     Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), device)
   }
 
-  pub fn of(tunnel: Tunnel, device: UnixDatagram) -> Run {
+  pub fn of(tunnel: Tunnel, device: TunSocket) -> Run {
     Run::again(Arc::new(tunnel), device)
   }
 
   /// Another attempt of a tunnel.
-  pub fn again(tunnel: Arc<Tunnel>, device: UnixDatagram) -> Run {
+  pub fn again(tunnel: Arc<Tunnel>, device: TunSocket) -> Run {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("attempt-{}", COUNT.fetch_add(1, Ordering::Relaxed));
     logs::keep(&name);
@@ -129,6 +145,7 @@ impl Run {
   }
 
   /// How long the thread of the attempt has run on a processor.
+  #[cfg(unix)]
   pub fn processor_time(&self) -> Duration {
     for task in fs::read_dir("/proc/self/task").unwrap() {
       let task = task.unwrap().path();
@@ -138,6 +155,23 @@ impl Run {
       }
     }
     panic!("{} does not run", self.name);
+  }
+
+  #[cfg(windows)]
+  pub fn processor_time(&self) -> Duration {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetThreadTimes};
+
+    let thread = self.thread.as_ref().unwrap().as_raw_handle();
+    let mut times = [FILETIME::default(); 4];
+    let [created, ended, kernel, user] = &mut times;
+    // SAFETY: the handle is open as long as `self` has the thread, and the call
+    // writes the four times.
+    let told = unsafe { GetThreadTimes(thread, created, ended, kernel, user) };
+    assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
+    let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    // Each is 100 ns.
+    Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100)
   }
 
   pub fn seen(&self) -> Vec<Seen> {
@@ -265,12 +299,30 @@ pub fn quick(limits: &mut Limits) {
   limits.background_retry = soon;
 }
 
+/// A HIP wrapper for a gateway that wants no report. With one the client checks
+/// beside its tunnel, and nothing runs it: there is no such program.
+#[cfg(unix)]
+pub fn idle_wrapper() -> HipWrapper {
+  HipWrapper {
+    program: "/nonexistent/wrapper".into(),
+    // SAFETY: getuid cannot fail.
+    uid: unsafe { libc::getuid() },
+  }
+}
+
+#[cfg(windows)]
+pub fn idle_wrapper() -> HipWrapper {
+  Arc::new(|_| Err("nobody wants a report".to_owned()))
+}
+
 /// A script of the test, which ends with its directory.
+#[cfg(unix)]
 pub struct Script {
   pub dir: tempfile::TempDir,
   pub path: PathBuf,
 }
 
+#[cfg(unix)]
 impl Script {
   /// `body` for `/bin/sh`, where `$DIR` is a directory of its own.
   pub fn new(body: &str) -> Script {
@@ -293,6 +345,7 @@ impl Script {
   }
 }
 
+#[cfg(unix)]
 impl Script {
   /// Makes it the vpnc-script of an injected device.
   pub fn beside(&self, network: &mut Network) {
@@ -309,5 +362,91 @@ impl Script {
       // SAFETY: getuid cannot fail.
       uid: unsafe { libc::getuid() },
     }
+  }
+}
+
+/// The value of a variable that `env` sets.
+#[cfg(windows)]
+pub fn value_of<'a>(env: &'a Env, name: &str) -> &'a str {
+  let set = env.iter().rfind(|(variable, _)| variable == name);
+  set.and_then(|(_, value)| value.as_deref()).unwrap_or_default()
+}
+
+#[cfg(windows)]
+type Body = dyn Fn(&Script, ScriptReason, &Env) -> ScriptStatus + Send + Sync;
+
+/// What a test does in the place of the vpnc-script. Its files are texts in
+/// memory.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct Script {
+  body: Arc<Body>,
+  files: Arc<Mutex<HashMap<String, String>>>,
+}
+
+#[cfg(windows)]
+impl Script {
+  pub fn new(body: impl Fn(&Script, ScriptReason, &Env) -> ScriptStatus + Send + Sync + 'static) -> Script {
+    Script {
+      body: Arc::new(body),
+      files: Arc::default(),
+    }
+  }
+
+  /// Makes it the setup of an injected device.
+  pub fn beside(&self, network: &mut Network) {
+    let Network::Injected { script, .. } = network else {
+      panic!("no injected device");
+    };
+    *script = Some(Arc::new(self.clone()));
+  }
+
+  /// What writes the HIP report, with the files of this script.
+  pub fn hip(
+    &self,
+    report: impl Fn(&Script, &[String]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+  ) -> HipWrapper {
+    let script = self.clone();
+    Arc::new(move |args| report(&script, args))
+  }
+
+  pub fn append(&self, name: &str, text: &str) {
+    let mut files = self.files.lock().unwrap();
+    files.entry(name.to_owned()).or_default().push_str(text);
+  }
+
+  /// Adds to `name` what `env` would write in a script, with `end` behind each
+  /// variable.
+  pub fn append_env(&self, name: &str, reason: ScriptReason, env: &Env, end: &str) {
+    let mut set = BTreeMap::from([("reason", reason.name())]);
+    for (variable, value) in env {
+      match value {
+        Some(value) => set.insert(variable, value),
+        None => set.remove(variable.as_str()),
+      };
+    }
+    let set = set.iter().map(|(variable, value)| format!("{variable}={value}{end}"));
+    self.append(name, &set.collect::<String>());
+  }
+
+  /// Makes the file `name`, for a run that waits for it.
+  pub fn touch(&self, name: &str) {
+    self.append(name, "");
+  }
+
+  pub fn wait_for(&self, name: &str) {
+    wait(name, || self.files.lock().unwrap().contains_key(name).then_some(()));
+  }
+
+  /// What the runs wrote to `name`.
+  pub fn read(&self, name: &str) -> String {
+    self.files.lock().unwrap().get(name).cloned().unwrap_or_default()
+  }
+}
+
+#[cfg(windows)]
+impl Setup for Script {
+  fn run(&self, reason: ScriptReason, env: &Env) -> ScriptStatus {
+    (self.body)(self, reason, env)
   }
 }

@@ -216,8 +216,8 @@ fn every_gated_member_requires_authorization() {
     assert!(denied(v6.prompt_details(msg.header(), 1).await.map(drop)));
 
     assert_eq!(front.rig.machine.current().attempt, 0);
-    assert!(front.core.clients().listeners.is_empty());
-    assert!(front.core.clients().controller.is_none());
+    assert!(front.core.listeners().0.is_empty());
+    assert!(front.core.api.clients().controller.is_none());
   });
 }
 
@@ -299,6 +299,28 @@ fn an_undecided_check_holds_the_idle_exit_off_for_a_while() {
 }
 
 #[test]
+fn a_caller_that_leaves_before_it_is_admitted_starts_no_attempt() {
+  block_on(async {
+    let answered = Arc::new(Notify::new());
+    let gate = Gate::Prompt(Arc::clone(&answered), Some(UID));
+    let rig = fake::rig(false);
+    let core = Core::new(rig.machine.clone(), gate, false, fake::no_settings());
+    let (v5, v6) = (Service1::new(Arc::clone(&core)), Service2::new(Arc::clone(&core)));
+    let msg = call("ConnectAuth");
+    let leave = || async {
+      tokio::task::yield_now().await;
+      assert!(!core.api.gone(SENDER).await);
+      answered.notify_one();
+    };
+    let (refused, ()) = tokio::join!(v5.connect_auth(msg.header(), v5_sign_in()), leave());
+    assert!(matches!(refused, Err(zbus::fdo::Error::Failed(_))), "{refused:?}");
+    let (refused, ()) = tokio::join!(v6.connect_auth(msg.header(), v6_sign_in()), leave());
+    assert!(matches!(refused, Err(V6Error::NotController(_))), "{refused:?}");
+    assert_eq!(rig.machine.current().attempt, 0);
+  });
+}
+
+#[test]
 fn an_undecided_check_does_not_hold_the_idle_exit_off_for_good() {
   let activity = Activity::new();
   let checking = activity.check();
@@ -333,12 +355,12 @@ fn closing_needs_no_call_in_flight_and_then_admits_none() {
     assert!(front.core.activity.close_if(|calls| calls.quiet_for().is_some()));
     assert!(!front.core.activity.close_if(|_| true), "closed twice");
 
-    front.core.clients().remove(SENDER);
+    front.core.listeners().remove(SENDER);
     let refused = front.v5.status(msg.header()).await;
     assert!(matches!(refused, Err(zbus::fdo::Error::Failed(_))), "{refused:?}");
     let refused = front.v6.connect_auth(msg.header(), v6_sign_in()).await;
     assert!(matches!(refused, Err(V6Error::Busy(_))), "{refused:?}");
-    assert!(front.core.clients().listeners.is_empty());
+    assert!(front.core.listeners().0.is_empty());
     assert_eq!(front.rig.machine.current().attempt, 0);
   });
 }
@@ -398,26 +420,26 @@ fn stop_if_idle_waits_for_an_attempt_and_its_teardown() {
 
 #[test]
 fn state_changes_go_only_to_the_callers_of_the_owner() {
-  let mut clients = Clients::default();
-  clients.listen(":1.1", 1000, Interface::V5);
-  clients.listen(":1.2", 1000, Interface::V6);
-  clients.listen(":1.2", 1000, Interface::V5);
-  clients.listen(":1.3", 1001, Interface::V6);
-  let sorted = |clients: &Clients, interface| {
-    let mut names = clients.recipients(interface);
+  let mut listeners = Listeners::default();
+  listeners.listen(":1.1", 1000, Interface::V5);
+  listeners.listen(":1.2", 1000, Interface::V6);
+  listeners.listen(":1.2", 1000, Interface::V5);
+  listeners.listen(":1.3", 1001, Interface::V6);
+  let sorted = |listeners: &Listeners, owner, interface| {
+    let mut names = listeners.recipients(owner, interface);
     names.sort();
     names
   };
 
-  assert!(sorted(&clients, Interface::V5).is_empty());
-  clients.owner = Some(1000);
-  assert_eq!(sorted(&clients, Interface::V5), [":1.1", ":1.2"]);
-  assert_eq!(sorted(&clients, Interface::V6), [":1.2"]);
-  clients.owner = Some(1001);
-  assert!(sorted(&clients, Interface::V5).is_empty());
-  assert_eq!(sorted(&clients, Interface::V6), [":1.3"]);
-  clients.remove(":1.3");
-  assert!(sorted(&clients, Interface::V6).is_empty());
+  assert!(sorted(&listeners, None, Interface::V5).is_empty());
+  let owner = Some(1000);
+  assert_eq!(sorted(&listeners, owner, Interface::V5), [":1.1", ":1.2"]);
+  assert_eq!(sorted(&listeners, owner, Interface::V6), [":1.2"]);
+  let owner = Some(1001);
+  assert!(sorted(&listeners, owner, Interface::V5).is_empty());
+  assert_eq!(sorted(&listeners, owner, Interface::V6), [":1.3"]);
+  listeners.remove(":1.3");
+  assert!(sorted(&listeners, owner, Interface::V6).is_empty());
 }
 
 #[test]
@@ -430,12 +452,12 @@ fn another_users_probe_is_refused_while_an_attempt_runs() {
     assert!(is_in_use(front.v5.probe(msg.header(), smart_card).await));
     let refused = front.v6.probe(msg.header(), v6_probe()).await;
     assert!(matches!(refused, Err(V6Error::Busy(ref message)) if message.contains("Another user")));
-    assert!(front.core.clients().probing.is_empty());
+    assert!(front.core.api.clients().probing.is_empty());
 
     front.as_uid(Some(UID + 1));
     let own = front.v5.probe(msg.header(), v5_probe("/nonexistent/cert.pem")).await;
     assert!(matches!(own, Err(zbus::fdo::Error::InvalidArgs(_))), "{own:?}");
-    assert!(front.core.clients().probing.is_empty());
+    assert!(front.core.api.clients().probing.is_empty());
   });
 }
 
@@ -443,7 +465,7 @@ fn another_users_probe_is_refused_while_an_attempt_runs() {
 fn another_users_sign_in_and_probe_wait_for_a_running_probe() {
   block_on(async {
     let front = front(Some(UID));
-    let probing = front.core.start_probe(Caller { uid: UID + 1 }).unwrap();
+    let probing = front.core.api.start_probe(Caller::fake(UID + 1)).unwrap();
     let msg = call("Any");
     assert!(is_in_use(front.v5.connect(msg.header(), v5_connect(|req| req)).await));
     assert!(is_in_use(front.v5.connect_auth(msg.header(), v5_sign_in()).await));
@@ -453,11 +475,11 @@ fn another_users_sign_in_and_probe_wait_for_a_running_probe() {
       Err(V6Error::Busy(_))
     ));
     assert!(
-      front.core.start_probe(Caller { uid: UID + 1 }).is_some(),
+      front.core.api.start_probe(Caller::fake(UID + 1)).is_some(),
       "the same user's probe"
     );
     assert_eq!(front.rig.machine.current().attempt, 0);
-    assert_eq!(front.core.clients().owner, None);
+    assert_eq!(front.core.api.clients().owner, None);
 
     drop(probing);
     front.v5.connect(msg.header(), v5_connect(|req| req)).await.unwrap();
@@ -470,7 +492,7 @@ fn a_probe_stuck_past_its_reply_keeps_other_users_out_until_its_thread_ends() {
   static SLOTS: ProbeSlots = ProbeSlots::new(1);
   block_on(async {
     let front = front(Some(UID));
-    let probing = front.core.start_probe(Caller { uid: UID + 1 }).unwrap();
+    let probing = front.core.api.start_probe(Caller::fake(UID + 1)).unwrap();
     let (release, stuck) = std::sync::mpsc::channel::<()>();
     let blocked = move || async move {
       let _ = stuck.recv();
@@ -491,7 +513,7 @@ fn a_probe_stuck_past_its_reply_keeps_other_users_out_until_its_thread_ends() {
 
     drop(release);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !front.core.clients().probing.is_empty() {
+    while !front.core.api.clients().probing.is_empty() {
       assert!(Instant::now() < deadline, "the ended probe kept other users out");
       tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -542,7 +564,7 @@ fn only_the_owner_and_root_act_on_a_busy_attempt() {
       Err(V6Error::NotController(_))
     ));
     assert_eq!(kind(&front.rig.machine.current()), "mfaChallenge");
-    assert_eq!(front.core.clients().watched.as_deref(), Some(OTHER));
+    assert_eq!(front.core.api.clients().watched.as_deref(), Some(OTHER));
 
     for uid in [UID + 1, 0] {
       front.as_uid(Some(uid));
@@ -560,7 +582,7 @@ fn only_the_owner_and_root_act_on_a_busy_attempt() {
       }
     );
     assert_eq!(
-      front.core.clients().watched,
+      front.core.api.clients().watched,
       None,
       "an explicit disconnect stops the watch"
     );
@@ -595,13 +617,16 @@ fn status_shows_an_attempt_only_to_its_user_and_root() {
 fn a_connect_makes_its_user_the_owner_and_its_caller_the_controller() {
   block_on(async {
     let front = front(Some(UID));
-    front.core.clients().listen(OTHER, UID + 1, Interface::V5);
+    front.core.listeners().listen(OTHER, UID + 1, Interface::V5);
     let msg = call("Connect");
     front.v5.connect(msg.header(), v5_connect(|req| req)).await.unwrap();
-    let clients = front.core.clients();
+    let clients = front.core.api.clients();
     assert_eq!(clients.owner, Some(UID));
     assert_eq!(clients.controller, Some((SENDER.to_string(), 1)));
-    assert_eq!(clients.recipients(Interface::V5), [SENDER]);
+    assert_eq!(
+      front.core.listeners().recipients(clients.owner, Interface::V5),
+      [SENDER]
+    );
   });
 }
 
@@ -615,7 +640,7 @@ fn a_v5_connect_while_an_attempt_runs_is_passed_over() {
     front.v5.connect_auth(msg.header(), v5_sign_in()).await.unwrap();
     front.v5.connect(msg.header(), v5_connect(|req| req)).await.unwrap();
     assert_eq!(front.rig.machine.current().attempt, 1);
-    assert_eq!(front.core.clients().controller, Some((OTHER.to_string(), 1)));
+    assert_eq!(front.core.api.clients().controller, Some((OTHER.to_string(), 1)));
   });
 }
 
@@ -633,21 +658,24 @@ fn another_users_connect_is_refused_while_an_attempt_runs() {
     assert!(matches!(refused, Err(V6Error::Busy(_))), "{refused:?}");
     assert_eq!(front.rig.machine.current().attempt, 1);
     {
-      let clients = front.core.clients();
+      let clients = front.core.api.clients();
       assert_eq!(clients.owner, Some(UID + 1));
       assert_eq!(clients.controller, Some((OTHER.to_string(), 1)));
       assert_eq!(clients.watched.as_deref(), Some(OTHER));
-      assert_eq!(clients.recipients(Interface::V5), [OTHER]);
+      assert_eq!(front.core.listeners().recipients(clients.owner, Interface::V5), [OTHER]);
     }
 
     front.rig.step(Step::Fail(FailureKind::Network));
     front.ended().await;
     front.v5.connect(msg.header(), v5_connect(|req| req)).await.unwrap();
     assert_eq!(front.rig.machine.current().attempt, 2);
-    let clients = front.core.clients();
+    let clients = front.core.api.clients();
     assert_eq!(clients.owner, Some(UID));
     assert_eq!(clients.controller, Some((SENDER.to_string(), 2)));
-    assert_eq!(clients.recipients(Interface::V5), [SENDER]);
+    assert_eq!(
+      front.core.listeners().recipients(clients.owner, Interface::V5),
+      [SENDER]
+    );
   });
 }
 
@@ -665,7 +693,7 @@ fn a_connect_runs_on_the_checked_request_with_the_callers_uid() {
     let request = v5_connect(|req| req.with_hip(true).with_csd_uid(0));
     front.v5.connect(msg.header(), request).await.unwrap();
     signed_in(1).await;
-    assert_eq!(front.core.clients().controller, Some((SENDER.to_string(), 1)));
+    assert_eq!(front.core.api.clients().controller, Some((SENDER.to_string(), 1)));
     assert!(front.rig.machine.busy());
     front.v5.disconnect(msg.header()).await.unwrap();
     front.ended().await;
@@ -715,7 +743,10 @@ fn a_v5_connect_right_after_a_disconnect_starts_once_the_teardown_ends() {
         (attempt + 1, "authenticating"),
         "cookie {cookie}"
       );
-      assert_eq!(front.core.clients().controller, Some((SENDER.to_string(), attempt + 1)));
+      assert_eq!(
+        front.core.api.clients().controller,
+        Some((SENDER.to_string(), attempt + 1))
+      );
       let history = front.rig.machine.history();
       let ended = history.iter().position(|state| {
         state.attempt == attempt
@@ -766,7 +797,7 @@ fn a_tunnel_still_tearing_down_keeps_other_users_out_and_the_service_up() {
     front.as_uid(Some(UID));
     front.v5.connect_auth(msg.header(), v5_sign_in()).await.unwrap();
     assert_eq!(front.rig.machine.current().attempt, 2);
-    assert_eq!(front.core.clients().owner, Some(UID));
+    assert_eq!(front.core.api.clients().owner, Some(UID));
   });
 }
 
@@ -824,7 +855,7 @@ fn v5_requests_with_a_nul_or_a_script_outside_the_allowed_directories_start_noth
       .await;
     assert!(matches!(result, Err(zbus::fdo::Error::InvalidArgs(_))), "{result:?}");
     assert_eq!(front.rig.machine.current().attempt, 0);
-    assert!(front.core.clients().controller.is_none());
+    assert!(front.core.api.clients().controller.is_none());
   });
 }
 
@@ -1525,7 +1556,7 @@ fn r9_v5_and_v6_clients_share_one_attempt() {
     for json in &v6_seen {
       let _: ServiceState = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
     }
-    assert!(core.clients().watched.is_none());
+    assert!(core.api.clients().watched.is_none());
   });
 }
 

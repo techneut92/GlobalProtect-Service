@@ -17,7 +17,6 @@ use std::thread;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use gp_protocol::v5;
 use gp_protocol::{
   AuthCredential, AuthPrompt, AuthStep, ClientOs as WireOs, ConnectAuthRequest, Failure, FailureKind,
   Gateway as WireGateway, GatewayMode, GatewayTry, ProbeReply, SamlMethod, SavedSignIn, Secret, SessionInfo, SignInUse,
@@ -25,7 +24,7 @@ use gp_protocol::{
 };
 use gpapi::auth::SamlAuthData;
 use gpapi::credential::{AuthCookieCredential, Credential, EMPTY_PORTAL_COOKIE, PasswordCredential};
-use gpapi::error::{ProxyError, ServerTlsErrorKind, TokenError};
+use gpapi::error::{ProxyError, TokenError};
 use gpapi::gateway::{Gateway, GatewayLogin, GatewayLoginContext, GatewaySelection, gateway_login};
 use gpapi::gp_params::{ClientOs, GpParams};
 use gpapi::portal::{
@@ -35,25 +34,26 @@ use gpapi::portal::{
 use gpapi::utils::host_utils;
 use log::{info, warn};
 use tokio::sync::oneshot;
-use tunnel_types::Proxy;
 use tunnel_types::settings_file::{Anchor, ChosenProxy};
 
+use crate::api::Probing;
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
+use crate::caller::Caller;
 use crate::client_identity::{ClientIdentity, RefusedPin};
-use crate::compat_v5;
-use crate::dbus::Probing;
 use crate::failure;
 use crate::gateway_sessions::Ticket;
-use crate::guard::{Caller, Vetted};
+use crate::guard::Vetted;
 use crate::proxy;
 use crate::session_runtime::SessionRuntime;
 use crate::vpn_task::{TunnelSession, TunnelSpec};
 
-/// How long a v5 probe may take, so neither a server that never answers nor
-/// a token that stops responding keeps the call or another user's connect
-/// waiting.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a v6 probe may take, within the D-Bus call timeout.
+#[cfg(unix)]
+mod probe_v5;
+
+#[cfg(unix)]
+pub(crate) use probe_v5::probe;
+
+/// How long a v6 probe may take, within the time limit of the caller.
 const PROBE_LIMIT: Duration = Duration::from_secs(20);
 /// The probe threads that may run at once, ones stuck in a token call past
 /// their limit included.
@@ -101,41 +101,12 @@ pub(crate) trait ProbeFailed: Send + 'static {
   fn probe_failed(kind: FailureKind, message: String, server: &str) -> Self;
 }
 
-impl ProbeFailed for v5::ProbeReply {
-  fn probe_failed(_kind: FailureKind, message: String, _server: &str) -> Self {
-    v5::ProbeReply::Error {
-      message,
-      cert_needed: false,
-    }
-  }
-}
-
 impl ProbeFailed for ProbeReply {
   fn probe_failed(kind: FailureKind, message: String, server: &str) -> Self {
     ProbeReply::Error {
       failure: failure::of(kind, &message, Some(server)),
     }
   }
-}
-
-/// The v5 `Probe`: the 1.6.1 prelogin, within [`PROBE_TIMEOUT`]. `probing`
-/// goes with the probe's thread, which a blocking token call can keep past
-/// the reply.
-pub(crate) async fn probe(req: v5::ProbeRequest, vetted: Vetted, settings: Anchor, probing: Probing) -> v5::ProbeReply {
-  let server = req.server.clone();
-  probe_within(&PROBES, PROBE_TIMEOUT, &server, probing, move || async move {
-    match proxy::choose(&settings, None) {
-      Ok(proxy) => v5_prelogin_reply(&req, &vetted, proxy.map(|chosen| chosen.proxy)).await,
-      Err(failure) => {
-        warn!("Refused a probe of {}: {}", req.server, failure.detail);
-        v5::ProbeReply::Error {
-          message: failure.detail,
-          cert_needed: false,
-        }
-      }
-    }
-  })
-  .await
 }
 
 /// The v6 `Probe` of a checked target, within [`PROBE_LIMIT`].
@@ -228,48 +199,6 @@ fn overdue<R: ProbeFailed>(server: &str, limit: Duration) -> R {
     ),
     server,
   )
-}
-
-/// The 1.6.1 prelogin parameters of a v5 request.
-fn v5_params(vetted: &Vetted, req: &v5::ProbeRequest, proxy: Option<Proxy>) -> GpParams {
-  let mut builder = GpParams::builder();
-  if let Some(user_agent) = req.user_agent.as_deref() {
-    builder.user_agent(user_agent);
-  }
-  if let Some(os) = &req.os {
-    builder.client_os(compat_v5::client_os(os));
-  }
-  builder
-    .os_version(req.os_version.clone())
-    .ignore_tls_errors(vetted.ignore_tls_errors)
-    .certificate(vetted.certificate_arg())
-    .sslkey(vetted.sslkey_arg())
-    .key_password(req.key_password.clone())
-    .pkcs11_user(vetted.uid)
-    .is_gateway(req.as_gateway)
-    .proxy(proxy);
-  builder.build()
-}
-
-async fn v5_prelogin_reply(req: &v5::ProbeRequest, vetted: &Vetted, proxy: Option<Proxy>) -> v5::ProbeReply {
-  match prelogin(&req.server, &v5_params(vetted, req, proxy)).await {
-    Ok(Prelogin::Saml(saml)) => v5::ProbeReply::Saml {
-      saml_request: saml.saml_request().to_string(),
-      supports_browser: saml.support_default_browser(),
-    },
-    Ok(Prelogin::Standard(standard)) => v5::ProbeReply::Standard {
-      username_label: standard.label_username().to_string(),
-      password_label: standard.label_password().to_string(),
-    },
-    Err(err) => {
-      let message = err.to_string();
-      let cert_needed = match ServerTlsErrorKind::from_error(&err) {
-        Some(kind) => kind == ServerTlsErrorKind::ClientCertificateRequired,
-        None => message.to_lowercase().contains("certificate"),
-      };
-      v5::ProbeReply::Error { message, cert_needed }
-    }
-  }
 }
 
 /// What the server of a v6 target asks for, from a prelogin in the target's
@@ -1349,12 +1278,13 @@ mod tests {
   use std::time::Instant;
 
   use gp_protocol::{
-    AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, SecretBytes,
-    ServiceState, SessionWarning, TunnelEngine, TunnelOptions, TunnelRekey, VpnState,
+    AuthPromptKind, ClientCertificate, DisconnectReason, Extension, IpPreference, PromptAnswer, ServiceState,
+    SessionWarning, TunnelEngine, TunnelOptions, TunnelRekey, VpnState,
   };
   use gpapi::error::TokenErrorKind;
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
-  use tokio::net::TcpSocket;
+  use gpapi::utils::cng::{Code, FakeCard, client_cert_resolver};
+  use rustls::client::ResolvesClientCert;
   use tokio::sync::mpsc;
   use tunnel_types::{ConnectEnd, RekeyPolicy};
 
@@ -1384,15 +1314,15 @@ mod tests {
       .unwrap()
   }
 
-  fn v5_error(message: &str) -> v5::ProbeReply {
-    v5::ProbeReply::Error {
-      message: message.to_string(),
-      cert_needed: false,
+  /// The failure of a probe that a test ran in place of a real one.
+  fn probe_error(message: &str) -> ProbeReply {
+    ProbeReply::Error {
+      failure: failure::of(FailureKind::Internal, message, None),
     }
   }
 
-  fn timed_out(reply: &v5::ProbeReply) -> bool {
-    matches!(reply, v5::ProbeReply::Error { message, cert_needed: false } if message.contains("did not finish"))
+  fn says(reply: &ProbeReply, message: &str) -> bool {
+    matches!(reply, ProbeReply::Error { failure } if failure.detail.contains(message))
   }
 
   fn wait_until(done: impl Fn() -> bool, why: &str) {
@@ -1408,45 +1338,26 @@ mod tests {
     static SLOTS: ProbeSlots = ProbeSlots::new(1);
     let limit = Duration::from_millis(300);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    let req = v5::ProbeRequest {
-      server: format!("127.0.0.1:{}", silent.local_addr().unwrap().port()),
-      as_gateway: true,
-      certificate: None,
-      sslkey: None,
-      key_password: None,
-      ignore_tls_errors: false,
-      os: None,
-      os_version: None,
-      user_agent: None,
-    };
-    let vetted = Vetted {
-      certificate: None,
-      sslkey: None,
-      vpnc_script: None,
-      csd_wrapper: None,
-      uid: 4242,
-      ignore_tls_errors: false,
-    };
-    let server = req.server.clone();
+    let server = format!("127.0.0.1:{}", silent.local_addr().unwrap().port());
+    let target = sign_in(&server, GatewayMode::Ask).target;
     let held = Arc::new(());
     let in_thread = Arc::clone(&held);
 
     let started = Instant::now();
     let reply = current_thread().block_on(probe_within(&SLOTS, limit, &server, in_thread, move || async move {
-      v5_prelogin_reply(&req, &vetted, None).await
+      prelogin_reply(&target, Caller::fake(4242), None).await
     }));
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(timed_out(&reply), "{reply:?}");
+    assert!(says(&reply, "did not finish"), "{reply:?}");
 
     wait_until(
       || SLOTS.running.load(Ordering::Acquire) == 0 && Arc::strong_count(&held) == 1,
       "the stopped probe kept its slot",
     );
-    let next = current_thread().block_on(probe_within(&SLOTS, limit, &server, (), || async { v5_error("ran") }));
-    assert!(
-      matches!(&next, v5::ProbeReply::Error { message, .. } if message == "ran"),
-      "{next:?}"
-    );
+    let next = current_thread().block_on(probe_within(&SLOTS, limit, &server, (), || async {
+      probe_error("ran")
+    }));
+    assert!(says(&next, "ran"), "{next:?}");
     drop(silent);
   }
 
@@ -1460,7 +1371,7 @@ mod tests {
     // Like a C_Login on a hung pcscd: a call that blocks its thread.
     let blocked = move || async move {
       let _ = stuck.recv();
-      v5_error("released")
+      probe_error("released")
     };
 
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -1471,7 +1382,7 @@ mod tests {
     let reply = reply_rx
       .recv_timeout(Duration::from_secs(5))
       .expect("the probe outlasted its time limit");
-    assert!(timed_out(&reply), "{reply:?}");
+    assert!(says(&reply, "did not finish"), "{reply:?}");
 
     thread::sleep(limit);
     assert_eq!(Arc::strong_count(&held), 2, "the stuck probe let go of what it holds");
@@ -1482,10 +1393,7 @@ mod tests {
       (),
       || -> std::future::Ready<ProbeReply> { unreachable!("a probe ran beyond the limit") },
     ));
-    assert!(
-      matches!(&refused, ProbeReply::Error { failure } if failure.detail.contains("Too many")),
-      "{refused:?}"
-    );
+    assert!(says(&refused, "Too many"), "{refused:?}");
 
     drop(release);
     wait_until(
@@ -1650,14 +1558,10 @@ mod tests {
     )
   }
 
-  /// The address of a port nothing listens on. It stays bound, or the server of
-  /// another test could get it.
+  /// The address of a port nothing listens on. The system hands this one to
+  /// nobody, where one that a test gives back soon belongs to another test.
   fn closed() -> String {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let address = socket.local_addr().unwrap();
-    std::mem::forget(socket);
-    format!("http://{address}")
+    "http://127.0.0.1:1".to_string()
   }
 
   /// The certificate and key the TLS gateway presents, and the
@@ -1750,7 +1654,7 @@ mod tests {
     AttemptInput {
       request: Request::SignIn(Box::new(request)),
       flags: AttemptFlags { v5 },
-      caller: Caller { uid: 4242 },
+      caller: Caller::fake(4242),
     }
   }
 
@@ -1777,6 +1681,7 @@ mod tests {
   struct Rig {
     machine: Machine,
     events: Events,
+    #[cfg_attr(windows, expect(dead_code, reason = "a test with a settings file reads it"))]
     log: SharedLog,
   }
 
@@ -2577,7 +2482,7 @@ mod tests {
         _ => Answer::Refused,
       });
       let target = sign_in(&gateway.url, GatewayMode::Ask).target;
-      let client = Arc::new(Client::new(&target, false, Caller { uid: CALLER }, None).unwrap());
+      let client = Arc::new(Client::new(&target, false, Caller::fake(CALLER), None).unwrap());
       let cookie = |name: &str| format!("authcookie={name}&user=alice&portal=vpn.example.com");
       Ticket::issued(&gateway.url, cookie("UNUSED"), Arc::clone(&client))
         .logout()
@@ -2605,7 +2510,7 @@ mod tests {
   fn a_client_without_a_version_sends_the_official_one_of_its_os() {
     let mut target = fake::request().target;
     target.client_certificate = None;
-    let caller = Caller { uid: 4242 };
+    let caller = Caller::fake(4242);
     for (wire, os) in [
       (WireOs::Linux, ClientOs::Linux),
       (WireOs::Windows, ClientOs::Windows),
@@ -2638,7 +2543,7 @@ mod tests {
       });
       let mut target = sign_in(&portal.url, GatewayMode::Ask).target;
       target.sso = SsoMode::External;
-      let caller = Caller { uid: 4242 };
+      let caller = Caller::fake(4242);
       assert_eq!(
         prelogin_reply(&target, caller, None).await,
         ProbeReply::Prompt {
@@ -2670,7 +2575,7 @@ mod tests {
     request.target.client_certificate = Some(certificate);
     request.target.profile.os_version = Some("Fedora 44".to_string());
     request.tunnel = tunnel;
-    let session = GatewaySession::of_request(&request, Caller { uid: CALLER }, "gw1.example.com", "GW-COOKIE");
+    let session = GatewaySession::of_request(&request, Caller::fake(CALLER), "gw1.example.com", "GW-COOKIE");
     (input(request, false), session)
   }
 
@@ -2708,11 +2613,11 @@ mod tests {
     );
     assert_eq!(spec.vetted.csd_wrapper, None);
     assert_eq!(spec.vetted.vpnc_script.as_deref(), Some(SCRIPT));
-    assert_eq!(
-      spec.vetted.certificate_arg().as_deref(),
-      Some("pkcs11:token=PIV;id=%01?pin-value=4711%26x")
-    );
-    assert_eq!(spec.vetted.sslkey_arg(), None);
+    let Some(crate::guard::Credential::Pkcs11(uri)) = &spec.vetted.certificate else {
+      panic!("{:?}", spec.vetted.certificate);
+    };
+    assert_eq!(uri, "pkcs11:token=PIV;id=%01?pin-value=4711%26x");
+    assert!(spec.vetted.sslkey.is_none());
     assert!(spec.key_password.is_none());
     assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
     assert!(spec.no_dtls && spec.hip && spec.disable_ipv6);
@@ -2735,8 +2640,11 @@ mod tests {
     assert!(!debug.contains("4711") && !debug.contains("GW-COOKIE"), "{debug}");
   }
 
+  #[cfg(unix)]
   #[test]
   fn a_certificate_file_reaches_the_tunnel_as_a_sealed_memfd() {
+    use gp_protocol::SecretBytes;
+
     let certificate = ClientCertificate::File {
       certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
       key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
@@ -2787,7 +2695,7 @@ mod tests {
         tunnel: Box::new(spec),
       },
       flags: AttemptFlags { v5: true },
-      caller: Caller { uid: CALLER },
+      caller: Caller::fake(CALLER),
     };
     let session = GatewaySession::given("gw1.example.com", "authcookie=GIVEN&user=alice", None);
     let spec = session.tunnel_spec(&connect).unwrap();
@@ -3094,28 +3002,48 @@ mod tests {
       (TokenErrorKind::PinLocked, FailureKind::PinLocked),
       (TokenErrorKind::PinRejected, FailureKind::PinRejected),
     ] {
-      runtime().block_on(async {
-        let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
-        let portal = portal(&[&first.url, &second.url]);
-        let tunnels = demanding(gp_testgw::Setup::tls_only());
-        let card = Card::refusing_after(0, refusal);
-        let resolver = card.resolver();
-        let native = Native::to(&tunnels, move |_, hooks| {
-          hooks.client_cert = Some(Arc::clone(&resolver));
-        });
-        let built = Arc::clone(&native.built);
-        let joined = joined_on(native);
-        let mut request = sign_in(&portal.url, GatewayMode::Auto);
-        request.tunnel.vpnc_script = Some("/bin/sh".into());
-        joined.rig.machine.begin(input(request, false)).unwrap();
-        let failure = joined.rig.failure().await;
-        assert_eq!(failure.kind, kind, "{}", failure.detail);
-        assert_eq!((card.asked(), built.load(Ordering::SeqCst)), (1, 1));
-        let logouts = first.requested(LOGOUT, 1).await;
-        assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
-        assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
-      });
+      let card = Card::refusing_after(0, refusal);
+      refused_in_automatic_mode(card.resolver(), kind);
+      assert_eq!(card.asked(), 1);
     }
+    // The same with a card in the calls of Windows, whose first signature shows
+    // that the PIN is wrong.
+    for (code, kind) in [
+      (Code::WRONG_CHV, FailureKind::PinIncorrect),
+      (Code::CHV_BLOCKED, FailureKind::PinLocked),
+      (Code::SILENT_CONTEXT, FailureKind::PinRejected),
+    ] {
+      let card = FakeCard::new();
+      card.card().sign_gives.push_back(code);
+      let resolver = client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN).unwrap();
+      refused_in_automatic_mode(resolver, kind);
+      let card = card.card();
+      assert_eq!((card.pins_given, card.asked), (1, 1), "{code}");
+    }
+  }
+
+  /// An attempt in automatic mode whose first tunnel ends with `kind`, since the
+  /// card of `resolver` refuses its PIN.
+  fn refused_in_automatic_mode(resolver: Arc<dyn ResolvesClientCert>, kind: FailureKind) {
+    runtime().block_on(async {
+      let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+      let portal = portal(&[&first.url, &second.url]);
+      let tunnels = demanding(gp_testgw::Setup::tls_only());
+      let native = Native::to(&tunnels, move |_, hooks| {
+        hooks.client_cert = Some(Arc::clone(&resolver));
+      });
+      let built = Arc::clone(&native.built);
+      let joined = joined_on(native);
+      let mut request = sign_in(&portal.url, GatewayMode::Auto);
+      request.tunnel.vpnc_script = Some("/bin/sh".into());
+      joined.rig.machine.begin(input(request, false)).unwrap();
+      let failure = joined.rig.failure().await;
+      assert_eq!(failure.kind, kind, "{}", failure.detail);
+      assert_eq!(built.load(Ordering::SeqCst), 1);
+      let logouts = first.requested(LOGOUT, 1).await;
+      assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
+      assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
+    });
   }
 
   /// `request` with the client certificate on `card`.
@@ -3219,7 +3147,7 @@ mod tests {
       let card = TestCard::insert();
       let gateway = gateway("COOKIE-1");
       let target = with_card(sign_in(&gateway.url, GatewayMode::Ask), &card).target;
-      let client = Arc::new(Client::new(&target, false, Caller { uid: CALLER }, None).unwrap());
+      let client = Arc::new(Client::new(&target, false, Caller::fake(CALLER), None).unwrap());
       let issued = || Ticket::issued(&gateway.url, "authcookie=DROPPED".into(), Arc::clone(&client));
       drop(issued());
       gateway.requested(LOGOUT, 1).await;
@@ -3309,18 +3237,23 @@ mod tests {
 
   /// The same path for GP Client 1.6.1's `ConnectAuth`, converted at the
   /// protocol 5 edge.
+  #[cfg(unix)]
   #[test]
   fn a_protocol_5_sign_in_runs_its_tunnel_on_the_same_path() {
+    use gp_protocol::v5;
+
+    use crate::compat_v5;
+
     runtime().block_on(async {
       let gateway = tls_gateway("V5-COOKIE");
       let portal = portal(&[&gateway.url]);
       let joined = joined();
-      let mut v5_request = crate::compat_v5::tests::v5_request(v5::AuthCredential::Password {
+      let mut v5_request = compat_v5::tests::v5_request(v5::AuthCredential::Password {
         username: "alice".to_string(),
         password: "hunter2-pw".to_string(),
       });
       v5_request.server = portal.url.clone();
-      let caller = Caller { uid: 4242 };
+      let caller = Caller::fake(4242);
       let vetted = Vetted::connect_auth(&v5_request, caller).unwrap();
       let (converted, flags) = compat_v5::request(&v5_request, &vetted).unwrap();
       let attempt = AttemptInput {

@@ -31,7 +31,11 @@ use rustls::{
 };
 use tunnel_types::cannot_serve;
 
-use crate::support::{CODE_INVALID, CODE_IO, Run, Script, Seen, limits, quick, wait};
+#[cfg(unix)]
+use crate::support::Script;
+use crate::support::{
+  CODE_INVALID, CODE_IO, CODE_NOT_SUPPORTED, CODE_PIN_REFUSED, Run, Seen, idle_wrapper, limits, quick, wait,
+};
 
 /// What a token does before its signature number `n`, counted from 0.
 type Before = Arc<dyn Fn(usize) -> Result<(), Error> + Send + Sync>;
@@ -217,7 +221,7 @@ fn a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason() {
       continue;
     }
     let ended = run.ended();
-    assert_eq!(ended.end, ConnectEnd::Exited(-libc::EOPNOTSUPP));
+    assert_eq!(ended.end, CODE_NOT_SUPPORTED);
     let reason = ended.tunnel.unsupported().unwrap();
     let line = cannot_serve("this gateway", &reason);
     assert!(ended.has(Level::Warn, &line), "{:#?}", ended.lines);
@@ -287,7 +291,7 @@ fn a_client_key_without_a_scheme_says_so() {
     hooks.client_cert = Some(Token::with(false, |_| Ok(())).0);
   });
   let ended = run.ended();
-  assert_eq!(ended.end, ConnectEnd::Exited(-libc::EOPNOTSUPP));
+  assert_eq!(ended.end, CODE_NOT_SUPPORTED);
   let reason = "client key: ECDSA is not supported";
   assert_eq!(ended.tunnel.unsupported().as_deref(), Some(reason));
   assert!(gateway.records().connections.is_empty());
@@ -304,7 +308,7 @@ fn a_client_key_without_a_scheme_says_so() {
   });
   let run = Run::start(&gateway, |_, hooks| hooks.client_cert = Some(Token::working()));
   let ended = run.ended();
-  assert_eq!(ended.end, ConnectEnd::Exited(-libc::EOPNOTSUPP));
+  assert_eq!(ended.end, CODE_NOT_SUPPORTED);
   let reason = "client key: no signature scheme the gateway accepts";
   assert_eq!(ended.tunnel.unsupported().as_deref(), Some(reason));
 }
@@ -361,7 +365,7 @@ fn a_pin_refused_while_the_token_opens_is_never_tried_again() {
   let broken: Failing = || TokenError::new(TokenErrorKind::TokenError, "C_Login failed");
   let pin = Some(TokenErrorKind::PinIncorrect);
   for (error, end, pin, asks) in [
-    (refused, ConnectEnd::Exited(-libc::EKEYREJECTED), pin, 1),
+    (refused, CODE_PIN_REFUSED, pin, 1),
     // This one can work the next time.
     (broken, CODE_INVALID, None, 2),
   ] {
@@ -390,7 +394,7 @@ fn a_pin_refused_while_the_token_opens_is_never_tried_again() {
 /// A card locks after a few wrong PINs.
 #[test]
 fn a_refused_pin_is_never_tried_again() {
-  let refused = ConnectEnd::Exited(-libc::EKEYREJECTED);
+  let refused = CODE_PIN_REFUSED;
   // At the first setup, also by another attempt of the same tunnel.
   let gateway = demanding(Setup::tls_only());
   let (identity, calls) = Token::identity(|_| Err(pin_refused()));
@@ -406,11 +410,10 @@ fn a_refused_pin_is_never_tried_again() {
   assert_eq!(gateway.records().connections.len(), 1);
 
   // At a reconnect, and beside the tunnel, which goes on without the check.
-  let wrapper = Script::new("echo report");
   let gateway = demanding(Setup::tls_only());
   let (identity, calls) = Token::identity(|call| if call == 0 { Ok(()) } else { Err(pin_refused()) });
   let run = Run::start(&gateway, |spec, hooks| {
-    spec.hip = Some(wrapper.hip());
+    spec.hip = Some(idle_wrapper());
     spec.hip_interval = Duration::from_millis(50);
     hooks.client_cert = Some(identity);
     hooks.limits = limits(quick);
@@ -435,7 +438,7 @@ fn a_pin_refused_beside_the_tunnel_ends_its_next_handshake_without_a_signature()
   for (kind, end, refused, signatures) in [
     (
       TokenErrorKind::PinLocked,
-      ConnectEnd::Exited(-libc::EKEYREJECTED),
+      CODE_PIN_REFUSED,
       Some(TokenErrorKind::PinLocked),
       1,
     ),
@@ -483,9 +486,8 @@ fn a_handshake_that_blocks_in_the_signer_does_not_stop_the_tunnel() {
         Ok(())
       }
     });
-    let wrapper = Script::new("echo report");
     let run = Run::start(&gateway, |spec, hooks| {
-      spec.hip = Some(wrapper.hip());
+      spec.hip = Some(idle_wrapper());
       spec.hip_interval = Duration::from_millis(200);
       hooks.client_cert = Some(identity);
     });
@@ -588,7 +590,9 @@ fn a_slow_signer_during_a_dead_peer_delays_only_the_reconnect() {
   });
 }
 
-/// The same as with the gate above, on a clock.
+/// The same as with the gate above, on a clock. Its wrapper writes a report,
+/// which Windows does not have yet.
+#[cfg(unix)]
 #[test]
 #[ignore = "real time: a signer and a HIP wrapper of 3 s each"]
 fn a_slow_signer_and_a_slow_wrapper_leave_no_gap() {

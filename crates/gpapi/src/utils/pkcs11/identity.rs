@@ -227,7 +227,7 @@ fn modulus(certificate: &X509Ref) -> Option<Vec<u8>> {
 
 /// The kind of a key of `key_type` whose public half is in `certificate`, or
 /// the name of a kind that the signer cannot use.
-fn kind(key_type: KeyType, certificate: Option<&X509Ref>) -> Result<KeyKind, String> {
+pub(in crate::utils) fn kind(key_type: KeyType, certificate: Option<&X509Ref>) -> Result<KeyKind, String> {
   let public = certificate.and_then(|certificate| certificate.public_key().ok());
   if key_type == KeyType::RSA {
     let modulus = public.and_then(|key| key.rsa().ok()).map(|key| key.size() as usize);
@@ -264,7 +264,7 @@ pub(crate) fn issued(authority: &X509Ref, certificate: &X509Ref) -> bool {
 /// The certificates that lead from `leaf` towards its root, for a server that
 /// knows only the root. The root itself is left out: a server that does not
 /// have it gains nothing from it.
-fn issuers(leaf: &X509Ref, find: impl Fn(&X509Ref) -> Option<X509>) -> Vec<X509> {
+pub(in crate::utils) fn issuers(leaf: &X509Ref, find: impl Fn(&X509Ref) -> Option<X509>) -> Vec<X509> {
   let mut chain: Vec<X509> = Vec::new();
   loop {
     let last = chain.last().map_or(leaf, |last| last.as_ref());

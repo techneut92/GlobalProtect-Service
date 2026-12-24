@@ -264,7 +264,23 @@ fn rekey(value: &str) -> Result<RekeyPolicy, &'static str> {
     .ok_or("rekey is on-loss, gateway, lifetime, off or a number of seconds from 60 to 86400")
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+  use super::*;
+
+  #[test]
+  fn windows_has_the_defaults_and_nothing_to_warn_about() {
+    assert_eq!(read(&Anchor::system()), (EngineSettings::default(), Vec::new()));
+    assert_eq!(
+      ChosenProxy::choose(&Anchor::system(), None, false),
+      Ok((None, Vec::new()))
+    );
+  }
+}
+
+// The file is read on Unix only, and these tests make one with its modes and
+// links.
+#[cfg(all(test, unix))]
 mod tests {
   use std::{
     fs::{self, File},

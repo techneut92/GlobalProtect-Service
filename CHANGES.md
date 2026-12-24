@@ -1402,6 +1402,219 @@ asks for openconnect gets it too, with a warning:
   longer on p11-kit and the C libraries of openconnect. The builds, the images,
   the workflows and `flake.nix` lose what only openconnect and libxml2 needed.
 
+## 2026-12-23 to 2026-12-24: The first parts on Windows
+
+- **`crates/tunnel-types`:** builds on Windows. `windows/trusted_file.rs` (new):
+  there is no settings file for the machine.
+- **`crates/gpapi`:** every connection of the sign-in is TLS of rustls on Windows,
+  with the certificates that Windows trusts, and takes no proxy of the Windows
+  settings. A client certificate in a file works with RSA, P-256, P-384 and
+  Ed25519 keys there, not with P-521. OpenSSL, which reads the files, is built
+  from source for Windows. A PKCS#11 module is only taken from the full path in
+  `GP_PKCS11_MODULE`. Two differences with Linux: a server certificate has to
+  have its name as a subjectAltName and may not be that of a CA, and the tunnel
+  gets no certificate to compare with behind a SOCKS5 proxy either.
+  `utils/cng.rs` (new) signs with a key on a smart card through CNG of Windows,
+  with the failures and the rule for the PIN that `utils/pkcs11` has. They share
+  the choice of the scheme, the encoding of a signature and the trial of PSS.
+  Every call to a card, to close its key too, is made by one thread. A card that
+  went with its reader is a removed one. The PIN goes to the card with the first
+  signature, and not when the key is opened. Until a signature came of it the card
+  does not get it again, whatever Windows says went wrong.
+  `examples/card_trial` (new) is a trial for the owner of a card. It is never
+  part of a package.
+- **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
+  it runs on Windows too, as do the tests of `crates/gpst-core`. `timed.rs` (new):
+  there it looks before it reads, since Windows can lose what comes just as the
+  time of a read ends. The read still takes an error off the socket.
+  `examples/serve.rs` (new) runs the gateway on its own, on every system, with
+  all addresses and routes in 198.18.0.0/15. The records can keep only the last
+  packets, for a run of hours. A session can end at a given time.
+- **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
+  sends fragments only once the path is found to be smaller, and what TCP tells
+  of a path. In place of the vpnc-script, code of the process sets up the
+  network there: whoever makes the tunnel gives it a `Setup`, such as the
+  `Machine` of `gpst-windows`. The HIP report comes from code of the process
+  too: `HipWrapper` is a function there, with the arguments and the limits of the
+  program elsewhere. The tun device is an
+  adapter of `gpst-windows`, and has to have a name. The date in the log line
+  about a client certificate comes from the crate itself, on every system.
+  The tests in `tests` run on Windows too, but for those with a program that
+  writes the HIP report or takes the place of the device, or an interrupt of a
+  group of processes.
+  `tests/leaks.rs` counts handles and threads there.
+  A test in `tests/l3` closes the device before its packet can be answered, on
+  every system.
+- **`crates/gpst-windows`** (new) is for the network of Windows. `plan.rs` reads
+  from the environment of the vpnc-script what to set for a tunnel: the address,
+  the MTU, the routes, the DNS servers and the domains. A route or an IPv6 address
+  that cannot be used is left out, and the rest stays. `route.rs` chooses the way
+  to the gateway outside the tunnel, and tells whether that route is there. A
+  route that another program made does not count as an address of this machine.
+  `dns.rs` gives the values of the DNS settings and of the rules for names. Each
+  DNS server gets a route into the tunnel, and no names without a way there. One of
+  a family that the tunnel does not have is left out, and so is an address as a
+  domain.
+  `machine.rs` sets the address, the MTU and the routes with IP Helper (`net.rs`),
+  then the DNS settings (`net/dns.rs`), and takes them back. The rules for names
+  lie in volatile keys of the registry with fixed names, so that a restart, the
+  next start or an uninstaller removes them, also when the journal does not open.
+  There are none where a policy makes
+  Windows ignore them. The tests that change the DNS wait for the owner of a
+  machine. `journal.rs` names the routes outside the tunnel in a file before they
+  are made, so that the next start can take back what a process that
+  died left. After a change of network an old one goes only when the one in its
+  place is there. When IPv6 fails on the adapter, its exclusions are not made
+  either. A test can only change 198.18.0.0/15, on an adapter with a fixed name.
+  `wintun.rs` makes a tun adapter with the signed `wintun.dll` of version 0.14.1,
+  which lies beside the program and not in the repository, and
+  `examples/adapter.rs` tries it alone. It also counts the packets that Wintun
+  leaves waiting, and says whether address and route outlive a new session.
+  That version of Wintun can miss the last of some packets, so its driver is woken
+  a moment later, with a packet that the system drops.
+  The file that is loaded is the one whose hash was checked, also when a link in
+  its path changes. The top of `wintun.rs` says what that DLL does to adapters
+  and drivers of other programs that use Wintun.
+  An adapter that is disabled or removed ends the tunnel, and its session stays
+  open: the DLL would close a handle that the driver has closed.
+  After a kill of the process Windows keeps the interface but not its device, so
+  the next adapter is made when the device is gone.
+  `crates/gpst/examples/console.rs` (new) runs a whole tunnel on that adapter,
+  against `serve` on the same machine and against nothing else.
+  `apps/gpservice/tests/shipped_features.rs` looks for test features in the
+  builds for Linux and for Windows, on either system.
+- **`apps/gpservice`:** `caller.rs` (new) is the user behind a call: a uid on
+  Linux, and on Windows a SID, with the rights of root for an elevated
+  administrator. `api.rs` (new) has the calls of protocol 6 and the rules on
+  who may do what, which were in `dbus/`. There remain D-Bus itself, polkit,
+  protocol 5 and the exit of a service that nobody uses.
+  The programs and files that a request names are in `guard/files.rs` and the
+  probe of protocol 5 in `auth_flow/probe_v5.rs` (both new), apart from what every
+  system has. The service builds on Windows without these, without D-Bus and with
+  protocol 6 only (`gpservice --protocol` prints `6 6`), but nothing can call it
+  there yet. It refuses a request that names a vpnc-script there
+  (`windows/files.rs`, new). One that asks for openconnect gets the native engine
+  and the warning, as on Linux. `windows/identity.rs` (new) tells which user is at
+  the other end of a named pipe, and refuses one that hides it.
+- **`apps/gpclient`:** builds on Windows with one command, `hip`
+  (`src/windows`), which prints the report of the machine. The template of the
+  report for other systems, whose Windows part is made up, is not in a build for
+  Windows, and a test looks for it in the program.
+- **`crates/hip-report`** (new) holds the report, its template and the readers of
+  the products, moved from `apps/gpclient` without a change in what they say:
+  `testdata` has the reports of before the move, and a test compares.
+  `gpclient hip` calls the crate and prints. `document.rs` writes the report of
+  a Windows machine from facts of which each is known or left out, and
+  `windows.rs` reads them: the Security Center, Defender, the firewall, BitLocker,
+  the domain and the adapters. Each source has a thread and 20 s, and a line in
+  the log when it does not answer; a single value that is missing has none. A
+  volume without a letter has the name that Windows gives it. Missing updates
+  are looked for ahead (`windows/updates.rs`). A search counts for two days, or
+  until the last look of Windows itself is a week old. A report without one does
+  not speak of them, and the log says so. The host ID is that of the session;
+  `gpclient hip` fills in that of a sign-in on this machine. New dependencies on
+  Windows are `wmi` and `windows`, both MIT or Apache-2.0.
+- The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`) are dependencies on
+  Unix only.
+- `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,
+  for a build that names it with `--config`.
+
+## 2026-12-24: Each call stays with its own connection attempt
+
+- **`apps/gpservice`:** no attempt starts for a connection that went away while
+  its request was checked, or before that, while polkit decided. `api.rs` knows
+  the connections that have a call running (`Connection`), until they are gone.
+  A disconnect, and a controller that goes away, end the attempt they were
+  allowed to end, by its number, and never one that started since. The state is
+  read under the same lock as the right to see it, and the counters by the
+  number of the attempt (`attempt.rs`).
+- **`apps/gpservice`, on Windows:** the log line about a refused certificate of a
+  gateway names the certificates of Windows (`vpn_task.rs`).
+
+## 2026-12-24: The service on Windows answers on a named pipe
+
+- **`crates/gpapi`, on Windows:** `shutdown_signal` ends its wait at Ctrl+Break
+  too, and when the window of the console is closed.
+- **`apps/gpservice`:** `api.rs` can refuse every new attempt at the end of the
+  service (`close`), and the code says which parts Windows does not use yet. On
+  Linux nothing changes.
+- **`apps/gpservice`, on Windows:** `gpservice --console --pipe NAME` runs the
+  service in a console (`cli.rs`). `windows/pipe.rs` serves the calls of `api.rs`
+  on that pipe, with the frames of `gp_protocol::pipe`. Windows tells who is at
+  the other end once the `Hello` was read (`windows/identity.rs`). The access
+  list lets no user add a pipe of the same name, and what one user or one pipe
+  may have open is limited. A pipe that the service ends is gone at once, also
+  when its client does not read. A client that is behind gets the end of an
+  attempt before the state of the next one, and one that said nothing yet does not
+  hold up the end of the service. The console refuses the name of the pipe of the
+  installed service, which does not exist yet. `zeroize` is a direct dependency
+  now.
+
+## 2026-12-24: The service on Windows gives each tunnel its network
+
+- **`crates/gpst-core`:** the time that the driver needs to create the device no
+  longer counts for the dead peer detection (`core/tun.rs`, `core/data.rs`). On
+  Windows it can be longer than the 20 s after which a silent gateway is gone.
+- **`crates/gpst-core`, on Windows:** the lines about the device and about what
+  sets up the network name no tun device and no vpnc-script, which Windows does
+  not have (`core/tun.rs`).
+- **`apps/gpservice`:** a tunnel can say why none can start on this machine now.
+  An attempt asks before the sign-in and again after it, and then ends as a tunnel
+  that failed (`Tunnel::refusal` in `attempt.rs`). On Linux there is never such a
+  reason.
+- **`crates/gpst-windows`:** `wintun::check` looks at the DLL without loading it.
+  `Machine::repair` tries again to take back what a tunnel left when none is up.
+- **`apps/gpservice`, on Windows:** `windows/network.rs` (new) is the network of
+  the tunnels, a `Machine` of `gpst-windows` with the name of its adapter. Who
+  starts the service chooses it before there is a pipe. A console gets one for
+  tests, on the adapter "GP Client Test" in 198.18.0.0/15, unless
+  `--real-network` says otherwise, and `--state` names the folder of its journal
+  (`cli.rs`). `windows/folder.rs` (new) makes the folders of the service in
+  `%ProgramData%\GP Client`, and refuses one that is a link, that somebody else
+  owns or that others can change. Before the engine reconnects after a wake-up,
+  the service gives the gateway its way outside the tunnel again, and without a
+  tunnel it takes back what one left (`vpn_task.rs`). The route that Linux keeps
+  for that is not there on Windows (`gateway_pin.rs`). `windows/other_vpn.rs`
+  (new) finds the adapter of another VPN that is up, by its type and by the names
+  of two drivers, and then the service does not connect. A test with a
+  real adapter runs only when it is asked for (`tests/console.rs`).
+- **`apps/gpservice`, on Windows:** the engine gets the HIP report of
+  `crates/hip-report` from this process, and no program runs for it (`native.rs`).
+
+## 2026-12-24: gpservice is a service of Windows
+
+- **`apps/gpservice`, on Windows:** the log has a number for a user, and no SID
+  (`caller.rs`, `windows/pipe.rs`). `crates/gpst/src/identity.rs` leaves out the
+  name in the client certificate there.
+- **`apps/gpservice`, on Windows:** `windows/service.rs` (new) is the service that
+  Windows starts, and the commands `install` and `uninstall`, with the crate
+  `windows-service`. Before it says that it runs, it has taken back what an earlier
+  one left and has its pipe. It stops at the order of Windows, also before a
+  shutdown, and a wake-up reconnects the tunnel. With `--test` all of it has other
+  names, and the network for tests (`cli.rs`, `windows/network.rs`,
+  `windows/folder.rs`).
+- **`apps/gpservice`, on Windows:** `windows/log_file.rs` (new) keeps the log of
+  the service. A panic goes to the log, without the secrets in it, in place of the
+  error stream (`cli.rs`). The console reads two words, to do what a wake-up does
+  and to panic. A message of more than one line has a mark before each line after
+  the first, and a long one is cut.
+- **`crates/gpapi`, `crates/gpst` and `apps/gpservice`, on Windows:** a client
+  certificate can be one on a smart card, as Windows lists it
+  (`utils/cng/card.rs`, new). The request names its key and brings the
+  certificates and the PIN. `guard.rs` checks them, and `gp_params.rs` and
+  `spec.rs` sign with the card. The signer refuses another PIN than the one that
+  signed before (`utils/cng.rs`). On other systems such a certificate is refused.
+- **`crates/gpapi`, on Windows:** `utils/reverse_dns.rs` (new) looks up the name of
+  an address for the internal host detection (`portal/config.rs`), with DNS and the
+  hosts file only. Other systems use the crate `dns-lookup` as before.
+- **`apps/gpservice`, on Windows:** the installed service looks for missing
+  updates at its start and once a day, for the HIP report (`windows/service.rs`).
+- **`apps/gpservice`, on Windows:** `gpservice uninstall` goes on when the service
+  is marked for deletion already, and leaves a folder that another user made in
+  the place of its own. Before the files are touched, it and `install` wait for the
+  process of the service also when that starts or stops already
+  (`windows/service.rs`, `windows/folder.rs`).
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

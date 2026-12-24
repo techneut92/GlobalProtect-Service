@@ -6,7 +6,6 @@
 use std::{
   io,
   net::SocketAddr,
-  os::fd::AsRawFd as _,
   sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,7 +16,6 @@ use gpst_core::{
   ConnId, Input, Packet, VerifyPolicy,
   codec::proxy::Refusal,
   core::{ConnError, NetError},
-  esp::PathInfo,
 };
 use log::debug;
 use tokio::{
@@ -31,7 +29,11 @@ use tokio::{
   task::{AbortHandle, spawn_blocking},
 };
 use tunnel_types::Proxy;
+#[cfg(unix)]
+use {gpst_core::esp::PathInfo, std::os::fd::AsRawFd as _};
 
+#[cfg(windows)]
+use crate::winsock::path_info;
 use crate::{
   proxy,
   tls::{Done, Handshake, Over, Tls, TlsSession},
@@ -457,6 +459,7 @@ pub async fn read(stream: &TcpStream) -> io::Result<Vec<u8>> {
 }
 
 /// What the kernel knows of the path.
+#[cfg(unix)]
 fn path_info(stream: &TcpStream) -> PathInfo {
   if let Some(info) = tcp_option::<libc::tcp_info>(stream, libc::TCP_INFO) {
     let mss = info.tcpi_rcv_mss.max(info.tcpi_snd_mss).max(info.tcpi_advmss);
@@ -472,6 +475,7 @@ fn path_info(stream: &TcpStream) -> PathInfo {
 }
 
 /// A TCP option of numbers alone, for which zeros are valid.
+#[cfg(unix)]
 fn tcp_option<T: Copy>(stream: &TcpStream, option: libc::c_int) -> Option<T> {
   // SAFETY: both callers ask for a plain C struct or number, and the kernel
   // writes at most `len` bytes into it.

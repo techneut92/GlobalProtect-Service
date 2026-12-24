@@ -292,7 +292,6 @@ pub(crate) mod tests {
   };
 
   use super::*;
-  use crate::guard::Caller;
 
   #[test]
   fn client_os_keeps_its_portal_name() {
@@ -463,7 +462,7 @@ pub(crate) mod tests {
       sslkey,
       vpnc_script: Some("/usr/libexec/vpnc-script".into()),
       csd_wrapper: None,
-      uid: Caller { uid: 4242 }.uid,
+      uid: 4242,
       ignore_tls_errors: true,
     }
   }

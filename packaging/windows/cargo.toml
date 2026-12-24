@@ -1,0 +1,6 @@
+# How the programs for Windows are built: cargo --config packaging/windows/cargo.toml build ...
+# It is not in .cargo, which the Makefile empties and fills for the packages of Linux.
+
+# The C runtime is part of the program, so that no Visual C++ package has to be installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

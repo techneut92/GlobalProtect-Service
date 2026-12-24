@@ -20,14 +20,39 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 socket2 = "0.6"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
-uzers.workspace = true
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+uzers.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+gpst-windows = { path = "../gpst-windows" }
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_System_IO",
+  "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 gpst = { path = ".", features = ["testing"] }
 gpapi = { path = "../gpapi", features = ["test-support"] }
 gp-testgw = { path = "../gp-testgw" }
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+gpst-windows = { path = "../gpst-windows", features = ["testing"] }
+hip-report = { path = "../hip-report" }
+tokio = { workspace = true, features = ["signal"] }
+windows-sys = { version = "0.101", features = [
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+] }
+
+[[example]]
+name = "console"
+test = true
 
 [[test]]
 name = "l3"

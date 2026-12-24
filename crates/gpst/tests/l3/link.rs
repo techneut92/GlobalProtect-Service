@@ -1,9 +1,8 @@
 //! The contract of a tunnel towards its owner.
 
-use std::{
-  fs,
-  time::{Duration, Instant},
-};
+#[cfg(unix)]
+use std::fs;
+use std::time::{Duration, Instant};
 
 use gp_testgw::{
   Answer, At, ConfigTemplate, Conns, Fault, Gateway, RequestKind, Setup, Suite, certs::HOST, device::ping, icmp::Echo,
@@ -11,7 +10,7 @@ use gp_testgw::{
 use gpst::{ConnectEnd, RekeyPolicy, Transport, Tunnel};
 use log::Level;
 
-use crate::support::{LONG, Run, Script, Seen, client, limits};
+use crate::support::{LONG, Run, Seen, client, idle_wrapper, limits};
 
 fn setup(suite: Option<Suite>) -> Setup {
   suite.map_or_else(Setup::tls_only, Setup::esp).strict()
@@ -281,10 +280,28 @@ fn an_empty_packet_from_the_device_hides_none_behind_it() {
 }
 
 /// The most memory this process has had, in KiB.
+#[cfg(unix)]
 fn most_memory() -> u64 {
   let status = fs::read_to_string("/proc/self/status").unwrap();
   let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
   line.trim().trim_end_matches(" kB").parse().unwrap()
+}
+
+/// The same, also what it never touched: Windows sets that aside as well.
+#[cfg(windows)]
+fn most_memory() -> u64 {
+  use windows_sys::Win32::System::{
+    ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+    Threading::GetCurrentProcess,
+  };
+
+  let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+  let mut memory = PROCESS_MEMORY_COUNTERS::default();
+  // SAFETY: the handle of this process is always valid, and the call writes no
+  // more than `size` bytes.
+  let told = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut memory, size) };
+  assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
+  memory.PeakPagefileUsage as u64 / 1024
 }
 
 #[test]
@@ -322,9 +339,8 @@ fn a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel() {
   let gateway = Gateway::start(setup.fault(Fault::TunnelNotRead {
     at: At::Config(1, Duration::from_millis(50)),
   }));
-  let wrapper = Script::new("echo report");
   let run = Run::start(&gateway, |spec, _| {
-    spec.hip = Some(wrapper.hip());
+    spec.hip = Some(idle_wrapper());
     spec.rekey = RekeyPolicy::Gateway;
   });
   run.up();
@@ -337,7 +353,13 @@ fn a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel() {
   let sent = |run: &Run| run.tunnel.statistics().unwrap().tx_packets;
   let (mut last, mut since) = (0, Instant::now());
   run.wait("the driver takes no more", || {
-    while run.device.send(&packet).is_ok() {}
+    // More than either of them holds. On Windows a full device takes them too,
+    // and drops them.
+    for _ in 0..1000 {
+      if run.device.send(&packet).is_err() {
+        break;
+      }
+    }
     if sent(&run) != last {
       (last, since) = (sent(&run), Instant::now());
     }
@@ -355,4 +377,19 @@ fn a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel() {
   run.wait_line("Tunnel re-established");
   run.wait("the device's packets go on", || (sent(&run) > last).then_some(()));
   run.disconnect();
+}
+
+/// The client asks nobody for a report then, and the tunnel comes up.
+#[test]
+fn a_report_that_nobody_can_write_is_not_sent_and_the_log_says_so() {
+  let gateway = Gateway::start(setup(None).fault(Fault::HipReportNeeded));
+  let run = Run::start(&gateway, |_, _| ());
+  run.up();
+  let ended = run.disconnect();
+  let line = "Gateway requested a HIP report, but HIP reporting is not configured. \
+              VPN connectivity may be disabled or limited without HIP report submission.";
+  assert!(ended.has(Level::Warn, line), "{:#?}", ended.lines);
+  let records = gateway.stop();
+  assert_eq!(records.count(RequestKind::HipCheck), 1);
+  assert_eq!(records.count(RequestKind::HipReport), 0);
 }

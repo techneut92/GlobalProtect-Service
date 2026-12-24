@@ -19,7 +19,7 @@ use log::Level;
 
 use crate::{
   signer::{Token, acceptor, gateway},
-  support::{Run, Script, limits, quick},
+  support::{Run, idle_wrapper, limits, quick},
 };
 
 /// Starts a client on the library of `on_a_token`.
@@ -106,10 +106,9 @@ fn the_background_connection_needs_the_sessions_key() {
         _ => &certificates.self_signed,
       })
     });
-    let wrapper = Script::new("echo report");
     let session = pin(&gateway.certificates().self_signed.cert);
     let run = Run::start(&gateway, |spec, hooks| {
-      spec.hip = Some(wrapper.hip());
+      spec.hip = Some(idle_wrapper());
       spec.hip_interval = Duration::from_millis(50);
       spec.peer_cert_pin = Some(session);
       hooks.client_cert = on_a_token.then(Token::working);

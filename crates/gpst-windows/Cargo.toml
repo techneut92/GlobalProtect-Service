@@ -1,0 +1,52 @@
+[package]
+name = "gpst-windows"
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipnet = "2.12"
+
+[target.'cfg(windows)'.dependencies]
+gpst-core = { path = "../gpst-core" }
+log.workspace = true
+sha2 = "0.11"
+tokio = { workspace = true, features = ["sync", "time"] }
+windows-registry = "0.101"
+windows-sys = { version = "0.101", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Services",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+# The tests of what is only for Windows run on every system.
+[dev-dependencies]
+gpst-core = { path = "../gpst-core" }
+gpst-windows = { path = ".", features = ["testing"] }
+log.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+env_logger.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }
+
+[[example]]
+name = "adapter"
+test = true
+
+[features]
+# An adapter without a driver. No shipped crate enables it.
+testing = ["windows-sys/Win32_Security"]
+
+[lints.rust]
+unsafe_code = "deny"

@@ -1,31 +1,43 @@
 //! The native GlobalProtect tunnel: the driver that gives `gpst-core` its
 //! sockets, threads, processes and clock.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 mod clock;
 mod conn;
 mod driver;
+#[cfg_attr(windows, path = "windows/hip.rs")]
 mod hip;
 mod hooks;
 mod identity;
+#[cfg(unix)]
 mod programs;
 mod proxy;
+#[cfg_attr(windows, path = "windows/script.rs")]
 mod script;
 mod shared;
 mod spec;
 mod tls;
+#[cfg_attr(windows, path = "windows/tun.rs")]
 mod tun;
 mod udp;
 mod verify;
+#[cfg(windows)]
+#[path = "windows/winsock.rs"]
+mod winsock;
 
 use std::{fmt, sync::Arc, time::Duration, time::Instant};
 
 #[cfg(feature = "testing")]
 pub use gpst_core::Limits;
+#[cfg(windows)]
+pub use gpst_core::core::{ScriptReason, ScriptStatus};
 pub use gpst_core::{ClientOs, IpFamily, core::EspCounts as EspCounters};
 #[cfg(feature = "testing")]
 pub use hooks::TestHooks;
+#[cfg(unix)]
 pub use programs::{csd_wrapper, find_csd_wrapper, find_vpnc_script, vpnc_script};
+#[cfg(windows)]
+pub use script::{Env, Setup};
 pub use spec::{ClientCert, HipWrapper, Network, Spec, SpecError};
 pub use tunnel_types::{
   Configuration, ConnectEnd, PeerCertRejection, Proxy, ProxyLogin, RekeyPolicy, Statistics, Transport, VpnSessionInfo,

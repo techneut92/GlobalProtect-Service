@@ -13,6 +13,7 @@ use gpapi::{
   logger,
   utils::openssl,
 };
+use hip_report::HipArgs;
 use log::info;
 use sysinfo::{Pid, System};
 use tempfile::NamedTempFile;
@@ -22,7 +23,7 @@ use tunnel_types::settings_file::Anchor;
 
 use crate::{
   GP_CLIENT_LOCK_FILE,
-  hip::{HipArgs, HipHandler},
+  hip::HipHandler,
   launch_gui::{LaunchGuiArgs, LaunchGuiHandler},
 };
 #[cfg(target_os = "linux")]

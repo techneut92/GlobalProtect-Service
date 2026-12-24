@@ -34,8 +34,8 @@ use rustls::{
   version::TLS12,
 };
 
-mod identity;
-mod signer;
+pub(super) mod identity;
+pub(super) mod signer;
 mod token;
 
 use identity::Wanted;
@@ -55,6 +55,7 @@ pub use fake::TestCard;
 
 /// Library directories searched for a PKCS#11 module, across common distros
 /// (Fedora/openSUSE multilib, Debian/Ubuntu/Arch multiarch, Alpine, /usr/local).
+#[cfg(not(windows))]
 const MODULE_DIRS: &[&str] = &[
   "/usr/lib64/pkcs11",
   "/usr/lib/pkcs11",
@@ -72,6 +73,7 @@ const MODULE_DIRS: &[&str] = &[
 /// resort: it aggregates *every* registered token including the system trust
 /// store, whose tokens can't satisfy a client-cert login and would derail slot
 /// selection when the URI names no token. Overridable via `GP_PKCS11_MODULE`.
+#[cfg(not(windows))]
 const MODULE_NAMES: &[&str] = &[
   "opensc-pkcs11.so", // PIV smart cards incl. YubiKey
   "libykcs11.so.2",   // YubiKey native PIV
@@ -137,7 +139,7 @@ impl TokenError {
 
   /// A key of the kind `algorithm` names, which the token or this signer
   /// cannot sign with.
-  fn unsupported_key(algorithm: String) -> Self {
+  pub(super) fn unsupported_key(algorithm: String) -> Self {
     Self {
       unsupported_key: Some(algorithm.clone()),
       ..Self::new(
@@ -323,6 +325,7 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
 }
 
 /// Locate a `name` (or any of `names`) under the known module directories.
+#[cfg(not(windows))]
 fn find_module_file(names: &[&str]) -> Option<String> {
   for name in names {
     for dir in MODULE_DIRS {
@@ -338,6 +341,7 @@ fn find_module_file(names: &[&str]) -> Option<String> {
 /// Resolve the PKCS#11 module: explicit `GP_PKCS11_MODULE` wins (an absolute
 /// path is used as-is, a bare filename is resolved against the search dirs),
 /// otherwise auto-detect a known module.
+#[cfg(not(windows))]
 fn module_path() -> Result<String> {
   if let Ok(m) = std::env::var("GP_PKCS11_MODULE") {
     if m.is_empty() {
@@ -358,6 +362,25 @@ fn module_path() -> Result<String> {
        GP_PKCS11_MODULE to your module path (e.g. libsofthsm2.so)"
     )
   })
+}
+
+/// The module that `GP_PKCS11_MODULE` names by its full path. A module is code
+/// that we run, and Windows looks for any other name in folders that every user
+/// can write: `/usr/lib` is one on the current drive.
+#[cfg(windows)]
+fn module_path() -> Result<String> {
+  full_path(std::env::var("GP_PKCS11_MODULE").unwrap_or_default())
+}
+
+#[cfg(windows)]
+fn full_path(module: String) -> Result<String> {
+  if std::path::Path::new(&module).is_absolute() {
+    Ok(module)
+  } else {
+    Err(anyhow!(
+      "no PKCS#11 module: GP_PKCS11_MODULE has to name one by its full path, with the drive"
+    ))
+  }
 }
 
 /// Is the token addressed by `cert_uri` currently present in a reader?
@@ -403,8 +426,8 @@ fn tokens(pkcs11: &Pkcs11) -> cryptoki::error::Result<Vec<(Slot, TokenId)>> {
 }
 
 #[derive(Debug)]
-struct StaticClientCertResolver {
-  certified: Arc<CertifiedKey>,
+pub(super) struct StaticClientCertResolver {
+  pub(super) certified: Arc<CertifiedKey>,
 }
 
 impl ResolvesClientCert for StaticClientCertResolver {
@@ -414,6 +437,21 @@ impl ResolvesClientCert for StaticClientCertResolver {
 
   fn has_certs(&self) -> bool {
     true
+  }
+}
+
+#[cfg(any(test, windows))]
+#[derive(Debug)]
+struct NoClientCert;
+
+#[cfg(any(test, windows))]
+impl ResolvesClientCert for NoClientCert {
+  fn resolve(&self, _root_hint_subjects: &[&[u8]], _sigschemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+    None
+  }
+
+  fn has_certs(&self) -> bool {
+    false
   }
 }
 
@@ -737,8 +775,16 @@ pub fn protocol_versions(identity: &dyn ResolvesClientCert) -> &'static [&'stati
 /// Build a rustls `ClientConfig` presenting `certified` as the client cert.
 /// Shared by the PKCS#11 and the Windows-exec signers.
 pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_errors: bool) -> Result<ClientConfig> {
-  let resolver = Arc::new(StaticClientCertResolver { certified });
+  client_config(Arc::new(StaticClientCertResolver { certified }), ignore_tls_errors)
+}
 
+/// The same for a sign-in without a client certificate.
+#[cfg(any(test, windows))]
+pub(crate) fn build_client_config_without_certificate(ignore_tls_errors: bool) -> Result<ClientConfig> {
+  client_config(Arc::new(NoClientCert), ignore_tls_errors)
+}
+
+pub(crate) fn client_config(resolver: Arc<dyn ResolvesClientCert>, ignore_tls_errors: bool) -> Result<ClientConfig> {
   // ring has no post-quantum key exchange, but keeps aws-lc-sys out of the build
   #[allow(deprecated)]
   let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -747,7 +793,7 @@ pub(crate) fn build_client_config(certified: Arc<CertifiedKey>, ignore_tls_error
     .context("rustls protocol versions")?;
 
   let config = if ignore_tls_errors {
-    warn!("Ignoring TLS errors for the mTLS prelogin connection");
+    warn!("Ignoring TLS errors for the connection of the sign-in");
     builder
       .dangerous()
       .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)))
@@ -771,6 +817,30 @@ mod tests {
   use secrecy::ExposeSecret;
 
   use super::*;
+
+  #[cfg(windows)]
+  #[test]
+  fn a_module_is_only_taken_by_its_full_path() {
+    let given = |module: &str| full_path(module.into()).ok();
+    for module in [r"C:\Program Files\Card\module.dll", "C:/Program Files/Card/module.dll"] {
+      assert_eq!(given(module).as_deref(), Some(module));
+    }
+    for module in [
+      "",
+      "module.dll",
+      r"\usr\lib\module.dll",
+      "/usr/lib/module.dll",
+      r"C:module.dll",
+      r"bin\module.dll",
+    ] {
+      assert_eq!(given(module), None, "{module}");
+    }
+  }
+  #[test]
+  fn a_sign_in_without_a_certificate_offers_none() {
+    let config = build_client_config_without_certificate(true).unwrap();
+    assert!(!config.client_auth_cert_resolver.has_certs());
+  }
 
   fn token(serial: &str) -> TokenId {
     TokenId([
