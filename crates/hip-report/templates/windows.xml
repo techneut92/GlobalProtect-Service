@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<hip-report name="hip-report">
+  {%- if let Some(md5) = facts.md5 %}
+  <md5-sum>{{ md5 }}</md5-sum>
+  {%- endif %}
+  {%- if let Some(user_name) = facts.user_name %}
+  <user-name>{{ user_name }}</user-name>
+  {%- endif %}
+  {%- if let Some(domain) = facts.domain %}
+  <domain>{{ domain }}</domain>
+  {%- endif %}
+  {%- if let Some(host_name) = facts.host_name %}
+  <host-name>{{ host_name }}</host-name>
+  {%- endif %}
+  {%- if let Some(host_id) = facts.host_id %}
+  <host-id>{{ host_id }}</host-id>
+  {%- endif %}
+  {%- if let Some(address) = ipv4 %}
+  <ip-address>{{ address }}</ip-address>
+  {%- endif %}
+  {%- if let Some(address) = ipv6 %}
+  <ipv6-address>{{ address }}</ipv6-address>
+  {%- endif %}
+  <generate-time>{{ facts.now.strftime(TIME) }}</generate-time>
+  <hip-report-version>4</hip-report-version>
+  <categories>
+    <entry name="host-info">
+      {%- if let Some(version) = facts.client_version %}
+      <client-version>{{ version }}</client-version>
+      {%- endif %}
+      {%- if let Some(os) = facts.os %}
+      <os>{{ os }}</os>
+      {%- endif %}
+      <os-vendor>Microsoft</os-vendor>
+      {%- if let Some(domain) = facts.domain %}
+      <domain>{{ domain }}</domain>
+      {%- endif %}
+      {%- if let Some(host_name) = facts.host_name %}
+      <host-name>{{ host_name }}</host-name>
+      {%- endif %}
+      {%- if let Some(host_id) = facts.host_id %}
+      <host-id>{{ host_id }}</host-id>
+      {%- endif %}
+      {%- if let Some(adapters) = facts.adapters %}
+      <network-interface>
+        {%- for adapter in adapters %}
+        <entry name="{{ adapter.name }}">
+          {%- if let Some(description) = adapter.description %}
+          <description>{{ description }}</description>
+          {%- endif %}
+          {%- if let Some(mac) = adapter.mac %}
+          <mac-address>{{ mac }}</mac-address>
+          {%- endif %}
+          {%- if !adapter.ipv4.is_empty() %}
+          <ip-address>
+            {%- for address in adapter.ipv4 %}
+            <entry name="{{ address }}"/>
+            {%- endfor %}
+          </ip-address>
+          {%- endif %}
+          {%- if !adapter.ipv6.is_empty() %}
+          <ipv6-address>
+            {%- for address in adapter.ipv6 %}
+            <entry name="{{ address }}"/>
+            {%- endfor %}
+          </ipv6-address>
+          {%- endif %}
+        </entry>
+        {%- endfor %}
+      </network-interface>
+      {%- endif %}
+    </entry>
+    {%- if let Some(products) = anti_malware %}
+    <entry name="anti-malware">
+      <list>
+        {%- for product in products %}
+        <entry>
+          <ProductInfo>
+            <Prod
+              {%- if product.defender %} vendor="{{ MICROSOFT }}"{% endif %} name="{{ product.name }}"
+              {%- if let Some(version) = product.version %} version="{{ version }}"{% endif %}
+              {%- if let Some(definitions) = product.definitions %} defver="{{ definitions }}"{% endif %}
+              {%- if let Some(engine) = product.engine %} engver="{{ engine }}"{% endif %}
+              {%- if let Some(date) = product.date %} datemon="{{ date.strftime("%m") }}" dateday="{{ date.strftime("%d") }}" dateyear="{{ date.strftime("%Y") }}"{% endif %} prodType="3" osType="1"/>
+            {%- if let Some(on) = product.real_time %}
+            <real-time-protection>{{ on|yes_no }}</real-time-protection>
+            {%- endif %}
+            {%- match product.full_scan %}
+            {%- when Some(FullScan::Never) %}
+            <last-full-scan-time>n/a</last-full-scan-time>
+            {%- when Some(FullScan::At(time)) %}
+            <last-full-scan-time>{{ time.strftime(TIME) }}</last-full-scan-time>
+            {%- when None %}
+            {%- endmatch %}
+          </ProductInfo>
+        </entry>
+        {%- endfor %}
+      </list>
+    </entry>
+    {%- endif %}
+    {%- if let Some(volumes) = facts.volumes %}
+    <entry name="disk-encryption">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod vendor="{{ MICROSOFT }}" name="BitLocker Drive Encryption"
+              {%- if let Some(version) = facts.windows_version %} version="{{ version }}"{% endif %}/>
+            <drives>
+              {%- for volume in volumes %}
+              <entry>
+                <drive-name>{{ volume.drive }}\</drive-name>
+                <enc-state>{{ volume.state() }}</enc-state>
+              </entry>
+              {%- endfor %}
+            </drives>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    {%- endif %}
+    {%- if let Some(products) = firewalls %}
+    <entry name="firewall">
+      <list>
+        {%- for product in products %}
+        <entry>
+          <ProductInfo>
+            <Prod
+              {%- if product.windows %} vendor="{{ MICROSOFT }}"{% endif %} name="{{ product.name }}"
+              {%- if let Some(version) = product.version %} version="{{ version }}"{% endif %}/>
+            {%- if let Some(on) = product.on %}
+            <is-enabled>{{ on|yes_no }}</is-enabled>
+            {%- endif %}
+          </ProductInfo>
+        </entry>
+        {%- endfor %}
+      </list>
+    </entry>
+    {%- endif %}
+    {%- if let Some(updates) = facts.missing_updates %}
+    <entry name="patch-management">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod vendor="{{ MICROSOFT }}" name="Windows Update Agent"
+              {%- if let Some(version) = facts.update_agent_version %} version="{{ version }}"{% endif %}/>
+            {%- if let Some(on) = facts.automatic_updates %}
+            <is-enabled>{{ on|yes_no }}</is-enabled>
+            {%- endif %}
+          </ProductInfo>
+        </entry>
+      </list>
+      <missing-patches>
+        {%- for update in updates %}
+        <entry>
+          <title>{{ update.title }}</title>
+          {%- if let Some(article) = update.article %}
+          <vendor>{{ MICROSOFT }}</vendor>
+          <kb-article-id>{{ article }}</kb-article-id>
+          {%- endif %}
+          {%- if let Some(severity) = update.severity %}
+          <severity>{{ severity }}</severity>
+          {%- endif %}
+          <is-installed>no</is-installed>
+        </entry>
+        {%- endfor %}
+      </missing-patches>
+    </entry>
+    {%- endif %}
+  </categories>
+</hip-report>

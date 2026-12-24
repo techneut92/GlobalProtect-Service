@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<hip-report name="hip-report">
+  <md5-sum>0123456789abcdef0123456789abcdef</md5-sum>
+  <user-name>alice &#38; bob</user-name>
+  <domain>corp.example.test</domain>
+  <host-name>laptop</host-name>
+  <host-id>host-1</host-id>
+  <ip-address>192.0.2.2</ip-address>
+  <ipv6-address>2001:db8::2</ipv6-address>
+  <generate-time>02/01/2026 03:04:05</generate-time>
+  <hip-report-version>4</hip-report-version>
+  <categories>
+    <entry name="host-info">
+      <client-version>6.3.0-33</client-version>
+      <os>Microsoft Windows 1 , 64-bit</os>
+      <os-vendor>Microsoft</os-vendor>
+      <domain>corp.example.test</domain>
+      <host-name>laptop</host-name>
+      <host-id>host-1</host-id>
+      <network-interface>
+        <entry name="{TUNNEL}">
+          <ip-address>
+            <entry name="10.0.0.2"/>
+          </ip-address>
+        </entry>
+        <entry name="{ETHERNET}">
+          <description>The &#34;first&#34; &#60;adapter&#62;</description>
+          <mac-address>02-00-00-00-00-01</mac-address>
+          <ip-address>
+            <entry name="192.0.2.2"/>
+            <entry name="192.0.2.3"/>
+          </ip-address>
+          <ipv6-address>
+            <entry name="2001:db8::2"/>
+          </ipv6-address>
+        </entry>
+      </network-interface>
+    </entry>
+    <entry name="anti-malware">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod vendor="Microsoft Corporation" name="Microsoft Defender Antivirus" version="4.18.1.1" defver="1.400.3.3" engver="1.1.2.2" datemon="01" dateday="30" dateyear="2026" prodType="3" osType="1"/>
+            <real-time-protection>yes</real-time-protection>
+            <last-full-scan-time>01/09/2026 08:07:06</last-full-scan-time>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    <entry name="disk-encryption">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod vendor="Microsoft Corporation" name="BitLocker Drive Encryption" version="10.0.1"/>
+            <drives>
+              <entry>
+                <drive-name>C:\</drive-name>
+                <enc-state>encrypted</enc-state>
+              </entry>
+            </drives>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    <entry name="firewall">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod vendor="Microsoft Corporation" name="Windows Firewall" version="10.0.1"/>
+            <is-enabled>yes</is-enabled>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    <entry name="patch-management">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod vendor="Microsoft Corporation" name="Windows Update Agent" version="1300.1.2.3"/>
+            <is-enabled>yes</is-enabled>
+          </ProductInfo>
+        </entry>
+      </list>
+      <missing-patches>
+        <entry>
+          <title>An update for this &#38; that</title>
+          <vendor>Microsoft Corporation</vendor>
+          <kb-article-id>5000001</kb-article-id>
+          <severity>3</severity>
+          <is-installed>no</is-installed>
+        </entry>
+        <entry>
+          <title>A driver</title>
+          <is-installed>no</is-installed>
+        </entry>
+      </missing-patches>
+    </entry>
+  </categories>
+</hip-report>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<hip-report name="hip-report">
+  <generate-time>02/01/2026 03:04:05</generate-time>
+  <hip-report-version>4</hip-report-version>
+  <categories>
+    <entry name="host-info">
+      <os-vendor>Microsoft</os-vendor>
+    </entry>
+  </categories>
+</hip-report>
