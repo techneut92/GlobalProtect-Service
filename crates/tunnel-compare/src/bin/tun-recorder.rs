@@ -1,7 +1,7 @@
-//! The tun program of openconnect's script-tun mode in tunnel-compare, in
-//! place of a vpnc-script: it writes its environment to a file, hands the
-//! tunnel's socket (`VPNFD`) to the test over a Unix socket, and waits until
-//! the test closes that socket. It never touches the host.
+//! The tun program of the runs of tunnel-compare, in the place of a vpnc-script:
+//! it writes its environment to a file, hands the tunnel's socket (`VPNFD`) to
+//! the test over a Unix socket, and waits until the test closes that socket. It
+//! never touches the host.
 //!
 //! Usage: `tun-recorder <socket> <environment file>`.
 
@@ -46,7 +46,7 @@ fn record(socket: &std::path::Path, environment: &std::path::Path) -> io::Result
     .ok_or_else(|| io::Error::other("no VPNFD"))?;
   let mut stream = UnixStream::connect(socket)?;
   send_fd(&stream, fd)?;
-  // SAFETY: the descriptor openconnect gave this process, sent on now.
+  // SAFETY: the descriptor that the engine gave this process, sent on now.
   unsafe { libc::close(fd) };
   let mut rest = Vec::new();
   let _ = stream.read_to_end(&mut rest);

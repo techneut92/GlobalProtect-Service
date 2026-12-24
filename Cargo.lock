@@ -3284,15 +3284,11 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "tunnel-compare"
 version = "1.8.0"
 dependencies = [
- "cc",
  "gp-testgw",
- "gpapi",
  "gpst",
  "gpst-core",
  "libc",
  "log",
- "openconnect",
- "openssl",
  "regex",
  "tempfile",
  "tunnel-types",

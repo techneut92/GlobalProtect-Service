@@ -1,5 +1,5 @@
-//! What differs between openconnect's run, live or recorded, and the engine's
-//! run of the same scenario and seed, beside the numbers that
+//! What differs between the recorded run of the reference engine and the
+//! engine's run of the same scenario and seed, beside the numbers that
 //! [`rules`](crate::rules) judges.
 
 use std::{collections::BTreeSet, ffi::OsString, fmt};
@@ -46,7 +46,7 @@ impl fmt::Display for Difference {
       theirs,
       ours,
     } = self;
-    write!(f, "{part:?}: {what}:\n    openconnect {theirs}\n    engine      {ours}")
+    write!(f, "{part:?}: {what}:\n    reference {theirs}\n    engine    {ours}")
   }
 }
 
@@ -215,8 +215,8 @@ fn sequences(run: &Observed) -> Vec<(f64, Vec<RequestKind>)> {
 }
 
 /// Whether the last connection is one that the client closed as it opened it,
-/// for want of time, and ended. openconnect does that after a request that got
-/// no answer, and the gateway sees such a connection only now and then.
+/// for want of time, and ended. The reference engine did that after a request
+/// that got no answer, and the gateway saw such a connection only now and then.
 fn gave_up_at_once(run: &Observed) -> bool {
   const AT_ONCE: f64 = 0.05;
   let (Some(connection), Some(end)) = (run.connections.last(), &run.end) else {
@@ -235,8 +235,8 @@ fn reconnects(run: &Observed) -> Vec<(f64, ())> {
 
 /// What `of` gives of both runs, without the times. A thing that one client
 /// did in the last second before the disconnect, and the other had yet to do,
-/// is left out: openconnect counts in whole seconds, so its timers are up to a
-/// second early (design §8.6). Where a client ended by itself, its last
+/// is left out: the reference engine counted in whole seconds, so its timers
+/// were up to a second early (design §8.6). Where a client ended by itself, its last
 /// second is how it ended, and stays.
 fn agreed<T: Clone>(theirs: &Observed, ours: &Observed, of: fn(&Observed) -> Vec<(f64, T)>) -> (Vec<T>, Vec<T>) {
   let last = |run: &Observed| run.until - 1.0..run.until;
@@ -305,8 +305,12 @@ pub(crate) mod tests {
   use super::*;
   use crate::{
     reference,
-    run::{Client, Run, tests::empty},
+    run::{Run, tests::empty},
   };
+
+  /// The gateway's ports of the two runs.
+  const THEIRS: u16 = 4002;
+  const OURS: u16 = 4001;
 
   fn secs(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds)
@@ -333,10 +337,9 @@ pub(crate) mod tests {
     }
   }
 
-  /// Ten seconds of a tunnel, as either client gives it.
-  pub fn a_run(client: Client) -> Run {
-    let port = if client == Client::Engine { 4001 } else { 4002 };
-    let mut run = empty("a_run", client);
+  /// Ten seconds of a tunnel, to a gateway on `port`.
+  pub fn a_run(port: u16) -> Run {
+    let mut run = empty("a_run");
     run.gateway_port = port;
     run.device.until = secs(10.0);
     run.device.sent = vec![secs(1.0); 3];
@@ -377,25 +380,22 @@ pub(crate) mod tests {
     run
   }
 
-  /// The differences, which a recording of `theirs` gives as the live run does.
+  /// The differences between `ours` and a recording of `theirs`.
   fn differ(theirs: &Run, ours: &Run) -> Vec<Difference> {
-    let (theirs, ours) = (Observed::of(theirs), Observed::of(ours));
-    let found = differences(&theirs, &ours);
-    let text = reference::text("A test.", &[(String::new(), theirs)]);
+    let text = reference::text("# A test.\n", &[(String::new(), Observed::of(theirs))]);
     let recorded = reference::parse(&text).remove(0);
-    assert_eq!(differences(&recorded.run, &ours), found);
-    found
+    differences(&recorded.run, &Observed::of(ours))
   }
 
-  /// The parts in which openconnect's run and `ours` differ.
+  /// The parts in which `ours` is not as recorded.
   fn parts(ours: &Run) -> Vec<Part> {
-    let found = differ(&a_run(Client::Openconnect), ours);
+    let found = differ(&a_run(THEIRS), ours);
     found.into_iter().map(|difference| difference.part).collect()
   }
 
   #[test]
   fn equal_runs_on_other_ports_do_not_differ() {
-    assert_eq!(parts(&a_run(Client::Engine)), []);
+    assert_eq!(parts(&a_run(OURS)), []);
   }
 
   #[test]
@@ -462,7 +462,7 @@ pub(crate) mod tests {
       ),
     ];
     for (index, (change, part)) in changes.into_iter().enumerate() {
-      let mut run = a_run(Client::Engine);
+      let mut run = a_run(OURS);
       change(&mut run);
       assert_eq!(parts(&run), [part], "change {index}");
     }
@@ -472,7 +472,7 @@ pub(crate) mod tests {
   /// what it did before that, it may not.
   #[test]
   fn only_the_last_second_may_differ() {
-    let mut run = a_run(Client::Engine);
+    let mut run = a_run(OURS);
     let check = Connection {
       accepted: secs(9.5),
       requests: vec![request(9.5, RequestKind::HipCheck, 4001)],
@@ -500,8 +500,8 @@ pub(crate) mod tests {
   #[test]
   fn an_event_by_chance_may_be_missing() {
     let [(scenario, _)] = BY_CHANCE;
-    let run = |client, scenario: &str, lines: &[&str]| {
-      let mut run = a_run(client);
+    let run = |port, scenario: &str, lines: &[&str]| {
+      let mut run = a_run(port);
       run.scenario = scenario.to_owned();
       run.log.extend(lines.iter().map(|line| (*line).to_owned()));
       run
@@ -510,8 +510,7 @@ pub(crate) mod tests {
     let rekey = "    9.500 INFO  GlobalProtect rekey due";
     let lossy = "    4.000 WARN  ESP loses most packets";
     let found = |scenario, theirs: &[&str], ours: &[&str]| {
-      let theirs = run(Client::Openconnect, scenario, theirs);
-      let found = differ(&theirs, &run(Client::Engine, scenario, ours));
+      let found = differ(&run(THEIRS, scenario, theirs), &run(OURS, scenario, ours));
       found
         .into_iter()
         .map(|difference| difference.part)
@@ -526,11 +525,12 @@ pub(crate) mod tests {
     assert_eq!(found(scenario, &[few], &[few, lossy]), [Part::Events]);
   }
 
-  /// Only openconnect's, only the last one, and only if it is that short.
+  /// Only the reference engine's, only the last one, and only if it is that
+  /// short.
   #[test]
   fn a_connection_given_up_at_the_end_may_be_missing() {
-    let ended = |client, more: Option<Connection>| {
-      let mut run = a_run(client);
+    let ended = |port, more: Option<Connection>| {
+      let mut run = a_run(port);
       run.measures.end = Some(("Exited(-5)".to_owned(), secs(9.51)));
       run.records.connections.extend(more);
       run
@@ -540,16 +540,19 @@ pub(crate) mod tests {
       closed_by_client: Some(secs(9.5)),
       ..Connection::default()
     };
-    let ours = ended(Client::Engine, None);
-    let theirs = |connection: &Connection| ended(Client::Openconnect, Some(connection.clone()));
+    let ours = ended(OURS, None);
+    let theirs = |connection: &Connection| ended(THEIRS, Some(connection.clone()));
     assert_eq!(differ(&theirs(&short), &ours), []);
     let found = |theirs: &Run, ours: &Run| -> Vec<Part> {
       let found = differ(theirs, ours);
       found.into_iter().map(|difference| difference.part).collect()
     };
-    let openconnect = ended(Client::Openconnect, None);
-    let engine = ended(Client::Engine, Some(short.clone()));
-    assert_eq!(found(&openconnect, &engine), [Part::Requests], "the engine's own");
+    let engine = ended(OURS, Some(short.clone()));
+    assert_eq!(
+      found(&ended(THEIRS, None), &engine),
+      [Part::Requests],
+      "the engine's own"
+    );
     assert_eq!(found(&theirs(&short), &engine), [], "both");
     let others: [fn(&mut Connection); 5] = [
       |connection| connection.closed_by_client = None,
@@ -568,7 +571,7 @@ pub(crate) mod tests {
   /// The end of the login counts from the start of each run.
   #[test]
   fn a_login_ends_as_long_after_the_start() {
-    let mut run = a_run(Client::Engine);
+    let mut run = a_run(OURS);
     run.started += secs(600.0);
     run.session = Some(ending(Some(1602)));
     assert_eq!(parts(&run), []);
@@ -581,7 +584,7 @@ pub(crate) mod tests {
 
   #[test]
   fn the_gateways_control_characters_are_spaces_in_our_line() {
-    let (mut theirs, mut ours) = (a_run(Client::Openconnect), a_run(Client::Engine));
+    let (mut theirs, mut ours) = (a_run(THEIRS), a_run(OURS));
     theirs.last_error_line = Some("Bad: \"\n x\"".to_owned());
     ours.last_error_line = Some("Bad: \"  x\"".to_owned());
     assert_eq!(differ(&theirs, &ours), []);

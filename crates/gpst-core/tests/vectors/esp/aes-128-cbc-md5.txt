@@ -1,6 +1,6 @@
-# ESP from openconnect to the gateway, aes-128-cbc-md5.
-# Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# ESP from the reference engine to the gateway, aes-128-cbc-md5.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
 
 suite aes-128-cbc-md5
 spi 0x63cbe1e4

@@ -408,8 +408,8 @@ pub(crate) mod tests {
     }
   }
 
-  /// The requests for these addresses that the NLB oracle of tunnel-compare
-  /// builds have fields of these lengths.
+  /// The requests of the reference engine for these addresses had fields of
+  /// these lengths.
   #[test]
   fn the_client_info_has_the_length_of_its_addresses() {
     assert_eq!(client_info_len(None, None), 125);

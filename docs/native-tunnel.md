@@ -1500,7 +1500,7 @@ What the product has of it now:
 
 - it runs only by one of the choices of §4.6, with the advice in the log and `advised_engine` for the app;
 - it takes no proxy, and it reports neither a refused PIN nor a reason of §4.7;
-- `crates/tunnel-compare` compares this engine with it (§8.6).
+- `crates/tunnel-compare` holds this engine to its recorded runs (§8.6).
 
 #115 removes it, once no gateway is known that only openconnect serves. With it go `crates/openconnect`, `Engine`, the keys `engine`, `gateways` and `native` of the file, `--engine`, the advice and the refusal of §4.6, and the advice of §4.7.
 
@@ -1941,7 +1941,7 @@ The tests are in `crates/gpst/tests/l3/`, one file per subject, and in the modul
 
 The rows are in `gp_testgw::matrix`: `ROWS`, the four of `ENGINE_ROWS`, and `PROXY_ROWS`. L2 runs `ROWS` and `ENGINE_ROWS` at 100 seeds with exact expectations. L4 runs all of them in real time, the loss rows with three seeds. L2 has no `proxy_*` rows, as the handshake with a proxy is the driver's work.
 
-The last column is what the native engine must do. It runs `ENGINE_ROWS` and `PROXY_ROWS` alone. What the deprecated one does in a row of `ROWS` is recorded in `crates/tunnel-compare/reference/matrix/` (end of §8.6).
+The last column is what the native engine must do. It runs `ENGINE_ROWS` and `PROXY_ROWS` alone. What the reference engine did in a row of `ROWS` is recorded in `crates/tunnel-compare/reference/matrix/` (end of §8.6).
 
 Unless a row says otherwise: the tunnel runs over ESP, dead peer detection is 3 s, `reconnect_timeout` is 300 s, and times count from the start. "Gap" is the longest time without an answer at the device. In L4 each row also asserts that its fault took effect, and that no ping was lost outside the fault window (§8.6). `dpd` is the interval of dead peer detection, so a peer is dead at the last packet + `2*dpd`.
 
@@ -2072,17 +2072,17 @@ No other run stands beside these rows, so each of them also asserts:
 
 The rows measure time, so they run one at a time, also with `cargo test -p tunnel-compare --test matrix -- --ignored`. One row runs with `--exact engine::<row>`. A row that the engine runs alone is `engine_alone::<row>`. The default test `every_row_is_run` holds that no row of §8.5 is left out. Each run writes a report under `target/tmp/tunnel-compare/`.
 
-#### The comparison with openconnect, until #115
+#### The comparison with the reference engine
 
-For as long as openconnect is in the product (#115), tunnel-compare compares the native engine with it. It also recorded the golden vectors of §8.7 and its own runs. When it goes, both stay as files, and the native engine is still held to them; everything else in this part goes with it.
+tunnel-compare holds the native engine to what the engine that 1.8.0 had beside it did. That is the reference engine. Its runs and its golden vectors (§8.7) were recorded before 1.9.0 and are frozen: nothing in the repository can record them again.
 
 **Row by row** (`tests/matrix.rs`), for `ROWS`:
 
-- **`openconnect_alone::<row>`** holds openconnect to what is known of it. With `RECORD_REFERENCE=1` a row whose checks held writes its runs to `crates/tunnel-compare/reference/matrix/<row>.txt`, with the build they came from: the numbers, and everything of "Beside the numbers" below. There openconnect is called the reference engine. The README there gives the format.
-- **`engine::<row>`** runs each seed on openconnect and then on the native engine, never at the same time. It checks the last column of §8.5, and all that follows here against the run just before and against the recorded one.
+- **`crates/tunnel-compare/reference/matrix/<row>.txt`** has the runs of the reference engine, with the build they came from: the numbers, and everything of "Beside the numbers" below. The README there gives the format.
+- **`engine::<row>`** runs each seed on the native engine. It checks the last column of §8.5, and all that follows here against the recorded run.
 - **`broken_engine::<fault>`** is the control: a native engine with other dead peer detection, with another request, or whose datagrams are damaged goes through the same judges, which have to find the fault.
 
-The rules (`tunnel_compare::rules`), for the native engine against openconnect:
+The rules (`tunnel_compare::rules`), for the native engine against the reference:
 
 | What | At most, or at least |
 |---|---|
@@ -2092,21 +2092,16 @@ The rules (`tunnel_compare::rules`), for the native engine against openconnect:
 | `first_answer`, `time_to_tls`, `time_back_to_esp` | at most 1 s later |
 | `switches` | at most one more |
 | gateway load | a count is too high when both the count and its rate per minute are |
-| `end` | no session ends that openconnect kept; the same end within 1 s, but for a pause before the tunnel is up, where the native engine's -EINTR also stands for a -EIO |
+| `end` | no session ends that the reference kept; the same end within 1 s, but for a pause before the tunnel is up, where the native engine's -EINTR also stands for a -EIO |
 
 - **Loss rows** run three seeds. Each number is ranked by itself, and the worst and the median must both pass. `time_to_tls` and `time_back_to_esp` are held to the same seed as well.
 - **Beside the numbers** (`tunnel_compare::compare`) these are equal: each request byte for byte, the requests per connection, the settings, the script environment, the traffic counters, the transports and reconnects that the client was told of, the events of §6.5, and the last error line.
 - **`INTENDED`** lists, per scenario, each difference that is meant, with the value of the native engine. It covers nothing else: another value fails the row, and so does a listed difference that does not show.
-- **What is left out.** openconnect counts whole seconds and the native engine milliseconds (§3.1), so what only one of the two did in the last second before a disconnect is no difference. `BY_CHANCE` leaves out one line of `loss_60_percent_after_a_rekey` that comes in the same milliseconds as a rekey; the row checks it by the gateway's records. A run with a pause starts so that the pause comes 0.2 to 0.8 s after a whole second of the wall clock, as openconnect may otherwise take a packet of 50 ms ago for one of a second ago.
+- **What is left out.** The reference engine counted whole seconds and the native engine counts milliseconds (§3.1), so what only one of the two did in the last second before a disconnect is no difference. `BY_CHANCE` leaves out one line of `loss_60_percent_after_a_rekey` that comes in the same milliseconds as a rekey; the row checks it by the gateway's records.
 
-**Byte by byte:**
+**The recorded files.** The default test `every_row_has_its_recorded_runs` holds that each scenario and seed of `ROWS` has a run, and `the_recorded_files_are_read_whole` that the reader leaves nothing of a file out.
 
-- **Recording.** `CAPTURE_VECTORS=1` with `capture_vectors`, `capture_nlb_vectors` and `capture_mtus_and_routes` (`tests/capture.rs`) writes the vectors again. Each file names the commit and the patches of its build. The default test `every_vector_is_from_the_openconnect_of_this_tree` fails when those are no longer the tree's; the ignored `every_recorded_run_is_from_the_openconnect_of_this_tree` does the same for the recorded runs, which take the whole matrix to record. The default test `every_row_has_its_recorded_runs` holds that each scenario and seed of `ROWS` has one.
-- **Both ways** (`tests/interop.rs`, ignored): `openconnect_accepts_esp_built_by_the_engine`, `the_engine_decodes_esp_built_by_openconnect` and `openconnect_and_the_engines_frames_work_both_ways`, with `openconnect_names_the_damage_to_esp` as the control.
-- **Generated documents** (`tests/parity.rs`, ignored): `generated_documents_give_openconnects_settings_environment_and_requests` gives both engines 150 seeded getconfig documents, with every element in any order, some twice, and with values that a gateway should not send. The one difference that is meant is the WINS servers in the environment of the script (§5.3). `the_watch_script_reports_the_same_of_both_engines` holds the lines of §6.5. Both compare with openconnect's recorded runs too, in `documents.txt` and `an_eventful_run.txt` of `crates/tunnel-compare/reference/`, which `record_the_generated_documents` and `record_the_eventful_run` write with `RECORD_REFERENCE=1`. The default test `the_recorded_documents_are_the_generated_ones` fails when the generator gives other documents than those recorded.
-- **Its C functions as oracles** (`tests/oracles/`, in default `cargo test`), over generated inputs: `the_esp_mtu_equals_openconnects`, `the_tls_mtu_equals_openconnects`, `the_replay_window_equals_openconnects`, `split_routes_equal_openconnects`, `the_nlb_request_equals_openconnects`, `the_nlb_response_reads_as_openconnect_reads_it`, `the_110_line_reads_as_openconnect_reads_it`. The last three leave out, by name, the inputs that fall under a rule of §3.18 with another result.
-- **Throughput** (`tests/throughput.rs`, ignored) measures both engines over TLS and ESP against the gateway of the driver's own measurement (§8.10). It holds neither to a rate.
-- **The build.** `build.rs` compiles the oracles from `csrc/` against the sources and the `config.h` that the openconnect crate hands over (`DEP_OPENCONNECT_SRC`, `DEP_OPENCONNECT_BUILD`).
+**Generated documents** (`tests/parity.rs`, ignored): `generated_documents_give_the_recorded_settings_environment_and_requests` gives the native engine 150 seeded getconfig documents, with every element in any order, some twice, and with values that a gateway should not send, and compares it with `documents.txt` of `crates/tunnel-compare/reference/`. The one difference that is meant is the WINS servers in the environment of the script (§5.3). `the_watch_script_reports_what_is_recorded` holds the lines of §6.5 to `an_eventful_run.txt`. The default test `the_recorded_documents_are_the_generated_ones` fails when the generator gives other documents than those recorded.
 
 ### 8.7 Byte exactness
 
@@ -2127,7 +2122,7 @@ A case of `nlb/` with a `difference` line names the rule of §3.18 by which the 
 
 **An independent gateway.** In `crates/tunnel-compare/tests/interop.rs`, `the_engine_works_with_an_independent_gateway` (every suite) and `the_engines_frames_work_with_an_independent_gateway` run the engine against ESP and framing on OpenSSL, with pings that grow, so that every length of padding occurs. They take real time and are ignored.
 
-How the vectors are recorded, and how ESP, frames, generated getconfig documents and single functions are compared with the deprecated engine, stands at the end of §8.6.
+The vectors are of the reference engine, as the end of §8.6 has it, and are frozen too.
 
 ### 8.8 Property and fuzz tests
 

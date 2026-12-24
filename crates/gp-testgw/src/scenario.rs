@@ -361,10 +361,6 @@ pub struct Setup {
   pub certificate: CertKind,
   /// A second listener with a certificate of its own, for redirects.
   pub second_listener: bool,
-  /// Keep what the client sends on each tunnel connection, byte for byte,
-  /// in [`Connection::tunnel_bytes`](crate::records::Connection), for golden
-  /// vectors.
-  pub capture_tunnel: bool,
 }
 
 impl Default for Setup {
@@ -378,7 +374,6 @@ impl Default for Setup {
       seed: 7,
       certificate: CertKind::Valid,
       second_listener: false,
-      capture_tunnel: false,
     }
   }
 }
@@ -432,11 +427,6 @@ impl Setup {
 
   pub fn second_listener(mut self) -> Setup {
     self.second_listener = true;
-    self
-  }
-
-  pub fn capture_tunnel(mut self) -> Setup {
-    self.capture_tunnel = true;
     self
   }
 }

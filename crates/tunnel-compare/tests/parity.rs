@@ -1,7 +1,7 @@
-//! The two engines side by side beyond the matrix: the settings, the script's
-//! environment and the requests over generated getconfig documents (design
-//! §8.6), and what the watch script reports of their logs (§6.5), beside
-//! openconnect's runs in `reference/` too. In real time, so ignored by default:
+//! The engine beside the recorded runs of the reference engine beyond the
+//! matrix: the settings, the script's environment and the requests over
+//! generated getconfig documents (design §8.6), and what the watch script reports
+//! of the log (§6.5). In real time, so ignored by default:
 //! `cargo test -p tunnel-compare --test parity -- --ignored`.
 
 use std::{
@@ -18,7 +18,7 @@ use tunnel_compare::{
   compare::{self, Difference, Part},
   observed::Observed,
   reference,
-  run::{self, Client, Run, Tools},
+  run::{self, Run, Tools},
   vectors::{blocks, digest, value},
 };
 
@@ -27,7 +27,7 @@ const DOCUMENTS: u64 = 150;
 /// comes 5 s later.
 const WITH_ESP: u64 = 15;
 
-/// The recorded runs of openconnect.
+/// The recorded runs.
 const DOCUMENTS_FILE: &str = "documents.txt";
 const EVENTFUL_FILE: &str = "an_eventful_run.txt";
 
@@ -300,7 +300,7 @@ impl Writer {
       }
     }
     // Without the space that `text` can put around it: the engine refuses that
-    // (§3.17, row 17), and openconnect sends it in its request line.
+    // (§3.17, row 17), and the reference engine sent it in its request line.
     let url = self.pick(&["/ssl-tunnel-connect.sslvpn", "/another/way.sslvpn"]);
     elements.push(format!("<ssl-tunnel-url>{url}</ssl-tunnel-url>"));
     if esp {
@@ -336,9 +336,9 @@ impl Writer {
   }
 }
 
-/// The one difference that is meant (§5.3): openconnect's script gets a WINS
-/// server only when it is `0.0.0.0`, and the engine's every other one. None for
-/// a document without one.
+/// The one difference that is meant (§5.3): the script of the reference engine
+/// got a WINS server only when it was `0.0.0.0`, and the engine's gets every
+/// other one. None for a document without one.
 fn wins_servers(document: &str) -> Option<Difference> {
   let root = xml::document(document.as_bytes()).unwrap();
   let lists = root.elements().filter(|element| element.name == "wins");
@@ -358,9 +358,9 @@ fn wins_servers(document: &str) -> Option<Difference> {
   })
 }
 
-/// Runs `client` with a gateway that gives `document` to every getconfig. The
+/// Runs the engine with a gateway that gives `document` to every getconfig. The
 /// probes of its keys go to a socket of the test.
-fn configured(document: &str, user_mtu: Option<u32>, client: Client, tools: &Tools) -> Run {
+fn configured(document: &str, user_mtu: Option<u32>, tools: &Tools) -> Run {
   let probes = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
   let port = probes.local_addr().unwrap().port();
   let scenario = Scenario::new("generated", secs(8), Setup::tls_only());
@@ -372,10 +372,10 @@ fn configured(document: &str, user_mtu: Option<u32>, client: Client, tools: &Too
     answer: Answer::Body(document.replace("{port}", &port.to_string())),
   };
   let gateway = Gateway::start(scenario.gateway_for(7).strict().fault(answer));
-  run::run_until_answered(gateway, &scenario, client, tools, user_mtu)
+  run::run_until_answered(gateway, &scenario, tools, |spec, _| spec.mtu = user_mtu.unwrap_or(0))
 }
 
-/// What a client made of a document.
+/// What an engine made of a document.
 struct Outcome {
   run: Observed,
   /// It ended for want of an address.
@@ -395,7 +395,7 @@ impl Outcome {
     }
   }
 
-  /// The runs of openconnect as `documents.txt` has them, by their seeds.
+  /// The runs that `documents.txt` has, by their seeds.
   fn recorded() -> Vec<Outcome> {
     let recorded = reference::read(&reference::dir().join(DOCUMENTS_FILE)).into_iter();
     let outcomes = recorded.map(|recorded| Outcome {
@@ -415,30 +415,6 @@ fn document_notes(seed: u64, document: &str, user_mtu: Option<u32>) -> String {
 
 fn document(seed: u64) -> (String, Option<u32>) {
   Writer(Rng::new(seed)).document(seed.is_multiple_of(WITH_ESP))
-}
-
-#[test]
-#[ignore = "runs openconnect for each of 150 documents; RECORD_REFERENCE=1 writes its runs"]
-fn record_the_generated_documents() {
-  let tools = tools();
-  let runs = (0..DOCUMENTS).map(|seed| {
-    let (document, user_mtu) = document(seed);
-    let run = Outcome::of(&configured(&document, user_mtu, Client::Openconnect, &tools));
-    let without = run.without_an_address;
-    let notes = document_notes(seed, &document, user_mtu);
-    (format!("{notes}without-an-address {without}\n"), run.run)
-  });
-  let what = "What the reference engine made of each document that tests/parity.rs generates.";
-  record(DOCUMENTS_FILE, what, &runs.collect::<Vec<_>>());
-}
-
-fn record(file: &str, what: &str, runs: &[(String, Observed)]) {
-  let path = reference::dir().join(file);
-  if reference::is_recorded() {
-    reference::write(&path, what, runs);
-  } else {
-    println!("would write {}", path.display());
-  }
 }
 
 /// A change of the generator gives other documents than those recorded.
@@ -474,21 +450,20 @@ fn unmeant(document: &str, theirs: &Outcome, ours: &Outcome) -> Vec<String> {
   let mut found: Vec<String> = found.iter().map(ToString::to_string).chain(missing).collect();
   let end = |outcome: &Outcome| outcome.run.end.as_ref().map(|end| end.code.clone());
   if end(theirs) != end(ours) {
-    found.push(format!("end: openconnect {:?}, engine {:?}", end(theirs), end(ours)));
+    found.push(format!("end: reference {:?}, engine {:?}", end(theirs), end(ours)));
   }
   found
 }
 
 #[test]
-#[ignore = "runs both engines for each of 150 documents, a few minutes"]
-fn generated_documents_give_openconnects_settings_environment_and_requests() {
+#[ignore = "runs the engine for each of 150 documents, a few minutes"]
+fn generated_documents_give_the_recorded_settings_environment_and_requests() {
   let tools = tools();
   let mut different = Vec::new();
   let (mut up, mut refused, mut without_an_address, mut with_wins_servers) = (0, 0, 0, 0);
   for (seed, recorded) in (0..DOCUMENTS).zip(Outcome::recorded()) {
     let (document, user_mtu) = document(seed);
-    let theirs = Outcome::of(&configured(&document, user_mtu, Client::Openconnect, &tools));
-    let ours = Outcome::of(&configured(&document, user_mtu, Client::Engine, &tools));
+    let ours = Outcome::of(&configured(&document, user_mtu, &tools));
     if recorded.run.environment.is_some() {
       up += 1;
       with_wins_servers += usize::from(wins_servers(&document).is_some());
@@ -496,11 +471,7 @@ fn generated_documents_give_openconnects_settings_environment_and_requests() {
       refused += 1;
       without_an_address += usize::from(recorded.without_an_address);
     }
-    let mut found = Vec::new();
-    for (beside, theirs) in [("the recorded run", &recorded), ("the run before it", &theirs)] {
-      let unmeant = unmeant(&document, theirs, &ours).into_iter();
-      found.extend(unmeant.map(|difference| format!("beside {beside}: {difference}")));
-    }
+    let found = unmeant(&document, &recorded, &ours);
     if !found.is_empty() {
       println!("document {seed}, user MTU {user_mtu:?}:\n{document}");
       for difference in &found {
@@ -574,7 +545,7 @@ fn the_documents_hold_every_element() {
 
 /// A pause at 3 s, a HIP check at 12 s, a rekey at 20 s, the end of ESP about
 /// 28 s and a HIP check over TLS at 32 s, for §6.5. They are seconds apart, so
-/// their order does not depend on openconnect's timers of whole seconds.
+/// their order did not depend on the reference engine's timers of whole seconds.
 fn an_eventful_run() -> Scenario {
   let from = At::secs(22);
   let loss = Fault::EspLoss {
@@ -592,39 +563,26 @@ fn an_eventful_run() -> Scenario {
   scenario
 }
 
-fn run_eventful(client: Client) -> Run {
+/// The watch script sees the events of the recorded run, in the same order and
+/// at about the same time.
+#[test]
+#[ignore = "runs the engine for 36 s"]
+fn the_watch_script_reports_what_is_recorded() {
+  let theirs = reference::read(&reference::dir().join(EVENTFUL_FILE))
+    .remove(0)
+    .run
+    .events;
   let tools = tools();
-  let run = run::run(&an_eventful_run(), 7, client, &tools);
+  let run = run::run(&an_eventful_run(), 7, &tools);
   run.write_report(&tools.reports, &build_id());
-  println!("{} with {}", run.summary(), client.name());
-  run
-}
-
-#[test]
-#[ignore = "runs openconnect for 36 s; RECORD_REFERENCE=1 writes its run"]
-fn record_the_eventful_run() {
-  let run = run_eventful(Client::Openconnect);
-  let notes = format!("numbers {}\n", run.summary());
-  let what = "The reference engine in a run with every event of the watch script (tests/parity.rs).";
-  record(EVENTFUL_FILE, what, &[(notes, Observed::of(&run))]);
-}
-
-/// The watch script sees the same of both engines, in the same order and at
-/// about the same time.
-#[test]
-#[ignore = "runs both engines for 36 s"]
-fn the_watch_script_reports_the_same_of_both_engines() {
-  let recorded = reference::read(&reference::dir().join(EVENTFUL_FILE)).remove(0).run;
-  let [theirs, ours] = [Client::Openconnect, Client::Engine].map(|client| Observed::of(&run_eventful(client)).events);
-  let recorded = recorded.events;
-  println!("recorded    {recorded:?}\nopenconnect {theirs:?}\nengine      {ours:?}");
+  println!("{}", run.summary());
+  let ours = Observed::of(&run).events;
+  println!("reference {theirs:?}\nengine    {ours:?}");
   let names = |events: &[(f64, String)]| events.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>();
-  for theirs in [&recorded, &theirs] {
-    assert_eq!(names(theirs), names(&ours));
-    for ((at, name), (ours, _)) in theirs.iter().zip(&ours) {
-      // openconnect's timers count whole seconds (§8.6).
-      assert!((at - ours).abs() < 1.5, "{name}: {at} s and {ours} s");
-    }
+  assert_eq!(names(&theirs), names(&ours));
+  for ((at, name), (ours, _)) in theirs.iter().zip(&ours) {
+    // The reference engine's timers counted whole seconds (§8.6).
+    assert!((at - ours).abs() < 1.5, "{name}: {at} s and {ours} s");
   }
   for event in [
     "event resumed after a pause",
@@ -634,6 +592,6 @@ fn the_watch_script_reports_the_same_of_both_engines() {
     "PROBLEM dead peer",
     "PROBLEM Failed to connect, using HTTPS instead",
   ] {
-    assert!(recorded.iter().any(|(_, name)| name == event), "no {event}");
+    assert!(theirs.iter().any(|(_, name)| name == event), "no {event}");
   }
 }

@@ -1,5 +1,5 @@
-//! What a run is compared in, beside its numbers. A live run and the text of a
-//! recorded one give the same.
+//! What a run is compared in, beside its numbers: that of a run of the engine,
+//! and that of a recorded one, from its text.
 
 use std::{
   collections::BTreeMap,
@@ -144,20 +144,6 @@ fn given_without_the_process(environment: &[(OsString, OsString)]) -> BTreeMap<S
   given
 }
 
-/// The line for the user. In every run openconnect complains that its tun is
-/// a socket, which no device is; the error before it stands in its place.
-fn last_error_line(run: &Run) -> Option<&str> {
-  const NO_DEVICE: &str = "Failed to set vring #0 RX backend";
-  let last = run.last_error_line.as_deref()?;
-  if !last.starts_with(NO_DEVICE) {
-    return Some(last);
-  }
-  // openconnect's errors are warnings in the log.
-  let errors = run.log.iter().filter_map(|line| line.split_once(" WARN  "));
-  let before = errors.take_while(|(_, error)| !error.starts_with(NO_DEVICE));
-  before.last().map(|(_, error)| error.trim_end())
-}
-
 impl Observed {
   pub fn of(run: &Run) -> Observed {
     let port = format!(":{}", run.gateway_port);
@@ -205,7 +191,7 @@ impl Observed {
       }),
       environment: run.environment.as_deref().map(given_without_the_process),
       counters: Counters::of(run),
-      last_error_line: last_error_line(run).map(str::to_owned),
+      last_error_line: run.last_error_line.clone(),
       nlb: run.nlb.then(|| run.nlb_summary()),
     }
   }
@@ -552,23 +538,11 @@ fn read_session(session: &mut VpnSessionInfo, name: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{compare::tests::a_run, run::Client};
-
-  #[test]
-  fn the_error_about_the_tun_gives_way_to_the_one_before_it() {
-    let mut run = a_run(Client::Openconnect);
-    run.log.extend([
-      "    0.400 WARN  Failed to connect ESP tunnel; using HTTPS instead.".to_owned(),
-      "    0.500 WARN  Failed to set vring #0 RX backend: Bad file".to_owned(),
-    ]);
-    run.last_error_line = Some("Failed to set vring #0 RX backend: Bad file".to_owned());
-    let before = "Failed to connect ESP tunnel; using HTTPS instead.";
-    assert_eq!(Observed::of(&run).last_error_line.as_deref(), Some(before));
-  }
+  use crate::compare::tests::a_run;
 
   #[test]
   fn the_port_and_the_process_have_names() {
-    let mut run = a_run(Client::Engine);
+    let mut run = a_run(4001);
     let environment = |process: u32| Some(vec![("VPNPID".into(), process.to_string().into())]);
     run.environment = environment(std::process::id());
     let observed = Observed::of(&run);

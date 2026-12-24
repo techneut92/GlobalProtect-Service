@@ -304,28 +304,6 @@ fn a_tunnel_get_off_the_tunnel_path_is_a_violation() {
 }
 
 #[test]
-fn the_tunnel_bytes_are_kept_only_when_captured() {
-  let ping = frame::data(&echo(3, PEER_HOST).packet());
-  for capture in [false, true] {
-    let setup = Setup::tls_only();
-    let mut model = configured(if capture { setup.capture_tunnel() } else { setup });
-    open(&mut model, SECOND, 1);
-    let mut first = TUNNEL.to_vec();
-    first.extend(frame::KEEPALIVE);
-    bytes(&mut model, SECOND, 1, &first);
-    bytes(&mut model, SECOND, 1, &ping);
-    let kept = &model.records().connections[1].tunnel_bytes;
-    let expected = if capture {
-      [&frame::KEEPALIVE[..], &ping].concat()
-    } else {
-      Vec::new()
-    };
-    assert_eq!(*kept, expected, "capture: {capture}");
-    assert!(model.records().connections[0].tunnel_bytes.is_empty());
-  }
-}
-
-#[test]
 fn strict_mode_records_what_does_not_come_in_a_record_of_its_own() {
   let mut model = model(Setup::default().strict());
   open(&mut model, Duration::ZERO, 0);

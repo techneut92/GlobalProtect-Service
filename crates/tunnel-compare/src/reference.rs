@@ -1,6 +1,6 @@
-//! The recorded runs of openconnect in `reference/`, which the engine is held
-//! to like live ones, also once openconnect is gone. There it is called the
-//! reference engine.
+//! The runs in `reference/`, which the engine is held to. They are of the
+//! reference engine, the one that 1.8.0 had beside this one, and were recorded
+//! before 1.9.0. Nothing here can record them again.
 //!
 //! The text is that of the golden vectors: `#` comments, blocks separated by
 //! blank lines, and lines of a name, a space and a value. A block for each run
@@ -9,13 +9,14 @@
 
 use std::{
   collections::BTreeMap,
+  ffi::OsString,
   fmt::Write as _,
   fs,
   path::{Path, PathBuf},
 };
 
 use crate::{
-  build_id::{reference_header, root},
+  build_id::root,
   observed::Observed,
   rules::Numbers,
   vectors::{Block, blocks, escape, unescape, value},
@@ -46,15 +47,11 @@ pub fn row(row: &str) -> PathBuf {
   dir().join(format!("matrix/{row}.txt"))
 }
 
-/// Whether this process is to write its recordings.
-pub fn is_recorded() -> bool {
-  std::env::var_os("RECORD_REFERENCE").is_some_and(|value| value == "1")
-}
-
-/// A file of `runs`, each with its notes, whole lines of a name and a value.
-pub fn text(what: &str, runs: &[(String, Observed)]) -> String {
+/// The file of `runs`, each with its notes, whole lines of a name and a value,
+/// after the comments of `head`.
+pub fn text(head: &str, runs: &[(String, Observed)]) -> String {
   let mut requests: Vec<String> = Vec::new();
-  let mut file = reference_header(what);
+  let mut file = head.to_owned();
   for (notes, run) in runs {
     let lines = run.lines(|request| {
       let known = requests.iter().position(|text| text == request);
@@ -99,18 +96,18 @@ pub fn parse(file: &str) -> Vec<Recorded> {
   runs.collect()
 }
 
+/// The runs of a file in `reference/`, with the `GP_DNS_DOMAINS` that is in
+/// none of them. Every tun program got it empty, but the process that recorded
+/// the runs had it as well, and [`given`](crate::observed::given) leaves out what
+/// comes from there.
 pub fn read(path: &Path) -> Vec<Recorded> {
-  parse(&fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display())))
-}
-
-/// Writes [`text`] to `path`, from which the same has to come back.
-pub fn write(path: &Path, what: &str, runs: &[(String, Observed)]) {
-  let file = text(what, runs);
-  let back: Vec<Observed> = parse(&file).into_iter().map(|recorded| recorded.run).collect();
-  assert!(back.iter().eq(runs.iter().map(|(_, run)| run)), "{}", path.display());
-  fs::create_dir_all(path.parent().unwrap()).unwrap();
-  fs::write(path, file).unwrap();
-  println!("recorded {}", path.display());
+  let file = fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+  let mut runs = parse(&file);
+  for environment in runs.iter_mut().filter_map(|recorded| recorded.run.environment.as_mut()) {
+    let recorded = environment.insert("GP_DNS_DOMAINS".to_owned(), OsString::new());
+    assert_eq!(recorded, None, "{}", path.display());
+  }
+  runs
 }
 
 #[cfg(test)]
@@ -120,14 +117,11 @@ mod tests {
   use tunnel_types::{ConnectEnd, InterfaceAddress, VpnSessionWarning};
 
   use super::*;
-  use crate::{
-    compare::tests::a_run,
-    run::{Client, tests::empty},
-  };
+  use crate::{compare::tests::a_run, run::tests::empty, vectors::files};
 
   #[test]
   fn a_run_comes_back_whole() {
-    let mut full = a_run(Client::Openconnect);
+    let mut full = a_run(4001);
     let configuration = full.configuration.as_mut().unwrap();
     configuration.ipv4 = Some(InterfaceAddress {
       address: "10.0.0.2".to_owned(),
@@ -148,14 +142,14 @@ mod tests {
     environment.push(("CISCO_CSTP_OPTIONS".into(), "a=b\nc=\"d\" ".into()));
     environment.push(("EMPTY".into(), "".into()));
     full.last_error_line = Some("Bad: \"\n x\"".to_owned());
-    let mut ended = a_run(Client::Openconnect);
+    let mut ended = a_run(4001);
     ended.measures.end = Some(("Exited(-5)".to_owned(), Duration::from_micros(9_510_001)));
     ended.end_after_run = None;
-    let mut stopped = a_run(Client::Openconnect);
+    let mut stopped = a_run(4001);
     stopped.end_after_run = Some((ConnectEnd::PeerCertRejected, Duration::from_secs(11)));
-    let runs = [full, ended, stopped, empty("nothing_of_it", Client::Openconnect)];
+    let runs = [full, ended, stopped, empty("nothing_of_it")];
     let runs = runs.map(|run| ("note of it\nother\n".to_owned(), Observed::of(&run)));
-    let file = text("Some runs.", &runs);
+    let file = text("# Some runs.\n", &runs);
     assert!(!file.lines().any(|line| line.ends_with(' ')), "{file}");
     assert_eq!(file.matches("\ntext ").count(), 1, "each request once: {file}");
     let back = parse(&file);
@@ -170,10 +164,28 @@ mod tests {
     }
   }
 
+  /// Nothing of a committed file goes unread: written again, it is the same.
+  #[test]
+  fn the_recorded_files_are_read_whole() {
+    let paths = [dir(), dir().join("matrix")].map(|dir| files(&dir, "txt")).concat();
+    assert!(paths.len() > 50, "{paths:?}");
+    for path in paths {
+      let file = fs::read_to_string(&path).unwrap();
+      let head = file.split_inclusive('\n').take_while(|line| line.starts_with('#'));
+      let runs = parse(&file).into_iter().map(|Recorded { notes, run }| {
+        let notes = notes.iter().map(|(name, value)| format!("{name} {value}\n"));
+        (notes.collect(), run)
+      });
+      let again = text(&head.collect::<String>(), &runs.collect::<Vec<_>>());
+      let differs = again.lines().zip(file.lines()).position(|(again, line)| again != line);
+      assert!(again == file, "{}: line {differs:?}", path.display());
+    }
+  }
+
   #[test]
   #[should_panic(expected = "a line that nothing reads")]
   fn a_line_without_a_meaning_is_refused() {
-    let file = text("A run.", &[(String::new(), Observed::of(&a_run(Client::Engine)))]);
+    let file = text("# A run.\n", &[(String::new(), Observed::of(&a_run(4001)))]);
     parse(&file.replace("\nuntil ", "\nuntill "));
   }
 }

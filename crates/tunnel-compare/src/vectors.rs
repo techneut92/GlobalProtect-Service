@@ -2,9 +2,6 @@
 //! `#` comments, blocks separated by blank lines, and in each block lines of
 //! a name, a space and a value. Bytes are hex; requests are escaped text.
 
-pub mod mtu_and_routes;
-pub mod nlb;
-
 use std::{
   fmt::Write as _,
   net::{IpAddr, Ipv6Addr},
