@@ -28,7 +28,7 @@ All protocol logic is in a state machine without IO, so every rule can be tested
    - every wait for the gateway, a proxy or the HIP wrapper has a limit (§2.5); one for a vpnc-script has none (§5.3);
    - ESP that loses packets is left for TLS, and TLS stays after early failures that follow a rekey (§3.8);
    - the replay check runs only after authentication, and no packet under the old SPI is accepted after a rekey (§3.7).
-2. **The keys stay as long as ESP works.** By default the engine fetches new ones only when ESP was lost (§3.11): at one gateway ESP stopped minutes after the second timed rekey, about 6 hours after the login (#85, §8.11). The policy is a setting, so another gateway needs no new build.
+2. **The keys stay as long as ESP works.** By default the engine fetches new ones only when ESP was lost (§3.11): at one gateway ESP stopped soon after a timed rekey about 6 hours after the login (#85, §8.11). The policy is a setting, so another gateway needs no new build.
 3. **Tests need no privileges:** no root and no real gateway, only loopback addresses and socketpairs.
 4. **Builds stay light.** They run one at a time in a memory-capped container, so dependencies are few, and there is no C library beyond what the sign-in needs.
 5. **Parsing is safe.** Every parser of gateway input can be fuzzed, no gateway input can cause a panic, and MAC and ICV checks are constant time (§7.1, §7.2).
@@ -2257,13 +2257,17 @@ The driver runs on one thread. From the client over ESP it was busy for 75 to 82
 | B | `rekey = lifetime` | whether rekeys matter at all. Skip it when `<lifetime>` is at least as long as the session, since it then equals C |
 | C | `rekey = off` | whether ESP dies at a fixed age of the login without any rekey, which is a limit of the gateway, or only after rekeys |
 | D | `rekey = 1800` | whether failures follow the number of rekeys or the age of the login |
+| E | `rekey = 21600` | the same with a single rekey, six hours after the login |
 
-**What A and C gave** at a gateway with a `<timeout>` of three hours:
+**What A, C and E gave** at a gateway with a `<timeout>` of three hours:
 
 - **A:** in every long session ESP stopped 3.5 to 5.5 minutes after the second timed rekey, about 6 h 2 min after the login.
 - **C:** ESP carried the whole session of 12 hours (43210 s) on its first keys, well past the `<timeout>`, with the HIP check of each hour beside it. It stopped at the very end. 48 s later the gateway closed the TLS connection and refused the cookie, which is the normal end of a session.
+- **E:** the first keys carried ESP for 21607 s, with every probe answered. ESP came up on the new keys at once and lost most packets 9 s later. The tunnel went on over TLS.
 
-So the default has no timed rekey. C is one session at one gateway: a second long one has to show the same, under `off` or under the default, which does the same as long as ESP carries. Why ESP stops after the second timed rekey is not known.
+So it is not the number of rekeys: in E the first one was enough. In A the rekey at 3 hours did no harm, and those at 6 hours and later did. Keys that are fetched about 6 hours after the login or later do not last at this gateway, while the first ones do when nothing replaces them. Why is not known.
+
+So the default has no timed rekey. C and E are one session each at one gateway: a second long one has to show what C showed, under `off` or under the default, which does the same as long as ESP carries. If ESP is lost there after about 6 hours, the new keys of `on-loss` probably do not bring it back either; no run has shown that yet.
 
 What to read in each run:
 
@@ -2304,7 +2308,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | The engine ends no session at the `<lifetime>` or the idle timeout; it passes the first on (§3.5) | end it | ending it is left to the gateway. Whether and when one does so is not confirmed; the engine then meets a refused session or a dead peer (§3.12) |
 | No TLS session resumption (§3.16) | resume | handshakes are few: one per HIP check, rekey, fallback, reconnect and logout |
 | The pin helps only a certificate that the system store does not trust (§3.16) | enforce it always | a publicly trusted certificate may be renewed within a session |
-| `rekey = on-loss` is the default (§3.11) | `gateway` | at one gateway ESP stopped after the second timed rekey in every long session, and lasted for the whole of one without any (§8.11). A gateway that needs the rekey at its `<timeout>` would reopen it |
+| `rekey = on-loss` is the default (§3.11) | `gateway` | at one gateway ESP stopped after a timed rekey about 6 hours after the login in every long session that had one, and lasted for the whole of one without any (§8.11). A gateway that needs the rekey at its `<timeout>` would reopen it |
 | The rekey for a lost ESP waits for 120 s over TLS (§3.11) | at once, or with a growing wait | a session that ends loses ESP some 48 s before TLS |
 | Two rekeys in vain leave a lost ESP to the next reconnect (§3.11) | go on every two minutes | each costs handshakes, which a smart card signs, two HIP checks and a gap, and what refuses ESP twice in a row will mostly go on to |
 
