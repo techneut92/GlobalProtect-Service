@@ -115,7 +115,7 @@ pub struct HipWrapper {
 /// What writes the HIP report: code of this process, which gets the arguments
 /// that the program has elsewhere. It runs on a thread that may block, and
 /// nothing stops it. Its error goes to the log, so it repeats nothing of the
-/// report.
+/// report. It must not panic: a release build ends the process there.
 #[cfg(windows)]
 pub type HipWrapper = Arc<dyn Fn(&[String]) -> Result<Vec<u8>, String> + Send + Sync>;
 

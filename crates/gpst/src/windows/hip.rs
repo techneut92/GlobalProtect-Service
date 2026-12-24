@@ -32,7 +32,8 @@ impl Wrapper {
       Ok(Ok(report)) if report.len() > limit => Err(HipError::TooBig),
       Ok(Ok(report)) => Ok(report.into()),
       Ok(Err(error)) => Err(HipError::NotStarted(error)),
-      // What a panic says can repeat a value of the report.
+      // In a build that goes on after a panic. What it says can repeat a value
+      // of the report.
       Err(_) => Err(HipError::NotStarted("it panicked".to_owned())),
     })
   }
