@@ -276,6 +276,12 @@ fn longest(networks: &[IpNet], address: &IpAddr) -> Option<u8> {
   around.map(IpNet::prefix_len).max()
 }
 
+/// Whether the names of a rule for `part` are a part of those of one for `whole`.
+fn is_part(part: &str, whole: &str) -> bool {
+  let ends = part.len() > whole.len() && part.to_ascii_lowercase().ends_with(whole);
+  part != whole && (whole == "." || whole.starts_with('.') && ends)
+}
+
 /// Deletes each rule for names that there can be: they are ours, whatever the
 /// journal says. Returns whether there was one, and what failed.
 fn delete_rules(system: &dyn System) -> (bool, Vec<String>) {
@@ -540,8 +546,9 @@ impl<R: Reach> Machine<R> {
     failed.extend(tell_client(self.system.as_ref()));
 
     let names = || dns.rules.iter().flat_map(|rule| &rule.names);
-    // Without rules the line about the policy says it.
-    if !others.policy {
+    // Without rules the line about the policy says it, and after a failure nobody
+    // knows.
+    if !others.policy && failed.is_empty() {
       let what = match plan.scope {
         None => "every name".to_owned(),
         Some(_) => format!(
@@ -553,6 +560,11 @@ impl<R: Reach> Machine<R> {
     }
     let shared = names().filter(|name| others.names.iter().any(|other| other.eq_ignore_ascii_case(name)));
     let shared = shared.count();
+    let theirs = others
+      .names
+      .iter()
+      .filter(|other| names().any(|name| is_part(other, name)));
+    let theirs = theirs.count();
     let mut limits = Vec::new();
     if dns.left_out > 0 {
       limits.push(format!("{} names have no room in the rules", dns.left_out));
@@ -562,6 +574,10 @@ impl<R: Reach> Machine<R> {
       limits.push(format!(
         "{shared} names have a rule of another program too, and Windows may follow neither"
       ));
+    }
+    if theirs > 0 {
+      // And that the more specific rule goes first.
+      limits.push(format!("{theirs} names stay with a rule of another program"));
     }
     if others.search && !dns.search.is_empty() {
       limits.push("this machine has a search list, so short names do not get the domains of the tunnel".to_owned());
@@ -849,6 +865,8 @@ mod tests {
     known: Vec<Rule>,
     policy: bool,
     search: bool,
+    /// The settings of others cannot be read.
+    unreadable: bool,
     /// Each change that was asked for.
     calls: Vec<String>,
     /// What happens at the change with this number.
@@ -929,6 +947,9 @@ mod tests {
 
     fn others(&self) -> io::Result<Others> {
       let net = self.net();
+      if net.unreadable {
+        return Err(io::Error::other("a test"));
+      }
       let theirs = net.rules.iter().filter(|rule| !is_ours(&rule.key));
       Ok(Others {
         policy: net.policy,
@@ -1423,7 +1444,39 @@ mod tests {
     }
   }
 
-  /// Rules of another program, one of them for a name that ours are for too.
+  #[test]
+  fn the_log_does_not_say_that_names_go_into_the_tunnel_after_a_failure() {
+    keep_lines();
+    for env in [split_names(), full_names()] {
+      for what in ["IPv4 of interface 9: DNS", "+ rule 0", "the DNS client reads"] {
+        let (.., lines) = failing(&env, what);
+        assert!(!lines.iter().any(|line| line.contains(") get ")), "{what}: {lines:?}");
+      }
+    }
+  }
+
+  /// There can be a policy then, and Windows would ignore the rules.
+  #[test]
+  fn settings_of_others_that_cannot_be_read_are_told() {
+    keep_lines();
+    for env in [split_names(), full_names()] {
+      let laptop = Laptop::new(home());
+      laptop.fake.net().unreadable = true;
+      let machine = laptop.machine();
+      LINES.take();
+      assert_eq!(machine.run(Connect, &env), Exited(1));
+      let lines = LINES.take();
+      let told = "Failed to set a part of the network: the rules for names of others: a test (1)";
+      assert!(lines.iter().any(|line| line == told), "{lines:?}");
+      assert!(!lines.iter().any(|line| line.contains(") get ")), "{lines:?}");
+      assert_eq!(laptop.fake.net().known.len(), 1, "the rules are set all the same");
+      assert_eq!(machine.run(Disconnect, &env), DONE);
+      assert!(laptop.is_clean());
+    }
+  }
+
+  /// Rules of another program. One is for a name that ours are for too, and one for
+  /// a part of those.
   fn theirs() -> Vec<Rule> {
     let rule = |key: &str, names: &[&str]| Rule {
       key: key.to_owned(),
@@ -1433,7 +1486,7 @@ mod tests {
     vec![
       rule(
         "{00000000-0000-4000-8000-000000000001}",
-        &[".Example.com", ".example.net"],
+        &[".Example.com", "host.CORP.example", "notexample.com"],
       ),
       rule("another program", &[]),
     ]
@@ -1449,9 +1502,12 @@ mod tests {
       let machine = laptop.machine();
       LINES.take();
       assert_eq!(machine.run(Connect, &env), DONE);
-      let shared = "1 names have a rule of another program too";
-      let told = LINES.take().iter().any(|line| line.contains(shared));
-      assert_eq!(told, env == split_names());
+      let lines = LINES.take();
+      let told = |what: &str| lines.iter().any(|line| line.contains(what));
+      let split = env == split_names();
+      assert_eq!(told("1 names have a rule of another program too"), split, "{lines:?}");
+      assert_eq!(told("1 names stay with a rule of another program"), split, "{lines:?}");
+      assert_eq!(told("3 names stay with a rule of another program"), !split, "{lines:?}");
       // Killed.
       drop(machine);
       laptop.no_adapter();
