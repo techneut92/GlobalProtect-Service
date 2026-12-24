@@ -1,8 +1,6 @@
 //! gpservice, the root service GP Client and `gpclient` connect through.
 //! The binary runs [`run`]; `compat_v5` is public for the protocol 5 tests.
 
-#![cfg_attr(windows, expect(dead_code, reason = "nothing can call the service on Windows yet"))]
-
 mod api;
 mod attempt;
 mod auth_flow;
@@ -25,6 +23,9 @@ mod identity;
 #[cfg(unix)]
 mod library;
 mod native;
+#[cfg(windows)]
+#[path = "windows/pipe.rs"]
+mod pipe;
 mod proxy;
 mod session_runtime;
 #[cfg(unix)]

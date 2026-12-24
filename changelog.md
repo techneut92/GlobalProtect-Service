@@ -39,8 +39,9 @@
   a tunnel to it changes no route but that of 198.18.0.0/15. Rekeys, faults and
   the end of the session come at the times that its options give.
 - **The first parts build and pass their tests on Windows,** the service among
-  them. Nothing can connect there yet: the service can tell which user calls,
-  but the app has no way to call it.
+  them. `gpservice --console --pipe NAME` runs it in a console, and a client on
+  that named pipe can sign in through it. The tunnel does not come up there yet,
+  and there is no service to install.
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.

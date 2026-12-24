@@ -13,7 +13,7 @@ use windows_sys::Win32::Security::{
   SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser, WinAnonymousSid, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 use windows_sys::core::BOOL;
 
 use crate::caller::Caller;
@@ -24,6 +24,18 @@ use crate::caller::Caller;
 pub(crate) fn of_client(pipe: BorrowedHandle<'_>) -> io::Result<Caller> {
   // SAFETY: the handle is open. One that is no pipe is an error.
   identify(|| checked(unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle()) }))
+}
+
+/// The user that this process runs as.
+pub(crate) fn own() -> io::Result<Caller> {
+  let mut token: HANDLE = null_mut();
+  // SAFETY: the call sets the handle, which is ours to close.
+  let token = unsafe {
+    checked(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token))?;
+    OwnedHandle::from_raw_handle(token)
+  };
+  // Windows looks for a group only in a token that a thread can act with.
+  Ok(Caller::new(&sid_of(&token)?, administrator(null_mut())?))
 }
 
 /// The user that `impersonate` makes this thread act as. It is not async:
@@ -81,6 +93,10 @@ struct User {
 }
 
 fn caller_of(token: &OwnedHandle) -> io::Result<Caller> {
+  Ok(Caller::new(&sid_of(token)?, administrator(token.as_raw_handle())?))
+}
+
+fn sid_of(token: &OwnedHandle) -> io::Result<String> {
   let mut user = User::default();
   let mut written = 0;
   // SAFETY: the call writes at most the size it is told.
@@ -101,7 +117,7 @@ fn caller_of(token: &OwnedHandle) -> io::Result<Caller> {
       "the caller does not say who it is",
     ));
   }
-  Ok(Caller::new(&text(sid)?, administrator(token.as_raw_handle())?))
+  text(sid)
 }
 
 /// Whether the group is enabled in the token, or in that of this thread when
@@ -164,7 +180,7 @@ mod tests {
   use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_ANONYMOUS, SECURITY_CONTEXT_TRACKING, SECURITY_IDENTIFICATION,
   };
-  use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
+  use windows_sys::Win32::System::Threading::SetThreadToken;
 
   use super::*;
 
@@ -260,6 +276,9 @@ mod tests {
     assert_is_itself();
     assert_eq!((filtered.to_string(), filtered.privileged()), (own_sid(), false));
     assert_eq!(filtered.uid, whole.uid, "it is the same user");
+
+    let own = own().unwrap();
+    assert_eq!((own.uid, own.privileged()), (whole.uid, elevated));
   }
 
   #[test]

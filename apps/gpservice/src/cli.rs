@@ -9,15 +9,15 @@ use gp_protocol::v5::PROTOCOL_MIN;
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
 use gpapi::utils::redact::Redaction;
+use gpapi::utils::shutdown_signal;
 use log::info;
+use tunnel_types::settings_file::Anchor;
 #[cfg(unix)]
-use {
-  crate::{attempt::Machine, auth_flow::GatewayAuth, vpn_task::VpnTunnel},
-  gpapi::utils::shutdown_signal,
-  log::warn,
-  tokio::sync::mpsc,
-  tunnel_types::settings_file::Anchor,
-};
+use {log::warn, tokio::sync::mpsc};
+
+use crate::attempt::Machine;
+use crate::auth_flow::GatewayAuth;
+use crate::vpn_task::VpnTunnel;
 
 /// `<package version> (<short commit>)`, which `--version` and the
 /// `Version` property report.
@@ -43,6 +43,15 @@ struct Cli {
   #[cfg(unix)]
   #[clap(long)]
   stop_idle: bool,
+  /// Run in this console, and not as a service, until Ctrl+C. Needs --pipe.
+  #[cfg(windows)]
+  #[clap(long, requires = "pipe")]
+  console: bool,
+  /// The name of the named pipe that a client finds the service in the console
+  /// by. It may not be the one of the installed service.
+  #[cfg(windows)]
+  #[clap(long, value_name = "NAME", requires = "console")]
+  pipe: Option<String>,
   #[command(flatten)]
   verbose: InfoLevelVerbosity,
 }
@@ -66,7 +75,19 @@ impl Cli {
 
   #[cfg(windows)]
   async fn serve(&self) -> anyhow::Result<()> {
-    anyhow::bail!("there is no way yet to call the service on Windows")
+    let (true, Some(name)) = (self.console, &self.pipe) else {
+      anyhow::bail!(
+        "gpservice is a service, which Windows starts. To run it in this console: gpservice --console --pipe NAME"
+      );
+    };
+    let auth = GatewayAuth {
+      settings: Anchor::system(),
+    };
+    let machine = Machine::new(auth, VpnTunnel::new());
+    crate::pipe::Server::in_console(name, machine)?
+      .run(shutdown_signal())
+      .await;
+    Ok(())
   }
 
   #[cfg(unix)]

@@ -31,6 +31,9 @@ zbus_polkit = "7"
 uzers.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# The frames of the pipe, which can hold secrets.
+serde_json = { workspace = true, features = ["raw_value"] }
+zeroize = "1"
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -39,6 +42,9 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 gpapi = { path = "../../crates/gpapi", features = ["test-support"] }
