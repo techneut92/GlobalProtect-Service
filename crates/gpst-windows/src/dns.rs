@@ -40,9 +40,13 @@ pub struct Rule {
 pub struct Dns {
   /// The servers of the adapter for each family, separated by commas. Empty
   /// where only some names go into the tunnel: Windows could ask them any name.
+  /// Without one of IPv6 Windows gives an adapter fec0:0:0:ffff::1, ::2 and ::3 by
+  /// itself. A test for the owner of a machine shows whether it asks those.
   pub servers_v4: String,
   pub servers_v6: String,
-  /// The search list of the adapter, separated by commas.
+  /// The search list of the adapter, separated by commas. OpenVPN gives an adapter
+  /// servers so that Windows takes its list, so without them it may not (not
+  /// tested).
   pub search: String,
   pub rules: Vec<Rule>,
   /// How many names no rule had room for, for the log.

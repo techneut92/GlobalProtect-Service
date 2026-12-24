@@ -36,6 +36,7 @@ use crate::{
   },
   plan::Plan,
   route::Route,
+  wintun,
 };
 
 const DOMAIN: &str = "gp-client-test.example";
@@ -190,6 +191,16 @@ fn below(domain: &str) -> String {
   format!("{}.{domain}", new_name())
 }
 
+/// A query for a.example.
+fn query(kind: u8) -> Vec<u8> {
+  [
+    &[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
+    b"\x01a\x07example\0",
+    &[0, kind, 0, 1],
+  ]
+  .concat()
+}
+
 /// It changes nothing.
 #[test]
 fn the_server_of_these_tests_answers() {
@@ -197,13 +208,7 @@ fn the_server_of_these_tests_answers() {
   let client = UdpSocket::bind("127.0.0.1:0").unwrap();
   client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
   for (kind, answers) in [(1, 1), (28, 0)] {
-    let query = [
-      &[7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
-      b"\x01a\x07example\0",
-      &[0, kind, 0, 1],
-    ]
-    .concat();
-    client.send_to(&query, server.address).unwrap();
+    client.send_to(&query(kind), server.address).unwrap();
     let mut reply = [0; 100];
     let length = client.recv(&mut reply).unwrap();
     assert_eq!((&reply[..2], reply[7]), (&[7, 7][..], answers));
@@ -300,6 +305,50 @@ fn an_adapter_completes_short_names() {
   refresh().unwrap();
   assert!(!server.gets(&below(DOMAIN)));
   drop(owner);
+}
+
+/// The name in `packet`, when it goes to a DNS server that Windows filled in.
+fn asked_of_windows(packet: &[u8]) -> Option<String> {
+  let (header, rest) = packet.split_at_checked(40)?;
+  let theirs = header[0] >> 4 == 6 && header[24..32] == [0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff];
+  let is_dns = header[6] == 17 && rest.get(2..4)? == [0, 53];
+  let (name, _) = answer(rest.get(8..)?)?;
+  (theirs && is_dns).then_some(name)
+}
+
+/// Makes an adapter with IPv6 and without DNS servers, and sends the network of
+/// those that Windows fills in then to it. No setting of the DNS changes.
+#[test]
+#[ignore = "changes the network of this machine: only with its owner"]
+fn an_adapter_without_servers_gets_queries_or_not() {
+  let _owner = owner();
+  let mut device = wintun::Device::create(TestNetwork::TUNNEL).unwrap();
+  let adapter = device.luid();
+  // As for a tunnel that takes all of IPv6.
+  IpHelper.set_interface(adapter, true, 1400, Some(0)).unwrap();
+  IpHelper.add_address(adapter, "fd00::2".parse().unwrap()).unwrap();
+  let servers = Route {
+    to: "fec0:0:0:ffff::/64".parse().unwrap(),
+    via: "::".parse().unwrap(),
+    interface: adapter,
+  };
+  assert!(IpHelper.add_route(&servers).unwrap());
+
+  let client = UdpSocket::bind("[::]:0").unwrap();
+  client.send_to(&query(1), "[fec0:0:0:ffff::1]:53").unwrap();
+  let name = below(DOMAIN);
+  resolve(&name);
+  let mut asked = Vec::new();
+  let started = Instant::now();
+  while started.elapsed() < Duration::from_secs(5) {
+    match device.read(1400, asked_of_windows).unwrap() {
+      Some(name) => asked.extend(name),
+      None => sleep(AGAIN),
+    }
+  }
+  assert!(asked.contains(&"a.example".to_owned()), "what goes there comes here");
+  let gets = asked.contains(&name);
+  eprintln!("Windows asks the servers that it filled in, through the adapter: {gets}");
 }
 
 /// As in a run for tests, with one domain for the DNS servers.
