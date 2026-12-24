@@ -4,10 +4,12 @@
 //!
 //! `adapter [--for <seconds>] [--flood <packets>] [--delete-driver]`
 //!
-//! It changes nothing but an adapter of its own with a test name, and an address
-//! and a route on that one. After 60 s, or the time given, it ends by itself and
-//! says what it left. Ctrl-C ends it sooner. The driver that Windows installs for
-//! the first adapter stays, unless `--delete-driver` removes it at the end.
+//! It makes an adapter of its own with a test name, and an address and a route on
+//! that one. The DLL can also remove adapters and the driver of other programs
+//! that use Wintun, see `wintun.rs`: look first whether there are any. After 60 s,
+//! or the time given, it ends by itself and says what it left. Ctrl-C ends it
+//! sooner. The driver that Windows installs for the first adapter stays, unless
+//! `--delete-driver` removes it at the end.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

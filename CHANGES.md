@@ -1412,7 +1412,8 @@ on openconnect is refused, and nothing goes past the proxy:
   tun adapter with the signed `wintun.dll` of version 0.14.1, which lies beside the
   program and not in the repository, and `examples/adapter.rs` tries it alone.
   The file that is loaded is the one whose hash was checked, also when a link in
-  its path changes.
+  its path changes. The top of `wintun.rs` says what that DLL does to adapters
+  and drivers of other programs that use Wintun.
   An adapter that is disabled or removed ends the tunnel, and its session stays
   open: the DLL would close a handle that the driver has closed.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are

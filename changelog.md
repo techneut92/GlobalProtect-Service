@@ -11,7 +11,9 @@
 - **A tunnel adapter for Windows,** with the signed `wintun.dll` of wintun.net,
   version 0.14.1. The file is not part of this repository and has to lie beside
   the program. No other version of it is loaded. The tunnel ends when somebody
-  disables or removes the adapter.
+  disables or removes the adapter. **Other programs that use Wintun** can lose
+  their adapter to this file: it removes those that old versions made and those
+  that are disabled, and replaces an older driver.
 - **A test gateway that runs on its own,** for developers:
   `cargo run -p gp-testgw --example serve`. It listens on this machine only, and
   a tunnel to it changes no route but that of 198.18.0.0/15.

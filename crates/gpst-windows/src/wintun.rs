@@ -2,6 +2,16 @@
 //!
 //! The DLL lies beside the program as its makers signed it, and is used only
 //! through what `wintun.h` declares. Its licence asks for both.
+//!
+//! In the process of an administrator it also changes what other programs made
+//! with Wintun, and nothing of `wintun.h` prevents that:
+//! - when it is loaded, it removes each network device below `ROOT\NET` with the
+//!   hardware ID `Wintun`. Its first versions made theirs there, and some
+//!   programs still do;
+//! - before it makes an adapter, when Windows has an older driver of Wintun, it
+//!   stops every adapter that uses that and replaces the driver;
+//! - after it made or closed an adapter, and before it removes the driver, it
+//!   removes every adapter of Wintun that has a problem or is disabled.
 
 #![deny(
   clippy::unwrap_used,
@@ -107,7 +117,7 @@ impl Wintun {
   }
 
   /// Loads the DLL at `path`, which is a whole one, so that nothing is searched
-  /// for.
+  /// for. See above for what that alone can change.
   #[expect(unsafe_code, reason = "loads a DLL")]
   fn load(path: &Path) -> io::Result<Wintun> {
     let failed = |error| told(&format!("Cannot load {}", path.display()), &error);

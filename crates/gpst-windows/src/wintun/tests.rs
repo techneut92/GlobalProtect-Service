@@ -258,9 +258,8 @@ fn what_is_loaded_is_the_file_that_was_read_wherever_a_link_leads() {
   fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Loading it changes nothing on the system.
 #[test]
-#[ignore = "needs wintun.dll beside the program of the tests"]
+#[ignore = "needs wintun.dll beside it, and for an administrator that can remove adapters of other programs"]
 fn the_dll_has_every_function() {
   Wintun::get().unwrap();
   assert!(std::ptr::eq(Wintun::get().unwrap(), Wintun::get().unwrap()));
