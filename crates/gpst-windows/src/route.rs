@@ -32,9 +32,18 @@ pub struct Row {
   pub interface_metric: u32,
   /// Whether the interface is connected, for that family.
   pub connected: bool,
-  /// `Loopback` of the row: the address is one of this machine. The network
-  /// 127.0.0.0/8 does not have it.
+  /// `Loopback` of the row. An address of this machine has it, and the network
+  /// 127.0.0.0/8 does not. The defaults of Windows for a new route set it, so one
+  /// that a program made may have it too, wherever it leads (not tested).
   pub loopback: bool,
+}
+
+impl Row {
+  /// Whether it is the row of an address of this machine.
+  fn is_here(&self) -> bool {
+    let Route { to, via, .. } = self.route;
+    self.loopback && to.prefix_len() == to.max_prefix_len() && via.is_unspecified()
+  }
 }
 
 /// Where a network is outside the tunnel.
@@ -75,7 +84,7 @@ impl Table {
     });
     match best {
       None => Way::None,
-      Some(best) if best.loopback => Way::Here,
+      Some(best) if best.is_here() => Way::Here,
       Some(best) => {
         let route = Route { to, ..best.route };
         let present = self.present.contains(&route);
@@ -210,6 +219,19 @@ mod tests {
     ];
     rows[2].loopback = true;
     assert_eq!(chosen(&rows, &[]), Way::Here);
+
+    // The flag alone does not say so.
+    for (to, via) in [
+      ("0.0.0.0/0", "10.1.0.1"),
+      ("192.0.2.0/24", "0.0.0.0"),
+      ("192.0.2.10/32", "10.1.0.1"),
+    ] {
+      let mut theirs = row(to, via, CABLE, (0, 25));
+      theirs.loopback = true;
+      let route = route("192.0.2.10/32", via, CABLE);
+      let present = theirs.route == route;
+      assert_eq!(chosen(&[theirs], &[]), Way::Over { route, present }, "{to}");
+    }
   }
 
   #[test]
