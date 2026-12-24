@@ -14,12 +14,20 @@
 //! | when the adapter has its address or routes, or the tunnel is up | the routes outside the tunnel. They lead where the traffic goes without a tunnel, but a machine that moves to another network does not reach the gateway and the exclusions until they are gone | deletes them |
 //! | when a reconnect puts new routes in the place of old ones | some of both | deletes both, as both are in the journal |
 //! | when `Disconnect` deletes them | the rest of them | deletes the rest: the journal is emptied last |
-//! | with a restart of the machine | nothing, since Windows does not keep such routes (not tested) | finds nothing to delete |
+//! | with a restart of the machine | nothing, since Windows does not keep such routes (not tested) | finds nothing to delete, unless somebody else made the same route since |
 //!
 //! A route that is there already is not made, and does not come into the journal.
-//! One moment is left in which the next start would delete a route of somebody
-//! else: that one made it between our look at the routing table and our own call,
-//! and we were killed before we could take it out of the journal.
+//! But a line of the journal only says that we made such a route once, and the
+//! table does not say who made the one that is there now. So `Disconnect` and the
+//! next start also delete the route of somebody else that has the same network,
+//! next hop and interface as ours, when ours went before it: with a restart of the
+//! machine, or with an adapter that went down. The next start does so too when we
+//! were killed just after somebody else had made it a moment before us.
+//!
+//! The age that Windows gives for a route could tell most of these apart. It is
+//! not used, since it is not known how it counts over a sleep. A route of ours that
+//! is taken for that of somebody else would stay, and be in the way on another
+//! network.
 //!
 //! The log and a `NotStarted` never name an address, a network or a domain of the
 //! tunnel, since the configuration of the gateway stays out of the log. Only the
@@ -424,7 +432,9 @@ impl<R: Reach> Machine<R> {
   }
 
   /// Takes back all that we made, also when it is done twice or when the adapter
-  /// is gone. What fails is tried again the next time.
+  /// is gone. A route outside the tunnel that could not be deleted is tried again
+  /// the next time. What could not be taken from the adapter of the tunnel goes
+  /// with that, which the engine closes after each attempt.
   pub fn take_back(&self) -> bool {
     self.undo(&mut self.state())
   }
@@ -907,7 +917,7 @@ mod tests {
   }
 
   #[test]
-  fn what_a_disconnect_could_not_take_back_is_tried_again() {
+  fn what_a_disconnect_could_not_take_back_goes_later() {
     let deletes = changes(&split()) - 2;
     for number in 0..deletes {
       for again in ["disconnect", "connect", "the next process"] {
@@ -919,6 +929,7 @@ mod tests {
         assert_eq!(machine.run(Disconnect, &split()), Exited(1));
         assert_eq!(laptop.calls().len(), deletes, "the rest is done");
         laptop.trouble(None);
+        // As the engine does after each attempt.
         laptop.no_adapter();
         match again {
           "disconnect" => assert_eq!(machine.run(Disconnect, &split()), DONE),
