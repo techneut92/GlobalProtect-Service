@@ -153,6 +153,8 @@ pub(crate) mod fake {
   #[derive(Default)]
   pub(crate) struct FakeNetwork {
     asked: Mutex<Vec<String>>,
+    /// Who holds it keeps a repair waiting, as a network that is not back yet does.
+    pub(crate) gone: Mutex<()>,
     /// What it answers at one reason, in place of a success.
     pub(crate) fails: Mutex<Option<(ScriptReason, ScriptStatus)>>,
   }
@@ -185,6 +187,7 @@ pub(crate) mod fake {
   impl Network for FakeNetwork {
     fn repair(&self) -> bool {
       self.note("repair");
+      drop(self.gone.lock().unwrap());
       true
     }
 

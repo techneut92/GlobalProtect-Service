@@ -528,6 +528,7 @@ mod tests {
   use std::sync::Arc;
 
   use tempfile::tempdir;
+  use tokio::time::{sleep, timeout};
 
   use super::*;
   use crate::network::fake::FakeNetwork;
@@ -559,20 +560,26 @@ mod tests {
   fn only_a_service_that_runs_takes_an_order_and_the_others_say_how_long_it_takes() {
     let of = |state| {
       let status = status(state, ServiceExitCode::NO_ERROR);
-      (status.controls_accepted.is_empty(), status.wait_hint)
+      (status.controls_accepted, status.wait_hint)
     };
-    assert_eq!(of(ServiceState::StartPending), (true, STARTS));
-    assert_eq!(of(ServiceState::Running), (false, Duration::ZERO));
-    assert_eq!(of(ServiceState::StopPending), (true, STOPS));
-    assert_eq!(of(ServiceState::Stopped), (true, Duration::ZERO));
+    let nothing = ServiceControlAccept::empty();
+    // Windows sends no other: without the second there is no logout before a
+    // shutdown, and without the third no new connection after a sleep.
+    let all = ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN | ServiceControlAccept::POWER_EVENT;
+    assert_eq!(of(ServiceState::StartPending), (nothing, STARTS));
+    assert_eq!(of(ServiceState::Running), (all, Duration::ZERO));
+    assert_eq!(of(ServiceState::StopPending), (nothing, STOPS));
+    assert_eq!(of(ServiceState::Stopped), (nothing, Duration::ZERO));
     // The installer gives the process 20 s to go.
     assert!(STOPS < Duration::from_secs(20), "{STOPS:?}");
   }
 
   #[test]
-  fn each_wake_up_goes_to_the_tunnel_once_and_a_stop_ends_the_wait() {
+  fn each_wake_up_goes_to_the_tunnel_once_and_a_stop_waits_for_none() {
+    const LIMIT: Duration = Duration::from_secs(20);
     let network = Arc::<FakeNetwork>::default();
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    let gone = network.gone.lock().unwrap();
     runtime.block_on(async {
       let fake = TunnelNetwork::fake(Arc::clone(&network) as _, || None);
       let (_machine, resumer) = machine(fake);
@@ -587,9 +594,16 @@ mod tests {
       ] {
         sender.send(asked).unwrap();
       }
-      until_stopped(asked, resumer).await;
+      let stopped = timeout(LIMIT, until_stopped(asked, resumer)).await;
+      stopped.expect("the stop waits for a network that is gone");
+      let both = async {
+        while network.asked().len() < 2 {
+          sleep(POLL).await;
+        }
+      };
+      timeout(LIMIT, both).await.expect("a wake-up is lost");
     });
-    // Its end waits for what was begun.
+    drop(gone);
     drop(runtime);
     assert_eq!(network.asked(), ["repair", "repair"]);
   }
