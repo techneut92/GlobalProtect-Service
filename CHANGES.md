@@ -1519,6 +1519,10 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`crates/gpst-core`, on Windows:** the lines about the device and about what
   sets up the network name no tun device and no vpnc-script, which Windows does
   not have (`core/tun.rs`).
+- **`apps/gpservice`:** a tunnel can say why none can start on this machine now.
+  An attempt asks before the sign-in and again after it, and then ends as a tunnel
+  that failed (`Tunnel::refusal` in `attempt.rs`). On Linux there is never such a
+  reason.
 
 ### Third-party components
 

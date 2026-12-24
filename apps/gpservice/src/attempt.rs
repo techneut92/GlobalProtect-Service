@@ -228,6 +228,12 @@ pub(crate) trait Tunnel<S>: Send + Sync + 'static {
   /// outlasted [`STOP_LIMIT`]. The service counts it as busy: it keeps other
   /// users out and does not exit.
   fn busy(&self) -> bool;
+
+  /// Why no tunnel can start on this machine now, whatever the gateway. Asked
+  /// before the sign-in, which would be for nothing, and again after it.
+  fn refusal(&self) -> Option<String> {
+    None
+  }
 }
 
 /// A started tunnel.
@@ -980,6 +986,16 @@ where
   A: AuthFlow,
   T: Tunnel<A::Session>,
 {
+  let refused = |server: &str| {
+    let refusal = tunnel.refusal()?;
+    warn!("Attempt {} is refused: {refusal}", attempt.id());
+    Some(DisconnectReason::Failed {
+      failure: tunnel_failed(&refusal, server),
+    })
+  };
+  if let Some(reason) = refused(&attempt.portal) {
+    return reason;
+  }
   let signed = tokio::select! {
     biased;
     () = attempt.token.cancelled() => return attempt.ended_by(),
@@ -1000,6 +1016,10 @@ where
       if attempt.token.is_cancelled() {
         attempt.detach(auth.logout(signed.session));
         return attempt.ended_by();
+      }
+      if let Some(reason) = refused(&signed.gateway.address) {
+        attempt.detach(auth.logout(signed.session));
+        return reason;
       }
       attempt.set(VpnState::Connecting {
         portal: attempt.portal.clone(),
@@ -1517,6 +1537,7 @@ pub(crate) mod fake {
     pub events: Events,
     log: SharedLog,
     pub refuse: Arc<AtomicBool>,
+    pub refusal: Arc<Mutex<Option<String>>>,
     /// How long a stop takes.
     pub stop_delay: Arc<Mutex<Duration>>,
     /// A tunnel still tearing down after its attempt ended.
@@ -1529,6 +1550,7 @@ pub(crate) mod fake {
         events: Arc::default(),
         log,
         refuse: Arc::default(),
+        refusal: Arc::default(),
         stop_delay: Arc::default(),
         lingering: Arc::default(),
       }
@@ -1589,6 +1611,10 @@ pub(crate) mod fake {
 
     fn busy(&self) -> bool {
       self.lingering.load(Ordering::SeqCst)
+    }
+
+    fn refusal(&self) -> Option<String> {
+      self.refusal.lock().unwrap().clone()
     }
   }
 
@@ -1676,6 +1702,7 @@ pub(crate) mod fake {
     pub steps: Steps,
     pub events: Events,
     pub refuse: Arc<AtomicBool>,
+    pub refusal: Arc<Mutex<Option<String>>>,
     pub stop_delay: Arc<Mutex<Duration>>,
     pub lingering: Arc<AtomicBool>,
     pub log: SharedLog,
@@ -1688,6 +1715,7 @@ pub(crate) mod fake {
     let tunnel = FakeTunnel::new(Arc::clone(&log));
     let events = Arc::clone(&tunnel.events);
     let refuse = Arc::clone(&tunnel.refuse);
+    let refusal = Arc::clone(&tunnel.refusal);
     let stop_delay = Arc::clone(&tunnel.stop_delay);
     let lingering = Arc::clone(&tunnel.lingering);
     Rig {
@@ -1695,6 +1723,7 @@ pub(crate) mod fake {
       steps,
       events,
       refuse,
+      refusal,
       stop_delay,
       lingering,
       log,
@@ -2308,6 +2337,40 @@ mod tests {
         );
         assert_eq!(rig.log.lock().unwrap().logged_out, [1]);
       }
+    });
+  }
+
+  /// Before it, nobody types a password for nothing. After it, the machine can
+  /// be another one than before.
+  #[test]
+  fn a_machine_that_can_have_no_tunnel_refuses_before_the_sign_in_and_after_it() {
+    const WHY: &str = "another VPN is up";
+    let failed = |rig: &Rig| match rig.machine.current().state {
+      VpnState::Disconnected {
+        reason: DisconnectReason::Failed { failure },
+      } => (failure.kind, failure.detail, failure.server),
+      state => panic!("{state:?}"),
+    };
+    runtime().block_on(async {
+      let rig = rig(false);
+      *rig.refusal.lock().unwrap() = Some(WHY.to_string());
+      rig.machine.begin(input(false)).unwrap();
+      settle().await;
+      let portal = Some("vpn.example.com".to_string());
+      assert_eq!(failed(&rig), (FailureKind::TunnelFailed, WHY.to_string(), portal));
+      assert!(rig.log.lock().unwrap().inputs.is_empty(), "it signed in");
+
+      rig.refusal.lock().unwrap().take();
+      rig.machine.begin(input(false)).unwrap();
+      settle().await;
+      assert_eq!(rig.log.lock().unwrap().inputs.len(), 1);
+      *rig.refusal.lock().unwrap() = Some(WHY.to_string());
+      rig.step(Step::Succeed);
+      settle().await;
+      let gateway = Some(gateway(1).address);
+      assert_eq!(failed(&rig), (FailureKind::TunnelFailed, WHY.to_string(), gateway));
+      let log = rig.log.lock().unwrap();
+      assert_eq!((&log.logged_out[..], &log.starts[..]), (&[1][..], &[][..]));
     });
   }
 
