@@ -8,16 +8,16 @@ license.workspace = true
 
 [dependencies]
 gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
+hip-report = { path = "../../crates/hip-report" }
 
 anyhow.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
 compile-time.workspace = true
 
-# Of the connection, and of the HIP report.
+# Of the connection.
 [target.'cfg(unix)'.dependencies]
 common = { path = "../../crates/common" }
-hip-report = { path = "../../crates/hip-report" }
 openconnect = { path = "../../crates/openconnect" }
 env_logger.workspace = true
 inquire = "0.9"

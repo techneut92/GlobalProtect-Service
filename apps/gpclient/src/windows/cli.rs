@@ -4,14 +4,14 @@
 use clap::{Parser, Subcommand};
 use gpapi::{clap::InfoLevelVerbosity, logger};
 
-use crate::hip::HipHandler;
+use crate::hip::{HipHandler, HipOptions};
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
 
 #[derive(Subcommand)]
 enum CliCommand {
   #[command(about = "Generate HIP report")]
-  Hip,
+  Hip(HipOptions),
 }
 
 #[derive(Parser)]
@@ -30,7 +30,7 @@ pub(crate) async fn run() {
     .filter_level(cli.verbose.log_level_filter())
     .init();
   let result = match cli.command {
-    CliCommand::Hip => HipHandler.handle(),
+    CliCommand::Hip(options) => HipHandler::new(&options).handle(),
   };
   if let Err(err) = result {
     eprintln!("\nError: {err:?}");

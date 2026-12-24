@@ -1443,10 +1443,10 @@ on openconnect is refused, and nothing goes past the proxy:
   `apps/gpservice/tests/shipped_features.rs` looks for test features in the
   builds for Linux and for Windows, on either system.
 - **`apps/gpclient`:** builds on Windows with one command, `hip`
-  (`src/windows`), which says that there is no report. The template of the
-  report, whose Windows part is made up, is not in a build for Windows, and a
-  test looks for it in the program. A test of `crates/gpst` sees that a gateway
-  that asks for a report gets none.
+  (`src/windows`), which prints the report of the machine. The template of the
+  report for other systems, whose Windows part is made up, is not in a build for
+  Windows, and a test looks for it in the program. A test of `crates/gpst` sees
+  that a gateway that asks for a report gets none.
 - **`crates/hip-report`** (new) holds the report, its template and the readers of
   the products, moved from `apps/gpclient` without a change in what they say:
   `testdata` has the reports of before the move, and a test compares.
