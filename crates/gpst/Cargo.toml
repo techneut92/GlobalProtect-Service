@@ -26,6 +26,7 @@ zeroize = "1"
 uzers.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+gpst-windows = { path = "../gpst-windows" }
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",
@@ -40,6 +41,7 @@ gp-testgw = { path = "../gp-testgw" }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
+gpst-windows = { path = "../gpst-windows", features = ["testing"] }
 windows-sys = { version = "0.101", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_ProcessStatus",

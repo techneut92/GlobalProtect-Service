@@ -1393,8 +1393,9 @@ on openconnect is refused, and nothing goes past the proxy:
   sends fragments only once the path is found to be smaller, and what TCP tells
   of a path. In place of the vpnc-script, code of the process sets up the
   network there: whoever makes the tunnel gives it a `Setup`. There is no such
-  code, no tun adapter and no HIP check yet. The date in the log line about a
-  client certificate comes from the crate itself, on every system.
+  code and no HIP check yet. The tun device is an adapter of `gpst-windows`, and
+  has to have a name. The date in the log line about a client certificate comes
+  from the crate itself, on every system.
   The tests in `tests` run on Windows too, but for those with a HIP report, a
   program in the place of the device, or an interrupt of a group of processes.
   `tests/leaks.rs` counts handles and threads there.

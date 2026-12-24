@@ -1134,6 +1134,7 @@ dependencies = [
  "gpapi",
  "gpst",
  "gpst-core",
+ "gpst-windows",
  "libc",
  "log",
  "openssl",
