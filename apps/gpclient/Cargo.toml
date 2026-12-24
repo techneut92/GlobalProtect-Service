@@ -30,7 +30,6 @@ xmltree.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpst = { path = "../../crates/gpst" }
-openconnect = { path = "../../crates/openconnect" }
 tunnel-types = { path = "../../crates/tunnel-types" }
 inquire = "0.9"
 uzers.workspace = true

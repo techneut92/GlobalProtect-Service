@@ -27,18 +27,16 @@ use gpapi::{
     auth_launcher::SamlAuthLauncher,
     users::{get_non_root_user, get_user_by_name},
   },
-  utils::{host_utils, pkcs11::is_pkcs11_uri, request::RequestIdentityError, shutdown_signal},
+  utils::{host_utils, request::RequestIdentityError, shutdown_signal},
 };
 use inquire::{Password, PasswordDisplayMode, Select, Text};
 use log::{info, warn};
-use openconnect::Vpn;
 use tokio::{runtime::Handle, task::JoinHandle};
-use tunnel_types::{ConnectEnd, Engine, settings_file::ChosenProxy};
+use tunnel_types::{ConnectEnd, settings_file::ChosenProxy};
 
 use crate::{
   cli::{Files, SharedArgs},
   session::{SessionContextInput, build_session_context, session_info_from_vpn, spawn_session_runtime_with_info},
-  tunnel::Tunnel,
 };
 
 #[cfg(test)]
@@ -788,7 +786,7 @@ impl<'a> ConnectHandler<'a> {
       return Ok(());
     }
 
-    let pin_in_doubt = self.pin_in_doubt(&tunnel);
+    let pin_refused = tunnel.refused_pin().is_some();
     let error = if end == ConnectEnd::PeerCertRejected {
       tunnel_cert_refused(gateway, hint)
     } else if let Some(line) = tunnel.cannot_serve() {
@@ -796,7 +794,7 @@ impl<'a> ConnectHandler<'a> {
     } else {
       let reason = tunnel.last_error_line();
       let reason = reason.unwrap_or_else(|| format!("The tunnel ended before it was up: {end:?}"));
-      let sign_in_can_help = !pin_in_doubt && !end.local_setup_failed();
+      let sign_in_can_help = !pin_refused && !end.local_setup_failed();
       TunnelFailed {
         reason,
         sign_in_can_help,
@@ -804,7 +802,7 @@ impl<'a> ConnectHandler<'a> {
       .into()
     };
     if !tunnel.logged_out() && !end.session_ended() {
-      let params = if pin_in_doubt {
+      let params = if pin_refused {
         self.gp_params_with(None, None)
       } else {
         self.build_gp_params()
@@ -812,83 +810,6 @@ impl<'a> ConnectHandler<'a> {
       self.logout_gateway(gateway, cookie, &params).await;
     }
     Err(error)
-  }
-
-  /// Whether the smart card refused the PIN to `tunnel`, or can have where the
-  /// engine does not tell. It gets no other try then: a card locks after a few
-  /// wrong ones.
-  fn pin_in_doubt(&self, tunnel: &Tunnel) -> bool {
-    let ConnectArgs {
-      certificate, sslkey, ..
-    } = self.args;
-    let on_a_card = [certificate, sslkey]
-      .into_iter()
-      .flatten()
-      .any(|uri| is_pkcs11_uri(uri));
-    on_a_card && (matches!(tunnel, Tunnel::Openconnect(_)) || tunnel.refused_pin().is_some())
-  }
-
-  fn tunnel(
-    &self,
-    gateway: &str,
-    cookie: &str,
-    peer_cert_pin: Option<String>,
-    client_version: &str,
-  ) -> anyhow::Result<Tunnel> {
-    let choice = self.choose_engine();
-    info!("Tunnel engine {choice}");
-    if choice.engine == Engine::Native {
-      let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
-      return Ok(Tunnel::Native(tunnel.into()));
-    }
-    let vpn = self.openconnect_tunnel(gateway, cookie, peer_cert_pin, client_version)?;
-    Ok(Tunnel::Openconnect(vpn.into()))
-  }
-
-  fn openconnect_tunnel(
-    &self,
-    gateway: &str,
-    cookie: &str,
-    peer_cert_pin: Option<String>,
-    client_version: &str,
-  ) -> anyhow::Result<Vpn> {
-    let (hip, csd_wrapper) = self.determine_hip_script();
-    let csd_uid = get_uid(&self.determine_hip_user())?;
-    let vpn = Vpn::builder(gateway, cookie)
-      .script(self.args.script.clone())
-      .interface(self.args.interface.clone())
-      .script_tun(self.args.script_tun)
-      .user_agent(self.user_agent().into_owned())
-      .os(ClientOs::from(&self.args.os).to_openconnect_os().to_owned())
-      .os_version(self.args.os_version().to_owned())
-      .client_version(client_version.to_owned())
-      // openconnect can't use our custom `winsign:` scheme (it'd try to open it as
-      // a file). Drop it so the tunnel attempts cookie-only mTLS — works if the
-      // gateway doesn't require the client cert for the tunnel itself.
-      .certificate(
-        self
-          .args
-          .certificate
-          .clone()
-          .filter(|c| !gpapi::utils::winsign::is_winsign_uri(c)),
-      )
-      .sslkey(self.args.sslkey.clone())
-      .key_password(self.latest_key_password.borrow().clone())
-      .hip(hip)
-      .csd_uid(csd_uid)
-      .csd_wrapper(csd_wrapper)
-      .reconnect_timeout(self.args.reconnect_timeout)
-      .mtu(self.args.mtu.unwrap_or(0))
-      .disable_ipv6(self.args.disable_ipv6)
-      .no_dtls(self.args.no_dtls)
-      .local_hostname(self.args.local_hostname.clone())
-      .dpd_interval(self.args.dpd_interval.unwrap_or(0))
-      .no_xmlpost(self.args.no_xmlpost)
-      .ignore_tls_errors(self.shared_args.ignore_tls_errors)
-      .host_id(self.build_gp_params().host_id().to_owned())
-      .peer_cert_pin(peer_cert_pin)
-      .build()?;
-    Ok(vpn)
   }
 
   async fn obtain_credential(&self, prelogin: &Prelogin, server: &str) -> anyhow::Result<Credential> {
@@ -1055,7 +976,7 @@ impl std::fmt::Display for TunnelCertRefused {
 
 impl std::error::Error for TunnelCertRefused {}
 
-/// The native engine cannot serve the gateway, and this is its line about it.
+/// The engine cannot serve the gateway, and this is its line about it.
 /// Another sign-in would end the same way.
 #[derive(Debug)]
 struct CannotServe(String);
@@ -1068,12 +989,12 @@ impl std::fmt::Display for CannotServe {
 
 impl std::error::Error for CannotServe {}
 
-/// The tunnel never came up. The reason is the last error line of its engine.
+/// The tunnel never came up. The reason is the last error line of the engine.
 #[derive(Debug)]
 struct TunnelFailed {
   reason: String,
-  /// Not when the smart card refused the PIN, or can have, nor when this
-  /// machine is what failed.
+  /// Not when the smart card refused the PIN, nor when this machine is what
+  /// failed.
   sign_in_can_help: bool,
 }
 

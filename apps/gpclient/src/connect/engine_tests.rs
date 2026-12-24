@@ -37,7 +37,7 @@ use tempfile::TempDir;
 use tunnel_types::settings_file::Anchor;
 
 use super::*;
-use crate::cli;
+use crate::{cli, tunnel::Tunnel};
 
 mod through_a_proxy;
 
@@ -771,56 +771,6 @@ async fn a_pin_the_card_refuses_to_the_tunnel_is_given_once() {
   }
 }
 
-/// openconnect does not tell whether the card refused the PIN.
-#[test]
-fn a_failed_tunnel_on_openconnect_leaves_a_smart_card_alone() {
-  let on_card = "pkcs11:token=card;id=%01";
-  for (engine, certificate, key, in_doubt) in [
-    ("openconnect", on_card, None, true),
-    ("openconnect", "client.pem", Some(on_card), true),
-    ("openconnect", "client.pem", Some("key.pem"), false),
-    ("native", on_card, None, false),
-  ] {
-    let mut args = vec!["vpn.example.com", "--certificate", certificate, "-S", "-s", "true"];
-    args.extend(key.into_iter().flat_map(|key| ["--sslkey", key]));
-    let args = tests::connect_args(&args).unwrap();
-    let verbose = InfoLevelVerbosity::new(0, 0);
-    let shared_args = SharedArgs {
-      fix_openssl: false,
-      ignore_tls_errors: true,
-      verbose: &verbose,
-    };
-    let (_root, files) = own_files();
-    let handler = ConnectHandler::new(&args, &shared_args, &files);
-    let (url, cookie) = ("https://vpn.example.com", "authcookie=x&user=jdoe");
-    let tunnel = if engine == "native" {
-      let network = gpst::Network::Script {
-        program: "true".to_owned(),
-      };
-      let spec = gpst::Spec::new(url, cookie, network);
-      Tunnel::Native(gpst::Tunnel::new(spec).unwrap().into())
-    } else {
-      Tunnel::Openconnect(
-        Vpn::builder(url, cookie)
-          .script("true".to_owned())
-          .build()
-          .unwrap()
-          .into(),
-      )
-    };
-    let pin_in_doubt = handler.pin_in_doubt(&tunnel);
-    assert_eq!(pin_in_doubt, in_doubt, "{engine} {certificate} {key:?}");
-    let reason = NO_ADDRESS.to_owned();
-    let sign_in_can_help = !pin_in_doubt;
-    let error = TunnelFailed {
-      reason,
-      sign_in_can_help,
-    }
-    .into();
-    assert_eq!(may_fall_back(&error), !in_doubt);
-  }
-}
-
 /// Once the gateway gave the tunnel its settings.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_the_engine_logs_out_is_not_logged_out_again() {
@@ -864,7 +814,7 @@ async fn an_extension_and_the_tunnel_share_a_refused_pin() {
       program: "true".to_owned(),
     };
     let spec = gpst::Spec::new(&url, "authcookie=x&user=jdoe", network);
-    Tunnel::Native(gpst::Tunnel::new(spec).unwrap().into())
+    Tunnel::new(spec).unwrap()
   };
   let context = |card: &TestCard| {
     let params = GpParams::builder()

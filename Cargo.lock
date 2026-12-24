@@ -1077,7 +1077,6 @@ dependencies = [
  "libc",
  "log",
  "netdev",
- "openconnect",
  "openssl",
  "reqwest",
  "serde",

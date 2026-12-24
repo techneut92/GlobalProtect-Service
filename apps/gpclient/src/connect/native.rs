@@ -9,35 +9,36 @@ use gpapi::{
   utils::{pkcs11::is_pkcs11_uri, winsign::is_winsign_uri},
 };
 use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec, csd_wrapper, vpnc_script};
-use log::warn;
+use log::{info, warn};
 use tunnel_types::settings_file::{self, Choice, Requested};
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
+use crate::tunnel::Tunnel;
 
 impl ConnectHandler<'_> {
-  /// The engine and the rekey policy of a tunnel, for which only `tunnel.conf`
-  /// has a setting.
-  pub(super) fn choose_engine(&self) -> Choice {
-    let (settings, warnings) = settings_file::read(&self.files.settings);
-    for warning in warnings {
-      warn!("{warning}");
-    }
-    settings.choose(Requested::default())
-  }
-
-  pub(super) fn native_tunnel(
+  /// The tunnel of a session. The arguments have no rekey policy, so only
+  /// `tunnel.conf` sets one.
+  pub(super) fn tunnel(
     &self,
     gateway: &str,
     cookie: &str,
     peer_cert_pin: Option<String>,
     client_version: &str,
-    rekey: RekeyPolicy,
-  ) -> anyhow::Result<gpst::Tunnel> {
+  ) -> anyhow::Result<Tunnel> {
+    let choice = self.choose_engine();
+    info!("Tunnel engine {choice}");
     for warning in self.argument_warnings() {
       warn!("{warning}");
     }
-    let spec = self.native_spec(gateway, cookie, peer_cert_pin, client_version, rekey)?;
-    Ok(gpst::Tunnel::new(spec)?)
+    Tunnel::new(self.native_spec(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?)
+  }
+
+  fn choose_engine(&self) -> Choice {
+    let (settings, warnings) = settings_file::read(&self.files.settings);
+    for warning in warnings {
+      warn!("{warning}");
+    }
+    settings.choose(Requested::default())
   }
 
   /// Names every argument, so that a new one is not forgotten here.
@@ -325,7 +326,7 @@ mod tests {
   }
 
   #[test]
-  fn both_engines_refuse_the_same_arguments_with_the_same_words() {
+  fn a_script_or_a_wrapper_that_is_not_there_or_cannot_run_is_an_error() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("not-executable");
     fs::write(&file, "").unwrap();
@@ -343,13 +344,8 @@ mod tests {
       (&["--script=/opt/script", "--hip"], no_wrapper),
       (&[], no_script),
     ] {
-      let native = spec(args).err().map(|err| err.to_string());
-      let openconnect = handle(args, |handler| {
-        let tunnel = handler.openconnect_tunnel("vpn.example.com", "authcookie=x", None, "6.3.0");
-        tunnel.err().map(|err| err.to_string())
-      });
-      assert_eq!(native.as_deref(), expected, "{args:?}");
-      assert_eq!(openconnect.as_deref(), expected, "{args:?}");
+      let refused = spec(args).err().map(|err| err.to_string());
+      assert_eq!(refused.as_deref(), expected, "{args:?}");
     }
   }
 

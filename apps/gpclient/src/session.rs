@@ -224,7 +224,7 @@ mod tests {
   }
 
   #[test]
-  fn maps_openconnect_session_metadata_to_runtime_session_info() {
+  fn maps_the_session_metadata_of_the_tunnel_to_runtime_session_info() {
     let info = session_info_from_vpn(
       VpnSessionInfo {
         lifetime_secs: Some(43_200),

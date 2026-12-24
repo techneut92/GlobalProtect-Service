@@ -2,12 +2,5 @@
 libc
 libcrypto
 libgcc_s
-libgmp
-libgnutls
-libhogweed
-liblz4
 libm optional: musl has it in libc
-libp11-kit
 libssl
-libxml2 optional: a build with LIBXML2_STATIC has it inside, as the packages do
-libz
