@@ -265,9 +265,7 @@ impl Calls for SmartCard {
     for kind in [0, AT_SIGNATURE, AT_KEYEXCHANGE] {
       match self.open_as(kind) {
         Ok(key) => return Ok(key),
-        Err(code @ (Code::NO_SMARTCARD | Code::NO_READERS | Code::REMOVED_CARD | Code::NO_SERVICE)) => {
-          return Err(code);
-        }
+        Err(code) if code.is_removed() => return Err(code),
         Err(code) => {
           first.get_or_insert(code);
         }

@@ -123,7 +123,7 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
       (Code::CHV_BLOCKED, Some(K::PinLocked), 1, false),
       (Code::NO_SMARTCARD, Some(K::TokenRemoved), 1, false),
       (Code::NO_READERS, Some(K::TokenRemoved), 1, false),
-      (Code::NO_SERVICE, Some(K::TokenError), 1, false),
+      (Code::NO_SERVICE, Some(K::TokenRemoved), 1, false),
       (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
       (Code::SILENT_CONTEXT, Some(K::PinRejected), 1, false),
       (Code::NOT_AUTHENTICATED, Some(K::PinRejected), 1, false),
@@ -151,7 +151,7 @@ fn until_the_first_signature_an_unknown_code_is_a_refusal() {
       // The next signature opens the key again, and gives the PIN with it.
       (Code::NO_SMARTCARD, Some(K::TokenRemoved), 2, true),
       (Code::NO_READERS, Some(K::TokenRemoved), 2, true),
-      (Code::NO_SERVICE, Some(K::TokenError), 2, true),
+      (Code::NO_SERVICE, Some(K::TokenRemoved), 2, true),
       (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
       (Code::UNSUPPORTED_FEATURE, Some(K::TokenError), 1, true),
       (Code::NOT_SUPPORTED, Some(K::TokenError), 1, true),
@@ -260,12 +260,38 @@ fn a_pulled_card_is_missed_and_signs_again_when_it_is_back() {
   assert_eq!(card.card().pins_given, 2);
 }
 
+/// A YubiKey is a reader with its card, and both go when it is pulled. Without
+/// a reader Windows ends its smart card service too.
+#[test]
+fn a_card_that_went_with_its_reader_is_removed_and_refused_no_pin() {
+  for code in [
+    Code::NO_SMARTCARD,
+    Code::NO_READERS,
+    Code::READER_UNAVAILABLE,
+    Code::UNKNOWN_READER,
+    Code::UNPOWERED_CARD,
+    Code::SERVICE_STOPPED,
+    Code::NO_SERVICE,
+  ] {
+    for proven in [false, true] {
+      let card = FakeCard::new();
+      let key = ready(&card);
+      if proven {
+        sign(&key).unwrap();
+      }
+      card.card().sign_gives.push_back(code);
+      let error = sign(&key).unwrap_err();
+      assert_eq!(error.kind, TokenErrorKind::TokenRemoved, "{code}, proven: {proven}");
+    }
+  }
+}
+
 #[test]
 fn a_card_that_cannot_be_opened_gets_no_pin() {
   for (code, kind) in [
     (Code::NO_SMARTCARD, TokenErrorKind::TokenRemoved),
     (Code::NO_READERS, TokenErrorKind::TokenRemoved),
-    (Code::NO_SERVICE, TokenErrorKind::TokenError),
+    (Code::NO_SERVICE, TokenErrorKind::TokenRemoved),
     (Code::BAD_KEYSET, TokenErrorKind::TokenError),
     (Code::BAD_PUBLIC_KEY, TokenErrorKind::TokenError),
     (Code(0x1234), TokenErrorKind::TokenError),

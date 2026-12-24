@@ -27,8 +27,11 @@ codes! {
   INVALID_CHV = 0x8010_002A "SCARD_E_INVALID_CHV",
   CHV_BLOCKED = 0x8010_006C "SCARD_W_CHV_BLOCKED",
   REMOVED_CARD = 0x8010_0069 "SCARD_W_REMOVED_CARD",
+  UNPOWERED_CARD = 0x8010_0067 "SCARD_W_UNPOWERED_CARD",
   NO_SMARTCARD = 0x8010_000C "SCARD_E_NO_SMARTCARD",
   NO_READERS = 0x8010_002E "SCARD_E_NO_READERS_AVAILABLE",
+  READER_UNAVAILABLE = 0x8010_0017 "SCARD_E_READER_UNAVAILABLE",
+  UNKNOWN_READER = 0x8010_0009 "SCARD_E_UNKNOWN_READER",
   RESET_CARD = 0x8010_0068 "SCARD_W_RESET_CARD",
   NOT_AUTHENTICATED = 0x8010_006F "SCARD_W_CARD_NOT_AUTHENTICATED",
   PIN_CACHE_EXPIRED = 0x8010_0032 "SCARD_E_PIN_CACHE_EXPIRED",
@@ -60,6 +63,24 @@ codes! {
   INTERNAL_ERROR = 0x8009_002D "NTE_INTERNAL_ERROR",
 }
 
+impl Code {
+  /// The card is gone, alone or with its reader, so nothing came to it. Without
+  /// any reader Windows ends its smart card service.
+  pub fn is_removed(self) -> bool {
+    matches!(
+      self,
+      Self::REMOVED_CARD
+        | Self::UNPOWERED_CARD
+        | Self::NO_SMARTCARD
+        | Self::NO_READERS
+        | Self::READER_UNAVAILABLE
+        | Self::UNKNOWN_READER
+        | Self::NO_SERVICE
+        | Self::SERVICE_STOPPED
+    )
+  }
+}
+
 impl fmt::Display for Code {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self.name() {
@@ -88,8 +109,11 @@ mod tests {
       (Code::INVALID_CHV, w::SCARD_E_INVALID_CHV),
       (Code::CHV_BLOCKED, w::SCARD_W_CHV_BLOCKED),
       (Code::REMOVED_CARD, w::SCARD_W_REMOVED_CARD),
+      (Code::UNPOWERED_CARD, w::SCARD_W_UNPOWERED_CARD),
       (Code::NO_SMARTCARD, w::SCARD_E_NO_SMARTCARD),
       (Code::NO_READERS, w::SCARD_E_NO_READERS_AVAILABLE),
+      (Code::READER_UNAVAILABLE, w::SCARD_E_READER_UNAVAILABLE),
+      (Code::UNKNOWN_READER, w::SCARD_E_UNKNOWN_READER),
       (Code::RESET_CARD, w::SCARD_W_RESET_CARD),
       (Code::NOT_AUTHENTICATED, w::SCARD_W_CARD_NOT_AUTHENTICATED),
       (Code::PIN_CACHE_EXPIRED, w::SCARD_E_PIN_CACHE_EXPIRED),

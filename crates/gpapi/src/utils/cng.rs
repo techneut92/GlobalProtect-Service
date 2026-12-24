@@ -348,9 +348,7 @@ impl<C: Calls> Inner<C> {
             open.each_time |= code == Code::NO_PIN_CACHE;
           }
         }
-        Code::REMOVED_CARD | Code::NO_SMARTCARD | Code::NO_READERS => {
-          return Err(error(TokenErrorKind::TokenRemoved));
-        }
+        code if code.is_removed() => return Err(error(TokenErrorKind::TokenRemoved)),
         Code::CANCELLED_BY_USER => {
           let error = error(TokenErrorKind::TokenError);
           state.session = KeySession::Refused(error.clone());
@@ -432,12 +430,8 @@ fn refusal(call: Call, code: Code, proven: bool, first_try: bool) -> Option<Toke
     Code::WRONG_CHV | Code::INVALID_CHV => return Some(TokenErrorKind::PinIncorrect),
     Code::CHV_BLOCKED => return Some(TokenErrorKind::PinLocked),
     // Nothing came to the card, or it says something else than a refusal.
-    Code::REMOVED_CARD
-    | Code::NO_SMARTCARD
-    | Code::NO_READERS
-    | Code::RESET_CARD
-    | Code::NO_SERVICE
-    | Code::CANCELLED_BY_USER => return None,
+    Code::RESET_CARD | Code::CANCELLED_BY_USER => return None,
+    code if code.is_removed() => return None,
     _ => {}
   }
   let open_question = match call {
@@ -456,7 +450,7 @@ fn refusal(call: Call, code: Code, proven: bool, first_try: bool) -> Option<Toke
 fn detail(call: Call, code: Code) -> String {
   let why = match code {
     Code::SILENT_CONTEXT => ": Windows wants to ask for the PIN in a window of its own",
-    Code::NO_SERVICE => ": the smart card service of Windows does not run",
+    Code::NO_SERVICE => ": the smart card service of Windows does not run, as when there is no reader",
     Code::BAD_PUBLIC_KEY => ": the card has another key by that name than the one of the certificate",
     _ => "",
   };
