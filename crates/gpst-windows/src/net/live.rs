@@ -64,6 +64,13 @@ fn on(interface: u64, to: &str, via: &str) -> Route {
   route
 }
 
+/// Those of the tests that have the mark, which Windows has to keep as it was given.
+fn ours() -> BTreeSet<Route> {
+  let rows = IpHelper.rows().unwrap();
+  let ours = rows.iter().filter(|row| row.is_ours()).map(|row| row.route);
+  ours.filter(|route| TestNetwork::RANGE.contains(&route.to)).collect()
+}
+
 fn routes() -> BTreeSet<Route> {
   IpHelper.rows().unwrap().iter().map(|row| row.route).collect()
 }
@@ -118,7 +125,7 @@ fn card() -> (Device, u64) {
     ("198.19.0.0/16", "198.19.255.254"),
     ("198.19.6.0/24", "198.19.255.254"),
   ] {
-    assert!(IpHelper.add_route(&on(card, to, via)).unwrap(), "{to} is in use");
+    assert!(IpHelper.add_route(&on(card, to, via), 0).unwrap(), "{to} is in use");
   }
   until("the card is connected", || {
     interface_row(card, false).is_ok_and(|row| row.Connected != 0)
@@ -190,6 +197,7 @@ fn the_gateway_and_the_exclusions_stay_on_the_card() {
 
   run(&machine, Connect, &env);
   assert_eq!(on_the_card(), kept("198.19.255.254"));
+  assert_eq!(ours(), kept("198.19.255.254"));
   assert_eq!(over("198.19.7.7"), card);
   assert_eq!(over("198.19.5.9"), card);
   assert_eq!(over("198.19.7.8"), device.luid());
@@ -207,7 +215,7 @@ fn the_gateway_and_the_exclusions_stay_on_the_card() {
 
   // Another network on the same card.
   let other = on(card, "198.19.0.0/16", "198.19.255.253");
-  assert!(IpHelper.add_route(&other).unwrap());
+  assert!(IpHelper.add_route(&other, 0).unwrap());
   let old = on(card, "198.19.0.0/16", "198.19.255.254");
   assert!(IpHelper.delete_route(&old).unwrap());
   run(&machine, AttemptReconnect, &env);
@@ -231,11 +239,22 @@ fn the_gateway_and_the_exclusions_stay_on_the_card() {
   run(&machine, Connect, &env);
   drop(device);
   let twin = on(card, "198.19.7.7/32", "198.19.255.200");
-  assert!(IpHelper.add_route(&twin).unwrap());
+  assert!(IpHelper.add_route(&twin, 0).unwrap());
   run(&machine, Disconnect, &env);
   assert_eq!(on_the_card(), BTreeSet::from([other, twin]));
   assert!(routes().contains(&theirs));
   assert!(IpHelper.delete_route(&twin).unwrap());
+
+  // Ours is lost, and somebody makes the same one.
+  let device = Device::create(TUNNEL).unwrap();
+  run(&machine, Connect, &env);
+  let pin = on(card, "198.19.7.7/32", "198.19.255.253");
+  assert!(IpHelper.delete_route(&pin).unwrap());
+  assert!(IpHelper.add_route(&pin, 0).unwrap());
+  run(&machine, Disconnect, &env);
+  assert_eq!(on_the_card(), BTreeSet::from([other, pin]));
+  assert!(IpHelper.delete_route(&pin).unwrap());
+  drop(device);
 
   // The card goes before the end, with the routes on it.
   let _device = Device::create(TUNNEL).unwrap();

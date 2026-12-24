@@ -99,7 +99,7 @@ fn value(luid: NET_LUID_LH) -> u64 {
   }
 }
 
-fn forward_row(route: &Route) -> MIB_IPFORWARD_ROW2 {
+fn forward_row(route: &Route, metric: u32) -> MIB_IPFORWARD_ROW2 {
   let mut row = MIB_IPFORWARD_ROW2::default();
   #[expect(unsafe_code, reason = "a call of Windows")]
   // SAFETY: it only fills the row.
@@ -110,7 +110,7 @@ fn forward_row(route: &Route) -> MIB_IPFORWARD_ROW2 {
   row.DestinationPrefix.Prefix = socket_address(route.to.addr());
   row.DestinationPrefix.PrefixLength = route.to.prefix_len();
   row.NextHop = socket_address(route.via);
-  row.Metric = 0;
+  row.Metric = metric;
   row
 }
 
@@ -264,8 +264,8 @@ impl System for IpHelper {
     }
   }
 
-  fn add_route(&self, route: &Route) -> io::Result<bool> {
-    let row = forward_row(route);
+  fn add_route(&self, route: &Route, metric: u32) -> io::Result<bool> {
+    let row = forward_row(route, metric);
     #[expect(unsafe_code, reason = "a call of Windows")]
     // SAFETY: the row is filled, and it lives through the call.
     match unsafe { CreateIpForwardEntry2(&raw const row) } {
@@ -275,7 +275,8 @@ impl System for IpHelper {
   }
 
   fn delete_route(&self, route: &Route) -> io::Result<bool> {
-    let row = forward_row(route);
+    // Windows does not look at the metric.
+    let row = forward_row(route, 0);
     #[expect(unsafe_code, reason = "a call of Windows")]
     // SAFETY: as in `add_route`.
     match unsafe { DeleteIpForwardEntry2(&raw const row) } {
@@ -317,7 +318,7 @@ mod tests {
   use windows_sys::Win32::NetworkManagement::IpHelper::GetBestRoute2;
 
   use super::*;
-  use crate::route::{Table, Way};
+  use crate::route::{OURS, Table, Way};
 
   /// The route that Windows takes to `to`, if any.
   pub fn best_route(to: IpAddr) -> Option<Route> {
@@ -355,8 +356,10 @@ mod tests {
         via: via.parse().unwrap(),
         interface: 0x0035_0000_0200_0000,
       };
-      let row = forward_row(&expected);
-      assert_eq!((route(&row), row.Metric), (Some(expected), 0));
+      for metric in [0, OURS] {
+        let row = forward_row(&expected, metric);
+        assert_eq!((route(&row), row.Metric), (Some(expected), metric));
+      }
     }
     assert_eq!(route(&MIB_IPFORWARD_ROW2::default()), None);
   }

@@ -13,6 +13,11 @@ use std::{cmp::Reverse, collections::BTreeSet, net::IpAddr};
 
 use ipnet::IpNet;
 
+/// The metric of the routes that we make outside the tunnel, to know them by.
+/// Nobody picks this number by chance. It only decides between routes to the same
+/// network.
+pub const OURS: u32 = 4750;
+
 /// What the system knows a route by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
@@ -44,6 +49,10 @@ impl Row {
     let Route { to, via, .. } = self.route;
     self.loopback && to.prefix_len() == to.max_prefix_len() && via.is_unspecified()
   }
+
+  pub fn is_ours(&self) -> bool {
+    self.metric == OURS
+  }
 }
 
 /// Where a network is outside the tunnel.
@@ -67,11 +76,13 @@ pub struct Table {
 
 impl Table {
   /// `ours` are the routes that we made on other interfaces than `tunnel`. They
-  /// say nothing about the network of now, and one of them can be gone from
-  /// `rows`: Windows drops the routes of an adapter that goes down.
+  /// say nothing about the network of now, unless somebody else has made the same
+  /// one since. One of them can be gone from `rows`: Windows drops the routes of an
+  /// adapter that goes down.
   pub fn new(mut rows: Vec<Row>, tunnel: u64, ours: &BTreeSet<Route>) -> Table {
     let present = rows.iter().map(|row| row.route).collect();
-    rows.retain(|row| row.connected && row.route.interface != tunnel && !ours.contains(&row.route));
+    let is_ours = |row: &Row| row.is_ours() && ours.contains(&row.route);
+    rows.retain(|row| row.connected && row.route.interface != tunnel && !is_ours(row));
     Table { rows, present }
   }
 
@@ -181,7 +192,7 @@ mod tests {
     let ours = [pinned, excluded];
     let ours_in_the_table = ours.map(|route| Row {
       route,
-      ..row("0.0.0.0/0", "0.0.0.0", CABLE, (0, 25))
+      ..row("0.0.0.0/0", "0.0.0.0", CABLE, (OURS, 25))
     });
     let with = |rows: &[Row]| chosen(&[&ours_in_the_table, rows].concat(), &ours);
 
@@ -198,6 +209,15 @@ mod tests {
     let other_adapter = row("0.0.0.0/0", "10.2.0.1", WIFI, (0, 50));
     assert_eq!(with(&[other_adapter]), new("192.0.2.10/32", "10.2.0.1", WIFI));
     assert_eq!(with(&[]), Way::None);
+
+    // Somebody else made the same one, when ours was gone.
+    let theirs = Row {
+      metric: 0,
+      ..ours_in_the_table[0]
+    };
+    assert_eq!(chosen(&[theirs, other_network], &ours), there(true));
+    // And one that only looks like ours is not in the journal.
+    assert_eq!(chosen(&ours_in_the_table, &[]), there(true));
   }
 
   #[test]

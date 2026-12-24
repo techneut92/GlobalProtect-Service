@@ -14,7 +14,7 @@
 //! | when the adapter has its address or routes, or the tunnel is up | the routes outside the tunnel. They lead where the traffic goes without a tunnel, but a machine that moves to another network does not reach the gateway and the exclusions until they are gone | deletes them |
 //! | when a reconnect puts new routes in the place of old ones | some of both | deletes both, as both are in the journal |
 //! | when `Disconnect` deletes them | the rest of them | deletes the rest: the journal is emptied last |
-//! | with a restart of the machine | nothing, since Windows does not keep such routes (not tested) | finds nothing to delete, unless somebody else made the same route since |
+//! | with a restart of the machine | nothing, since Windows does not keep such routes (not tested) | finds nothing to delete |
 //! | when names go to the DNS servers of the tunnel, or while that is set or taken back | our rules for names. Those names, or every name of the machine, go to servers that nobody reaches | deletes the rules, and lets the DNS client of Windows read them again |
 //!
 //! So the rules are worse to leave behind than a route, and a service that does not
@@ -42,17 +42,11 @@
 //! (not tested).
 //!
 //! A route that is there already is not made, and does not come into the journal.
-//! But a line of the journal only says that we made such a route once, and the
-//! table does not say who made the one that is there now. So `Disconnect` and the
-//! next start also delete the route of somebody else that has the same network,
-//! next hop and interface as ours, when ours went before it: with a restart of the
-//! machine, or with an adapter that went down. The next start does so too when we
-//! were killed just after somebody else had made it a moment before us.
-//!
-//! The age that Windows gives for a route could tell most of these apart. It is
-//! not used, since it is not known how it counts over a sleep. A route of ours that
-//! is taken for that of somebody else would stay, and be in the way on another
-//! network.
+//! A line of the journal only says that such a route was made once, and when others
+//! could write in its folder it does not even say that. So each route outside the
+//! tunnel gets the metric [`OURS`], and only one that has it is deleted. One with
+//! the same network, next hop and interface and another metric is that of somebody
+//! else, who made it when ours was gone. It stays, and the log says so.
 //!
 //! The log and a `NotStarted` never name an address, a network or a domain of the
 //! tunnel, since the configuration of the gateway stays out of the log. Only the
@@ -82,7 +76,7 @@ use crate::{
   dns::{Dns, Rule, rule_keys},
   journal::Journal,
   plan::Plan,
-  route::{Route, Row, Table, Way},
+  route::{OURS, Route, Row, Table, Way},
 };
 
 /// All calls that read or change the network of the machine. A fake takes their
@@ -97,8 +91,8 @@ pub(crate) trait System: Send + Sync {
   /// Returns once the address can be used.
   fn add_address(&self, interface: u64, address: IpAddr) -> io::Result<()>;
   fn delete_address(&self, interface: u64, address: IpAddr) -> io::Result<()>;
-  /// False when there is such a route already.
-  fn add_route(&self, route: &Route) -> io::Result<bool>;
+  /// False when there is such a route already, with any metric.
+  fn add_route(&self, route: &Route, metric: u32) -> io::Result<bool>;
   /// Deletes the route that has exactly this network, next hop and interface.
   /// False when there is none.
   fn delete_route(&self, route: &Route) -> io::Result<bool>;
@@ -314,10 +308,9 @@ fn tell_client(system: &dyn System) -> Option<String> {
 impl<R: Reach> Machine<R> {
   /// Takes the network of Windows in hand, and takes back what an earlier process
   /// left. `folder` holds the journal: always the same one, that exists and that
-  /// only administrators can write, as the routes in it are deleted. Only one
-  /// process at a time can use it, which also keeps the rules for names of a
-  /// tunnel that is up. A journal that cannot be opened ends the start, but the
-  /// names come back first.
+  /// only administrators can write. Only one process at a time can use it, which
+  /// also keeps the rules for names of a tunnel that is up. A journal that cannot be
+  /// opened ends the start, but the names come back first.
   #[cfg(windows)]
   pub fn start(folder: &Path, reach: R) -> io::Result<Machine<R>> {
     Machine::with(Box::new(crate::net::IpHelper), folder, reach)
@@ -467,7 +460,7 @@ impl<R: Reach> Machine<R> {
         Ipv6Addr::UNSPECIFIED.into()
       };
       let route = Route { to, via, interface };
-      match self.system.add_route(&route) {
+      match self.system.add_route(&route, 0) {
         Ok(new) => {
           inside.push(to);
           // Or the system made it with the address, or the gateway named it twice.
@@ -755,7 +748,7 @@ impl<R: Reach> Machine<R> {
     };
     let (mut there, mut failed, mut not_ours) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
     for route in routes {
-      let made = self.system.add_route(route);
+      let made = self.system.add_route(route, OURS);
       // Somebody else was first, or it failed. One that we made before stays ours.
       if !matches!(made, Ok(true)) && new.contains(route) {
         not_ours.insert(*route);
@@ -771,24 +764,49 @@ impl<R: Reach> Machine<R> {
     (there, failed)
   }
 
-  /// Deletes `routes` of the journal and returns what failed. That stays in it.
+  /// Deletes `routes` of the journal, as far as they are ours, and returns what
+  /// failed. That stays in it.
   fn unmake(&self, journal: &mut Journal, routes: &BTreeSet<Route>) -> Vec<String> {
-    let (mut failed, mut gone) = (Vec::new(), BTreeSet::new());
-    for route in routes {
-      if !self.reach.allows(route) {
-        failed.push(format!(
-          "this run is not allowed to delete a route on interface {}",
-          route.interface
-        ));
-        continue;
+    let (routes, refused): (BTreeSet<Route>, BTreeSet<Route>) =
+      routes.iter().partition(|route| self.reach.allows(route));
+    let refused = places(&refused).into_iter();
+    let mut failed: Vec<String> = refused
+      .map(|route| format!("this run is not allowed to delete {route}"))
+      .collect();
+    if routes.is_empty() {
+      return failed;
+    }
+    let rows = match self.system.rows() {
+      Ok(rows) => rows,
+      Err(error) => {
+        failed.push(format!("the routing table: {error}"));
+        return failed;
       }
-      match self.system.delete_route(route) {
-        Ok(_) => {
-          gone.insert(*route);
+    };
+    let there: BTreeMap<Route, bool> = rows.iter().map(|row| (row.route, row.is_ours())).collect();
+    let (mut gone, mut theirs) = (BTreeSet::new(), BTreeSet::new());
+    for route in routes {
+      match there.get(&route) {
+        None => {
+          gone.insert(route);
         }
-        Err(error) => failed.push(format!("a route on interface {}: {error}", route.interface)),
+        Some(false) => {
+          theirs.insert(route);
+        }
+        Some(true) => match self.system.delete_route(&route) {
+          Ok(_) => {
+            gone.insert(route);
+          }
+          Err(error) => failed.push(format!("a route on interface {}: {error}", route.interface)),
+        },
       }
     }
+    log_each(
+      Level::Warn,
+      "The journal names a route that somebody else made, so it stays",
+      &places(&theirs),
+    );
+    gone.append(&mut theirs);
     failed.extend(forget(journal, &gone));
     failed
   }
@@ -949,12 +967,15 @@ mod tests {
       self.change(call, |net| net.addresses.retain(|set| *set != (interface, address)))
     }
 
-    fn add_route(&self, route: &Route) -> io::Result<bool> {
+    fn add_route(&self, route: &Route, metric: u32) -> io::Result<bool> {
       self.change(format!("+ {}", text(route)), |net| {
         let rows = net.rows.as_mut().unwrap();
         let new = !net.hidden.contains(route) && !rows.iter().any(|row| row.route == *route);
         if new {
-          rows.push(row(*route, 0));
+          rows.push(Row {
+            metric,
+            ..row(*route, 0)
+          });
         }
         new
       })
@@ -1573,11 +1594,10 @@ mod tests {
   fn names_come_back_without_the_journal_and_after_a_restart() {
     const DELETED: &str = "- rule 0";
     const TOLD: &str = "the DNS client reads";
-    const PIN: &str = "- 192.0.2.10/32 over 10.1.0.1 on interface 1";
     // The journal, when it is not the one that the process left. Whether the rule is
     // gone, and whether the DNS client knows that.
     for (journal, gone, known, expected) in [
-      (None, true, true, &[TOLD, PIN][..]),
+      (None, true, true, &[TOLD][..]),
       (Some(""), true, true, &[]),
       (Some(""), false, false, &[DELETED, TOLD]),
       (Some("?\n"), false, false, &[DELETED, TOLD]),
@@ -1818,18 +1838,81 @@ mod tests {
     assert_eq!(machine.run(Disconnect, &full()), DONE);
     assert_eq!(outside(laptop.calls()), [""; 0]);
 
-    // One that we made stays ours, whatever the table shows.
-    laptop.fake.net().hidden.clear();
-    assert_eq!(machine.run(Connect, &full()), DONE);
-    laptop.fake.net().hidden.push(ours);
-    laptop.fake.net().rows.as_mut().unwrap().retain(|row| row.route != ours);
-    assert_eq!(machine.run(AttemptReconnect, &full()), DONE);
+    // Ours is not in the table at one look. The one at the next look says itself
+    // whose it is.
+    for (metric, expected) in [(OURS, &["- 192.0.2.10/32 over 10.1.0.1 on interface 1"][..]), (0, &[])] {
+      laptop.fake.net().hidden.clear();
+      laptop.moves(home(), true);
+      assert_eq!(machine.run(Connect, &full()), DONE);
+      laptop.fake.net().hidden.push(ours);
+      laptop.fake.net().rows.as_mut().unwrap().retain(|row| row.route != ours);
+      assert_eq!(machine.run(AttemptReconnect, &full()), DONE);
+      laptop.fake.net().hidden.clear();
+      let by_now = Row {
+        metric,
+        ..row(ours, 25)
+      };
+      laptop.fake.net().rows.as_mut().unwrap().push(by_now);
+      laptop.calls();
+      assert_eq!(machine.run(Disconnect, &full()), DONE);
+      assert_eq!(outside(laptop.calls()), expected);
+    }
+  }
+
+  /// A program could change it as long as others could write in the folder.
+  #[test]
+  fn a_journal_that_somebody_changed_takes_no_route_of_others_away() {
+    keep_lines();
+    let laptop = Laptop::new(home());
+    let mut rows = home();
+    // The route to the gateway of another VPN, and what a user made.
+    rows.push(row(route("198.51.100.7/32", "10.1.0.1", CABLE), 25));
+    rows.push(row(route("172.16.0.0/12", "10.1.0.9", CABLE), 25));
+    laptop.moves(rows.clone(), true);
+    assert_eq!(laptop.machine().run(Connect, &full()), DONE);
+    laptop.no_adapter();
+
+    let journal = laptop.folder.path().join("routes.journal");
+    let mut text = fs::read_to_string(&journal).unwrap();
+    for Route { to, via, interface } in rows.iter().map(|row| row.route) {
+      text.push_str(&format!("+ {to} {via} {interface}\n"));
+    }
+    text.push_str("+ 203.0.113.0/24 10.1.0.1 1\n");
+    fs::write(&journal, text).unwrap();
     laptop.calls();
-    assert_eq!(machine.run(Disconnect, &full()), DONE);
+    LINES.take();
+    laptop.machine();
     assert_eq!(
-      outside(laptop.calls()),
-      ["- 192.0.2.10/32 over 10.1.0.1 on interface 1"]
+      laptop.calls(),
+      ["- 192.0.2.10/32 over 10.1.0.1 on interface 1"],
+      "only the one that we made"
     );
+    assert!(laptop.is_clean());
+    let said = "The journal names a route that somebody else made, so it stays: a route on interface";
+    let lines = LINES.take();
+    let cable = rows.iter().filter(|row| row.route.interface == CABLE).count();
+    for (interface, count) in [(CABLE, cable), (WIFI, 2)] {
+      let line = format!("{said} {interface} ({count})");
+      assert!(lines.contains(&line), "{line}: {lines:?}");
+    }
+    LINES.take();
+    laptop.machine();
+    assert_eq!((laptop.calls(), LINES.take()), (vec![], vec![]), "once is enough");
+  }
+
+  #[test]
+  fn nothing_is_deleted_while_nobody_knows_whose_a_route_is() {
+    let laptop = Laptop::new(home());
+    let machine = laptop.machine();
+    assert_eq!(machine.run(Connect, &full()), DONE);
+    laptop.no_adapter();
+    laptop.calls();
+    let rows = laptop.fake.net().rows.take();
+    assert_eq!(machine.run(Disconnect, &full()), Exited(1));
+    assert_eq!(laptop.calls(), [""; 0]);
+    laptop.fake.net().rows = rows;
+    assert_eq!(machine.run(Disconnect, &full()), DONE);
+    assert!(laptop.is_clean());
   }
 
   #[test]

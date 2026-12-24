@@ -1463,9 +1463,10 @@ asks for openconnect gets it too, with a warning:
   Windows ignore them. The tests that change the DNS wait for the owner of a
   machine. `journal.rs` names the routes outside the tunnel in a file before they
   are made, so that the next start can take back what a process that
-  died left. After a change of network an old one goes only when the one in its
-  place is there. When IPv6 fails on the adapter, its exclusions are not made
-  either. A test can only change 198.18.0.0/15, on an adapter with a fixed name.
+  died left. These routes have a metric of their own, 4750, and one in the file
+  that does not have it stays: somebody else made it. After a change of network an
+  old one goes only when the one in its place is there. When IPv6 fails on the
+  adapter, its exclusions are not made either. A test can only change 198.18.0.0/15, on an adapter with a fixed name.
   `wintun.rs` makes a tun adapter with the signed `wintun.dll` of version 0.14.1,
   which lies beside the program and not in the repository, and
   `examples/adapter.rs` tries it alone. It also counts the packets that Wintun
@@ -1574,11 +1575,11 @@ asks for openconnect gets it too, with a warning:
   owns or that others can change. Before the engine reconnects after a wake-up,
   the service gives the gateway its way outside the tunnel again, and without a
   tunnel it takes back what one left (`vpn_task.rs`). It waits for a network only
-  as long as the gateway has no way, and not for an exclusion that has none. The route that Linux keeps
-  for that is not there on Windows (`gateway_pin.rs`). `windows/other_vpn.rs`
-  (new) finds the adapter of another VPN that is up, by its type and by the names
-  of two drivers, and then the service does not connect. A test with a
-  real adapter runs only when it is asked for (`tests/console.rs`).
+  as long as the gateway has no way, and not for an exclusion that has none. The
+  route that Linux keeps for that is not there on Windows (`gateway_pin.rs`).
+  `windows/other_vpn.rs` (new) finds the adapter of another VPN that is up, by its
+  type and by the names of two drivers, and then the service does not connect. A
+  test with a real adapter runs only when it is asked for (`tests/console.rs`).
 - **`apps/gpservice`, on Windows:** the engine gets the HIP report of
   `crates/hip-report` from this process, and no program runs for it (`native.rs`).
 

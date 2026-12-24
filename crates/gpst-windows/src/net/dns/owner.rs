@@ -332,7 +332,7 @@ fn an_adapter_without_servers_gets_queries_or_not() {
     via: "::".parse().unwrap(),
     interface: adapter,
   };
-  assert!(IpHelper.add_route(&servers).unwrap());
+  assert!(IpHelper.add_route(&servers, 0).unwrap());
 
   let client = UdpSocket::bind("[::]:0").unwrap();
   client.send_to(&query(1), "[fec0:0:0:ffff::1]:53").unwrap();

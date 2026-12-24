@@ -15,7 +15,7 @@
   updates at its start and once a day, in what Windows knows already.
 - **The address, the MTU and the routes of a tunnel can be set on Windows** from
   what the gateway sends, and are taken back at the end, or at the next start
-  after a crash. What cannot be used is left out, and the rest stays. After a
+  after a crash. The routes of other programs stay. What cannot be used is left out, and the rest stays. After a
   change of network the old way to the gateway stays until the new one is there.
   After a sleep the tunnel is back as soon as the gateway can be reached, also on a
   network with IPv4 only.
