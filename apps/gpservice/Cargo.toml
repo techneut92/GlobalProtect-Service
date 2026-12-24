@@ -52,6 +52,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+gpst-windows = { path = "../../crates/gpst-windows", features = ["testing"] }
 windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
 
 [dev-dependencies]

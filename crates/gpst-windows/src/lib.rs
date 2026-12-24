@@ -3,6 +3,8 @@
 
 pub mod dns;
 #[cfg(any(windows, test))]
+pub mod folder;
+#[cfg(any(windows, test))]
 mod journal;
 #[cfg(any(windows, test))]
 pub mod machine;

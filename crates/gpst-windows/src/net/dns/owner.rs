@@ -29,6 +29,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
+  folder::Folder,
   machine::{Machine, Reach, System as _, TestNetwork},
   net::{
     IpHelper,
@@ -411,7 +412,7 @@ fn the_next_start_deletes_the_rule_of_a_dead_process() {
   let folder = TempDir::new().unwrap();
   let key = rule_keys().next().unwrap();
   let env = one_domain("198.18.0.53", DOMAIN);
-  let start = || Machine::start(folder.path(), OneDomain).unwrap();
+  let start = || Machine::start(&Folder::at(folder.path()).unwrap(), OneDomain).unwrap();
 
   let machine = start();
   let device = Device::create(TestNetwork::TUNNEL).unwrap();

@@ -23,7 +23,10 @@ use tempfile::TempDir;
 use windows_sys::Win32::NetworkManagement::IpHelper::GetUnicastIpAddressEntry;
 
 use super::{tests::best_route, *};
-use crate::machine::{Machine, TestNetwork};
+use crate::{
+  folder::Folder,
+  machine::{Machine, TestNetwork},
+};
 use device::Device;
 
 /// The adapter of the tunnel, and one that stands for a network card. The names
@@ -147,7 +150,7 @@ fn the_adapter_gets_its_network_and_loses_it() {
   let folder = TempDir::new().unwrap();
   let device = Device::create(TUNNEL).unwrap();
   let tunnel = device.luid();
-  let machine = Machine::start(folder.path(), TestNetwork { cards: Vec::new() }).unwrap();
+  let machine = Machine::start(&Folder::at(folder.path()).unwrap(), TestNetwork { cards: Vec::new() }).unwrap();
   run(&machine, PreInit, &simple());
   run(&machine, Connect, &simple());
 
@@ -187,7 +190,7 @@ fn the_gateway_and_the_exclusions_stay_on_the_card() {
   let before = routes();
   let device = Device::create(TUNNEL).unwrap();
   let env = env("198.19.7.7");
-  let start = || Machine::start(folder.path(), TestNetwork { cards: vec![card] }).unwrap();
+  let start = || Machine::start(&Folder::at(folder.path()).unwrap(), TestNetwork { cards: vec![card] }).unwrap();
   let machine = start();
   let kept = |router: &str| BTreeSet::from(["198.19.7.7/32", "198.19.5.0/24"].map(|to| on(card, to, router)));
   let on_the_card = || {
@@ -273,7 +276,7 @@ fn an_address_that_another_adapter_has_ends_the_start() {
   let (_card, card) = card();
   IpHelper.add_address(card, ip("198.18.0.2")).unwrap();
   let _device = Device::create(TUNNEL).unwrap();
-  let machine = Machine::start(folder.path(), TestNetwork { cards: vec![card] }).unwrap();
+  let machine = Machine::start(&Folder::at(folder.path()).unwrap(), TestNetwork { cards: vec![card] }).unwrap();
   let status = machine.run(Connect, &simple());
   assert!(
     matches!(&status, NotStarted(why) if why.contains("an adapter has it already")),

@@ -304,7 +304,7 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   };
   let service = service.map_err(|err| told("the service cannot be installed", err))?;
   configure(&service).map_err(|err| told("the service cannot be configured", err))?;
-  start(&service, &folders.logs).map_err(|err| anyhow!("the service is installed and does not run: {err}"))?;
+  start(&service, folders.logs.path()).map_err(|err| anyhow!("the service is installed and does not run: {err}"))?;
   info!("The service {} runs", installation.name);
   Ok(())
 }

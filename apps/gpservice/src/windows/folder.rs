@@ -7,19 +7,21 @@
 //! access list back.
 //!
 //! A program that opened something there before that can go on with it until the
-//! program ends. So what the service reads there decides nothing by itself: see the
-//! routes in [`gpst_windows::machine`].
+//! program ends. It can also make a folder a link then, once that is empty. So the
+//! service goes by the open [`Folder`] and never by a path, and what it reads there
+//! decides nothing by itself: see the routes in [`gpst_windows::machine`].
 
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
+use gpst_windows::folder::{Folder, kind};
 use log::warn;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_EXECUTE, GENERIC_READ, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
@@ -27,13 +29,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
   ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-  PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SetKernelObjectSecurity, WinBuiltinAdministratorsSid,
-  WinLocalSystemSid,
+  PSECURITY_DESCRIPTOR, PSID, SetKernelObjectSecurity, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-  BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
   FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-  FILE_READ_ATTRIBUTES, GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+  FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -47,12 +47,14 @@ const ACCESS: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const ACCESS_OF_A_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// What others may still do: to read changes nothing.
 const HARMLESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+/// To look at something and to change who may use it.
+const TAKE: u32 = READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_DAC | WRITE_OWNER;
 
 /// What the service keeps on the disk.
 pub(crate) struct Folders {
   /// With what it has to take back.
-  pub(crate) state: PathBuf,
-  pub(crate) logs: PathBuf,
+  pub(crate) state: Folder,
+  pub(crate) logs: Folder,
   /// The folder that both are in, when others could change it or something in it.
   restored: Option<PathBuf>,
 }
@@ -74,7 +76,7 @@ impl Folders {
 /// not there, and puts its own access list back on them. An error when one is not
 /// from the service.
 pub(crate) fn of_the_service(product: &str) -> io::Result<Folders> {
-  within(&known(&FOLDERID_ProgramData)?, product)
+  within(&known(&FOLDERID_ProgramData)?, product, |_| ())
 }
 
 /// The folder `product` of the service, when something with that name is there.
@@ -105,32 +107,35 @@ pub(crate) fn of_programs() -> io::Result<PathBuf> {
   known(&FOLDERID_ProgramFiles)
 }
 
-fn within(root: &Path, product: &str) -> io::Result<Folders> {
-  let above = root.join(product);
-  let (state, logs) = (above.join("state"), above.join("logs"));
+/// `checked` gets each folder after the look at it and before the one at what is in
+/// it.
+fn within(root: &Path, product: &str, checked: impl Fn(&Folder)) -> io::Result<Folders> {
   let mut restored = false;
+  let mut own = |parent: &Folder, name: &str| {
+    let path = parent.path().join(name);
+    let folder = make(parent, name).and_then(|()| {
+      let open = parent.entry(name.as_ref(), TAKE)?;
+      restored |= restore(&open, Part::Folder)?;
+      Folder::of(&open, path.clone())
+    });
+    folder.map_err(|err| named(&format!("the folder {} of the service", path.display()), &err))
+  };
+  let root = Folder::at(root).map_err(|err| named(&root.display().to_string(), &err))?;
   // The one above first: who can change that can put another one in its place.
+  let above = own(&root, product)?;
+  let (state, logs) = (own(&above, "state")?, own(&above, "logs")?);
+  // Then what is in them. A folder there is not from the service, so it is closed
+  // too, and what is in that stays as it is.
   for folder in [&above, &state, &logs] {
-    let done = make(folder).and_then(|()| restore(folder, Part::Folder));
-    let done = done.map_err(|err| named(&format!("the folder {} of the service", folder.display()), &err))?;
-    restored |= done.restored;
-  }
-  // Then all that is in them, where nobody else can put anything any more.
-  let mut folders = vec![above.clone()];
-  while let Some(folder) = folders.pop() {
-    let entries = fs::read_dir(&folder).and_then(Iterator::collect::<io::Result<Vec<_>>>);
-    for entry in entries.map_err(|err| named(&folder.display().to_string(), &err))? {
-      let path = entry.path();
-      match restore(&path, Part::Content) {
-        Ok(done) => {
-          restored |= done.restored;
-          if done.is_folder {
-            folders.push(path);
-          }
-        }
+    checked(folder);
+    let names = folder.names();
+    for name in names.map_err(|err| named(&folder.path().display().to_string(), &err))? {
+      match folder.entry(&name, TAKE).and_then(|open| restore(&open, Part::Content)) {
+        Ok(changed) => restored |= changed,
         // The service that runs has begun another file of its log.
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
+          let path = folder.path().join(name);
           return Err(named(&format!("{} in the folder of the service", path.display()), &err));
         }
       }
@@ -139,7 +144,7 @@ fn within(root: &Path, product: &str) -> io::Result<Folders> {
   Ok(Folders {
     state,
     logs,
-    restored: restored.then_some(above),
+    restored: restored.then(|| above.path().into()),
   })
 }
 
@@ -199,24 +204,12 @@ impl Drop for Descriptor {
   }
 }
 
-/// Makes `folder`, unless there is something with that name.
-#[expect(unsafe_code, reason = "the standard library makes none with an access list")]
-fn make(folder: &Path) -> io::Result<()> {
-  let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+/// Makes the folder `name` in `parent`, unless there is something with that name.
+#[expect(unsafe_code, reason = "a security descriptor is a pointer")]
+fn make(parent: &Folder, name: &str) -> io::Result<()> {
   let descriptor = Descriptor::of(ACCESS)?;
-  let attributes = SECURITY_ATTRIBUTES {
-    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-    lpSecurityDescriptor: descriptor.0,
-    bInheritHandle: 0,
-  };
-  // SAFETY: the path ends in a zero, and the descriptor lives through the call.
-  if unsafe { CreateDirectoryW(path.as_ptr(), &raw const attributes) } == 0 {
-    let err = io::Error::last_os_error();
-    if err.kind() != ErrorKind::AlreadyExists {
-      return Err(err);
-    }
-  }
-  Ok(())
+  // SAFETY: the descriptor lives through the call.
+  unsafe { parent.make(name, descriptor.0) }
 }
 
 /// Opens what is at `path` itself, and not what a link there leads to.
@@ -235,19 +228,12 @@ enum Part {
   Content,
 }
 
-struct Done {
-  is_folder: bool,
-  restored: bool,
-}
-
-/// Puts our own access list back on what is at `path` when others can change it.
-/// With "Continue" in Explorer a user gets all rights on a folder and on all that
-/// is in it (article 950934 of Microsoft), and so does each program of that user.
-fn restore(path: &Path, part: Part) -> io::Result<Done> {
-  // Everything is asked and changed through this, so nobody can put something else
-  // in between.
-  let open = open(path, READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_DAC | WRITE_OWNER)?;
-  let (is_folder, refusal) = look(&open, part)?;
+/// Puts our own access list back on `open` when others can change it, and says
+/// whether that was so. With "Continue" in Explorer a user gets all rights on a
+/// folder and on all that is in it (article 950934 of Microsoft), and so does each
+/// program of that user.
+fn restore(open: &File, part: Part) -> io::Result<bool> {
+  let (is_folder, refusal) = look(open, part)?;
   let restored = match refusal {
     None => false,
     Some(Refusal::OthersChange) => true,
@@ -256,13 +242,13 @@ fn restore(path: &Path, part: Part) -> io::Result<Done> {
     Some(refusal) => return Err(refusal.into()),
   };
   if restored {
-    give(&open, if is_folder { ACCESS } else { ACCESS_OF_A_FILE })?;
+    give(open, if is_folder { ACCESS } else { ACCESS_OF_A_FILE })?;
     // Until then somebody could still make it a link or take it over.
-    if let (_, Some(refusal)) = look(&open, part)? {
+    if let (_, Some(refusal)) = look(open, part)? {
       return Err(refusal.into());
     }
   }
-  Ok(Done { is_folder, restored })
+  Ok(restored)
 }
 
 /// Gives `open` the owner and the access list of `access`.
@@ -286,22 +272,14 @@ fn give(open: &File, access: &str) -> io::Result<()> {
 }
 
 /// Whether `open` is a folder, and why it is not to be used as it is, if so.
-#[expect(unsafe_code, reason = "the standard library does not count the names of a file")]
 fn look(open: &File, part: Part) -> io::Result<(bool, Option<Refusal>)> {
-  let mut found = BY_HANDLE_FILE_INFORMATION::default();
-  // SAFETY: the handle is open, and the call fills the structure.
-  if unsafe { GetFileInformationByHandle(open.as_raw_handle(), &raw mut found) } == 0 {
-    return Err(io::Error::last_os_error());
-  }
-  let is_folder = found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-  let is_link = found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+  let kind = kind(open)?;
   let refusal = match part {
-    Part::Folder if is_link || !is_folder => Some(Refusal::NoFolder),
-    // With another name it can be a file of another program.
-    Part::Content if is_link || !is_folder && found.nNumberOfLinks > 1 => Some(Refusal::Link),
+    Part::Folder if kind.is_link || !kind.is_folder => Some(Refusal::NoFolder),
+    Part::Content if kind.is_link => Some(Refusal::Link),
     _ => who_changes(open)?,
   };
-  Ok((is_folder, refusal))
+  Ok((kind.is_folder, refusal))
 }
 
 /// Why the service does not use a folder, or something in it.
@@ -403,10 +381,16 @@ fn administers(sid: PSID) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use std::fs;
+  use std::io::Write;
   use std::process::Command;
+
+  use gpst_windows::folder::turn_into_a_link;
+  use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 
   use super::*;
   use crate::identity;
+  use crate::log_file::LogFile;
 
   const PRODUCT: &str = "GP Client";
   /// The users of this machine, a group that every machine has.
@@ -433,8 +417,13 @@ mod tests {
     elevated
   }
 
+  fn within(root: &Path, product: &str) -> io::Result<Folders> {
+    super::within(root, product, |_| ())
+  }
+
   fn refusal(folder: &Path) -> String {
-    let refused = restore(folder, Part::Folder).err().unwrap();
+    let refused = open(folder, TAKE).and_then(|open| restore(&open, Part::Folder));
+    let refused = refused.unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::PermissionDenied, "{refused}");
     refused.to_string()
   }
@@ -467,13 +456,13 @@ mod tests {
       return;
     }
     let folders = within(root.path(), PRODUCT).unwrap();
-    assert_eq!(folders.state, root.path().join(r"GP Client\state"));
-    assert_eq!(folders.logs, root.path().join(r"GP Client\logs"));
-    let file = folders.state.join("file");
+    assert_eq!(folders.state.path(), root.path().join(r"GP Client\state"));
+    assert_eq!(folders.logs.path(), root.path().join(r"GP Client\logs"));
+    let file = folders.state.path().join("file");
     fs::write(&file, "kept").unwrap();
     give_to(&file, ADMINISTRATORS);
     let again = within(root.path(), PRODUCT).unwrap();
-    assert_eq!(again.state, folders.state);
+    assert_eq!(again.state.path(), folders.state.path());
     assert_eq!(fs::read(&file).unwrap(), b"kept");
     assert_eq!((folders.restored, again.restored), (None, None));
   }
@@ -523,8 +512,9 @@ mod tests {
       return;
     }
     let root = tempfile::tempdir().unwrap();
-    let Folders { state, logs, .. } = within(root.path(), PRODUCT).unwrap();
+    drop(within(root.path(), PRODUCT).unwrap());
     let above = root.path().join(PRODUCT);
+    let (state, logs) = (above.join("state"), above.join("logs"));
     let (journal, log, copy) = (
       state.join("routes.journal"),
       logs.join("gpservice.log"),
@@ -539,8 +529,8 @@ mod tests {
     for made in [&copy, &copied] {
       give_to(made, USERS);
     }
-    let all = [&above, &state, &logs, &journal, &log, &copy, &copied];
-    for path in all {
+    let all = [&above, &state, &logs, &journal, &log, &copy];
+    for path in all.into_iter().chain([&copied]) {
       open_up(path);
       assert!(!is_closed(path), "{path:?}");
     }
@@ -549,6 +539,7 @@ mod tests {
     for path in all {
       assert!(is_closed(path), "{path:?}");
     }
+    assert!(!is_closed(&copied), "the service has nothing in that folder");
     assert_eq!(fs::read(&journal).unwrap(), b"routes");
     assert_eq!(fs::read(&copied).unwrap(), b"lines");
 
@@ -572,7 +563,7 @@ mod tests {
       return;
     }
     let (root, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let logs = within(root.path(), PRODUCT).unwrap().logs;
+    let logs = within(root.path(), PRODUCT).unwrap().logs.path().to_owned();
     let theirs = other.path().join("theirs");
     fs::write(&theirs, "").unwrap();
     open_up(&theirs);
@@ -598,6 +589,46 @@ mod tests {
         fs::remove_file(&link).unwrap();
       }
       within(root.path(), PRODUCT).unwrap();
+    }
+  }
+
+  /// A program that opened a folder while it could change that has this right until
+  /// it ends.
+  #[test]
+  fn a_folder_that_becomes_a_link_after_the_look_at_it_leads_nowhere() {
+    if !elevated() {
+      return;
+    }
+    for name in ["state", "logs"] {
+      let (root, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+      drop(within(root.path(), PRODUCT).unwrap());
+      let theirs = [other.path().join("gpservice.log"), other.path().join("theirs")];
+      for path in &theirs {
+        fs::write(path, "theirs").unwrap();
+        open_up(path);
+        give_to(path, USERS);
+      }
+      let rights = || theirs.each_ref().map(|path| run("icacls", &[text(path)]));
+      let before = rights();
+      let folder = root.path().join(PRODUCT).join(name);
+      let held = open(&folder, FILE_WRITE_ATTRIBUTES).unwrap();
+      let turn = |checked: &Folder| {
+        if checked.path() == folder {
+          turn_into_a_link(&held, other.path()).unwrap();
+        }
+      };
+      if let Ok(folders) = super::within(root.path(), PRODUCT, turn)
+        && let Ok(mut log) = LogFile::open(&folders.logs)
+      {
+        log.write_all(b"line\n").unwrap();
+      }
+      assert!(folder.join("theirs").exists(), "the path leads to the other one");
+      assert_eq!(rights(), before, "{name}");
+      for path in &theirs {
+        assert!(!is_closed(path), "{name}: {path:?}");
+        assert_eq!(fs::read(path).unwrap(), b"theirs", "{name}");
+      }
+      assert_eq!(fs::read_dir(other.path()).unwrap().count(), 2, "{name}");
     }
   }
 
@@ -637,7 +668,7 @@ mod tests {
     // A service of Windows is no part of who runs this, and an owner may always look.
     run("icacls", &[closed_path, "/setowner", "*S-1-5-19"]);
     run("icacls", &[closed_path, "/inheritance:r"]);
-    let denied = restore(&closed, Part::Folder).err().unwrap();
+    let denied = super::open(&closed, TAKE).err().unwrap();
     assert_eq!(denied.raw_os_error(), Some(5), "{denied}");
     for path in [&open, &closed, &file, &link] {
       assert!(!is_ours(path).unwrap(), "{path:?}");

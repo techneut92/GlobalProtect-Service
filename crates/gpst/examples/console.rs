@@ -46,6 +46,7 @@ mod windows {
 
   use gpst::{ClientOs, ConnectEnd, Network, RekeyPolicy, Spec, Transport, Tunnel};
   use gpst_windows::{
+    folder::Folder,
     machine::{Machine, TestNetwork},
     wintun::{TEST, find},
   };
@@ -198,7 +199,7 @@ mod windows {
     let temporary = tempfile::tempdir()?;
     let folder = options.journal.as_deref().unwrap_or(temporary.path());
     // No network card gets a route: the gateway is on this machine.
-    let machine = Arc::new(Machine::start(folder, TestNetwork { cards: Vec::new() })?);
+    let machine = Arc::new(Machine::start(&Folder::at(folder)?, TestNetwork { cards: Vec::new() })?);
     let network = Network::Device {
       interface: Some(TEST.to_owned()),
       script: Arc::clone(&machine) as _,
@@ -533,7 +534,7 @@ mod windows {
         log: |_| (),
       };
       let folder = tempfile::tempdir().unwrap();
-      let machine = Machine::start(folder.path(), TestNetwork { cards: Vec::new() }).unwrap();
+      let machine = Machine::start(&Folder::at(folder.path()).unwrap(), TestNetwork { cards: Vec::new() }).unwrap();
       let machine: Arc<dyn Setup> = Arc::new(machine);
       let configurations: [fn(ConfigTemplate) -> ConfigTemplate; 3] = [
         |config| ConfigTemplate {

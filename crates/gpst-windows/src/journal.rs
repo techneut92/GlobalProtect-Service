@@ -12,15 +12,14 @@
 use std::{
   collections::BTreeSet,
   fmt::Write as _,
-  fs::{self, File, TryLockError},
+  fs::{File, TryLockError},
   io::{self, Read as _, Seek as _, SeekFrom, Write as _},
-  path::Path,
 };
 
 use ipnet::IpNet;
 use log::warn;
 
-use crate::route::Route;
+use crate::{folder::Folder, route::Route};
 
 const NAME: &str = "routes.journal";
 /// Where a journal goes that cannot be read, for somebody to look at.
@@ -55,13 +54,8 @@ impl Journal {
   /// damaged, is laid aside: to guess at it could take away a route that is not
   /// ours. The DNS settings count as there then, as it costs nothing to take back
   /// what is gone already.
-  pub fn open(folder: &Path) -> io::Result<Journal> {
-    let mut file = File::options()
-      .read(true)
-      .write(true)
-      .create(true)
-      .truncate(false)
-      .open(folder.join(NAME))?;
+  pub fn open(folder: &Folder) -> io::Result<Journal> {
+    let mut file = folder.file(NAME)?;
     file.try_lock().map_err(|error| match error {
       TryLockError::WouldBlock => io::Error::new(io::ErrorKind::ResourceBusy, "another process uses the journal"),
       TryLockError::Error(error) => error,
@@ -81,9 +75,13 @@ impl Journal {
       journal.end = u64::try_from(whole.len()).map_err(io::Error::other)?;
       journal.left = left;
     } else {
-      let aside = folder.join(UNREADABLE);
+      let aside = folder.path().join(UNREADABLE);
+      let copy = folder.file(UNREADABLE).and_then(|mut copy| {
+        copy.set_len(0)?;
+        copy.write_all(&text)
+      });
       // The copy is only for somebody who looks for the cause.
-      let kept = match fs::write(&aside, &text) {
+      let kept = match copy {
         Ok(()) => format!("It is now {}", aside.display()),
         Err(error) => format!("It is lost, as {} cannot be written: {error}", aside.display()),
       };
@@ -213,6 +211,8 @@ fn read(text: &[u8]) -> Option<Left> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+  use std::fs;
+
   use tempfile::TempDir;
 
   use super::*;
@@ -238,7 +238,7 @@ mod tests {
   }
 
   fn opened(folder: &TempDir) -> Journal {
-    Journal::open(folder.path()).unwrap()
+    Journal::open(&Folder::at(folder.path()).unwrap()).unwrap()
   }
 
   /// What the next process finds when this one wrote `text`.
@@ -380,11 +380,56 @@ mod tests {
   fn two_processes_never_share_it() {
     let folder = TempDir::new().unwrap();
     let journal = opened(&folder);
-    let error = Journal::open(folder.path()).err().unwrap();
+    let error = Journal::open(&Folder::at(folder.path()).unwrap()).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
     drop(journal);
     opened(&folder);
-    let missing = Journal::open(&folder.path().join("missing")).err().unwrap();
-    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+  }
+
+  /// A program that could change the folder once can still do this.
+  #[cfg(windows)]
+  #[test]
+  fn a_folder_that_becomes_a_link_leads_the_journal_nowhere() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+
+    use crate::folder::turn_into_a_link;
+
+    let (folder, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    // One that cannot be read, so that it would be laid aside.
+    let theirs = other.path().join(NAME);
+    fs::write(&theirs, "theirs\n").unwrap();
+    let held = File::options()
+      .access_mode(FILE_WRITE_ATTRIBUTES)
+      .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+      .open(folder.path())
+      .unwrap();
+    let own = Folder::at(folder.path()).unwrap();
+    turn_into_a_link(&held, other.path()).unwrap();
+    assert!(folder.path().join(NAME).exists(), "the path leads to the other one");
+    let journal = Journal::open(&own);
+    if let Ok(mut journal) = journal {
+      journal.add(&routes(&[GATEWAY])).unwrap();
+    }
+    assert_eq!(fs::read(&theirs).unwrap(), b"theirs\n");
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_link_in_the_place_of_the_journal_or_its_copy_is_not_written() {
+    let (folder, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let theirs = other.path().join("theirs");
+    fs::write(&theirs, "theirs\n").unwrap();
+    let place = |name: &str| folder.path().join(name);
+    fs::hard_link(&theirs, place(UNREADABLE)).unwrap();
+    fs::write(place(NAME), "damaged\n").unwrap();
+    assert!(opened(&folder).dns(), "without a copy it works too");
+    fs::remove_file(place(NAME)).unwrap();
+    fs::hard_link(&theirs, place(NAME)).unwrap();
+    let refused = Journal::open(&Folder::at(folder.path()).unwrap()).err().unwrap();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&theirs).unwrap(), b"theirs\n");
   }
 }

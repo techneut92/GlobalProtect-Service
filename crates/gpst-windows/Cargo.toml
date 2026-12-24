@@ -17,12 +17,16 @@ sha2 = "0.11"
 tokio = { workspace = true, features = ["sync", "time"] }
 windows-registry = "0.101"
 windows-sys = { version = "0.101", features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
+  "Win32_Security",
   "Win32_Storage_FileSystem",
+  "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Services",
   "Win32_System_SystemInformation",
@@ -45,8 +49,9 @@ name = "adapter"
 test = true
 
 [features]
-# An adapter without a driver. No shipped crate enables it.
-testing = ["windows-sys/Win32_Security"]
+# An adapter without a driver, and a folder that becomes a link. No shipped crate
+# enables it.
+testing = ["windows-sys/Win32_System_Ioctl", "windows-sys/Win32_System_SystemServices"]
 
 [lints.rust]
 unsafe_code = "deny"

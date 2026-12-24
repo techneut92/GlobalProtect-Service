@@ -1461,9 +1461,10 @@ asks for openconnect gets it too, with a warning:
   next start or an uninstaller removes them, also when the journal does not open.
   There are none where a policy makes
   Windows ignore them. The tests that change the DNS wait for the owner of a
-  machine. `journal.rs` names the routes outside the tunnel in a file before they
-  are made, so that the next start can take back what a process that
-  died left. These routes have a metric of their own, 4750, and one in the file
+  machine. `folder.rs` is a folder by its open handle, and opens, lists and renames
+  what is in it without a path. `journal.rs` names the routes outside the tunnel in
+  a file of such a folder before they are made, so that the next start can take
+  back what a process that died left. These routes have a metric of their own, 4750, and one in the file
   that does not have it stays: somebody else made it. After a change of network an
   old one goes only when the one in its place is there. When IPv6 fails on the
   adapter, its exclusions are not made either. A test can only change 198.18.0.0/15, on an adapter with a fixed name.
@@ -1573,7 +1574,10 @@ asks for openconnect gets it too, with a warning:
   (`cli.rs`). `windows/folder.rs` (new) makes the folders of the service in
   `%ProgramData%\GP Client`, and refuses one that is a link or that somebody else
   owns. When others can change one, as after "Continue" in Explorer, it puts its own
-  access list back on that and on all that is in it. Before the engine reconnects
+  access list back on that and on what is in it. It goes by the open folders and
+  not by their paths, which a program that had one open can still turn into a link.
+  A folder that somebody else made in one of them is closed too, and what is in
+  that stays as it is. Before the engine reconnects
   after a wake-up, the service gives the gateway its way outside the tunnel again,
   and without a tunnel it takes back what one left (`vpn_task.rs`). It waits for a
   network only as long as the gateway has no way, and not for an exclusion that has
@@ -1599,7 +1603,8 @@ asks for openconnect gets it too, with a warning:
   `windows/folder.rs`).
 - **`apps/gpservice`, on Windows:** `windows/log_file.rs` (new) keeps the log of
   the service. A panic goes to the log, without the secrets in it, in place of the
-  error stream (`cli.rs`). It writes in no file that a link leads to. The console
+  error stream (`cli.rs`). It opens and renames each file in the open folder, and
+  writes in none that is a link or has a second name. The console
   reads two words, to do what a wake-up does and to panic. A message of more than
   one line has a mark before each line after the first, and a long one is cut.
 - **`crates/gpapi`, `crates/gpst` and `apps/gpservice`, on Windows:** a client

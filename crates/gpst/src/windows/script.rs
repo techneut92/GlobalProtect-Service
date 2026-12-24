@@ -96,7 +96,7 @@ pub mod tests {
   };
 
   use gp_testgw::{Gateway, certs::HOST};
-  use gpst_windows::machine::TestNetwork;
+  use gpst_windows::{folder::Folder, machine::TestNetwork};
   use rustls::pki_types::CertificateDer;
   use tunnel_types::ConnectEnd;
 
@@ -148,7 +148,7 @@ pub mod tests {
   #[test]
   fn the_network_of_the_machine_is_a_setup() {
     let folder = tempfile::tempdir().unwrap();
-    let machine = Machine::start(folder.path(), TestNetwork { cards: Vec::new() }).unwrap();
+    let machine = Machine::start(&Folder::at(folder.path()).unwrap(), TestNetwork { cards: Vec::new() }).unwrap();
     let env = [
       ("VPNGATEWAY", "127.0.0.1"),
       ("INTERNAL_IP4_ADDRESS", "198.18.0.2"),

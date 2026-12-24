@@ -64,7 +64,6 @@ use std::{
   collections::{BTreeMap, BTreeSet},
   io,
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
-  path::Path,
   sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -74,6 +73,7 @@ use log::{Level, info, log, warn};
 
 use crate::{
   dns::{Dns, Rule, rule_keys},
+  folder::Folder,
   journal::Journal,
   plan::Plan,
   route::{OURS, Route, Row, Table, Way},
@@ -312,11 +312,11 @@ impl<R: Reach> Machine<R> {
   /// also keeps the rules for names of a tunnel that is up. A journal that cannot be
   /// opened ends the start, but the names come back first.
   #[cfg(windows)]
-  pub fn start(folder: &Path, reach: R) -> io::Result<Machine<R>> {
+  pub fn start(folder: &Folder, reach: R) -> io::Result<Machine<R>> {
     Machine::with(Box::new(crate::net::IpHelper), folder, reach)
   }
 
-  fn with(system: Box<dyn System>, folder: &Path, reach: R) -> io::Result<Machine<R>> {
+  fn with(system: Box<dyn System>, folder: &Folder, reach: R) -> io::Result<Machine<R>> {
     let journal = Journal::open(folder).inspect_err(|error| {
       // The names do not wait for a journal that works. But another process that has
       // it can have a tunnel up.
@@ -1132,7 +1132,8 @@ mod tests {
     }
 
     fn start<R: Reach>(&self, reach: R) -> Machine<R> {
-      Machine::with(Box::new(self.fake.clone()), self.folder.path(), reach).unwrap()
+      let folder = Folder::at(self.folder.path()).unwrap();
+      Machine::with(Box::new(self.fake.clone()), &folder, reach).unwrap()
     }
 
     fn machine(&self) -> Machine<WholeMachine> {
@@ -1633,9 +1634,12 @@ mod tests {
     let machine = laptop.machine();
     assert_eq!(machine.run(Connect, &full_names()), DONE);
     laptop.calls();
-    let missing = laptop.folder.path().join("missing");
-    let start = |folder: &Path| Machine::with(Box::new(laptop.fake.clone()), folder, WholeMachine).err();
-    let refused = start(laptop.folder.path()).unwrap();
+    // A folder has the place of the journal.
+    let other = TempDir::new().unwrap();
+    fs::create_dir(other.path().join("routes.journal")).unwrap();
+    let [folder, other] = [&laptop.folder, &other].map(|folder| Folder::at(folder.path()).unwrap());
+    let start = |folder: &Folder| Machine::with(Box::new(laptop.fake.clone()), folder, WholeMachine).err();
+    let refused = start(&folder).unwrap();
     assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
     assert_eq!(laptop.calls(), [""; 0], "the tunnel of another process keeps its names");
 
@@ -1643,7 +1647,7 @@ mod tests {
     drop(machine);
     laptop.no_adapter();
     let run = TestNetwork { cards: vec![CABLE] };
-    assert!(Machine::with(Box::new(laptop.fake.clone()), &missing, run).is_err());
+    assert!(Machine::with(Box::new(laptop.fake.clone()), &other, run).is_err());
     assert_eq!(laptop.calls(), [""; 0], "a run for tests changes no names");
     LINES.take();
     for (trouble, calls) in [
@@ -1652,7 +1656,7 @@ mod tests {
       (None, &["the DNS client reads"]),
     ] {
       laptop.trouble(trouble);
-      assert_eq!(start(&missing).unwrap().kind(), io::ErrorKind::NotFound);
+      assert_ne!(start(&other).unwrap().kind(), io::ErrorKind::ResourceBusy);
       assert_eq!(laptop.calls(), calls);
       let told = LINES.take().iter().any(|line| line.contains("a test"));
       assert_eq!(told, trouble.is_some());

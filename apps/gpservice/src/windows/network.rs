@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use gpst::Setup;
+use gpst_windows::folder::Folder;
 use gpst_windows::machine::{Machine, Reach, TestNetwork, WholeMachine};
 use gpst_windows::wintun;
 use log::warn;
@@ -45,7 +46,7 @@ impl TunnelNetwork {
     let folders = folder::of_the_service(installation.folder)?;
     folders.warn();
     if installation.for_tests {
-      return Self::for_tests(&folders.state);
+      return Self::in_the_range(&folders.state);
     }
     // All of this computer.
     Self::start(&folders.state, WholeMachine, wintun::PRODUCT, why_not_now)
@@ -57,20 +58,24 @@ impl TunnelNetwork {
   /// The driver of the adapter is the one of all programs with Wintun: what the
   /// module `wintun` says of their adapters holds here too.
   pub(crate) fn for_tests(folder: &Path) -> anyhow::Result<Self> {
-    fs::create_dir_all(folder).map_err(|err| anyhow!("the folder {}: {err}", folder.display()))?;
+    let made = fs::create_dir_all(folder).and_then(|()| Folder::at(folder));
+    Self::in_the_range(&made.map_err(|err| anyhow!("the folder {}: {err}", folder.display()))?)
+  }
+
+  fn in_the_range(folder: &Folder) -> anyhow::Result<Self> {
     let reach = TestNetwork { cards: Vec::new() };
     // It takes no route or name of another VPN, so it can be up beside one.
     Self::start(folder, reach, wintun::TEST, || None)
   }
 
   fn start<R: Reach + 'static>(
-    folder: &Path,
+    folder: &Folder,
     reach: R,
     adapter: &'static str,
     refusal: fn() -> Option<String>,
   ) -> anyhow::Result<Self> {
-    let machine =
-      Machine::start(folder, reach).map_err(|err| anyhow!("the journal of routes in {}: {err}", folder.display()))?;
+    let machine = Machine::start(folder, reach)
+      .map_err(|err| anyhow!("the journal of routes in {}: {err}", folder.path().display()))?;
     Ok(Self {
       adapter,
       machine: Arc::new(machine),
