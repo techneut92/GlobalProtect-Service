@@ -1341,6 +1341,8 @@ mod tests {
   };
   use gpapi::error::TokenErrorKind;
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
+  use gpapi::utils::cng::{Code, FakeCard, client_cert_resolver};
+  use rustls::client::ResolvesClientCert;
   use tokio::sync::mpsc;
   use tunnel_types::settings_file::TO_USE_OPENCONNECT;
   use tunnel_types::{ConnectEnd, Engine, RekeyPolicy};
@@ -3063,29 +3065,49 @@ mod tests {
       (TokenErrorKind::PinLocked, FailureKind::PinLocked),
       (TokenErrorKind::PinRejected, FailureKind::PinRejected),
     ] {
-      runtime().block_on(async {
-        let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
-        let portal = portal(&[&first.url, &second.url]);
-        let tunnels = demanding(gp_testgw::Setup::tls_only());
-        let card = Card::refusing_after(0, refusal);
-        let resolver = card.resolver();
-        let native = Native::to(&tunnels, move |_, hooks| {
-          hooks.client_cert = Some(Arc::clone(&resolver));
-        });
-        let built = Arc::clone(&native.built);
-        let joined = joined_on(native);
-        let mut request = sign_in(&portal.url, GatewayMode::Auto);
-        request.tunnel.vpnc_script = Some("/bin/sh".into());
-        joined.rig.machine.begin(input(request, false)).unwrap();
-        let failure = joined.rig.failure().await;
-        assert_eq!(failure.kind, kind, "{}", failure.detail);
-        assert_eq!((card.asked(), built.load(Ordering::SeqCst)), (1, 1));
-        let logouts = first.requested(LOGOUT, 1).await;
-        assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
-        assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
-        assert_eq!(joined.openconnect.built(), 0);
-      });
+      let card = Card::refusing_after(0, refusal);
+      refused_in_automatic_mode(card.resolver(), kind);
+      assert_eq!(card.asked(), 1);
     }
+    // The same with a card in the calls of Windows, whose first signature shows
+    // that the PIN is wrong.
+    for (code, kind) in [
+      (Code::WRONG_CHV, FailureKind::PinIncorrect),
+      (Code::CHV_BLOCKED, FailureKind::PinLocked),
+      (Code::SILENT_CONTEXT, FailureKind::PinRejected),
+    ] {
+      let card = FakeCard::new();
+      card.card().sign_gives.push_back(code);
+      let resolver = client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN).unwrap();
+      refused_in_automatic_mode(resolver, kind);
+      let card = card.card();
+      assert_eq!((card.pins_given, card.asked), (1, 1), "{code}");
+    }
+  }
+
+  /// An attempt in automatic mode whose first tunnel ends with `kind`, since the
+  /// card of `resolver` refuses its PIN.
+  fn refused_in_automatic_mode(resolver: Arc<dyn ResolvesClientCert>, kind: FailureKind) {
+    runtime().block_on(async {
+      let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+      let portal = portal(&[&first.url, &second.url]);
+      let tunnels = demanding(gp_testgw::Setup::tls_only());
+      let native = Native::to(&tunnels, move |_, hooks| {
+        hooks.client_cert = Some(Arc::clone(&resolver));
+      });
+      let built = Arc::clone(&native.built);
+      let joined = joined_on(native);
+      let mut request = sign_in(&portal.url, GatewayMode::Auto);
+      request.tunnel.vpnc_script = Some("/bin/sh".into());
+      joined.rig.machine.begin(input(request, false)).unwrap();
+      let failure = joined.rig.failure().await;
+      assert_eq!(failure.kind, kind, "{}", failure.detail);
+      assert_eq!(built.load(Ordering::SeqCst), 1);
+      let logouts = first.requested(LOGOUT, 1).await;
+      assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
+      assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
+      assert_eq!(joined.openconnect.built(), 0);
+    });
   }
 
   /// `request` with the client certificate on `card`.

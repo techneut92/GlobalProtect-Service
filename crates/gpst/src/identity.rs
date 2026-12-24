@@ -441,7 +441,10 @@ impl Signer for WatchedSigner {
 mod tests {
   use std::sync::atomic::{AtomicUsize, Ordering};
 
-  use gpapi::testing::{Issued, issue, issue_for};
+  use gpapi::{
+    testing::{Issued, issue, issue_for},
+    utils::cng::{FakeCard, card_present, client_cert_resolver},
+  };
   use gpst_core::Level;
   use openssl::{dsa::Dsa, pkey::PKey};
 
@@ -571,6 +574,49 @@ mod tests {
     let next = Watch::new(refused);
     next.sign(|| panic!("the token was asked again")).unwrap_err();
     assert_eq!(next.outcome(), told);
+  }
+
+  /// The rule about a refused PIN on a card in the calls of Windows, whether it
+  /// comes out while the token opens or with the first signature.
+  #[test]
+  fn a_pin_that_a_card_of_windows_refused_is_given_to_it_by_nobody_again() {
+    for late in [false, true] {
+      let card = FakeCard::new();
+      card.card().pin = "another".into();
+      card.card().late = late;
+      let (calls, there) = (card.clone(), card.clone());
+      let source = Source::Token {
+        open: Arc::new(move || Ok(client_cert_resolver(calls.clone(), calls.chain(), FakeCard::PIN)?)),
+        present: Arc::new(move || card_present(there.clone())),
+      };
+      let refused = Refused::default();
+      let sign = || {
+        let (Identity::Token(token), _) = source.open(&refused).map_err(|error| format!("{error:?}"))? else {
+          panic!("not of a token");
+        };
+        let watched = Watched {
+          inner: token.resolver,
+          watch: Watch::new(Arc::clone(&refused)),
+        };
+        let signer = watched
+          .resolve(&[], &SCHEMES)
+          .unwrap()
+          .key
+          .choose_scheme(&SCHEMES)
+          .unwrap();
+        signer.sign(b"handshake").map_err(|error| error.to_string())
+      };
+      for _ in 0..4 {
+        sign().unwrap_err();
+        assert_eq!(
+          refused.refused().unwrap().kind,
+          TokenErrorKind::PinIncorrect,
+          "late: {late}"
+        );
+      }
+      let card = card.card();
+      assert_eq!((card.pins_given, card.wrong_tries), (1, 1), "late: {late}");
+    }
   }
 
   /// A token that never opens, and how often it was asked.
