@@ -237,7 +237,7 @@ fn the_proxy_reaches_the_sign_in_and_the_tunnel() {
           Ok(vec![(host.parse::<std::net::IpAddr>().unwrap(), port).into()])
         }));
       });
-      let joined = joined_with(GatewayAuth { settings }, native, Arc::default());
+      let joined = joined_with(GatewayAuth { settings }, native);
 
       let server = format!("{HOST}:{}", gateway.port());
       let mut request = sign_in_through(&server, GatewayMode::Ask, option);
@@ -330,11 +330,7 @@ fn an_attempt_without_a_proxy() {
   runtime().block_on(async {
     let gateway = signs_in(Setup::tls_only());
     let (_root, settings) = machine("rekey = off\n", false);
-    let joined = joined_with(
-      GatewayAuth { settings },
-      Native::to(&gateway, |_, _| ()),
-      Arc::default(),
-    );
+    let joined = joined_with(GatewayAuth { settings }, Native::to(&gateway, |_, _| ()));
     let server = format!("127.0.0.1:{}", gateway.port());
     let mut request = sign_in_through(&server, GatewayMode::Ask, None);
     request.target.as_gateway = true;
@@ -398,7 +394,7 @@ fn a_proxy_that_is_gone_leaves_the_attempt_no_other_way() {
           let auth = GatewayAuth {
             settings: settings.clone(),
           };
-          let joined = joined_with(auth, native, Arc::default());
+          let joined = joined_with(auth, native);
           let before = connections();
           joined.rig.machine.begin(input(request.clone(), false)).unwrap();
           let failure = joined.rig.failure().await;
@@ -636,7 +632,7 @@ fn an_attempt_that_asks_for_openconnect_goes_through_the_proxy() {
         let (_root, settings) = machine(&text, false);
         let (in_file, _) = settings_file::read(&settings);
         let native = Arc::new(FakeEngine::default());
-        let joined = joined_with(GatewayAuth { settings }, Arc::clone(&native) as _, Arc::default());
+        let joined = joined_with(GatewayAuth { settings }, Arc::clone(&native));
         *joined.host.settings.lock().unwrap() = in_file;
         let mut request = sign_in_through(PORTAL, GatewayMode::Auto, option);
         request.tunnel.engine = engine;
@@ -646,7 +642,6 @@ fn an_attempt_that_asks_for_openconnect_goes_through_the_proxy() {
         let mut hosts = asked(&proxy);
         hosts.dedup();
         assert_eq!(hosts, [PORTAL, GATEWAYS[0]], "{text:?}");
-        assert_eq!(joined.engine.built(), 0);
         joined.disconnect().await;
       });
     }
@@ -696,8 +691,7 @@ fn the_tunnel_gets_the_proxy_and_the_pin_that_the_sign_in_could_take() {
       let login = format!("{USER}:{PASSWORD}");
       let proxy = TestProxy::start(kind, Some(&login), address, ProxyDoes::Connects);
       let (_root, settings, option) = given(&proxy.setting(None).to_string(), true, From::Request);
-      let either = Arc::new(FakeEngine::default());
-      let joined = joined_with(GatewayAuth { settings }, Arc::clone(&either) as _, either);
+      let joined = joined_with(GatewayAuth { settings }, Arc::<FakeEngine>::default());
       let request = sign_in_through(PORTAL, GatewayMode::Auto, option);
       joined.rig.machine.begin(input(request, false)).unwrap();
       joined.engine.link(0).await;
@@ -713,8 +707,7 @@ fn the_tunnel_gets_the_proxy_and_the_pin_that_the_sign_in_could_take() {
 fn a_tunnel_with_a_cookie_of_a_v5_client_goes_through_the_proxy_of_the_machine() {
   let (_root, settings) = machine("proxy = socks5://127.0.0.1:9\n", true);
   runtime().block_on(async {
-    let either = Arc::new(FakeEngine::default());
-    let joined = joined_with(GatewayAuth { settings }, Arc::clone(&either) as _, either);
+    let joined = joined_with(GatewayAuth { settings }, Arc::<FakeEngine>::default());
     joined.rig.machine.begin(with_a_cookie()).unwrap();
     joined.engine.link(0).await;
     let spec = joined.engine.spec(0);

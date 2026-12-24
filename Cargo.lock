@@ -1107,7 +1107,6 @@ dependencies = [
  "gpst",
  "libc",
  "log",
- "openconnect",
  "openssl",
  "rustls",
  "serde",

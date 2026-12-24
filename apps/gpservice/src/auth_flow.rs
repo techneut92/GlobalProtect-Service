@@ -1365,7 +1365,7 @@ mod tests {
     Card, Native, cannot_serve, cannot_serve_for, demanding, keep_log, logged, run_alone,
   };
   use crate::vpn_task::fake_engine::{Act, FakeEngine, FakeHost, FakeLink, session_from_engine};
-  use crate::vpn_task::{Engines, LinkBuilder, Resumer, VpnTunnel};
+  use crate::vpn_task::{LinkBuilder, Resumer, VpnTunnel};
 
   mod through_a_proxy;
 
@@ -2715,9 +2715,8 @@ mod tests {
     assert_eq!(spec.vetted.sslkey_arg(), None);
     assert!(spec.key_password.is_none());
     assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
-    assert!(spec.no_dtls && spec.hip && spec.disable_ipv6 && spec.no_xmlpost);
+    assert!(spec.no_dtls && spec.hip && spec.disable_ipv6);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
-    assert_eq!(spec.local_hostname.as_deref(), Some("laptop"));
     assert_eq!(spec.gateway_ip_family, 6);
     assert_eq!(spec.requested.engine, Some(Engine::Native));
     assert_eq!(spec.requested.rekey, RekeyPolicy::every(3600));
@@ -2800,33 +2799,25 @@ mod tests {
     assert_eq!(refused.kind, FailureKind::Internal);
   }
 
-  /// The machine with this sign-in and the tunnel on a fake engine.
-  struct Joined {
+  /// The machine with this sign-in and the tunnel on `engine`.
+  struct Joined<E = FakeEngine> {
     rig: Rig,
-    /// Of [`joined_on`] the one beside `native`.
-    engine: Arc<FakeEngine>,
+    engine: Arc<E>,
     host: Arc<FakeHost>,
     resumer: Resumer,
   }
 
-  /// Either engine is the same fake, for what does not depend on the engine.
   fn joined() -> Joined {
-    let either = Arc::new(FakeEngine::default());
-    joined_with(unconfigured(), Arc::clone(&either) as _, either)
+    joined_on(Arc::default())
   }
 
-  /// With `native` for the native engine.
-  fn joined_on(native: Arc<dyn LinkBuilder>) -> Joined {
-    joined_with(unconfigured(), native, Arc::default())
+  fn joined_on<E: LinkBuilder + 'static>(engine: Arc<E>) -> Joined<E> {
+    joined_with(unconfigured(), engine)
   }
 
-  fn joined_with(auth: GatewayAuth, native: Arc<dyn LinkBuilder>, engine: Arc<FakeEngine>) -> Joined {
+  fn joined_with<E: LinkBuilder + 'static>(auth: GatewayAuth, engine: Arc<E>) -> Joined<E> {
     let host = Arc::new(FakeHost::new());
-    let engines = Engines {
-      openconnect: Arc::clone(&engine) as _,
-      native,
-    };
-    let tunnel = VpnTunnel::with(Arc::new(engines), Arc::clone(&host) as _);
+    let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::clone(&host) as _);
     Joined {
       resumer: tunnel.resumer(),
       rig: Rig {
@@ -2839,7 +2830,7 @@ mod tests {
     }
   }
 
-  impl Joined {
+  impl<E> Joined<E> {
     /// The attempt ends as the user's, and its tunnel thread with it.
     async fn disconnect(&self) {
       assert!(self.rig.machine.disconnect(DisconnectReason::User).await);
@@ -2948,7 +2939,7 @@ mod tests {
       let gateway = tls_gateway("COOKIE-1");
       let portal = portal(&[&gateway.url]);
       let native = Arc::new(FakeEngine::default());
-      let joined = joined_on(Arc::clone(&native) as _);
+      let joined = joined_on(Arc::clone(&native));
       let mut request = sign_in(&portal.url, GatewayMode::Ask);
       request.target.ignore_tls_errors = true;
       joined.rig.machine.begin(input(request, false)).unwrap();
@@ -2963,7 +2954,7 @@ mod tests {
       );
       let logouts = gateway.requested(LOGOUT, 1).await;
       assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
-      assert_eq!((native.built(), joined.engine.built()), (1, 0));
+      assert_eq!(native.built(), 1);
     });
   }
 
@@ -2978,7 +2969,7 @@ mod tests {
         let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
         let portal = portal(&[&first.url, &second.url]);
         let native = Arc::new(FakeEngine::default());
-        let joined = joined_on(Arc::clone(&native) as _);
+        let joined = joined_on(Arc::clone(&native));
         let mut request = sign_in(&portal.url, GatewayMode::Auto);
         request.tunnel.engine = asked;
         joined.rig.machine.begin(input(request, false)).unwrap();
@@ -2998,7 +2989,7 @@ mod tests {
           tunnel_types::cannot_serve(second, told)
         );
         assert!(failure.detail.starts_with(&detail), "{}", failure.detail);
-        assert_eq!((native.built(), joined.engine.built()), (2, 0));
+        assert_eq!(native.built(), 2);
       });
     }
   }
@@ -3017,7 +3008,7 @@ mod tests {
         };
         let portal = portal(&[&first.url, &second]);
         let native = Arc::new(FakeEngine::default());
-        let joined = joined_on(Arc::clone(&native) as _);
+        let joined = joined_on(Arc::clone(&native));
         let request = sign_in(&portal.url, GatewayMode::Auto);
         joined.rig.machine.begin(input(request, true)).unwrap();
         let link = native.link(0).await;
@@ -3038,7 +3029,6 @@ mod tests {
         assert!(failure.detail.starts_with(&served), "{}", failure.detail);
         let listed = format!("{first} (tunnel failed), {second} ({last})");
         assert!(failure.detail.contains(&listed), "{}", failure.detail);
-        assert_eq!(joined.engine.built(), 0);
       }
     });
   }
@@ -3051,7 +3041,7 @@ mod tests {
       let unreachable = closed();
       let portal = portal(&[&first.url, &unreachable, &second.url]);
       let native = Arc::new(FakeEngine::default());
-      let joined = joined_on(Arc::clone(&native) as _);
+      let joined = joined_on(Arc::clone(&native));
       let request = sign_in(&portal.url, GatewayMode::Auto);
       joined.rig.machine.begin(input(request, false)).unwrap();
       let link = native.link(0).await;
@@ -3091,7 +3081,7 @@ mod tests {
       let told = logged(&format!("Automatic mode: the tunnel to {} failed", first.url));
       assert!(told[0].contains("no cipher suite in common"), "{told:?}");
       joined.disconnect().await;
-      assert_eq!((native.built(), joined.engine.built()), (2, 0));
+      assert_eq!(native.built(), 2);
     });
   }
 
@@ -3124,7 +3114,6 @@ mod tests {
         let logouts = first.requested(LOGOUT, 1).await;
         assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
         assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
-        assert_eq!(joined.engine.built(), 0);
       });
     }
   }
@@ -3180,7 +3169,7 @@ mod tests {
   async fn started_with(card: &TestCard, gateway: &Server) -> (Joined, Arc<FakeEngine>, Arc<FakeLink>) {
     let portal = portal(&[&gateway.url]);
     let native = Arc::new(FakeEngine::default());
-    let joined = joined_on(Arc::clone(&native) as _);
+    let joined = joined_on(Arc::clone(&native));
     let request = with_card(sign_in(&portal.url, GatewayMode::Ask), card);
     joined.rig.machine.begin(input(request, false)).unwrap();
     let link = native.link(0).await;

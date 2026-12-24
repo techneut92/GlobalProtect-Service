@@ -29,7 +29,6 @@ fn the_shipped_crates_have_no_test_features() {
     "gpclient v",
     "gpservice v",
     "gpauth v",
-    "openconnect v",
     "gpst v",
     "gpapi v",
     "tunnel-types v",
@@ -39,6 +38,7 @@ fn the_shipped_crates_have_no_test_features() {
   for feature in TEST_FEATURES {
     assert!(!shipped.contains(feature), "a normal build has {feature}");
   }
+  assert!(!shipped.contains("openconnect v"), "openconnect is in the tree");
 }
 
 /// The names above are the ones cargo prints: gp-testgw turns gpapi's

@@ -16,7 +16,7 @@ use crate::attempt::AttemptFlags;
 use crate::guard::{self, Credential, Vetted};
 use crate::vpn_task::TunnelSpec;
 
-/// What openconnect starts from for a v5 `Connect`: the caller's cookie and
+/// What the engine starts from for a v5 `Connect`: the caller's cookie and
 /// the settings of its request, with programs, credentials, the CSD uid and
 /// the TLS policy from `vetted` only. Its cookie comes from a sign-in
 /// elsewhere, so no host ID goes with it.
@@ -33,9 +33,7 @@ pub(crate) fn tunnel_spec(request: &v5::ConnectRequest, vetted: Vetted) -> Tunne
   spec.mtu = args.mtu();
   spec.disable_ipv6 = args.disable_ipv6();
   spec.no_dtls = args.no_dtls();
-  spec.local_hostname = args.local_hostname();
   spec.dpd_interval = args.force_dpd();
-  spec.no_xmlpost = args.no_xmlpost();
   spec.dns_domains = args.dns_domains();
   spec
 }
@@ -583,7 +581,7 @@ pub(crate) mod tests {
     assert!(super::request(&request, &vetted(Some(at_limit()), Some(at_limit()))).is_ok());
   }
 
-  /// The v5 `Connect`: openconnect starts from the request's cookie and
+  /// The v5 `Connect`: the engine starts from the request's cookie and
   /// settings, with the checked programs and credentials only.
   #[test]
   fn a_connect_runs_on_its_request_and_the_checked_programs() {
@@ -623,7 +621,7 @@ pub(crate) mod tests {
     assert_eq!(spec.client_version.as_deref(), Some("6.3.0"));
     assert_eq!(spec.key_password.as_ref().map(Secret::expose), Some("hunter2-pw"));
     assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
-    assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip && !spec.no_xmlpost);
+    assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 0);
     assert_eq!(spec.requested, Default::default(), "protocol 5 has no engine");

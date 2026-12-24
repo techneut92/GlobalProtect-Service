@@ -1,8 +1,8 @@
-//! The tunnel (design 3.7, 4.1): openconnect or the native engine on an issued
-//! gateway session, its reconnects with backoff inside a 600 s budget, why it
-//! ended, its configuration and counters, and the reconnect after a resume.
+//! The tunnel (design 3.7, 4.1): the engine on an issued gateway session, its
+//! reconnects with backoff inside a 600 s budget, why it ended, its
+//! configuration and counters, and the reconnect after a resume.
 //!
-//! Each tunnel runs on a thread of its own, since both engines block. Only one
+//! Each tunnel runs on a thread of its own, since the engine blocks. Only one
 //! has an engine running at a time: a new tunnel waits for the previous one to
 //! end its teardown, so the two never share the tun device, routes or DNS.
 
@@ -19,7 +19,6 @@ use gp_protocol::{
 };
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
-use openconnect::{Vpn, VpnBuilder};
 use tokio::sync::{mpsc, watch};
 use tunnel_types::settings_file::{self, Anchor, ChosenProxy, EngineSettings, Requested};
 use tunnel_types::{
@@ -35,8 +34,8 @@ use crate::gateway_pin::GatewayRoute;
 use crate::guard::{Credential, Vetted};
 use crate::native;
 
-/// openconnect's own reconnect timeout when the request names none. For this
-/// long openconnect reconnects in place while the state stays `Connected`
+/// The engine's own reconnect timeout when the request names none. For this
+/// long the engine reconnects in place while the state stays `Connected`
 /// (design 3.7); only then does the tunnel end and the 600 s budget start.
 const DEFAULT_RECONNECT_TIMEOUT: u32 = 300;
 /// How long a new tunnel waits for the previous one to end its teardown.
@@ -61,7 +60,6 @@ pub(crate) struct TunnelSpec {
   pub requested: Requested,
   /// Chosen once per attempt, as it starts.
   pub engine: Engine,
-  /// For the native engine; openconnect has its own.
   pub rekey: RekeyPolicy,
   /// The gateway address the engine connects to.
   pub gateway: String,
@@ -80,9 +78,7 @@ pub(crate) struct TunnelSpec {
   pub mtu: u32,
   pub disable_ipv6: bool,
   pub no_dtls: bool,
-  pub local_hostname: Option<String>,
   pub dpd_interval: u32,
-  pub no_xmlpost: bool,
   pub dns_domains: Vec<String>,
   /// The address family tried first for the gateway: 4, 6, or 0 for the
   /// system's order.
@@ -91,12 +87,12 @@ pub(crate) struct TunnelSpec {
   pub peer_cert_pin: Option<String>,
   /// The host ID the sign-in sent.
   pub host_id: Option<String>,
-  /// The proxy of the sign-in, for the native engine only.
+  /// The proxy of the sign-in.
   pub proxy: Option<ChosenProxy>,
   pub portal: PortalSession,
 }
 
-/// What the portal said about the session, which openconnect does not know.
+/// What the portal said about the session, which the engine does not know.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PortalSession {
   pub can_extend: bool,
@@ -124,9 +120,7 @@ impl TunnelSpec {
       mtu: 0,
       disable_ipv6: false,
       no_dtls: false,
-      local_hostname: None,
       dpd_interval: 0,
-      no_xmlpost: false,
       dns_domains: Vec::new(),
       gateway_ip_family: 0,
       peer_cert_pin: None,
@@ -136,7 +130,8 @@ impl TunnelSpec {
     }
   }
 
-  /// The tunnel options of a sign-in request.
+  /// The tunnel options of a sign-in request, but for `local_hostname` and
+  /// `no_xmlpost`, which the engine has no use for.
   pub(crate) fn with_options(mut self, options: &TunnelOptions) -> Self {
     self.requested = Requested {
       engine: requested_engine(options),
@@ -149,9 +144,7 @@ impl TunnelSpec {
     self.mtu = options.mtu;
     self.disable_ipv6 = options.disable_ipv6;
     self.no_dtls = options.no_dtls;
-    self.local_hostname = options.local_hostname.clone();
     self.dpd_interval = options.force_dpd_secs;
-    self.no_xmlpost = options.no_xmlpost;
     self.dns_domains = options.dns_domains.clone();
     self.gateway_ip_family = ip_family(options.gateway_ip);
     self
@@ -182,7 +175,7 @@ fn rekey_policy(rekey: TunnelRekey) -> RekeyPolicy {
   }
 }
 
-/// The address family openconnect tries first for `preference`.
+/// The address family the engine tries first for `preference`.
 fn ip_family(preference: IpPreference) -> u8 {
   match preference {
     IpPreference::Auto => 0,
@@ -193,37 +186,8 @@ fn ip_family(preference: IpPreference) -> u8 {
 
 /// A gateway session the tunnel can run on.
 pub(crate) trait TunnelSession: Send + Sync + 'static {
-  /// What openconnect starts from for the attempt of `input`.
+  /// What the engine starts from for the attempt of `input`.
   fn tunnel_spec(&self, input: &AttemptInput) -> Result<TunnelSpec, Failure>;
-}
-
-/// The openconnect settings of `spec`.
-pub(crate) fn vpn_builder(spec: &TunnelSpec) -> VpnBuilder {
-  let vetted = &spec.vetted;
-  Vpn::builder(&spec.gateway, spec.cookie.expose())
-    .script(vetted.vpnc_script.clone())
-    .user_agent(spec.user_agent.clone())
-    .os(spec.os.clone())
-    .os_version(spec.os_version.clone())
-    .client_version(spec.client_version.clone())
-    .certificate(vetted.certificate_arg())
-    .sslkey(vetted.sslkey_arg())
-    .key_password(spec.key_password.as_ref().map(|password| password.expose().to_string()))
-    .hip(spec.hip)
-    .csd_uid(vetted.uid)
-    .csd_wrapper(vetted.csd_wrapper.clone())
-    .ignore_tls_errors(vetted.ignore_tls_errors)
-    .reconnect_timeout(spec.reconnect_timeout)
-    .mtu(spec.mtu)
-    .disable_ipv6(spec.disable_ipv6)
-    .no_dtls(spec.no_dtls)
-    .local_hostname(spec.local_hostname.clone())
-    .dpd_interval(spec.dpd_interval)
-    .no_xmlpost(spec.no_xmlpost)
-    .dns_domains(scoped_dns_domains(&spec.dns_domains))
-    .gateway_ip_family(spec.gateway_ip_family)
-    .peer_cert_pin(spec.peer_cert_pin.clone())
-    .host_id(spec.host_id.clone())
 }
 
 /// Scoped DNS: the domains to scope the tunnel's DNS to, comma-joined for the
@@ -259,8 +223,8 @@ pub(crate) fn scoped_dns_domains(domains: &[String]) -> Option<String> {
 
 pub(crate) type OnConnected = Box<dyn FnOnce(VpnSessionInfo) + Send + Sync>;
 
-/// One connection of an engine: a [`Vpn`] or a `gpst::Tunnel` in the service,
-/// a fake in tests.
+/// One connection of the engine: a `gpst::Tunnel` in the service, a fake in
+/// tests.
 pub(crate) trait Link: Send + Sync {
   /// Runs until the connection ends; `on_connected` fires once the tunnel is
   /// up. The callbacks run on this thread.
@@ -276,91 +240,17 @@ pub(crate) trait Link: Send + Sync {
   fn last_error_line(&self) -> Option<String>;
   fn peer_cert_rejection(&self) -> Option<PeerCertRejection>;
   /// What the engine cannot serve, when the connection ended for it.
-  fn unsupported(&self) -> Option<String> {
-    None
-  }
+  fn unsupported(&self) -> Option<String>;
   /// How the smart card refused the PIN, once it has.
-  fn refused_pin(&self) -> Option<TokenErrorKind> {
-    None
-  }
+  fn refused_pin(&self) -> Option<TokenErrorKind>;
   /// Says that the card refused the PIN beside the connection, which must not
-  /// give it again. openconnect cannot be told.
-  fn refuse_pin(&self, _error: &TokenError) {}
-}
-
-impl Link for Vpn {
-  fn connect(&self, on_connected: OnConnected) -> ConnectEnd {
-    Vpn::connect(self, on_connected)
-  }
-
-  fn set_on_reconnected(&self, callback: Box<dyn Fn() + Send + Sync>) {
-    Vpn::set_on_reconnected(self, callback);
-  }
-
-  fn set_on_transport_changed(&self, callback: Box<dyn Fn(Transport) + Send + Sync>) {
-    Vpn::set_on_transport_changed(self, callback);
-  }
-
-  fn disconnect(&self) {
-    Vpn::disconnect(self);
-  }
-
-  fn pause(&self) {
-    Vpn::pause(self);
-  }
-
-  fn configuration(&self) -> Option<Configuration> {
-    Vpn::configuration(self)
-  }
-
-  fn transport(&self) -> Option<Transport> {
-    Vpn::transport(self)
-  }
-
-  fn statistics(&self) -> Option<Statistics> {
-    Vpn::statistics(self)
-  }
-
-  fn last_error_line(&self) -> Option<String> {
-    Vpn::last_error_line(self)
-  }
-
-  fn peer_cert_rejection(&self) -> Option<PeerCertRejection> {
-    Vpn::peer_cert_rejection(self)
-  }
+  /// give it again.
+  fn refuse_pin(&self, error: &TokenError);
 }
 
 /// Builds the connections of a tunnel.
 pub(crate) trait LinkBuilder: Send + Sync {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String>;
-}
-
-struct Library;
-
-impl LinkBuilder for Library {
-  fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
-    // It would connect past the proxy.
-    if spec.proxy.is_some() {
-      return Err("openconnect cannot use a proxy".to_string());
-    }
-    let vpn = vpn_builder(spec).build().map_err(|err| err.to_string())?;
-    Ok(Arc::new(vpn))
-  }
-}
-
-/// Builds each connection with the engine its spec names, and no other.
-pub(crate) struct Engines {
-  pub(crate) openconnect: Arc<dyn LinkBuilder>,
-  pub(crate) native: Arc<dyn LinkBuilder>,
-}
-
-impl LinkBuilder for Engines {
-  fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
-    match spec.engine {
-      Engine::Openconnect => self.openconnect.build(spec),
-      Engine::Native => self.native.build(spec),
-    }
-  }
 }
 
 /// What the tunnel does to the machine besides its engine: a fake in tests,
@@ -529,7 +419,7 @@ impl Hub {
   }
 }
 
-/// The engines for the attempt traits.
+/// The engine for the attempt traits.
 pub(crate) struct VpnTunnel {
   links: Arc<dyn LinkBuilder>,
   host: Arc<dyn Host>,
@@ -538,11 +428,7 @@ pub(crate) struct VpnTunnel {
 
 impl VpnTunnel {
   pub(crate) fn new() -> Self {
-    let engines = Engines {
-      openconnect: Arc::new(Library),
-      native: Arc::new(native::Builder::default()),
-    };
-    Self::with(Arc::new(engines), Arc::new(System))
+    Self::with(Arc::new(native::Builder::default()), Arc::new(System))
   }
 
   pub(crate) fn with(links: Arc<dyn LinkBuilder>, host: Arc<dyn Host>) -> Self {
@@ -975,9 +861,8 @@ impl Worker {
       if !run.up_once.load(Ordering::SeqCst) {
         if end == ConnectEnd::PeerCertRejected {
           warn!(
-            "The tunnel refused the gateway's certificate. It trusts the system CA store that update-ca-trust or \
-             update-ca-certificates maintains, not a certificate only linked into OpenSSL's directory, which the \
-             sign-in also accepts"
+            "The tunnel refused the gateway's certificate. It trusts the certificate authorities in the system's CA \
+             bundle and in its certificate directories, such as /etc/ssl/certs"
           );
         }
         run.emit(TunnelEvent::Ended(TunnelEnd::Failed(self.failure(end, &*link))));
@@ -1253,7 +1138,7 @@ fn tunnel_address(address: InterfaceAddress) -> TunnelAddress {
   }
 }
 
-/// The tunnel's settings as the state shows them, from openconnect's
+/// The tunnel's settings as the state shows them, from the engine's
 /// configuration, else from what its connected callback named.
 fn tunnel_configuration(configuration: Option<Configuration>, info: Option<&VpnSessionInfo>) -> TunnelConfiguration {
   let tunnel = match configuration {
@@ -1735,37 +1620,25 @@ mod tests {
       .unwrap()
   }
 
-  /// A machine on the fake sign-in and this tunnel on a fake engine.
-  pub(super) struct Rig {
+  /// A machine on the fake sign-in and this tunnel on `engine`.
+  pub(super) struct Rig<E = FakeEngine> {
     pub(super) machine: Machine,
     pub(super) steps: fake::Steps,
-    /// Of [`rig_with`] the one beside `native`.
-    pub(super) engine: Arc<FakeEngine>,
+    pub(super) engine: Arc<E>,
     pub(super) host: Arc<FakeHost>,
     pub(super) resumer: Resumer,
     pub(super) sessions: SharedLog,
   }
 
-  /// Either engine is the same fake, for what does not depend on the engine.
   fn rig() -> Rig {
-    let either = Arc::new(FakeEngine::default());
-    rig_of(Arc::clone(&either) as _, either)
+    rig_with(Arc::default())
   }
 
-  /// With `native` for the native engine.
-  pub(super) fn rig_with(native: Arc<dyn LinkBuilder>) -> Rig {
-    rig_of(native, Arc::default())
-  }
-
-  fn rig_of(native: Arc<dyn LinkBuilder>, engine: Arc<FakeEngine>) -> Rig {
+  pub(super) fn rig_with<E: LinkBuilder + 'static>(engine: Arc<E>) -> Rig<E> {
     let sessions = SharedLog::default();
     let (auth, steps) = FakeAuth::new(Arc::clone(&sessions));
     let host = Arc::new(FakeHost::new());
-    let engines = Engines {
-      openconnect: Arc::clone(&engine) as _,
-      native,
-    };
-    let tunnel = VpnTunnel::with(Arc::new(engines), Arc::clone(&host) as _);
+    let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::clone(&host) as _);
     let resumer = tunnel.resumer();
     Rig {
       machine: Machine::new(auth, tunnel),
@@ -1777,7 +1650,7 @@ mod tests {
     }
   }
 
-  impl Rig {
+  impl<E> Rig<E> {
     pub(super) fn state(&self) -> VpnState {
       self.machine.current().state
     }
@@ -1827,23 +1700,9 @@ mod tests {
       }
     }
 
-    /// Starts an attempt that signs in at once; its first connection.
-    async fn start(&self, input: AttemptInput) -> Arc<FakeLink> {
-      self.begin(input);
-      self.engine.link(0).await
-    }
-
     pub(super) fn begin(&self, input: AttemptInput) {
       self.machine.begin(input).unwrap();
       self.steps.send(Step::Succeed).unwrap();
-    }
-
-    /// An attempt whose tunnel is up.
-    async fn up(&self) -> Arc<FakeLink> {
-      let link = self.start(fake::input(false)).await;
-      link.act(Act::Up(session_from_engine("tun0")));
-      self.reaches("connected").await;
-      link
     }
 
     pub(super) async fn end(&self) {
@@ -1853,8 +1712,24 @@ mod tests {
     }
   }
 
+  impl Rig {
+    /// Starts an attempt that signs in at once; its first connection.
+    async fn start(&self, input: AttemptInput) -> Arc<FakeLink> {
+      self.begin(input);
+      self.engine.link(0).await
+    }
+
+    /// An attempt whose tunnel is up.
+    async fn up(&self) -> Arc<FakeLink> {
+      let link = self.start(fake::input(false)).await;
+      link.act(Act::Up(session_from_engine("tun0")));
+      self.reaches("connected").await;
+      link
+    }
+  }
+
   #[test]
-  fn the_tunnel_comes_up_with_openconnects_configuration_and_its_sign_in() {
+  fn the_tunnel_comes_up_with_the_engines_configuration_and_its_sign_in() {
     runtime().block_on(async {
       let rig = rig();
       let link = rig.up().await;
@@ -1905,7 +1780,7 @@ mod tests {
   }
 
   #[test]
-  fn the_gateway_ip_family_of_the_request_reaches_openconnect_and_the_probe() {
+  fn the_gateway_ip_family_of_the_request_reaches_the_engine_and_the_probe() {
     runtime().block_on(async {
       let rig = rig();
       let mut input = fake::input(false);
@@ -2140,7 +2015,7 @@ mod tests {
   }
 
   #[test]
-  fn a_tunnel_that_never_came_up_fails_with_openconnects_reason() {
+  fn a_tunnel_that_never_came_up_fails_with_the_engines_reason() {
     runtime().block_on(async {
       let rig = rig();
       let link = rig.start(fake::input(false)).await;
@@ -2209,7 +2084,7 @@ mod tests {
   }
 
   #[test]
-  fn statistics_are_openconnects_counters() {
+  fn statistics_are_the_engines_counters() {
     runtime().block_on(async {
       let rig = rig();
       let link = rig.up().await;
@@ -2263,11 +2138,9 @@ mod tests {
     });
   }
 
-  /// openconnect reports the resume as its main loop starts again, before the
-  /// gateway answers; when the gateway then does not answer within the
-  /// reconnect timeout, a new reconnect run starts.
+  /// The reconnect in place has ended the run of the resume.
   #[test]
-  fn a_resume_shows_connected_before_the_gateway_answers() {
+  fn a_tunnel_lost_after_a_resume_starts_a_new_reconnect_run() {
     runtime().block_on(async {
       let rig = rig();
       let link = rig.up().await;
@@ -2305,7 +2178,7 @@ mod tests {
   }
 
   #[test]
-  fn a_tunnel_that_openconnect_refuses_fails_the_attempt() {
+  fn a_tunnel_that_the_engine_refuses_fails_the_attempt() {
     runtime().block_on(async {
       let rig = rig();
       rig.engine.refuse.store(true, Ordering::SeqCst);
@@ -2416,27 +2289,21 @@ mod tests {
   }
 
   #[test]
-  fn protocol_6_tunnel_options_become_openconnect_settings() {
+  fn protocol_6_tunnel_options_become_the_settings_of_the_tunnel() {
     let mut options = fake::request().tunnel;
     options.mtu = 1300;
     options.reconnect_timeout_secs = 0;
     options.force_dpd_secs = 30;
     options.disable_ipv6 = true;
     options.no_dtls = true;
-    options.no_xmlpost = true;
-    options.local_hostname = Some("laptop".into());
     options.dns_domains = vec!["corp.example.com".into()];
     options.hip = true;
     options.gateway_ip = IpPreference::Ipv4;
     let spec = self::spec().with_options(&options);
     assert_eq!(spec.mtu, 1300);
-    assert_eq!(
-      spec.reconnect_timeout, DEFAULT_RECONNECT_TIMEOUT,
-      "0 keeps openconnect's"
-    );
+    assert_eq!(spec.reconnect_timeout, DEFAULT_RECONNECT_TIMEOUT, "0 keeps the default");
     assert_eq!(spec.dpd_interval, 30);
-    assert!(spec.disable_ipv6 && spec.no_dtls && spec.no_xmlpost && spec.hip);
-    assert_eq!(spec.local_hostname.as_deref(), Some("laptop"));
+    assert!(spec.disable_ipv6 && spec.no_dtls && spec.hip);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 4);
     assert_eq!(
@@ -2499,7 +2366,7 @@ mod tests {
   }
 
   #[test]
-  fn without_openconnects_configuration_the_callbacks_facts_are_shown() {
+  fn without_the_engines_configuration_the_callbacks_facts_are_shown() {
     let tunnel = tunnel_configuration(
       None,
       Some(&VpnSessionInfo {
@@ -2514,7 +2381,7 @@ mod tests {
   }
 
   #[test]
-  fn the_session_has_openconnects_expiry_and_what_the_portal_said() {
+  fn the_session_has_the_engines_expiry_and_what_the_portal_said() {
     let portal = PortalSession {
       can_extend: true,
       inactivity_warning: Some(SessionWarning {

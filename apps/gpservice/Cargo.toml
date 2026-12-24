@@ -9,7 +9,6 @@ common = { path = "../../crates/common" }
 gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
 gp-protocol = { workspace = true }
 gpst = { path = "../../crates/gpst" }
-openconnect = { path = "../../crates/openconnect" }
 tunnel-types = { path = "../../crates/tunnel-types" }
 clap.workspace = true
 anyhow.workspace = true
