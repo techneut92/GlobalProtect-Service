@@ -52,6 +52,13 @@ const PROBE_ADDRESSES: usize = 2;
 /// On a resume, how often the gateway route is pinned again, a second apart,
 /// while the network comes back.
 const RESUME_PIN_TRIES: u32 = 10;
+/// What the tunnel trusts, for the log line about a certificate it refused.
+#[cfg(unix)]
+const TRUSTED: &str = "the system CA store that update-ca-trust or update-ca-certificates maintains, not a \
+                       certificate only linked into OpenSSL's directory, which the sign-in also accepts";
+#[cfg(windows)]
+const TRUSTED: &str = "the root certificates in the store of this computer, as the sign-in does, not one that only a \
+                       user has added";
 
 /// What an engine starts from: the gateway session a sign-in issued and the
 /// checked request. Programs, credentials, the CSD uid and the TLS policy come
@@ -905,11 +912,7 @@ impl Worker {
       }
       if !run.up_once.load(Ordering::SeqCst) {
         if end == ConnectEnd::PeerCertRejected {
-          warn!(
-            "The tunnel refused the gateway's certificate. It trusts the system CA store that update-ca-trust or \
-             update-ca-certificates maintains, not a certificate only linked into OpenSSL's directory, which the \
-             sign-in also accepts"
-          );
+          warn!("The tunnel refused the gateway's certificate. It trusts {TRUSTED}");
         }
         run.emit(TunnelEvent::Ended(TunnelEnd::Failed(self.failure(end, &*link))));
         return;
@@ -2080,6 +2083,7 @@ mod tests {
 
   #[test]
   fn a_refused_certificate_fails_a_new_tunnel_and_is_retried_in_one_that_was_up() {
+    engine_tests::keep_log();
     runtime().block_on(async {
       let rejection = PeerCertRejection {
         pin: PIN.to_string(),
@@ -2099,6 +2103,9 @@ mod tests {
           reason: CertificateReason::Expired
         }
       );
+      let said = engine_tests::logged("The tunnel refused the gateway's certificate");
+      let of_linux = said.first().map(|line| line.contains("update-ca-trust"));
+      assert_eq!(of_linux, Some(cfg!(unix)), "{said:?}");
 
       // A captive portal's certificate goes away once the user signs in.
       let rig = self::rig();

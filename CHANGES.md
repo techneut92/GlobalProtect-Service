@@ -1494,6 +1494,8 @@ on openconnect is refused, and nothing goes past the proxy:
   allowed to end, by its number, and never one that started since. The state is
   read under the same lock as the right to see it, and the counters by the
   number of the attempt (`attempt.rs`).
+- **`apps/gpservice`, on Windows:** the log line about a refused certificate of a
+  gateway names the certificates of Windows (`vpn_task.rs`).
 
 ### Third-party components
 
