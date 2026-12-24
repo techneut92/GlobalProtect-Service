@@ -1490,6 +1490,10 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`apps/gpservice`:** no attempt starts for a connection that went away while
   its request was checked, or before that, while polkit decided. `api.rs` knows
   the connections that have a call running (`Connection`), until they are gone.
+  A disconnect, and a controller that goes away, end the attempt they were
+  allowed to end, by its number, and never one that started since. The state is
+  read under the same lock as the right to see it, and the counters by the
+  number of the attempt (`attempt.rs`).
 
 ### Third-party components
 

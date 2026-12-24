@@ -33,7 +33,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     .block_on(future)
 }
 
-/// Let no check of a request begin until what it returns drops.
+/// Let no check of a request and no counting begin until what it returns drops.
 fn hold_up() -> mpsc::Sender<()> {
   let (go_on, held) = mpsc::channel();
   tokio::task::spawn_blocking(move || held.recv());
@@ -86,6 +86,15 @@ async fn fail(rig: &Rig, kind: FailureKind) {
     assert!(Instant::now() < deadline, "the attempt did not end");
     tokio::time::sleep(Duration::from_millis(1)).await;
   }
+}
+
+/// Bring the tunnel of the attempt up that runs.
+async fn bring_up(rig: &Rig) {
+  rig.step(Step::Succeed);
+  settle().await;
+  rig.tunnel(fake::up("tun0"));
+  settle().await;
+  assert_eq!(kind(rig), "connected");
 }
 
 fn is_in_use<T>(result: Result<T>) -> bool {
@@ -266,6 +275,57 @@ fn a_connection_that_went_while_its_request_was_checked_starts_no_attempt() {
 
     assert_eq!(connect(&api, OTHER_APP, me()).await, Ok(1));
     assert!(api.clients().connections.is_empty());
+  });
+}
+
+/// Another attempt can start as soon as the one before has ended, also after a
+/// call has found which one it is about.
+#[test]
+fn a_call_that_ends_an_attempt_leaves_a_newer_one_alone() {
+  block_on(async {
+    let (api, rig) = api(false);
+    connect(&api, APP, me()).await.unwrap();
+    let (attempt, reason) = api.may_end(APP, me()).unwrap().unwrap();
+    assert_eq!((attempt, &reason), (1, &DisconnectReason::User));
+    fail(&rig, FailureKind::Network).await;
+    assert_eq!(api.may_end(OTHERS_APP, another()), Ok(None), "nothing runs");
+    assert_eq!(connect(&api, OTHERS_APP, another()).await, Ok(2));
+    assert!(!rig.machine.end(attempt, reason).await);
+    assert_eq!(kind(&rig), "authenticating");
+  });
+}
+
+#[test]
+fn a_controller_that_goes_away_ends_no_newer_attempt() {
+  block_on(async {
+    let (api, rig) = api(false);
+    connect(&api, APP, me()).await.unwrap();
+    fail(&rig, FailureKind::Network).await;
+    // Past the api, so `APP` is still the last controller it knows.
+    assert_eq!(rig.machine.begin(fake::input(false)), Ok(2));
+    assert!(!api.gone(APP).await);
+    assert_eq!(kind(&rig), "authenticating");
+  });
+}
+
+#[test]
+fn the_counters_of_a_new_attempt_do_not_go_to_the_user_before() {
+  block_on(async {
+    let (api, rig) = api(false);
+    connect(&api, APP, me()).await.unwrap();
+    bring_up(&rig).await;
+    let counting = hold_up();
+    let mut call = pin!(api.statistics(Some(me())));
+    assert!(poll!(&mut call).is_pending());
+    api.disconnect(APP, me()).await.unwrap();
+    settle().await;
+    api
+      .start(&api.connection(OTHERS_APP), another(), fake::input(false))
+      .unwrap();
+    bring_up(&rig).await;
+    drop(counting);
+    assert_eq!(call.await, None);
+    assert!(api.statistics(Some(another())).await.is_some());
   });
 }
 

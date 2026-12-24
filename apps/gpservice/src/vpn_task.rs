@@ -2140,7 +2140,7 @@ mod tests {
         tx_packets: 4,
         sampled_at: Instant::now(),
       });
-      let statistics = rig.machine.statistics().unwrap();
+      let statistics = rig.machine.statistics(1).unwrap();
       assert_eq!(
         (
           statistics.rx_bytes,
@@ -2152,7 +2152,7 @@ mod tests {
       );
       assert!(statistics.age_ms < 1_000);
       rig.end().await;
-      assert_eq!(rig.machine.statistics(), None);
+      assert_eq!(rig.machine.statistics(1), None);
     });
   }
 

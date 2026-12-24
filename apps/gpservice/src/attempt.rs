@@ -707,11 +707,19 @@ impl Machine {
     Ok(id)
   }
 
-  /// End the active attempt with `reason`; `false` when none is active. The
-  /// attempt shows `Disconnecting` at once, and its prompt is no longer
-  /// answerable.
+  /// End the active attempt, whichever it is, as [`end`](Self::end) does.
   pub(crate) async fn disconnect(&self, reason: DisconnectReason) -> bool {
-    let Some(attempt) = self.shared.slots().current.clone() else {
+    match self.active() {
+      Some(attempt) => self.end(attempt, reason).await,
+      None => false,
+    }
+  }
+
+  /// End `attempt` with `reason`; `false` when it is no longer the active one.
+  /// It shows `Disconnecting` at once, and its prompt is no longer answerable.
+  pub(crate) async fn end(&self, attempt: u64, reason: DisconnectReason) -> bool {
+    let current = self.shared.slots().current.clone();
+    let Some(attempt) = current.filter(|current| current.id == attempt) else {
       return false;
     };
     let _gate = attempt.gate.lock().await;
@@ -829,16 +837,17 @@ impl Machine {
     attempt.extend.send(()).map_err(|_| ExtendError::NotConnected)
   }
 
-  /// The tunnel's counters while it is up or reconnecting, sampled at most
-  /// every [`STATISTICS_EVERY`].
-  pub(crate) fn statistics(&self) -> Option<TunnelStatistics> {
+  /// The counters of the tunnel of `attempt` while it is up or reconnecting,
+  /// sampled at most every [`STATISTICS_EVERY`].
+  pub(crate) fn statistics(&self, attempt: u64) -> Option<TunnelStatistics> {
     let run = {
       let mut slots = self.shared.slots();
       let up = matches!(
         self.shared.state.borrow().state,
         VpnState::Connected { .. } | VpnState::Reconnecting { .. }
       );
-      let run = slots.current.as_ref().filter(|_| up)?.current_run()?;
+      let current = slots.current.as_ref().filter(|current| up && current.id == attempt);
+      let run = current?.current_run()?;
       if let Some((at, sample)) = slots.statistics
         && at.elapsed() < STATISTICS_EVERY
       {
@@ -848,13 +857,16 @@ impl Machine {
       run
     };
     let sample = run.statistics();
-    self.shared.slots().statistics = Some((Instant::now(), sample));
+    let mut slots = self.shared.slots();
+    if slots.is_current(attempt) {
+      slots.statistics = Some((Instant::now(), sample));
+    }
     sample
   }
 
-  /// An attempt is active.
-  pub(crate) fn active(&self) -> bool {
-    self.shared.slots().current.is_some()
+  /// The attempt that is active.
+  pub(crate) fn active(&self) -> Option<u64> {
+    self.shared.slots().current.as_ref().map(|current| current.id)
   }
 
   /// An attempt is active, a logout still runs, or a tunnel that outlived
@@ -1799,7 +1811,7 @@ mod tests {
       assert!(rig.tunnel(up("tun0")));
       settle().await;
       assert_eq!(rig.kind(), "connected");
-      assert!(rig.machine.statistics().is_some());
+      assert!(rig.machine.statistics(1).is_some());
 
       assert!(rig.machine.disconnect(DisconnectReason::User).await);
       settle().await;
@@ -1830,7 +1842,7 @@ mod tests {
       assert!(log.logged_out.is_empty(), "a handed session was logged out");
       drop(log);
       assert!(!rig.machine.busy());
-      assert_eq!(rig.machine.statistics(), None);
+      assert_eq!(rig.machine.statistics(1), None);
     });
   }
 
@@ -2203,7 +2215,7 @@ mod tests {
       rig.machine.disconnect(DisconnectReason::User).await;
       settle().await;
       assert_eq!(rig.kind(), "disconnected");
-      assert!(!rig.machine.active());
+      assert_eq!(rig.machine.active(), None);
       assert!(rig.machine.busy());
       rig.lingering.store(false, Ordering::SeqCst);
       assert!(!rig.machine.busy());
@@ -2382,13 +2394,13 @@ mod tests {
       rig.machine.begin(input(false)).unwrap();
       rig.step(Step::Succeed);
       settle().await;
-      assert_eq!(rig.machine.statistics(), None, "not up yet");
+      assert_eq!(rig.machine.statistics(1), None, "not up yet");
       rig.tunnel(up("tun0"));
       settle().await;
-      let first = rig.machine.statistics();
+      let first = rig.machine.statistics(1);
       assert!(first.is_some());
       let at = rig.machine.shared.slots().statistics.unwrap().0;
-      assert_eq!(rig.machine.statistics(), first);
+      assert_eq!(rig.machine.statistics(1), first);
       assert_eq!(rig.machine.shared.slots().statistics.unwrap().0, at, "sampled again");
     });
   }

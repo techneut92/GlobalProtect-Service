@@ -97,6 +97,9 @@ fn plain_answer(answer: &PromptAnswer) -> std::result::Result<(), Rejection> {
 /// The uid that started the attempt the state describes, which changes only
 /// while no other user's attempt runs, the connection that started it, the
 /// probes running, by uid, and the connections that may start an attempt.
+///
+/// An attempt starts under the lock on this. So what is decided under it about
+/// the attempt that runs has to be done under it as well, or name the attempt.
 #[derive(Default)]
 pub(crate) struct Clients {
   pub owner: Option<u32>,
@@ -239,7 +242,7 @@ impl Api {
     caller: Caller,
     request: ConnectAuthRequest,
   ) -> Result<u64> {
-    if self.machine.active() {
+    if self.machine.active().is_some() {
       return Err(running());
     }
     let request = self
@@ -264,21 +267,26 @@ impl Api {
   /// End the attempt: `user` from its controller, `externalRequest` from
   /// anyone else of its user or root. Without an attempt, nothing happens.
   pub(crate) async fn disconnect(&self, name: &str, caller: Caller) -> Result<()> {
-    let reason = {
-      let mut clients = self.clients();
-      if !clients.controls(caller, self.machine.busy()) {
-        warn!("refused a disconnect from {caller} of another user's attempt");
-        return Err(Error::NotController(IN_USE.into()));
-      }
-      clients.watched = None;
-      if clients.is_controller(name, None) {
-        DisconnectReason::User
-      } else {
-        DisconnectReason::ExternalRequest
-      }
-    };
-    self.machine.disconnect(reason).await;
+    if let Some((attempt, reason)) = self.may_end(name, caller)? {
+      self.machine.end(attempt, reason).await;
+    }
     Ok(())
+  }
+
+  /// The attempt that a disconnect from `caller` ends, and as what.
+  fn may_end(&self, name: &str, caller: Caller) -> Result<Option<(u64, DisconnectReason)>> {
+    let mut clients = self.clients();
+    if !clients.controls(caller, self.machine.busy()) {
+      warn!("refused a disconnect from {caller} of another user's attempt");
+      return Err(Error::NotController(IN_USE.into()));
+    }
+    clients.watched = None;
+    let reason = if clients.is_controller(name, None) {
+      DisconnectReason::User
+    } else {
+      DisconnectReason::ExternalRequest
+    };
+    Ok(self.machine.active().map(|attempt| (attempt, reason)))
   }
 
   pub(crate) fn answer(&self, name: &str, caller: Caller, prompt_id: u64, answer: PromptAnswer) -> Result<()> {
@@ -316,7 +324,7 @@ impl Api {
 
   /// The state as `caller` may see it: another user's attempt is not shown.
   pub(crate) fn visible(&self, caller: Option<Caller>) -> ServiceState {
-    if self.sees(caller) {
+    if let Some(_clients) = self.seen_by(caller) {
       self.machine.current()
     } else {
       ServiceState {
@@ -330,11 +338,12 @@ impl Api {
 
   /// The tunnel's counters, `None` unless connected or reconnecting.
   pub(crate) async fn statistics(&self, caller: Option<Caller>) -> Option<TunnelStatistics> {
-    if !self.sees(caller) {
-      return None;
-    }
+    let attempt = {
+      let _clients = self.seen_by(caller)?;
+      self.machine.active()?
+    };
     let machine = self.machine.clone();
-    let counters = self.tokio.spawn_blocking(move || machine.statistics());
+    let counters = self.tokio.spawn_blocking(move || machine.statistics(attempt));
     counters.await.ok().flatten()
   }
 
@@ -353,9 +362,13 @@ impl Api {
     let lost = {
       let mut clients = self.clients();
       clients.connections.retain(|other| **other != *name);
-      clients.watched.take_if(|watched| watched == name).is_some()
+      let watched = clients.watched.take_if(|watched| watched == name);
+      watched.and(clients.controller.as_ref()).map(|(_, attempt)| *attempt)
     };
-    lost && self.machine.disconnect(DisconnectReason::ControllerLost).await
+    match lost {
+      Some(attempt) => self.machine.end(attempt, DisconnectReason::ControllerLost).await,
+      None => false,
+    }
   }
 
   /// Start an attempt for `caller`: its user becomes the owner, whose
@@ -420,8 +433,11 @@ impl Api {
     }
   }
 
-  fn sees(&self, caller: Option<Caller>) -> bool {
-    caller.is_some_and(|caller| self.clients().sees(caller))
+  /// The lock, if `caller` may read the state: as long as it is held, the
+  /// state stays that of an attempt which `caller` may see.
+  fn seen_by(&self, caller: Option<Caller>) -> Option<MutexGuard<'_, Clients>> {
+    let clients = self.clients();
+    caller.is_some_and(|caller| clients.sees(caller)).then_some(clients)
   }
 }
 

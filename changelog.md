@@ -154,6 +154,10 @@
 - **The service could connect for an app that was already gone,** when the app
   was killed while the service still checked its request. Nobody was left to
   answer a question or to disconnect. Such a request now starts nothing.
+- **On a machine with several users a disconnect could end the connection of
+  another one,** when that one connected at the same moment. The state and the
+  counters of that new connection could also be shown to the user who had the
+  VPN before.
 
 ## [1.7.1] - 2026-12-22
 
