@@ -14,6 +14,7 @@ use windows_sys::Win32::Security::Authorization::{
   ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use super::*;
 use crate::attempt::TunnelEvent;
@@ -23,6 +24,8 @@ use crate::vpn_task::engine_tests::{keep_log, logged};
 const UID: u32 = 4242;
 /// For what has to come at once, also on a machine with much to do.
 const WAIT: Duration = Duration::from_secs(20);
+/// What a pipe of tokio holds of the bytes that its client did not read.
+const BUFFER: usize = 64 * 1024;
 
 fn me() -> Caller {
   Caller::fake(UID)
@@ -888,6 +891,17 @@ fn a_reply_goes_out_after_the_states_that_wait() {
   });
 }
 
+/// The bytes that wait in the pipe for its client.
+#[expect(unsafe_code, reason = "tokio has no call for it")]
+fn unread(client: &NamedPipeClient) -> usize {
+  let mut bytes = 0;
+  let handle = client.as_raw_handle();
+  // SAFETY: the handle is open, and the call sets the number only.
+  let told = unsafe { PeekNamedPipe(handle, null_mut(), 0, null_mut(), &raw mut bytes, null_mut()) };
+  assert_ne!(told, 0, "{}", io::Error::last_os_error());
+  bytes as usize
+}
+
 /// A write that waits for the client would keep the pipe open for as long as the
 /// client likes, and no limit counts it any more.
 #[test]
@@ -895,19 +909,16 @@ fn a_pipe_that_the_service_ends_is_gone_also_when_its_client_does_not_read() {
   block_on(async {
     let front = front();
     let mut app = front.connected().await;
-    // From here on each reply has the same length. More of them than fit in the
-    // pipe and in a read of the client, by fewer than the calls that may wait: so
-    // the service still reads.
-    app.calls = 100;
     app.send(Method::State, Value::Null).await;
     let reply = size_of::<u32>() + within(read_frame(&mut app.pipe)).await.unwrap().len();
-    let calls = (64 + 4) * 1024 / reply + 4;
-    assert!(4 * 1024 / reply + 4 < CALLS && calls < 900, "{reply}");
-    for _ in 0..calls {
+    // One call at a time, so that no call waits, and the service still reads when a
+    // reply does not fit any more. The first one is in the client already.
+    let mut replies = 0;
+    while unread(&app.pipe) <= BUFFER {
       app.send(Method::State, Value::Null).await;
+      wait_until("no reply comes", || unread(&app.pipe) >= replies * reply).await;
+      replies += 1;
     }
-    // Until the pipe is full. Without this nothing waits, and the test shows nothing.
-    sleep(Duration::from_millis(200)).await;
     app.send_bytes(b"").await;
     wait_until("the pipe stays counted", || {
       locked(&front.shared.users)[&UID].available_permits() == PIPES
