@@ -11,7 +11,8 @@
   are on, BitLocker, and the name, the domain and the adapters of the machine.
   What the program cannot find out is left out, and the log says so. With
   `--updates` it looks for missing updates first. The report for a client that
-  only calls itself Windows is made up, and no part of a build for Windows.
+  only calls itself Windows is made up, and no part of a build for Windows. A
+  tunnel can send the true one, which nothing asks it to do yet.
 - **The address, the MTU and the routes of a tunnel can be set on Windows** from
   what the gateway sends, and are taken back at the end, or at the next start
   after a crash. What cannot be used is left out, and the rest stays. After a

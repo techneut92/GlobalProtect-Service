@@ -1130,6 +1130,7 @@ dependencies = [
  "gpst",
  "gpst-core",
  "gpst-windows",
+ "hip-report",
  "libc",
  "log",
  "openssl",

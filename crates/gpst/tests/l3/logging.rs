@@ -9,6 +9,8 @@ use gp_testgw::{
   records::Records,
 };
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
+#[cfg(windows)]
+use gpst::HipWrapper;
 use gpst::{ClientCert, ConnectEnd, Transport};
 use log::Level;
 use rustls::{Error, OtherError};
@@ -125,10 +127,7 @@ fn secrets_never_reach_the_log() {
     (Setup::tls_only(), false, Some(ProxyKind::Http), &[]),
     (Setup::tls_only(), false, Some(ProxyKind::Socks5), &[]),
   ] {
-    let setup = setup.strict();
-    // There is no report on Windows yet.
-    #[cfg(unix)]
-    let setup = setup.fault(Fault::HipReportNeeded);
+    let setup = setup.strict().fault(Fault::HipReportNeeded);
     let gateway = if on_a_token {
       demanding(setup)
     } else {
@@ -147,7 +146,7 @@ fn secrets_never_reach_the_log() {
       #[cfg(unix)]
       let wrapper = wrapper.hip();
       #[cfg(windows)]
-      let wrapper = idle_wrapper();
+      let wrapper: HipWrapper = Arc::new(|_| Ok(b"<hip-report>very private</hip-report>".to_vec()));
       spec.hip = Some(wrapper);
       spec.hip_interval = Duration::from_millis(100);
       hooks.limits = limits(quick);

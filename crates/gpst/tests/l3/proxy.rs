@@ -10,10 +10,8 @@ use std::{
   time::Duration,
 };
 
-#[cfg(unix)]
-use gp_testgw::Fault;
 use gp_testgw::{
-  Gateway, RequestKind, Setup, Suite,
+  Fault, Gateway, RequestKind, Setup, Suite,
   certs::HOST,
   proxy::{
     Access, After407, Credentials, Exchange, Proxy as TestProxy, ProxyFault, ProxyKind, ProxyRecords, ProxySetup,
@@ -113,10 +111,8 @@ fn everything_goes_through_the_proxy() {
     // ESP is on offer, and stays unused.
     let gateway = Setup::esp(Suite::Aes128Gcm16)
       .strict()
-      .config(|config| config.rekey_every(Duration::from_secs(1)));
-    // There is no report on Windows yet.
-    #[cfg(unix)]
-    let gateway = gateway.fault(Fault::HipReportNeeded);
+      .config(|config| config.rekey_every(Duration::from_secs(1)))
+      .fault(Fault::HipReportNeeded);
     let gateway = if on_a_token {
       demanding(gateway)
     } else {
@@ -144,9 +140,13 @@ fn everything_goes_through_the_proxy() {
       hooks.limits = limits(quick);
       hooks.client_cert = on_a_token.then(Token::working);
       #[cfg(unix)]
-      {
-        spec.hip = Some(wrapper.hip());
-      }
+      let hip = wrapper.hip();
+      #[cfg(windows)]
+      let hip = script.hip(|script, args| {
+        script.append("seen", &args.join("\n"));
+        Ok(b"<hip-report/>".to_vec())
+      });
+      spec.hip = Some(hip);
       spec.rekey = RekeyPolicy::Gateway;
       script.beside(&mut spec.network);
     });
@@ -193,7 +193,7 @@ fn everything_goes_through_the_proxy() {
         .count()
     };
     assert!(with(RequestKind::TunnelGet) >= 3, "{per_connection:?}");
-    assert_eq!(with(RequestKind::HipReport) >= 1, cfg!(unix), "{per_connection:?}");
+    assert!(with(RequestKind::HipReport) >= 1, "{per_connection:?}");
     assert_eq!(with(RequestKind::Logout), 1, "{per_connection:?}");
     assert!(
       asked_for(&by_proxy)

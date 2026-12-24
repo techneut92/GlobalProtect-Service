@@ -42,6 +42,7 @@ tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 gpst-windows = { path = "../gpst-windows", features = ["testing"] }
+hip-report = { path = "../hip-report" }
 tokio = { workspace = true, features = ["signal"] }
 windows-sys = { version = "0.101", features = [
   "Win32_System_Diagnostics_ToolHelp",

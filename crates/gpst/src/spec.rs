@@ -4,12 +4,11 @@
 use std::os::windows::io::OwnedSocket as TunEnd;
 #[cfg(unix)]
 use std::os::{fd::OwnedFd as TunEnd, unix::fs::PermissionsExt as _};
+use std::{fmt, net::Ipv6Addr, sync::Arc, time::Duration};
+#[cfg(unix)]
 use std::{
-  fmt, fs,
-  net::Ipv6Addr,
+  fs,
   path::{Path, PathBuf},
-  sync::Arc,
-  time::Duration,
 };
 
 use gpapi::utils::{
@@ -20,12 +19,11 @@ use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, Verif
 use tunnel_types::{Proxy, RekeyPolicy, settings_file::TO_USE_OPENCONNECT};
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
+use crate::hip::shown;
 #[cfg(windows)]
 use crate::script::Setup;
-use crate::{
-  hip::{Wrapper, shown},
-  identity::Source,
-};
+use crate::{hip::Wrapper, identity::Source};
 
 /// The version of the client when none is set.
 const CLIENT_VERSION: &str = "6.3.0-33";
@@ -108,10 +106,18 @@ pub enum ClientCert {
 }
 
 /// The program that writes the HIP report, and the user it runs as.
+#[cfg(unix)]
 pub struct HipWrapper {
   pub program: PathBuf,
   pub uid: u32,
 }
+
+/// What writes the HIP report: code of this process, which gets the arguments
+/// that the program has elsewhere. It runs on a thread that may block, and
+/// nothing stops it. Its error goes to the log, so it repeats nothing of the
+/// report.
+#[cfg(windows)]
+pub type HipWrapper = Arc<dyn Fn(&[String]) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// What sets up the network: a vpnc-script.
 #[cfg(unix)]
@@ -258,11 +264,15 @@ impl Checked {
       check_pin(pin)?;
     }
     let (host, port) = host_port(&server)?;
+    #[cfg(unix)]
     let hip = hip.map(|hip| {
       check_executable(&hip.program)?;
       Wrapper::new(&hip.program, hip.uid)
     });
+    #[cfg(unix)]
     let hip = hip.transpose()?;
+    #[cfg(windows)]
+    let hip = hip.map(Wrapper);
     let (target, dns_domains) = target(network)?;
     let interval = if hip_interval.is_zero() {
       Limits::DEFAULT.hip_interval
@@ -373,11 +383,9 @@ fn without_nul(setting: &str, value: Option<&str>) -> Result<(), SpecError> {
 
 /// A script that is there must be executable. One that is not fails when it
 /// runs, and may be a command line.
+#[cfg(unix)]
 fn check_executable(path: &Path) -> Result<(), SpecError> {
-  #[cfg(unix)]
   let refused = |meta: fs::Metadata| !meta.is_file() || meta.permissions().mode() & 0o111 == 0;
-  #[cfg(windows)]
-  let refused = |meta: fs::Metadata| !meta.is_file();
   if fs::metadata(path).is_ok_and(refused) {
     return Err(SpecError::new(format!("{} is not executable", path.display())));
   }
@@ -471,8 +479,13 @@ impl Settings {
       #[cfg(unix)]
       ("VPNC_SCRIPT", script),
       ("SCRIPT_TUN", flag(script_tun)),
+      #[cfg(windows)]
+      ("HIP_REPORT", flag(spec.hip.is_some())),
+      #[cfg(unix)]
       ("CSD_USER", spec.hip.as_ref().map_or(0, |hip| hip.uid).to_string()),
+      #[cfg(unix)]
       ("CSD_GROUP", "0".to_owned()),
+      #[cfg(unix)]
       (
         "CSD_WRAPPER",
         spec.hip.as_ref().map_or("(not set)".into(), |hip| shown(&hip.program)),
@@ -503,6 +516,7 @@ impl Settings {
 
   fn lines(self, hip: Option<&Wrapper>) -> Vec<String> {
     let lines = self.0.into_iter().map(|(key, value)| match (key, hip) {
+      #[cfg(unix)]
       ("CSD_GROUP", Some(hip)) => format!("{key}: {}", hip.gid),
       _ => format!("{key}: {value}"),
     });
@@ -585,10 +599,14 @@ mod tests {
       spec.ignore_tls_errors = true;
       spec.peer_cert_pin = Some(format!("pin-sha256:{}=", "A".repeat(43)));
       spec.reconnect_timeout = Duration::from_secs(7);
-      spec.hip = Some(HipWrapper {
+      #[cfg(unix)]
+      let hip = HipWrapper {
         program: "/bin/sh".into(),
         uid: 0,
-      });
+      };
+      #[cfg(windows)]
+      let hip: HipWrapper = Arc::new(|_| unreachable!("no attempt runs"));
+      spec.hip = Some(hip);
       spec.rekey = RekeyPolicy::Off;
       spec.proxy = Some(proxy());
       spec.network = Network::Device {
@@ -733,7 +751,12 @@ mod tests {
     }
     let lines = check(|_| ()).unwrap().settings;
     assert!(!lines.iter().any(|line| line.starts_with("PROXY")), "{lines:#?}");
-    let script = lines.iter().any(|line| line.starts_with("VPNC_SCRIPT"));
-    assert_eq!(script, cfg!(unix), "{lines:#?}");
+    for (key, there) in [
+      ("VPNC_SCRIPT", cfg!(unix)),
+      ("CSD_WRAPPER", cfg!(unix)),
+      ("HIP_REPORT", cfg!(windows)),
+    ] {
+      assert_eq!(lines.iter().any(|line| line.starts_with(key)), there, "{key}");
+    }
   }
 }

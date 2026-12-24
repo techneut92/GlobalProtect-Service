@@ -1396,11 +1396,14 @@ on openconnect is refused, and nothing goes past the proxy:
   sends fragments only once the path is found to be smaller, and what TCP tells
   of a path. In place of the vpnc-script, code of the process sets up the
   network there: whoever makes the tunnel gives it a `Setup`, such as the
-  `Machine` of `gpst-windows`. There is no HIP check yet. The tun device is an
+  `Machine` of `gpst-windows`. The HIP report comes from code of the process
+  too: `HipWrapper` is a function there, with the arguments and the limits of the
+  program elsewhere. The tun device is an
   adapter of `gpst-windows`, and has to have a name. The date in the log line
   about a client certificate comes from the crate itself, on every system.
-  The tests in `tests` run on Windows too, but for those with a HIP report, a
-  program in the place of the device, or an interrupt of a group of processes.
+  The tests in `tests` run on Windows too, but for those with a program that
+  writes the HIP report or takes the place of the device, or an interrupt of a
+  group of processes.
   `tests/leaks.rs` counts handles and threads there.
   A test in `tests/l3` closes the device before its packet can be answered, on
   every system.
@@ -1445,8 +1448,7 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`apps/gpclient`:** builds on Windows with one command, `hip`
   (`src/windows`), which prints the report of the machine. The template of the
   report for other systems, whose Windows part is made up, is not in a build for
-  Windows, and a test looks for it in the program. A test of `crates/gpst` sees
-  that a gateway that asks for a report gets none.
+  Windows, and a test looks for it in the program.
 - **`crates/hip-report`** (new) holds the report, its template and the readers of
   the products, moved from `apps/gpclient` without a change in what they say:
   `testdata` has the reports of before the move, and a test compares.

@@ -301,15 +301,18 @@ pub fn quick(limits: &mut Limits) {
 
 /// A HIP wrapper for a gateway that wants no report. With one the client checks
 /// beside its tunnel, and nothing runs it: there is no such program.
+#[cfg(unix)]
 pub fn idle_wrapper() -> HipWrapper {
   HipWrapper {
     program: "/nonexistent/wrapper".into(),
     // SAFETY: getuid cannot fail.
-    #[cfg(unix)]
     uid: unsafe { libc::getuid() },
-    #[cfg(windows)]
-    uid: 0,
   }
+}
+
+#[cfg(windows)]
+pub fn idle_wrapper() -> HipWrapper {
+  Arc::new(|_| Err("nobody wants a report".to_owned()))
 }
 
 /// A script of the test, which ends with its directory.
@@ -396,6 +399,15 @@ impl Script {
       panic!("no injected device");
     };
     *script = Some(Arc::new(self.clone()));
+  }
+
+  /// What writes the HIP report, with the files of this script.
+  pub fn hip(
+    &self,
+    report: impl Fn(&Script, &[String]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+  ) -> HipWrapper {
+    let script = self.clone();
+    Arc::new(move |args| report(&script, args))
   }
 
   pub fn append(&self, name: &str, text: &str) {
