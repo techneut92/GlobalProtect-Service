@@ -1,5 +1,4 @@
 use anyhow::bail;
-use dns_lookup::lookup_addr;
 use log::{debug, info, warn};
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
@@ -11,7 +10,10 @@ use crate::{
   error::PortalError,
   gateway::{Gateway, GatewayLoginContext, GatewaySelection, parse_gateways, parse_mfa},
   gp_params::GpParams,
-  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
+  utils::{
+    normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, reverse_dns::lookup_addr, send,
+    xml::ElementExt,
+  },
 };
 
 #[derive(Debug, Serialize, Type)]

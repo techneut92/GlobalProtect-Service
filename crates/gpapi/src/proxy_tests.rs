@@ -307,7 +307,7 @@ async fn a_login_reports_no_address_that_was_looked_up_here() {
 /// The control finds the name that this machine has for 127.0.0.1.
 #[tokio::test]
 async fn the_internal_gateways_are_not_looked_for_past_the_proxy() {
-  let host = dns_lookup::lookup_addr(&"127.0.0.1".parse().unwrap()).unwrap();
+  let host = crate::utils::reverse_dns::lookup_addr(&"127.0.0.1".parse().unwrap()).unwrap();
   let gateways = "</internal-host-detection><gateways>\
     <internal><list><entry name=\"internal.gp-proxy.test\"><description>Internal</description></entry></list></internal>\
     <external><list><entry name=\"external.gp-proxy.test\"><description>External</description></entry></list></external>\

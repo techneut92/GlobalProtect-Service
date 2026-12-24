@@ -10,7 +10,6 @@ common = { path = "../common" }
 tunnel-types = { path = "../tunnel-types" }
 anyhow.workspace = true
 base64.workspace = true
-dns-lookup.workspace = true
 log.workspace = true
 reqwest.workspace = true
 openssl.workspace = true
@@ -54,10 +53,17 @@ uzers.workspace = true
 [target.'cfg(any(target_os="macos", target_os="windows"))'.dependencies]
 os_info = { version = "3", default-features = false }
 
+[target.'cfg(not(windows))'.dependencies]
+dns-lookup.workspace = true
+
 # Windows has no OpenSSL of its own, so it is built from source and linked in.
 [target.'cfg(windows)'.dependencies]
 openssl = { workspace = true, features = ["vendored"] }
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_Dns",
+  "Win32_Security_Cryptography",
+] }
 
 [dev-dependencies]
 gpapi = { path = ".", features = ["test-support"] }

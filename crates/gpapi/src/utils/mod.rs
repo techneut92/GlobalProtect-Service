@@ -11,6 +11,7 @@ pub mod openssl;
 pub mod pkcs11;
 pub mod redact;
 pub mod request;
+pub(crate) mod reverse_dns;
 pub mod winsign;
 
 mod shutdown_signal;

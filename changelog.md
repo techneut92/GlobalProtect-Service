@@ -85,7 +85,13 @@
   `cargo build -p gpapi --example card_trial`, and then the program itself as
   administrator. It asks for the PIN once, signs as the user and as a test service
   that it removes again, each with a pause as before a reconnect, and is never
-  shipped.
+  shipped. The error says so when the key of the chosen certificate is not on the
+  card that is in: Windows goes on listing the certificates of cards that were in
+  before.
+- **On Windows the check for the internal network asks DNS only.** For an address
+  without a name Windows also asked the computers nearby, which held up every
+  connection from elsewhere for more than four seconds, and any of them could
+  answer.
 
 ## [1.8.0] - 2026-12-24
 

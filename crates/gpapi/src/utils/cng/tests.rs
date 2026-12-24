@@ -399,7 +399,10 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
   ] {
     let card = FakeCard::new();
     card.card().open_gives.push_back(code);
-    assert_eq!(open(&card, FakeCard::PIN).err().unwrap().kind, kind, "{code}");
+    let error = open(&card, FakeCard::PIN).err().unwrap();
+    assert_eq!(error.kind, kind, "{code}");
+    let other_card = error.to_string().ends_with("is not on the card that is in");
+    assert_eq!(other_card, code == Code::BAD_KEYSET, "{error}");
     let card = card.card();
     assert_eq!((card.pins_given, card.asked), (0, 0), "{code}");
   }
