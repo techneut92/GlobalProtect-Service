@@ -1544,6 +1544,17 @@ on openconnect is refused, and nothing goes past the proxy:
 
 - **`apps/gpservice`, on Windows:** the log has a number for a user, and no SID
   (`caller.rs`, `windows/pipe.rs`).
+- **`apps/gpservice`, on Windows:** `windows/service.rs` (new) is the service that
+  Windows starts, and the commands `install` and `uninstall`, with the crate
+  `windows-service`. Before it says that it runs, it has taken back what an earlier
+  one left and has its pipe. It stops at the order of Windows, also before a
+  shutdown, and a wake-up reconnects the tunnel. With `--test` all of it has other
+  names, and the network for tests (`cli.rs`, `windows/network.rs`,
+  `windows/folder.rs`).
+- **`apps/gpservice`, on Windows:** `windows/log_file.rs` (new) keeps the log of
+  the service. A panic goes to the log, without the secrets in it, in place of the
+  error stream (`cli.rs`). The console reads two words, to do what a wake-up does
+  and to panic.
 
 ### Third-party components
 

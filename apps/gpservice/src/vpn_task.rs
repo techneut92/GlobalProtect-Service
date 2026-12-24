@@ -527,7 +527,6 @@ impl VpnTunnel {
   }
 
   /// What the sleep monitor reconnects the tunnel through.
-  #[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "nothing tells of a sleep yet"))]
   pub(crate) fn resumer(&self) -> Resumer {
     Resumer {
       hub: Arc::clone(&self.hub),
@@ -643,7 +642,6 @@ impl Resumer {
   /// An in-place reconnect of the tunnel that is up, with the same cookie:
   /// after a resume the gateway is gone, and dead peer detection would take
   /// long to notice.
-  #[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "nothing tells of a sleep yet"))]
   pub(crate) async fn resume(&self) {
     let run = self.hub.current().clone();
     let Some(run) = run else {

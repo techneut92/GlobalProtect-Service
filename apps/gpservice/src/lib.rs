@@ -25,6 +25,9 @@ mod guard;
 mod identity;
 #[cfg(unix)]
 mod library;
+#[cfg(windows)]
+#[path = "windows/log_file.rs"]
+mod log_file;
 mod native;
 #[cfg(windows)]
 #[path = "windows/network.rs"]
@@ -36,6 +39,9 @@ mod other_vpn;
 #[path = "windows/pipe.rs"]
 mod pipe;
 mod proxy;
+#[cfg(windows)]
+#[path = "windows/service.rs"]
+mod service;
 mod session_runtime;
 #[cfg(unix)]
 mod sleep_monitor;

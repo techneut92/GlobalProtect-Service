@@ -1,12 +1,15 @@
 //! The built program in a console on Windows, as a client on its pipe has it.
 #![cfg(windows)]
 
-use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{BufRead, BufReader, Write};
 use std::net::UdpSocket;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::{env, fs};
 
 use gp_protocol::pipe::RANGE;
 use gp_testgw::{ConfigTemplate, Gateway, RequestKind, Setup};
@@ -15,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
 const PASSWORD: &str = "the password of a test";
@@ -24,7 +28,8 @@ const WAIT: Duration = Duration::from_secs(60);
 
 fn gpservice(args: &[&str]) -> Command {
   let mut command = Command::new(env!("CARGO_BIN_EXE_gpservice"));
-  command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+  command.args(args).stdin(Stdio::null());
+  command.stdout(Stdio::piped()).stderr(Stdio::piped());
   command
 }
 
@@ -260,6 +265,29 @@ async fn without_the_dll_of_the_adapter_it_says_which_file_is_wrong() {
   }
 }
 
+/// A build with `panic = "abort"`, as a release is, ends after the second one.
+#[test]
+fn a_console_takes_a_wake_up_and_logs_a_panic_without_what_is_secret() {
+  let folder = tempfile::tempdir().unwrap();
+  let mut child = gpservice(&["--console", "--pipe", &pipe_name(), "--state"])
+    .arg(folder.path())
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let mut typed = child.stdin.take().unwrap();
+  let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map(Result::unwrap);
+  let _running = Running(Some(child));
+  let mut after = |word: &str, expected: &str| {
+    writeln!(typed, "{word}").unwrap();
+    let line = log.find(|line| line.contains(expected));
+    line.unwrap_or_else(|| panic!("it ends without {expected}"))
+  };
+  after("resume", "nothing to reconnect after the resume");
+  after("panic", "gpservice panicked at ");
+  let message = after("", "on purpose");
+  assert_eq!(message, "on purpose, with passwd=[**********]&user=[**********]");
+}
+
 /// The real program with a real adapter, in 198.18.0.0/15 only, once over ESP and
 /// once over HTTPS. It needs an administrator, `wintun.dll` beside gpservice.exe
 /// and no other program that uses the adapter "GP Client Test".
@@ -307,6 +335,12 @@ fn without_a_console_it_says_what_it_is() {
     (&[][..], "gpservice --console --pipe NAME"),
     (&["--console"], "--pipe"),
     (&["--pipe", "gpservice-test"], "--console"),
+    (&["service", "--test"], "only Windows can start gpservice as a service"),
+    // This one is not where a service has to be, and it looks at that first.
+    (
+      &["install", "--test"],
+      "The service runs with all rights, so its program has to lie where only administrators can change it",
+    ),
     (
       &["--console", "--pipe", "io.github.techneut92.GPService"],
       "the pipe of the installed service",
@@ -316,4 +350,160 @@ fn without_a_console_it_says_what_it_is() {
     let said = said(&output);
     assert!(!output.status.success() && said.contains(expected), "{args:?}: {said}");
   }
+}
+
+const SERVICE: &str = "io.github.techneut92.GPService.Test";
+const ADDRESS: &str = "198.18.0.2:0";
+
+/// What the service for tests has, and nothing else does. All of it goes at the
+/// end of the test, also when it fails.
+struct Installed {
+  program: PathBuf,
+  data: PathBuf,
+}
+
+impl Installed {
+  /// The program goes where the service may be: a folder of its own for programs.
+  fn new() -> Self {
+    let known = |name: &str| PathBuf::from(env::var_os(name).unwrap()).join("GP Client Test");
+    let (programs, data) = (known("ProgramFiles"), known("ProgramData"));
+    assert!(
+      !programs.exists() && !data.exists(),
+      "remove what an earlier test left first"
+    );
+    fs::create_dir(&programs).expect("this test needs an administrator");
+    let installed = Self {
+      program: programs.join("gpservice.exe"),
+      data,
+    };
+    let built = Path::new(env!("CARGO_BIN_EXE_gpservice"));
+    fs::copy(built, &installed.program).unwrap();
+    let dll = "wintun.dll";
+    fs::copy(built.with_file_name(dll), programs.join(dll)).expect("wintun.dll has to be beside gpservice.exe");
+    installed
+  }
+
+  /// `install` or `uninstall`, which has to succeed.
+  fn run(&self, command: &str) -> String {
+    let started = Instant::now();
+    let output = Command::new(&self.program).args([command, "--test"]).output().unwrap();
+    let said = said(&output);
+    println!("{command} took {:?}: {said}", started.elapsed());
+    assert_eq!(output.status.code(), Some(0), "{command}: {said}");
+    said
+  }
+
+  fn log(&self) -> String {
+    fs::read_to_string(self.data.join(r"logs\gpservice.log")).unwrap()
+  }
+}
+
+impl Drop for Installed {
+  fn drop(&mut self) {
+    if std::thread::panicking() {
+      eprintln!(
+        "{}",
+        fs::read_to_string(self.data.join(r"logs\gpservice.log")).unwrap_or_default()
+      );
+    }
+    let _ = Command::new(&self.program).args(["uninstall", "--test"]).output();
+    let _ = fs::remove_dir_all(self.program.parent().unwrap());
+  }
+}
+
+/// The app of a user, which has said `Hello`, and the process of the service.
+async fn app() -> (NamedPipeClient, u32) {
+  let mut pipe = open(&format!(r"\\.\pipe\{SERVICE}")).await;
+  call(&mut pipe, "Hello", json!({ "range": RANGE })).await;
+  let id = process_of(&pipe);
+  (pipe, id)
+}
+
+#[expect(unsafe_code, reason = "the standard library has no call for it")]
+fn process_of(pipe: &NamedPipeClient) -> u32 {
+  let mut id = 0;
+  // SAFETY: the handle is open, and the call sets the number.
+  assert_ne!(
+    unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut id) },
+    0
+  );
+  id
+}
+
+/// A program of Windows, which has to succeed.
+fn windows(program: &str, args: &[&str]) -> String {
+  let output = Command::new(program).args(args).output().unwrap();
+  assert!(output.status.success(), "{program} {args:?}: {}", said(&output));
+  said(&output)
+}
+
+/// The address goes with the adapter of the tunnel.
+async fn until_the_address_is_gone() {
+  let gone = async {
+    while UdpSocket::bind(ADDRESS).is_ok() {
+      sleep(Duration::from_millis(20)).await;
+    }
+  };
+  timeout(WAIT, gone).await.expect("the address of the tunnel stays");
+}
+
+/// The whole life of the installed service, under its names for tests: installed,
+/// updated while it runs, killed under a tunnel, stopped under a tunnel, removed.
+/// It needs an administrator and `wintun.dll` beside gpservice.exe.
+#[tokio::test]
+#[ignore = "installs a service and makes an adapter"]
+async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
+  let gateway = || Gateway::start(Setup::default().config(|_| ConfigTemplate::on_an_adapter()).sign_in());
+  let installed = Installed::new();
+  installed.run("install");
+  let (_pipe, first) = app().await;
+
+  // As an update does, over the one that runs.
+  installed.run("install");
+  let (mut pipe, second) = app().await;
+  assert_ne!(first, second);
+  let (one, other) = (gateway(), gateway());
+  let states = attempt(&mut pipe, sign_in(&one)).await;
+  assert_eq!(kind(&states), "connected", "{states:#?}");
+  assert!(windows("ping", &["-n", "2", "198.18.0.9"]).contains("TTL="));
+
+  windows("taskkill", &["/F", "/PID", &second.to_string()]);
+  let killed = Instant::now();
+  until_the_address_is_gone().await;
+  let (mut pipe, third) = app().await;
+  println!("after the kill it was back in {:?}", killed.elapsed());
+  assert_ne!(second, third);
+  let states = attempt(&mut pipe, sign_in(&other)).await;
+  assert_eq!(kind(&states), "connected", "{states:#?}");
+  assert!(windows("ping", &["-n", "2", "198.18.0.9"]).contains("TTL="));
+
+  // As the installer does it.
+  windows("net", &["stop", SERVICE]);
+  let mut states = Vec::new();
+  while !ended(&states) {
+    states.push(read(&mut pipe).await["data"].take());
+  }
+  assert!(other.records().count(RequestKind::Logout) >= 1, "it did not log out");
+  until_the_address_is_gone().await;
+  windows("net", &["start", SERVICE]);
+  app().await;
+
+  let log = installed.log();
+  for said in ["The controller pipe:", "gpservice stopped", "gpservice started"] {
+    assert!(log.contains(said), "no {said:?} in {log}");
+  }
+  for secret in ["S-1-5-", "jdoe", PASSWORD, COOKIE] {
+    assert!(!log.contains(secret), "{secret:?} is in {log}");
+  }
+  if let Some(user) = env::var("USERNAME").ok().filter(|user| !user.is_empty()) {
+    // Not in the text of a failure either.
+    assert!(!log.contains(&user), "the name of the user is in the log");
+  }
+
+  installed.run("uninstall");
+  assert!(!installed.data.exists(), "its folder is still there");
+  let query = Command::new("sc").args(["query", SERVICE]).output().unwrap();
+  assert_eq!(query.status.code(), Some(1060), "{}", said(&query));
+  // There is nothing any more, and that is no error.
+  installed.run("uninstall");
 }

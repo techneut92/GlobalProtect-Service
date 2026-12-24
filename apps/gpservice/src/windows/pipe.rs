@@ -44,14 +44,12 @@ use crate::api::{self, Api, Connection, parse};
 use crate::attempt::Machine;
 use crate::caller::Caller;
 use crate::cli::VERSION;
-use crate::identity;
+use crate::{identity, service};
 
 #[cfg(test)]
 #[path = "pipe/tests.rs"]
 mod tests;
 
-/// The pipe of the installed service, which GP Client looks for.
-const INSTALLED: &str = "io.github.techneut92.GPService";
 /// A logon over the network gets nothing, the system and the administrators get
 /// everything, and users at this machine may read and write. `0x12019b` is that
 /// without `0x4`, with which a user could add a pipe of the same name and be
@@ -81,8 +79,8 @@ pub(crate) struct Server {
   free: NamedPipeServer,
 }
 
-/// The name of the pipe of a service in a console, which is another one than that
-/// of the installed service. The name of a file can have it too.
+/// The name of the pipe of a service in a console, which is another one than those
+/// of the services that can be installed. The name of a file can have it too.
 pub(crate) struct ConsoleName(String);
 
 impl ConsoleName {
@@ -96,10 +94,13 @@ impl ConsoleName {
       plain && !name.is_empty() && !name.ends_with('.'),
       "the name of the pipe may have letters, digits, dots, dashes and underscores, and no dot at its end"
     );
-    ensure!(
-      !name.eq_ignore_ascii_case(INSTALLED),
-      "{INSTALLED} is the pipe of the installed service: choose another name"
-    );
+    for installed in [&service::PRODUCT, &service::TESTS] {
+      ensure!(
+        !name.eq_ignore_ascii_case(installed.name),
+        "{} is the pipe of the installed service: choose another name",
+        installed.name
+      );
+    }
     Ok(Self(name.to_owned()))
   }
 }
@@ -121,8 +122,13 @@ struct Shared {
 impl Server {
   /// For a service in a console.
   pub(crate) fn in_console(ConsoleName(name): ConsoleName, machine: Machine) -> anyhow::Result<Self> {
+    Self::of(&name, machine)
+  }
+
+  /// For the service `name`, whose pipe has the same name.
+  pub(crate) fn of(name: &str, machine: Machine) -> anyhow::Result<Self> {
     let api = Api::new(machine, Anchor::system());
-    Self::new(&name, api, Box::new(identity::of_client)).map_err(|err| {
+    Self::new(name, api, Box::new(identity::of_client)).map_err(|err| {
       anyhow::anyhow!("the service cannot make the pipe {name}, which another program may have already: {err}")
     })
   }

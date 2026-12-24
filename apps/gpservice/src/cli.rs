@@ -1,9 +1,11 @@
 use std::io::Write;
-use std::sync::Arc;
 #[cfg(windows)]
-use std::{env, path::PathBuf};
+use std::{env, io, panic, path::PathBuf, thread};
 
 use clap::Parser;
+#[cfg(windows)]
+use clap::{Args, Subcommand};
+use env_logger::Target;
 #[cfg(windows)]
 use gp_protocol::PROTOCOL_MIN;
 #[cfg(unix)]
@@ -12,19 +14,23 @@ use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
 use gpapi::utils::redact::Redaction;
 use gpapi::utils::shutdown_signal;
-use log::{info, warn};
+use log::{Level, info, warn};
+#[cfg(windows)]
+use tokio::runtime::Handle;
 #[cfg(unix)]
 use tokio::sync::mpsc;
-use tunnel_types::settings_file::Anchor;
 
-use crate::attempt::Machine;
-use crate::auth_flow::GatewayAuth;
-use crate::vpn_task::VpnTunnel;
+#[cfg(unix)]
+use crate::{attempt::Machine, auth_flow::GatewayAuth, vpn_task::VpnTunnel};
 #[cfg(windows)]
 use crate::{
   network::TunnelNetwork,
   pipe::{ConsoleName, Server},
+  service::{self, Installation},
+  vpn_task::Resumer,
 };
+#[cfg(unix)]
+use tunnel_types::settings_file::Anchor;
 
 /// `<package version> (<short commit>)`, which `--version` and the
 /// `Version` property report.
@@ -32,7 +38,11 @@ pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("
 
 #[derive(Parser)]
 #[command(version = VERSION)]
+#[cfg_attr(windows, command(args_conflicts_with_subcommands = true))]
 struct Cli {
+  #[cfg(windows)]
+  #[command(subcommand)]
+  command: Option<Command>,
   /// Accepted for the D-Bus system-service activation file. gpservice is now
   /// D-Bus-only, so this flag is implied.
   #[cfg(unix)]
@@ -50,7 +60,9 @@ struct Cli {
   #[cfg(unix)]
   #[clap(long)]
   stop_idle: bool,
-  /// Run in this console, and not as a service, until Ctrl+C. Needs --pipe.
+  /// Run in this console, and not as a service, until Ctrl+C. Needs --pipe. For
+  /// developers it reads two words there: "resume" does what a wake-up of the
+  /// computer does, and "panic" ends it as an error in the program would.
   #[cfg(windows)]
   #[clap(long, requires = "pipe")]
   console: bool,
@@ -75,6 +87,40 @@ struct Cli {
   verbose: InfoLevelVerbosity,
 }
 
+#[cfg(windows)]
+#[derive(Subcommand, Clone, Copy)]
+enum Command {
+  /// Make the Windows service, or update the one that is there, start it and exit:
+  /// 0 when it runs, 1 on an error, 2 when the options are wrong. Needs an
+  /// administrator, and a gpservice in the folder for programs.
+  Install(Which),
+  /// Stop and remove the Windows service with everything that it made, and exit: 0
+  /// when nothing of it is left, also when there was none, 1 when something is
+  /// still there, 2 when the options are wrong. Needs an administrator. The same
+  /// again removes the rest.
+  Uninstall(Which),
+  /// What Windows starts.
+  #[command(hide = true)]
+  Service(Which),
+}
+
+#[cfg(windows)]
+#[derive(Args, Clone, Copy)]
+struct Which {
+  /// For developers: the service for tests, with names of its own for the service,
+  /// the pipe, the adapter and the folder. Its tunnels get nothing outside
+  /// 198.18.0.0/15.
+  #[clap(long)]
+  test: bool,
+}
+
+#[cfg(windows)]
+impl Which {
+  fn installation(self) -> &'static Installation {
+    if self.test { &service::TESTS } else { &service::PRODUCT }
+  }
+}
+
 impl Cli {
   async fn run(&mut self) -> anyhow::Result<u8> {
     if self.protocol {
@@ -85,7 +131,25 @@ impl Cli {
     if self.stop_idle {
       return Ok(crate::upgrade::stop_idle().await);
     }
-    self.init_logger();
+    // It logs to its file. When Windows did not start it there is no log yet.
+    #[cfg(windows)]
+    if let Some(Command::Service(which)) = self.command {
+      return Ok(match service::run(which.installation()) {
+        Ok(()) => 0,
+        Err(err) => {
+          eprintln!("gpservice error: {err}");
+          1
+        }
+      });
+    }
+    let level = self.verbose.log_level_filter().to_level().unwrap_or(Level::Info);
+    init_logger(level, Target::default());
+    #[cfg(windows)]
+    match self.command {
+      Some(Command::Install(which)) => return service::install(which.installation()).map(|()| 0),
+      Some(Command::Uninstall(which)) => return service::uninstall(which.installation()).map(|()| 0),
+      _ => {}
+    }
     info!("gpservice started: {}", VERSION);
     self.serve().await?;
     info!("gpservice stopped");
@@ -96,24 +160,24 @@ impl Cli {
   async fn serve(&self) -> anyhow::Result<()> {
     let (true, Some(name)) = (self.console, &self.pipe) else {
       anyhow::bail!(
-        "gpservice is a service, which Windows starts. To run it in this console: gpservice --console --pipe NAME"
+        "gpservice is a service, which Windows starts once \"gpservice install\" made it. To run it in this console: \
+         gpservice --console --pipe NAME"
       );
     };
     let pipe = ConsoleName::new(name)?;
     let network = if self.real_network {
       warn!("The tunnels of this console change the whole network of this computer");
-      TunnelNetwork::of_this_computer()?
+      TunnelNetwork::of(&service::PRODUCT)?
     } else {
       let folder = self.state.clone();
       let folder = folder.unwrap_or_else(|| env::temp_dir().join(format!("gpservice-{name}")));
       info!("The tunnels are for tests: they get nothing outside 198.18.0.0/15");
       TunnelNetwork::for_tests(&folder)?
     };
-    let auth = GatewayAuth {
-      settings: Anchor::system(),
-    };
-    let machine = Machine::new(auth, VpnTunnel::new(network));
-    Server::in_console(pipe, machine)?.run(shutdown_signal()).await;
+    let (machine, resumer) = service::machine(network);
+    let server = Server::in_console(pipe, machine)?;
+    listen(resumer);
+    server.run(shutdown_signal()).await;
     Ok(())
   }
 
@@ -156,36 +220,55 @@ impl Cli {
     dbus_handle.abort();
     Ok(())
   }
+}
 
-  fn init_logger(&self) -> Arc<Redaction> {
-    let redaction = Arc::new(Redaction::new());
-    let redaction_clone = Arc::clone(&redaction);
+/// Everything that is logged goes to `target`, without the secrets in it.
+pub(crate) fn init_logger(level: Level, target: Target) {
+  let redaction = Redaction::new();
+  let inner_logger = env_logger::builder()
+    .target(target)
+    // Set the log level to the Trace level, the logs will be filtered
+    .filter_level(log::LevelFilter::Trace)
+    // zbus logs the D-Bus handshake + every method dispatch at INFO, which
+    // floods the service journal; cap it at Warn regardless of verbosity.
+    .filter_module("zbus", log::LevelFilter::Warn)
+    .format(move |buf, record| {
+      let timestamp = buf.timestamp();
+      writeln!(
+        buf,
+        "[{} {:<5} {}] {}",
+        timestamp,
+        record.level(),
+        record.module_path().unwrap_or_default(),
+        redaction.redact_str(&record.args().to_string())
+      )
+    })
+    .build();
 
-    let inner_logger = env_logger::builder()
-      // Set the log level to the Trace level, the logs will be filtered
-      .filter_level(log::LevelFilter::Trace)
-      // zbus logs the D-Bus handshake + every method dispatch at INFO, which
-      // floods the service journal; cap it at Warn regardless of verbosity.
-      .filter_module("zbus", log::LevelFilter::Warn)
-      .format(move |buf, record| {
-        let timestamp = buf.timestamp();
-        writeln!(
-          buf,
-          "[{} {:<5} {}] {}",
-          timestamp,
-          record.level(),
-          record.module_path().unwrap_or_default(),
-          redaction_clone.redact_str(&record.args().to_string())
-        )
-      })
-      .build();
+  logger::init_with_logger(level, inner_logger);
 
-    let level = self.verbose.log_level_filter().to_level().unwrap_or(log::Level::Info);
+  // In place of the message on the error stream, which a service does not have
+  // and where a secret would stay in it. A release build ends right after this.
+  #[cfg(windows)]
+  panic::set_hook(Box::new(|panic| log::error!("gpservice {panic}")));
+}
 
-    logger::init_with_logger(level, inner_logger);
-
-    redaction
-  }
+/// Does what is typed in the console, until its input ends.
+#[cfg(windows)]
+fn listen(resumer: Resumer) {
+  let tokio = Handle::current();
+  thread::spawn(move || {
+    for line in io::stdin().lines().map_while(Result::ok) {
+      match line.trim() {
+        "resume" => {
+          let resumer = resumer.clone();
+          tokio.spawn(async move { resumer.resume().await });
+        }
+        "panic" => panic!("on purpose, with passwd=secret&user=somebody"),
+        _ => warn!("This console knows the words resume and panic"),
+      }
+    }
+  });
 }
 
 pub async fn run() -> u8 {
@@ -200,11 +283,41 @@ pub async fn run() -> u8 {
 mod tests {
   use super::*;
 
+  fn read(args: &str) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(format!("gpservice {args}").split_whitespace())
+  }
+
+  /// This too only reads. What Windows starts has to be what `install` wrote.
+  #[test]
+  fn each_command_is_for_the_service_that_it_names() {
+    for installation in [&service::PRODUCT, &service::TESTS] {
+      let test = if installation.for_tests { " --test" } else { "" };
+      for name in ["install", "uninstall"] {
+        let (Command::Install(which) | Command::Uninstall(which) | Command::Service(which)) =
+          read(&format!("{name}{test}")).unwrap().command.unwrap();
+        assert_eq!(which.installation().name, installation.name);
+      }
+      let line = service::service_info(installation, "gpservice.exe".into()).launch_arguments;
+      let line = line.join(" ".as_ref()).into_string().unwrap();
+      let Some(Command::Service(which)) = read(&line).unwrap().command else {
+        panic!("{line}");
+      };
+      assert_eq!(which.installation().name, installation.name);
+    }
+    for args in [
+      "install --console --pipe test",
+      "--test",
+      "install --real-network",
+      "remove",
+    ] {
+      assert!(read(args).is_err(), "{args}");
+    }
+  }
+
   /// It only reads the options: with the real network the program itself would
   /// change this machine.
   #[test]
   fn only_an_option_of_its_own_gives_a_console_the_real_network() {
-    let read = |args: &str| Cli::try_parse_from(format!("gpservice {args}").split_whitespace());
     let console = "--console --pipe test";
     for (args, real) in [
       (console.to_string(), false),

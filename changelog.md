@@ -41,14 +41,23 @@
   that named pipe can connect through it. A tunnel there is one for tests: it
   gets an adapter of its own and nothing outside 198.18.0.0/15, and a gateway that
   asks for more is refused. Only the option `--real-network` gives it the network
-  of the computer. There is no service to install yet.
+  of the computer.
+- **A service of Windows.** `gpservice install` makes it, or updates the one that
+  is there, and starts it. `gpservice uninstall` removes it with its adapter,
+  routes and folder. Both need an administrator and end with 0 only when all of
+  it worked. The program has to be in the folder for programs. The service starts
+  with the computer and again after a crash. It logs out before the computer shuts
+  down, and connects again after a sleep. With `--test` the commands are about
+  another service, for developers, which leaves the network of the computer alone.
+- **The service on Windows writes a log** in `%ProgramData%\GP Client\logs`, five
+  files of at most 4 MB that only administrators can read. Users are numbers in it.
 - **On Windows the service says why no tunnel can start before it signs in:**
   `wintun.dll` is missing or is another version, or another VPN is up. It does not
   connect beside that one and names its adapter. A connection of the VPN client
   of Windows itself is not recognised.
 - **What the service has to take back on Windows** is in
   `%ProgramData%\GP Client\state`, a folder that only administrators can change.
-  When others can, the service does not start and says so.
+  When others can, the service does not start and says so, as with that of its log.
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.

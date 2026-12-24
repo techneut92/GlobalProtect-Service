@@ -13,6 +13,7 @@ use gpst_windows::machine::{Machine, Reach, TestNetwork, WholeMachine};
 use gpst_windows::wintun;
 use log::warn;
 
+use crate::service::Installation;
 use crate::{folder, other_vpn};
 
 /// What the service itself asks of a [`Machine`], beside the engine.
@@ -39,10 +40,13 @@ pub(crate) struct TunnelNetwork {
 }
 
 impl TunnelNetwork {
-  /// All of this computer, for the installed service. It takes back what an
-  /// earlier service left.
-  pub(crate) fn of_this_computer() -> anyhow::Result<Self> {
-    let folder = folder::of_the_service("state")?;
+  /// That of a service. It takes back what an earlier one left.
+  pub(crate) fn of(installation: &Installation) -> anyhow::Result<Self> {
+    let folder = folder::of_the_service(installation.folder, "state")?;
+    if installation.for_tests {
+      return Self::for_tests(&folder);
+    }
+    // All of this computer.
     Self::start(&folder, WholeMachine, wintun::PRODUCT, why_not_now)
   }
 
@@ -82,6 +86,11 @@ impl TunnelNetwork {
 
   pub(crate) fn adapter(&self) -> &'static str {
     self.adapter
+  }
+
+  /// Whether the adapter is there, of whatever program.
+  pub(crate) fn has_adapter(&self) -> bool {
+    wintun::find(self.adapter).is_some()
   }
 
   pub(crate) fn setup(&self) -> Arc<dyn Setup> {

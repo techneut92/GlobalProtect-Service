@@ -1128,7 +1128,11 @@ fn the_access_list_gives_users_no_right_to_make_a_pipe() {
 #[test]
 fn a_console_does_not_take_the_name_of_the_installed_service() {
   let refused = |name: &str| ConsoleName::new(name).err().unwrap().to_string();
-  for name in [INSTALLED, "IO.GitHub.Techneut92.gpservice"] {
+  for name in [
+    service::PRODUCT.name,
+    service::TESTS.name,
+    "IO.GitHub.Techneut92.gpservice",
+  ] {
     let said = refused(name);
     assert!(said.contains("the installed service"), "{said}");
   }

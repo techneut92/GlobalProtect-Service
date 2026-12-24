@@ -1,4 +1,5 @@
-//! The folders of the installed service, in `%ProgramData%\GP Client`.
+//! The folders of the installed service, in `%ProgramData%\GP Client`, or beside
+//! that for the service for tests.
 //!
 //! Every user may make a folder in `%ProgramData%`, so one that is there already
 //! can be somebody else's. What the service reads in its own decides which routes
@@ -26,9 +27,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+use windows_sys::core::GUID;
 
-const PRODUCT: &str = "GP Client";
 /// All of it for the system and the administrators, who own it, and nothing for
 /// others, also not from the folder above it.
 const ACCESS: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -36,16 +37,31 @@ const ACCESS: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// agrees to get access, Windows gives them this much.
 const HARMLESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
 
-/// The folder `name` of the service, which it makes when it is not there. An
-/// error when others can change it.
-pub(crate) fn of_the_service(name: &str) -> io::Result<PathBuf> {
-  within(&program_data()?, name)
+/// The folder `name` in the folder `product` of the service. It makes both when
+/// they are not there. An error when others can change one.
+pub(crate) fn of_the_service(product: &str, name: &str) -> io::Result<PathBuf> {
+  within(&known(&FOLDERID_ProgramData)?, product, name)
 }
 
-fn within(root: &Path, name: &str) -> io::Result<PathBuf> {
+/// The folder `product` of the service, when something with that name is there.
+pub(crate) fn find(product: &str) -> io::Result<Option<PathBuf>> {
+  let folder = known(&FOLDERID_ProgramData)?.join(product);
+  match folder.symlink_metadata() {
+    Ok(_) => Ok(Some(folder)),
+    Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+    Err(err) => Err(err),
+  }
+}
+
+/// `%ProgramFiles%`, where only administrators can put a program.
+pub(crate) fn of_programs() -> io::Result<PathBuf> {
+  known(&FOLDERID_ProgramFiles)
+}
+
+fn within(root: &Path, product: &str, name: &str) -> io::Result<PathBuf> {
   let mut folder = root.to_path_buf();
   // The one above first: who can change that can put another one in its place.
-  for part in [PRODUCT, name] {
+  for part in [product, name] {
     folder.push(part);
     make(&folder).and_then(|()| check(&folder)).map_err(|err| {
       io::Error::new(
@@ -57,14 +73,14 @@ fn within(root: &Path, name: &str) -> io::Result<PathBuf> {
   Ok(folder)
 }
 
-/// `%ProgramData%`, whatever the environment says.
+/// A folder of Windows itself, whatever the environment says.
 #[expect(unsafe_code, reason = "the standard library has no call for it")]
-fn program_data() -> io::Result<PathBuf> {
+fn known(id: &GUID) -> io::Result<PathBuf> {
   let mut path = null_mut();
   // SAFETY: the call sets the pointer to a text that ends in a zero, or to null,
   // and it is freed once.
   unsafe {
-    let result = SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, null_mut(), &raw mut path);
+    let result = SHGetKnownFolderPath(id, 0, null_mut(), &raw mut path);
     let found = if result < 0 {
       Err(io::Error::from_raw_os_error(result))
     } else {
@@ -213,6 +229,8 @@ mod tests {
   use super::*;
   use crate::identity;
 
+  const PRODUCT: &str = "GP Client";
+
   /// What a program of Windows says, which has to succeed.
   fn run(program: &str, args: &[&str]) -> String {
     let output = Command::new(format!(r"C:\Windows\System32\{program}.exe"))
@@ -243,16 +261,16 @@ mod tests {
   fn the_service_makes_its_folders_and_finds_them_again() {
     let root = tempfile::tempdir().unwrap();
     if !elevated() {
-      assert!(within(root.path(), "state").is_err());
+      assert!(within(root.path(), PRODUCT, "state").is_err());
       return;
     }
-    let folder = within(root.path(), "state").unwrap();
+    let folder = within(root.path(), PRODUCT, "state").unwrap();
     assert_eq!(folder, root.path().join(r"GP Client\state"));
     fs::write(folder.join("file"), "kept").unwrap();
-    assert_eq!(within(root.path(), "state").unwrap(), folder);
+    assert_eq!(within(root.path(), PRODUCT, "state").unwrap(), folder);
     assert_eq!(fs::read(folder.join("file")).unwrap(), b"kept");
     // Beside the first one.
-    within(root.path(), "logs").unwrap();
+    within(root.path(), PRODUCT, "logs").unwrap();
   }
 
   /// Each change is one that somebody could have made before the service came.
@@ -280,11 +298,11 @@ mod tests {
       ("may not write", &["/deny", &format!("{USERS}:(WD)")], true),
     ] {
       let root = tempfile::tempdir().unwrap();
-      let folder = within(root.path(), "state").unwrap();
+      let folder = within(root.path(), PRODUCT, "state").unwrap();
       for part in [folder.clone(), root.path().join(PRODUCT)] {
         let path = part.to_str().unwrap();
         run("icacls", &[&[path], args].concat());
-        let used = within(root.path(), "state");
+        let used = within(root.path(), PRODUCT, "state");
         match used {
           Ok(_) => assert!(harmless, "{what}: {path}"),
           Err(err) => {
@@ -294,7 +312,7 @@ mod tests {
           }
         }
         fs::remove_dir_all(root.path().join(PRODUCT)).unwrap();
-        within(root.path(), "state").unwrap();
+        within(root.path(), PRODUCT, "state").unwrap();
       }
     }
   }
@@ -306,7 +324,7 @@ mod tests {
     let folder = root.path().join(PRODUCT);
     fs::create_dir(&folder).unwrap();
     assert!(refusal(&folder).contains("so it is not used"));
-    assert!(within(root.path(), "state").is_err());
+    assert!(within(root.path(), PRODUCT, "state").is_err());
     assert!(!folder.join("state").exists());
   }
 
@@ -316,7 +334,7 @@ mod tests {
       return;
     }
     let root = tempfile::tempdir().unwrap();
-    let folder = within(root.path(), "state").unwrap();
+    let folder = within(root.path(), PRODUCT, "state").unwrap();
     let path = folder.to_str().unwrap();
     // The users of this machine, a group that every machine has.
     run("icacls", &[path, "/setowner", "*S-1-5-32-545"]);
@@ -344,9 +362,15 @@ mod tests {
   }
 
   #[test]
-  fn the_folder_of_all_programs_is_where_windows_says() {
-    let found = program_data().unwrap();
-    assert!(found.is_absolute() && found.is_dir(), "{found:?}");
-    assert_eq!(Some(found.into_os_string()), std::env::var_os("ProgramData"));
+  fn the_folders_of_all_programs_are_where_windows_says() {
+    for (found, name) in [
+      (known(&FOLDERID_ProgramData), "ProgramData"),
+      (of_programs(), "ProgramFiles"),
+    ] {
+      let found = found.unwrap();
+      assert!(found.is_absolute() && found.is_dir(), "{found:?}");
+      assert_eq!(Some(found.into_os_string()), std::env::var_os(name));
+    }
+    assert_eq!(find("GP Client that is not there").unwrap(), None);
   }
 }
