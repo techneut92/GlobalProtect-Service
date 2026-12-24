@@ -1365,9 +1365,9 @@ impl Drop for PrivateBus {
 
 /// The service on a private bus, over `machine`.
 pub(crate) async fn service_on(bus: &PrivateBus, machine: &Machine) -> Arc<Core> {
-  let conn = bus.connect().await;
-  let core = Core::new(machine.clone(), Gate::Session(conn.clone()), true, fake::no_settings());
-  serve(&conn, &core).await.unwrap();
+  let core = Core::new(machine.clone(), Gate::Session, true, fake::no_settings());
+  let address = zbus::connection::Builder::address(bus.address.as_str());
+  let conn = serve(address, &core).await.unwrap();
   tokio::spawn(watch_controller(conn.clone(), Arc::clone(&core)));
   let broadcasting = Arc::clone(&core);
   tokio::spawn(async move { broadcast(&conn, &broadcasting).await });
@@ -1384,13 +1384,15 @@ async fn signals(conn: &zbus::Connection, interface: &str, member: &str) -> zbus
   zbus::MessageStream::for_match_rule(rule, conn, None).await.unwrap()
 }
 
+/// A call that gets no answer fails its test, rather than hold it up for good.
 pub(crate) async fn invoke<B>(conn: &zbus::Connection, interface: &str, member: &str, body: &B) -> zbus::Result<Message>
 where
   B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-  conn
-    .call_method(Some(BUS_NAME), OBJ_PATH, Some(interface), member, body)
+  let call = conn.call_method(Some(BUS_NAME), OBJ_PATH, Some(interface), member, body);
+  tokio::time::timeout(Duration::from_secs(10), call)
     .await
+    .unwrap_or_else(|_| panic!("no answer to {member}"))
 }
 
 fn error_name(error: &zbus::Error) -> String {

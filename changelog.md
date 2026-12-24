@@ -50,6 +50,13 @@
 - **On Arch, `xdg-utils` came with openconnect** and is an optional dependency now:
   install it if `gpclient` has to open your default browser for the sign-in.
 
+### Fixed
+
+- **A call to the service while it starts always gets an answer.** gpservice took
+  its name on D-Bus just before it listened for calls. A call that came in
+  between was lost, and the program that made it waited in vain. This was rare,
+  and needs a busy computer.
+
 ## [1.8.0] - 2026-12-24
 
 ### Added

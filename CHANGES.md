@@ -1391,7 +1391,8 @@ asks for openconnect gets it too, with a warning:
   a warning, the state then has `native` as the advised engine, and the reason of
   a gateway that cannot be served says that openconnect is gone, for GP Client
   2.1.0. The client OS of a tunnel is a type instead of a word of openconnect's
-  `--os`.
+  `--os`. The service takes its name on D-Bus only once it listens for calls:
+  zbus starts that in the background, and loses a call that comes in before.
 - **`apps/gpclient`:** `--engine` is gone. `connect` and `disconnect` are built for
   Linux only, so macOS has neither any more.
 - **`crates/tunnel-compare`:** holds the engine to recorded runs of the one that

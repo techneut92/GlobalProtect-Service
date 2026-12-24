@@ -217,7 +217,7 @@ impl Service2 {
 
   /// The tunnel's counters as JSON, `null` unless connected or reconnecting.
   pub(crate) async fn statistics(&self, #[zbus(header)] header: Header<'_>) -> Result<String> {
-    let caller = self.core.gate.identify(&header).await.ok();
+    let caller = self.core.gate.identify(self.core.conn.get(), &header).await.ok();
     let sees = caller.is_some_and(|caller| self.core.clients().sees(caller.uid));
     let statistics = if sees {
       let machine = self.core.machine.clone();
