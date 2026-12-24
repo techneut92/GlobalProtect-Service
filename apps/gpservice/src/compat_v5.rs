@@ -24,7 +24,7 @@ pub(crate) fn tunnel_spec(request: &v5::ConnectRequest, vetted: Vetted) -> Tunne
   let args = request.args();
   let mut spec = TunnelSpec::new(request.gateway().server(), Secret::new(args.cookie()), vetted);
   spec.user_agent = args.user_agent();
-  spec.os = args.openconnect_os();
+  spec.os = args.os().as_ref().map_or(ClientOs::Linux, client_os);
   spec.os_version = args.os_version();
   spec.client_version = args.client_version();
   spec.key_password = args.key_password().map(Secret::new);
@@ -295,11 +295,9 @@ pub(crate) mod tests {
   use crate::guard::Caller;
 
   #[test]
-  fn client_os_keeps_its_portal_and_openconnect_names() {
+  fn client_os_keeps_its_portal_name() {
     for os in [v5::ClientOs::Linux, v5::ClientOs::Windows, v5::ClientOs::Mac] {
-      let domain = client_os(&os);
-      assert_eq!(domain.as_str(), os.as_str());
-      assert_eq!(domain.to_openconnect_os(), os.to_openconnect_os());
+      assert_eq!(client_os(&os).as_str(), os.as_str());
     }
   }
 
@@ -616,7 +614,7 @@ pub(crate) mod tests {
     assert_eq!(spec.vetted.uid, 4242);
     assert!(!spec.vetted.ignore_tls_errors);
     assert_eq!(spec.user_agent.as_deref(), Some("PAN GlobalProtect"));
-    assert_eq!(spec.os.as_deref(), Some("win"));
+    assert_eq!(spec.os, ClientOs::Windows);
     assert_eq!(spec.os_version.as_deref(), Some("Microsoft Windows 10 Pro, 64-bit"));
     assert_eq!(spec.client_version.as_deref(), Some("6.3.0"));
     assert_eq!(spec.key_password.as_ref().map(Secret::expose), Some("hunter2-pw"));

@@ -23,8 +23,7 @@ const MTU_MIN: u32 = 576;
 /// The shortest interval of dead peer detection a user can set.
 const DPD_MIN: u32 = 2;
 
-/// The value of `os-version` when none is set: a short name of the system, the
-/// same with both engines.
+/// The value of `os-version` when none is set: a short name of the system.
 fn platform(client_os: ClientOs) -> &'static str {
   match client_os {
     ClientOs::Linux => "linux",
@@ -59,8 +58,7 @@ pub struct Spec {
   pub mtu: u32,
   pub disable_ipv6: bool,
   pub no_esp: bool,
-  /// The interval of dead peer detection in seconds, or zero for the
-  /// gateway's.
+  /// The interval of dead peer detection in seconds, or zero for the default.
   pub dpd: u32,
   /// The address family tried first.
   pub ip_family: IpFamily,
@@ -390,8 +388,7 @@ fn host_port(server: &str) -> Result<(String, u16), SpecError> {
   }
 }
 
-/// The settings under the keys of the log, which are the same for both
-/// engines.
+/// The settings under the keys that they have in the log.
 struct Settings(Vec<(&'static str, String)>);
 
 impl Settings {

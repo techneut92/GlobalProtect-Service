@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpapi::gp_params;
 use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_attribute_names};
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel, csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
@@ -113,7 +114,7 @@ pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
   };
   Ok(Spec {
     user_agent: spec.user_agent.clone().unwrap_or_default(),
-    client_os: client_os(spec.os.as_deref())?,
+    client_os: client_os(spec.os),
     os_version: spec.os_version.clone(),
     client_version: spec.client_version.clone(),
     host_id: spec.host_id.clone(),
@@ -133,13 +134,11 @@ pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
   })
 }
 
-/// From the names that [`TunnelSpec::os`] has.
-fn client_os(os: Option<&str>) -> Result<ClientOs, String> {
+fn client_os(os: gp_params::ClientOs) -> ClientOs {
   match os {
-    None | Some("linux") => Ok(ClientOs::Linux),
-    Some("win") => Ok(ClientOs::Windows),
-    Some("mac-intel") => Ok(ClientOs::Mac),
-    Some(_) => Err("The client OS is not linux, win or mac-intel".to_string()),
+    gp_params::ClientOs::Linux => ClientOs::Linux,
+    gp_params::ClientOs::Windows => ClientOs::Windows,
+    gp_params::ClientOs::Mac => ClientOs::Mac,
   }
 }
 

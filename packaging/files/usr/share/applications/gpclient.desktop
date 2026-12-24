@@ -11,4 +11,4 @@ Icon=network-vpn
 Terminal=false
 NoDisplay=true
 Categories=Network;
-Keywords=GlobalProtect;OpenConnect;SAML;SSO;VPN;
+Keywords=GlobalProtect;SAML;SSO;VPN;

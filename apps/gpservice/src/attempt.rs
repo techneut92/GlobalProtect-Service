@@ -26,8 +26,8 @@ use crate::guard::Caller;
 use crate::session_runtime::DEFAULT_WARNING_SECS;
 use crate::vpn_task::TunnelSpec;
 
-/// How long the logout of a gateway session that never reached openconnect
-/// may take.
+/// How long the logout of a gateway session that never reached the engine may
+/// take.
 pub(crate) const LOGOUT_LIMIT: Duration = Duration::from_secs(5);
 /// How long the tunnel may take to stop.
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(5);
@@ -51,7 +51,7 @@ pub struct AttemptFlags {
 pub(crate) enum Request {
   SignIn(Box<ConnectAuthRequest>),
   /// The v5 `Connect`: the caller signed in to the gateway itself, and its
-  /// checked request is what openconnect starts from.
+  /// checked request is what the engine starts from.
   GatewayCookie {
     portal: String,
     gateway: Gateway,
@@ -104,7 +104,7 @@ pub(crate) struct Signed<S> {
 }
 
 pub(crate) enum TunnelEvent {
-  /// The tunnel came up, or came back after openconnect's own reconnect.
+  /// The tunnel came up, or came back after the engine's own reconnect.
   Up(Box<TunnelUp>),
   Reconnecting {
     retry: u32,
@@ -124,7 +124,7 @@ pub(crate) struct TunnelUp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TunnelEnd {
-  /// openconnect ended before the tunnel first came up.
+  /// The engine ended before the tunnel first came up.
   Failed(Failure),
   /// The tunnel was up and the reconnect budget is spent.
   Dropped {
@@ -167,7 +167,7 @@ pub(crate) trait AuthFlow: Send + Sync + 'static {
     Box::pin(async move { Err(failure) })
   }
 
-  /// Logs out a session that never reached openconnect; bounded by the
+  /// Logs out a session that never reached the engine; bounded by the
   /// runner to [`LOGOUT_LIMIT`].
   fn logout(&self, session: Self::Session) -> BoxFuture<'static, ()>;
 
@@ -188,8 +188,8 @@ pub(crate) trait AuthFlow: Send + Sync + 'static {
   }
 
   /// At each [`TunnelEvent::Up`]: the session as `Connected` shows it, from
-  /// what the tunnel reported. The first call hands `session` to
-  /// openconnect. By default the report as it is.
+  /// what the tunnel reported. The first call hands `session` to the engine.
+  /// By default the report as it is.
   fn up(&self, session: &Self::Session, reported: Option<SessionInfo>) -> Option<SessionInfo> {
     let _ = session;
     reported
@@ -210,9 +210,9 @@ pub(crate) fn auto_extend_at(input: &AttemptInput, session: &SessionInfo) -> Opt
   Some(session.expires_at?.saturating_sub(prior))
 }
 
-/// The tunnel: openconnect on an issued gateway session.
+/// The tunnel: the engine on an issued gateway session.
 pub(crate) trait Tunnel<S>: Send + Sync + 'static {
-  /// Starts openconnect on `signed`; its events go to `events`, the last one
+  /// Starts the engine on `signed`; its events go to `events`, the last one
   /// [`TunnelEvent::Ended`] unless the runner stops it first.
   fn start<'a>(
     &'a self,
@@ -1070,8 +1070,8 @@ async fn wait_up(
   }
 }
 
-/// The attempt from its first `Connected` on. The session now belongs to
-/// openconnect, which logs it out, so it is never logged out here.
+/// The attempt from its first `Connected` on. The session now belongs to the
+/// engine, which logs it out, so it is never logged out here.
 #[allow(clippy::too_many_arguments)]
 async fn connected<A>(
   auth: &A,
@@ -1293,8 +1293,8 @@ pub(crate) mod fake {
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   pub(crate) struct Received {
     pub caller: u32,
-    /// The uid the checks bound the v5 `Connect` to, which openconnect's CSD
-    /// wrapper runs as.
+    /// The uid the checks bound the v5 `Connect` to, which the CSD wrapper runs
+    /// as.
     pub vetted_uid: Option<u32>,
     pub ignore_tls_errors: bool,
   }
@@ -2562,7 +2562,7 @@ mod tests {
     let log = rig.log.lock().unwrap();
     // 2. No tunnel starts after the cancel.
     assert!(log.starts.iter().all(|(_, cancelled)| !cancelled), "seed {seed}");
-    // 3. Every issued session handed to openconnect (dropped after a
+    // 3. Every issued session handed to the engine (dropped after a
     //    Connected through its gateway) or logged out, never both.
     let logged_out: HashSet<u64> = log.logged_out.iter().copied().collect();
     let dropped: HashSet<u64> = log.dropped.iter().copied().collect();

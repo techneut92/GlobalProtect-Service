@@ -1,5 +1,5 @@
 //! ESP as the gateway seals and opens it, on OpenSSL, independent of the
-//! engines under test.
+//! engine under test.
 
 use openssl::{
   hash::MessageDigest,

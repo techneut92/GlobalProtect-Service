@@ -77,7 +77,7 @@ enum CliCommand {
 #[command(
   version = VERSION,
   author,
-  about = "The GlobalProtect VPN client, based on OpenConnect, supports the SSO authentication method.",
+  about = "A GlobalProtect VPN client that supports the SSO authentication method.",
   help_template = "\
 {before-help}{name} {version}
 {author}

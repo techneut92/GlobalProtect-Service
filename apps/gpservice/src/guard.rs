@@ -542,9 +542,9 @@ impl fmt::Debug for Credential {
 }
 
 impl Credential {
-  /// The value handed to the prelogin and to openconnect: the URI, or the
-  /// copy's `/proc/self/fd` path, so they read exactly the checked contents
-  /// and never the caller's file.
+  /// The value handed to the sign-in: the URI, or the copy's `/proc/self/fd`
+  /// path, so it reads exactly the checked contents and never the caller's
+  /// file.
   pub fn arg(&self) -> String {
     match self {
       Credential::Pkcs11(uri) => uri.clone(),
@@ -560,7 +560,7 @@ impl Credential {
 pub struct Vetted {
   pub certificate: Option<Credential>,
   pub sslkey: Option<Credential>,
-  /// Canonical path; `None` keeps openconnect's default script.
+  /// Canonical path; `None` keeps the default script.
   pub vpnc_script: Option<String>,
   /// Canonical path; `None` keeps the default HIP wrapper lookup.
   pub csd_wrapper: Option<String>,
@@ -674,8 +674,8 @@ struct Credentials<'a> {
   sslkey: Option<&'a str>,
 }
 
-/// Refuse a control character in `value`: a NUL cannot reach the C code that
-/// takes most request texts, and none has a use for one. The rejection names
+/// Refuse a control character in `value`: a script gets no text with a NUL,
+/// and no request text has a use for one. The rejection names
 /// the field, never its value, which can be a secret.
 pub(crate) fn plain(what: &'static str, value: &str) -> Result<(), Rejection> {
   if value.chars().any(char::is_control) {
@@ -1835,7 +1835,7 @@ mod tests {
       "pkcs11:token=PIV%20Card;manufacturer=piv_II;serial=00;model=PKCS%2315;library-manufacturer=OpenSC;\
        library-description=OpenSC;library-version=0.26;object=Certificate;type=cert;id=%01;\
        slot-description=Reader;slot-manufacturer=Yubico;slot-id=1?pin-value=1234",
-      // The GUI appends the PIN unencoded; p11-kit reads `;` and `?` there as
+      // The GUI appends the PIN unencoded; `;` and `?` there are read as
       // part of it, and `&` in a path value as part of that value.
       "pkcs11:manufacturer=piv_II;id=%03;type=cert?pin-value=12;34",
       "pkcs11:manufacturer=piv_II;id=%03;type=cert?pin-value=ab?cd",

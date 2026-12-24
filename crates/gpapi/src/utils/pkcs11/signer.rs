@@ -413,8 +413,7 @@ impl<S: TokenSession> OpenKey<S> {
       if error.kind.is_pin() {
         return Err(error);
       }
-      // Some tokens name the attribute without asking for the login; GnuTLS
-      // goes on as well.
+      // Some tokens name the attribute without asking for the login.
       debug!("The login for one signature failed; signing without it");
     }
     self.session.sign_update(input)?;

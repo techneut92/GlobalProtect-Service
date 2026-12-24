@@ -109,7 +109,7 @@ pub(crate) struct ConnectArgs {
   #[arg(
     long,
     value_name = "URL",
-    help = "Sign in and tunnel through this proxy, on Linux: http://host:port or socks5://host:port, without a user name or password. If not specified, /etc/gpservice/tunnel.conf decides"
+    help = "Sign in and tunnel through this proxy: http://host:port or socks5://host:port, without a user name or password. If not specified, /etc/gpservice/tunnel.conf decides"
   )]
   proxy: Option<String>,
 
@@ -157,7 +157,11 @@ pub(crate) struct ConnectArgs {
   #[arg(long, default_value = "300", help = "Reconnection retry timeout in seconds")]
   reconnect_timeout: u32,
 
-  #[arg(short, long, help = "Request MTU from server (legacy servers only)")]
+  #[arg(
+    short,
+    long,
+    help = "The MTU of the path to the gateway, at least 576, for a gateway that names none for the tunnel. If not specified, it comes from the connection to the gateway"
+  )]
   mtu: Option<u32>,
 
   #[arg(long, help = "Do not ask for IPv6 connectivity")]
@@ -178,25 +182,22 @@ pub(crate) struct ConnectArgs {
   #[arg(long, help = "The GP client version to emulate, e.g., '6.2.4-49'")]
   client_version: Option<String>,
 
-  #[arg(long, help = "Disable DTLS and ESP")]
+  #[arg(long, help = "Run the tunnel over TLS only, without ESP")]
   no_dtls: bool,
 
   #[arg(
     long = "local-hostname",
-    help = "Same as the '--local-hostname' option in the openconnect command"
+    help = "The computer name to sign in with. If not specified, it is the host name of this computer"
   )]
   local_hostname: Option<String>,
 
   #[arg(
     long = "force-dpd",
-    help = "Same as the '--force-dpd' option in the openconnect command"
+    help = "Check every so many seconds, at least 2, whether the gateway still answers. If not specified, it is every 10 seconds"
   )]
   dpd_interval: Option<u32>,
 
-  #[arg(
-    long = "no-xmlpost",
-    help = "Same as the '--no-xmlpost' option in the openconnect command"
-  )]
+  #[arg(long = "no-xmlpost", help = "Has no effect: GlobalProtect has no XML POST")]
   no_xmlpost: bool,
 
   #[arg(

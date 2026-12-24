@@ -1,6 +1,6 @@
 //! Resume-from-sleep watcher.
 //!
-//! After a suspend the tunnel's peer is gone, but openconnect only finds out
+//! After a suspend the tunnel's peer is gone, but the engine only finds out
 //! through dead peer detection, minutes later, while the state still says
 //! `Connected`. Watch logind's `PrepareForSleep` on the system bus and, on
 //! resume, show `Reconnecting` and reconnect the tunnel in place at once.

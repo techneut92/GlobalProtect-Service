@@ -8,7 +8,7 @@ use crate::{error::NonTunnelGateway, utils::base64};
 const MAX_COOKIE_BYTES: usize = 64 * 1024;
 const TUNNEL: &str = "tunnel";
 
-/// What a gateway login issued: the cookie openconnect connects with, the
+/// What a gateway login issued: the cookie the tunnel connects with, the
 /// kind of session (argument 12 of the answer) and the certificate the
 /// gateway presented to the login.
 #[derive(Clone)]
@@ -62,7 +62,7 @@ impl GatewayAuthentication {
   }
 
   /// Whether the gateway offers a tunnel; any other session, such as an
-  /// internal gateway's, gives openconnect nothing to connect to.
+  /// internal gateway's, gives the tunnel nothing to connect to.
   pub fn is_tunnel(&self) -> bool {
     self.connection_type == TUNNEL
   }
@@ -98,7 +98,7 @@ impl fmt::Debug for GatewayAuthentication {
   }
 }
 
-/// openconnect's pin of a DER certificate: base64 of the SHA-256 of its
+/// The pin of a DER certificate: base64 of the SHA-256 of its
 /// SubjectPublicKeyInfo.
 pub fn peer_cert_pin(der: &[u8]) -> anyhow::Result<String> {
   let spki = X509::from_der(der)?.public_key()?.public_key_to_der()?;

@@ -351,7 +351,7 @@ pub struct Setup {
   pub esp: Option<Suite>,
   pub nlb: Option<Nlb>,
   pub faults: Vec<Fault>,
-  /// Record as a violation what neither engine does: a request or a frame that
+  /// Record as a violation what the engine never does: a request or a frame that
   /// does not come in a TLS record of its own, an ESP sequence number the
   /// replay window refuses, and an ESP next header or a GPST ethertype that
   /// does not match the IP version of the packet.
@@ -503,7 +503,7 @@ impl Default for DeviceKnobs {
   }
 }
 
-/// One scenario, which both engines run against the same gateway.
+/// One scenario: a client against the gateway.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scenario {
   pub name: String,

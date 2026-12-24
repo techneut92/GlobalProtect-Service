@@ -217,7 +217,7 @@ impl SessionRequestArgs {
   }
 
   pub fn os(&self) -> Option<ClientOs> {
-    self.os.clone()
+    self.os
   }
 
   pub fn os_version(&self) -> Option<String> {

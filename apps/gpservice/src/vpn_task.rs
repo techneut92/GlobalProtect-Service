@@ -17,6 +17,7 @@ use gp_protocol::{
   CertificateReason, Extension, Failure, FailureKind, IpPreference, Secret, SessionInfo, SessionWarning, TunnelAddress,
   TunnelConfiguration, TunnelEngine, TunnelOptions, TunnelRekey, TunnelStatistics, TunnelTransport,
 };
+use gpapi::gp_params::ClientOs;
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
@@ -51,7 +52,7 @@ const PROBE_ADDRESSES: usize = 2;
 /// while the network comes back.
 const RESUME_PIN_TRIES: u32 = 10;
 
-/// What an engine starts from: the gateway session a sign-in issued and the
+/// What the engine starts from: the gateway session a sign-in issued and the
 /// checked request. Programs, credentials, the CSD uid and the TLS policy come
 /// from `vetted` only.
 #[derive(Debug, Clone)]
@@ -69,8 +70,7 @@ pub(crate) struct TunnelSpec {
   /// Shared with the client of the sign-in.
   pub refused_pin: RefusedPin,
   pub user_agent: Option<String>,
-  /// In openconnect's `--os` vocabulary.
-  pub os: Option<String>,
+  pub os: ClientOs,
   pub os_version: Option<String>,
   pub client_version: Option<String>,
   pub key_password: Option<Secret>,
@@ -112,7 +112,7 @@ impl TunnelSpec {
       vetted,
       refused_pin: RefusedPin::default(),
       user_agent: None,
-      os: None,
+      os: ClientOs::Linux,
       os_version: None,
       client_version: None,
       key_password: None,
@@ -401,7 +401,7 @@ impl Stop {
 struct Hub {
   /// Tunnel threads that have not ended.
   running: AtomicUsize,
-  /// The tunnel whose thread runs an engine, by id.
+  /// The tunnel whose thread runs the engine, by id.
   line: Mutex<Option<u64>>,
   /// The latest tunnel, which a resume reconnects.
   current: Mutex<Option<Arc<Run>>>,

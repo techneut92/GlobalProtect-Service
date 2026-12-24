@@ -16,7 +16,7 @@ use crate::utils::redact::redact_pkcs11_pin;
 use crate::utils::request::{ClientCertificateData, create_identity, create_identity_from_bytes};
 
 /// Client OS reported to the portal/gateway and carried in connect requests.
-#[derive(Debug, Serialize, Deserialize, Clone, Type, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Type, Default)]
 pub enum ClientOs {
   #[cfg_attr(not(target_os = "macos"), default)]
   Linux,
@@ -32,15 +32,6 @@ impl ClientOs {
       Self::Linux => "Linux",
       Self::Windows => "Windows",
       Self::Mac => "Mac",
-    }
-  }
-
-  /// The equivalent value in openconnect's `--os` vocabulary.
-  pub fn to_openconnect_os(&self) -> &str {
-    match self {
-      Self::Linux => "linux",
-      Self::Windows => "win",
-      Self::Mac => "mac-intel",
     }
   }
 
@@ -403,7 +394,7 @@ impl GpParamsBuilder {
     GpParams {
       is_gateway: self.is_gateway,
       user_agent: self.user_agent.clone(),
-      client_os: self.client_os.clone(),
+      client_os: self.client_os,
       os_version: self.os_version.clone(),
       client_version: self.client_version.clone(),
       computer: self.computer.clone(),

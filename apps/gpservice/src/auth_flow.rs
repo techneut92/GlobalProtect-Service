@@ -403,7 +403,7 @@ impl Client {
     builder
       .is_gateway(is_gateway)
       .user_agent(&self.user_agent)
-      .client_os(self.os.clone())
+      .client_os(self.os)
       .os_version(self.os_version.clone())
       .client_version(Some(self.client_version.clone()))
       .host_id(&self.host_id)
@@ -492,7 +492,7 @@ impl TunnelSession for GatewaySession {
       TunnelSpec::new(self.gateway(), Secret::new(self.ticket.cookie()), vetted).with_options(&request.tunnel);
     spec.refused_pin = client.refused_pin.clone();
     spec.user_agent = Some(client.user_agent.clone());
-    spec.os = Some(client.os.to_openconnect_os().to_string());
+    spec.os = client.os;
     spec.os_version.clone_from(&client.os_version);
     spec.client_version = Some(client.client_version.clone());
     spec.key_password = identity.and_then(ClientIdentity::key_password).map(Secret::new);
@@ -1967,7 +1967,7 @@ mod tests {
         .until("disconnected", |state| matches!(state, VpnState::Disconnected { .. }))
         .await;
       tokio::time::sleep(Duration::from_millis(200)).await;
-      assert!(gateway.seen(LOGOUT).is_empty(), "openconnect owns the session");
+      assert!(gateway.seen(LOGOUT).is_empty(), "the engine owns the session");
     });
   }
 
@@ -2098,7 +2098,7 @@ mod tests {
         .begin(input(sign_in(&portal.url, GatewayMode::Auto), false))
         .unwrap();
       rig.connecting_to(&second.url).await;
-      let ended = failure::of(FailureKind::TunnelFailed, "openconnect ended", None);
+      let ended = failure::of(FailureKind::TunnelFailed, "the engine ended", None);
       rig.tunnel(TunnelEvent::Ended(TunnelEnd::Failed(ended))).await;
       rig.connecting_to(&third.url).await;
       let info = rig.connected().await;
@@ -2173,7 +2173,7 @@ mod tests {
         .begin(input(sign_in(&portal.url, GatewayMode::Auto), false))
         .unwrap();
       rig.connecting_to(&last.url).await;
-      let ended = failure::of(FailureKind::TunnelFailed, "openconnect ended", None);
+      let ended = failure::of(FailureKind::TunnelFailed, "the engine ended", None);
       rig.tunnel(TunnelEvent::Ended(TunnelEnd::Failed(ended))).await;
 
       let failure = rig.failure().await;
@@ -2181,7 +2181,7 @@ mod tests {
       assert_eq!(failure.unsupported, None);
       let listed = format!("{} (unreachable), {} (tunnel failed)", unreachable, last.url);
       assert!(failure.detail.contains(&listed), "{}", failure.detail);
-      assert!(failure.detail.contains("openconnect ended"), "{}", failure.detail);
+      assert!(failure.detail.contains("the engine ended"), "{}", failure.detail);
       let logouts = last.requested(LOGOUT, 1).await;
       assert!(logouts[0].starts_with("authcookie=COOKIE-2&"), "{}", logouts[0]);
     });
@@ -2613,12 +2613,12 @@ mod tests {
     ] {
       target.profile.os = wire;
       let v6 = Client::new(&target, false, caller, None).unwrap();
-      assert_eq!(v6.client_version, os.default_client_version());
+      assert_eq!((v6.os, v6.client_version.as_str()), (os, os.default_client_version()));
       assert!(v6.os_version.is_some());
       assert_eq!(v6.user_agent, common::constants::GP_USER_AGENT);
       assert_eq!(v6.mode, PreloginBrowserMode::Embedded);
       let v5 = Client::new(&target, true, caller, None).unwrap();
-      assert_eq!(v5.client_version, os.default_client_version());
+      assert_eq!((v5.os, v5.client_version.as_str()), (os, os.default_client_version()));
       assert_eq!(v5.os_version, None);
       assert_eq!(v5.mode, PreloginBrowserMode::Legacy);
     }
@@ -2720,7 +2720,7 @@ mod tests {
     assert_eq!(spec.gateway_ip_family, 6);
     assert_eq!(spec.requested_engine, Some(TunnelEngine::Native));
     assert_eq!(spec.requested_rekey, RekeyPolicy::every(3600));
-    assert_eq!(spec.os.as_deref(), Some("linux"));
+    assert_eq!(spec.os, ClientOs::Linux);
     assert_eq!(spec.os_version.as_deref(), Some("Fedora 44"));
     assert_eq!(
       spec.client_version.as_deref(),
@@ -2736,7 +2736,7 @@ mod tests {
   }
 
   #[test]
-  fn a_certificate_file_reaches_openconnect_as_a_sealed_memfd() {
+  fn a_certificate_file_reaches_the_tunnel_as_a_sealed_memfd() {
     let certificate = ClientCertificate::File {
       certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
       key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
@@ -2759,8 +2759,8 @@ mod tests {
       assert_eq!(std::fs::read(&path).unwrap(), contents);
     }
     assert_eq!(spec.key_password.as_ref().map(Secret::expose), Some("hunter2-pw"));
-    assert_eq!(spec.vetted.vpnc_script, None, "openconnect's default script");
-    assert_eq!(spec.reconnect_timeout, 300, "openconnect's default without one");
+    assert_eq!(spec.vetted.vpnc_script, None, "the default script");
+    assert_eq!(spec.reconnect_timeout, 300, "the default without one");
   }
 
   #[test]
@@ -2778,7 +2778,7 @@ mod tests {
       ignore_tls_errors: false,
     };
     let mut spec = TunnelSpec::new("gw1.example.com", Secret::new("authcookie=GIVEN&user=alice"), vetted);
-    spec.os = Some("win".to_string());
+    spec.os = ClientOs::Windows;
     let connect = AttemptInput {
       request: Request::GatewayCookie {
         portal: "vpn.example.com".to_string(),
@@ -2792,7 +2792,7 @@ mod tests {
     let session = GatewaySession::given("gw1.example.com", "authcookie=GIVEN&user=alice", None);
     let spec = session.tunnel_spec(&connect).unwrap();
     assert_eq!(spec.cookie.expose(), "authcookie=GIVEN&user=alice");
-    assert_eq!(spec.os.as_deref(), Some("win"));
+    assert_eq!(spec.os, ClientOs::Windows);
     assert_eq!(spec.host_id, None);
 
     let refused = session.tunnel_spec(&input(fake::request(), true)).unwrap_err();
@@ -2887,7 +2887,7 @@ mod tests {
       assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
       assert_eq!(spec.host_id, Some(host_utils::derive_uuid(&[])));
       assert_eq!((spec.vetted.uid, spec.vetted.ignore_tls_errors), (4242, true));
-      assert_eq!(spec.os.as_deref(), Some("linux"));
+      assert_eq!(spec.os, ClientOs::Linux);
       assert!(spec.os_version.is_some(), "the OS version the sign-in sent");
       assert_eq!(
         spec.client_version.as_deref(),
@@ -2901,7 +2901,7 @@ mod tests {
       let logouts = gateway.requested(LOGOUT, 1).await;
       assert!(
         logouts[0].starts_with("authcookie=E2E-COOKIE&"),
-        "a session openconnect never took over is the service's to end: {}",
+        "a session the engine never took over is the service's to end: {}",
         logouts[0]
       );
 
@@ -2921,13 +2921,13 @@ mod tests {
       assert_eq!(joined.engine.spec(1).peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
 
       joined.disconnect().await;
-      assert!(second.cancelled(), "openconnect ends the session with its logout");
+      assert!(second.cancelled(), "the engine ends the session with its logout");
       assert!(joined.host.noted("revert tun0") >= 1, "{:?}", joined.host.log());
       tokio::time::sleep(Duration::from_millis(200)).await;
       assert_eq!(
         gateway.seen(LOGOUT).len(),
         1,
-        "openconnect owns the session from its first Up"
+        "the engine owns the session from its first Up"
       );
       assert_eq!(joined.engine.built(), 2);
     });
@@ -3337,7 +3337,7 @@ mod tests {
       assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
       assert_eq!(spec.host_id, Some(host_utils::derive_uuid(&[])));
       assert_eq!((spec.vetted.uid, spec.vetted.ignore_tls_errors), (4242, true));
-      assert_eq!(spec.os.as_deref(), Some("mac-intel"));
+      assert_eq!(spec.os, ClientOs::Mac);
       assert_eq!(spec.os_version.as_deref(), Some("14"), "what GP Client 1.6.1 sent");
       assert_eq!(spec.client_version.as_deref(), Some("6.3.0"));
       assert_eq!((spec.mtu, spec.reconnect_timeout), (1300, 120));
@@ -3361,7 +3361,7 @@ mod tests {
       joined.disconnect().await;
       assert!(link.cancelled());
       tokio::time::sleep(Duration::from_millis(200)).await;
-      assert!(gateway.seen(LOGOUT).is_empty(), "openconnect owns the session");
+      assert!(gateway.seen(LOGOUT).is_empty(), "the engine owns the session");
     });
   }
 }

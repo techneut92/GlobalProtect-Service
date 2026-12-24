@@ -17,13 +17,13 @@ use cryptoki::object::{Attribute, CertificateType, KeyType, ObjectClass};
 use cryptoki::session::UserType;
 use cryptoki::slot::Slot;
 use cryptoki::types::AuthPin;
-use gp_protocol::{ConnectAuthRequest, ConnectedInfo, DisconnectReason, ServiceState, VpnState};
+use gp_protocol::{ConnectAuthRequest, ConnectedInfo, DisconnectReason, ServiceState, VpnState, v5};
 use gp_testgw::certs::{HOST, pin};
 use gp_testgw::proxy::{Proxy, ProxyKind, ProxySetup};
 use gp_testgw::{Answer, CertKind, Certificates, Conns, Fault, Gateway, Nlb, Parts, RequestKind, Setup, nlb};
 use gpapi::testing::issue;
 use gpapi::utils::pkcs11::TokenError;
-use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, TestHooks};
+use gpst::{ClientCert, HipWrapper, IpFamily, Network, Spec, TestHooks};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -37,6 +37,7 @@ use super::*;
 use crate::attempt::fake::Step;
 use crate::attempt::{Request, fake};
 use crate::client_identity::RefusedPin;
+use crate::compat_v5;
 use crate::dbus::INTERFACE_V6;
 use crate::dbus::tests::{PrivateBus, invoke, service_on};
 use crate::guard;
@@ -463,7 +464,7 @@ fn refused_session() -> Fault {
 #[derive(Default)]
 struct Told {
   user_agent: Option<&'static str>,
-  os: Option<(&'static str, ClientOs)>,
+  os: ClientOs,
   os_version: Option<&'static str>,
   client_version: Option<&'static str>,
   host_id: Option<&'static str>,
@@ -494,7 +495,7 @@ impl Told {
     let on_token = |uri: &str| Credential::Pkcs11(uri.to_string());
     let mut spec = spec();
     spec.user_agent = own(self.user_agent);
-    spec.os = own(self.os.map(|(os, _)| os));
+    spec.os = self.os;
     spec.os_version = own(self.os_version);
     spec.client_version = own(self.client_version);
     spec.host_id = own(self.host_id);
@@ -533,7 +534,7 @@ impl Told {
     assert_eq!(mapped.server, "gw.example.com");
     assert_eq!(mapped.cookie, "authcookie=x&user=alice");
     assert_eq!(mapped.user_agent, self.user_agent.unwrap_or_default());
-    assert_eq!(mapped.client_os, self.os.map_or(ClientOs::Linux, |(_, os)| os));
+    assert_eq!(mapped.client_os.name(), self.os.as_str());
     assert_eq!(mapped.os_version.as_deref(), self.os_version);
     assert_eq!(mapped.client_version.as_deref(), self.client_version);
     assert_eq!(mapped.host_id.as_deref(), self.host_id);
@@ -590,7 +591,7 @@ fn the_spec_reaches_the_engine() {
       "full",
       Told {
         user_agent: Some("PAN GlobalProtect"),
-        os: Some(("win", ClientOs::Windows)),
+        os: ClientOs::Windows,
         os_version: Some("Microsoft Windows 10 Pro, 64-bit"),
         client_version: Some("6.3.3-650"),
         host_id: Some("host-1"),
@@ -616,20 +617,14 @@ fn the_spec_reaches_the_engine() {
     (
       "any certificate, over IPv4",
       Told {
-        os: Some(("mac-intel", ClientOs::Mac)),
+        os: ClientOs::Mac,
         ignore_tls_errors: true,
         script: sh,
         ip_family: Some((4, IpFamily::V4)),
         ..Told::default()
       },
     ),
-    (
-      "the system's script",
-      Told {
-        os: Some(("linux", ClientOs::Linux)),
-        ..Told::default()
-      },
-    ),
+    ("the system's script", Told::default()),
     (
       "the system's wrapper",
       Told {
@@ -675,6 +670,33 @@ fn the_spec_reaches_the_engine() {
   }
 }
 
+/// What the gateway reads of the client's system, for each one that a request
+/// can name: `clientos`, and `os-version` when the request has none.
+#[test]
+fn the_gateway_gets_the_client_os_in_the_same_words() {
+  for (os, words) in [
+    (None, "&clientos=Linux&os-version=linux&"),
+    (Some(v5::ClientOs::Linux), "&clientos=Linux&os-version=linux&"),
+    (Some(v5::ClientOs::Windows), "&clientos=Windows&os-version=win&"),
+    (Some(v5::ClientOs::Mac), "&clientos=Mac&os-version=mac-intel&"),
+  ] {
+    let gateway = Gateway::start(Setup::tls_only().fault(refused_session()));
+    let pinned = pinned(&gateway);
+    let address = v5::Gateway::new("gw".into(), pinned.gateway);
+    let info = v5::ConnectInfo::new("vpn.example.com".into(), address, Vec::new());
+    let request = v5::ConnectRequest::new(info, COOKIE.into()).with_os(os);
+    let mut spec = compat_v5::tunnel_spec(&request, pinned.vetted);
+    spec.peer_cert_pin = pinned.peer_cert_pin;
+    let end = Attempted::start(native_link(&gateway, &spec)).ended();
+    assert_eq!(end, ConnectEnd::Exited(-libc::EPERM));
+    let records = gateway.records();
+    let mut requests = records.connections.iter().flat_map(|connection| &connection.requests);
+    let getconfig = requests.find(|request| request.kind == RequestKind::Getconfig).unwrap();
+    let body = String::from_utf8_lossy(&getconfig.http.body);
+    assert!(body.contains(words), "{words}: {body}");
+  }
+}
+
 #[test]
 fn a_proxy_reaches_the_engine_with_its_login() {
   let login = options("socks5://proxy.example.com:1080", Some("alice"), Some("hunter2"));
@@ -705,11 +727,6 @@ fn a_spec_that_the_engine_cannot_take_is_refused() {
     let refused = native.build(&spec).err();
     assert!(refused.as_ref().is_some_and(|text| text.contains(said)), "{refused:?}");
   }
-  let os = TunnelSpec {
-    os: Some("beos".into()),
-    ..spec()
-  };
-  assert!(native::gpst_spec(&os).is_err());
 }
 
 /// The PIN of a URI goes first, else the key password.

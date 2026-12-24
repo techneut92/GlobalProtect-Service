@@ -305,7 +305,7 @@ pub struct End {
 }
 
 impl End {
-  /// The end as gpservice reads it from either engine (design §3.15).
+  /// The end as gpservice reads it (design §3.15).
   pub fn connect_end(&self) -> ConnectEnd {
     if self.never_up && self.rejected.is_some() {
       return ConnectEnd::PeerCertRejected;

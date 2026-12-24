@@ -35,8 +35,8 @@ static SECRET_JSON: LazyLock<Regex> = LazyLock::new(|| {
   .unwrap()
 });
 
-/// openconnect logs the whole getconfig answer at debug level after this
-/// line, ESP session keys included.
+/// A whole getconfig answer comes after these words, ESP session keys included.
+/// Nothing in this project logs one; the guard stays for what else might.
 const GETCONFIG_DUMP: &str = "getconfig.esp response:";
 
 pub struct Redaction {
@@ -57,9 +57,8 @@ impl Redaction {
         group: 1,
       })
       // A pkcs11: URI may carry the smart-card PIN as `pin-value=`; anything
-      // that echoes such a URI (libopenconnect logs it verbatim on every
-      // connect) must never write the PIN to the journal (GPS-22). The value
-      // ends as in `redact_pkcs11_pin`.
+      // that echoes such a URI must never write the PIN to the journal
+      // (GPS-22). The value ends as in `redact_pkcs11_pin`.
       .add_pattern(Pattern {
         test: Regex::new(r"pin-value=([^&\s]+)").unwrap(),
         group: 1,
@@ -117,7 +116,7 @@ impl Redaction {
 /// Mask the sign-in cookies, the CAS token, passwords, MFA answers, PINs and
 /// the user name wherever a text carries them: as form or query parameters,
 /// XML elements or JSON fields, as a `pkcs11:` URI's `pin-value`, and in
-/// openconnect's dump of the getconfig answer. Positional, so a short value
+/// a dump of the getconfig answer. Positional, so a short value
 /// never masks the wrong part of the line. The one redaction of the logs and
 /// of the failure details gpservice sends.
 pub fn redact_secrets(text: &str) -> Cow<'_, str> {
@@ -422,7 +421,7 @@ mod tests {
   fn it_should_redact_pin_value_via_engine() {
     let redaction = Redaction::new();
 
-    // The exact shape libopenconnect logs on every connect (openssl.c/gnutls.c).
+    // A line of the engine that 1.8.0 had beside native.
     let line = "Using client certificate 'pkcs11:token=PIV;id=%03?pin-value=123456'";
     let redacted = redaction.redact_str(line);
     assert!(!redacted.contains("123456"), "PIN leaked: {redacted}");
