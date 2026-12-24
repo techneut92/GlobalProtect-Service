@@ -9,7 +9,7 @@ use std::{
 use gpapi::{
   testing::{certify, issue, verifies},
   utils::{
-    cng::{Algorithm, Calls, CardKey, Code, PinCache, SoftwareKey},
+    cng::{Algorithm, Calls, CardKey, CardPin, Code, PinCache, SoftwareKey},
     pkcs11::{TokenError, TokenErrorKind},
   },
 };
@@ -287,6 +287,10 @@ impl<C: Calls> Calls for Recorded<C> {
     self.calls.pin_cache(key)
   }
 
+  fn card_pin(&self, key: &C::Key) -> Option<CardPin> {
+    self.calls.card_pin(key)
+  }
+
   fn give_pin(&self, key: &C::Key, pin: &str) -> Result<(), Code> {
     self.goes_on()?;
     // A wrong PIN costs one try, whatever the driver says of it.
@@ -356,6 +360,10 @@ impl Calls for DryCard {
 
   fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
     self.key.pin_cache(key)
+  }
+
+  fn card_pin(&self, key: &Self::Key) -> Option<CardPin> {
+    self.key.card_pin(key)
   }
 
   /// The PIN stays here. For a key in software Windows sends it on to another
@@ -529,6 +537,10 @@ mod tests {
 
     fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
       self.0.pin_cache(key)
+    }
+
+    fn card_pin(&self, key: &Self::Key) -> Option<CardPin> {
+      self.0.card_pin(key)
     }
 
     fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code> {

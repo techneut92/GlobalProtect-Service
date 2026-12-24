@@ -4,7 +4,10 @@
 use std::{
   collections::{HashMap, HashSet, VecDeque},
   mem,
-  sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+  sync::{
+    Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicU32, Ordering},
+  },
   thread::{self, ThreadId},
   time::{Duration, Instant},
 };
@@ -19,7 +22,7 @@ use openssl::{
 };
 use rustls::{SignatureScheme, pki_types::CertificateDer};
 
-use super::{Calls, Code, PinCache};
+use super::{Calls, CardPin, Code, PinCache};
 use crate::{
   testing::{Issued, issue, issue_for},
   utils::pkcs11::signer::Hash,
@@ -40,6 +43,8 @@ pub struct FakeCard {
 pub struct Card {
   pub pin: String,
   pub cache: Option<PinCache>,
+  /// What the card says of its PIN: another one for each card.
+  pub names: Option<CardPin>,
   /// The PIN goes to the card with the first signature, not when it is given.
   pub late: bool,
   /// The words for a wrong PIN at a signature.
@@ -89,13 +94,24 @@ impl FakeCard {
     Self::of(issue_for(key, "client", (-1, 1), Some(&ca), false), ca)
   }
 
+  /// The same card with a certificate for another of its keys.
+  pub fn with_another_key(&self) -> Self {
+    Self {
+      client: Arc::new(issue("another client", (-1, 1), Some(&self.ca), false)),
+      ..self.clone()
+    }
+  }
+
   fn of(client: Issued, ca: Issued) -> Self {
+    static CARDS: AtomicU32 = AtomicU32::new(0);
+    let card = CARDS.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec();
     Self {
       client: Arc::new(client),
       ca: Arc::new(ca),
       card: Arc::new(Mutex::new(Card {
         pin: Self::PIN.into(),
         cache: Some(PinCache::Normal),
+        names: Some(CardPin { card, id: 1 }),
         late: false,
         says: Code::WRONG_CHV,
         loses_after: None,
@@ -197,6 +213,10 @@ impl Calls for FakeCard {
 
   fn pin_cache(&self, _: &FakeKey) -> Option<PinCache> {
     self.card().cache
+  }
+
+  fn card_pin(&self, _: &FakeKey) -> Option<CardPin> {
+    self.card().names.clone()
   }
 
   fn give_pin(&self, _: &FakeKey, pin: &str) -> Result<(), Code> {

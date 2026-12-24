@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 use super::{
-  Calls, Code, PinCache,
+  Calls, CardPin, Code, PinCache, PublicKey,
   calls::{Handle, Key, done, provider},
 };
 
@@ -65,22 +65,19 @@ impl SoftwareKey {
   }
 
   pub fn public_key(&self) -> PKey<Public> {
-    let rsa = self.algorithm == Algorithm::Rsa;
-    let blob = self.key.public(rsa).unwrap();
-    let number = |at: usize| u32::from_ne_bytes(blob[at..at + 4].try_into().unwrap()) as usize;
-    if rsa {
-      // Six numbers, the third and the fourth of them the lengths.
-      let (exponent, modulus) = blob[24..].split_at(number(8));
-      let [exponent, modulus] = [exponent, &modulus[..number(12)]].map(|number| BigNum::from_slice(number).unwrap());
-      return PKey::from_rsa(Rsa::from_public_components(modulus, exponent).unwrap()).unwrap();
-    }
+    let point = match self.key.public(self.algorithm == Algorithm::Rsa).unwrap() {
+      PublicKey::Rsa { modulus, exponent } => {
+        let [modulus, exponent] = [modulus, exponent].map(|number| BigNum::from_slice(&number).unwrap());
+        return PKey::from_rsa(Rsa::from_public_components(modulus, exponent).unwrap()).unwrap();
+      }
+      PublicKey::Ec(point) => point,
+    };
     let curve = match self.algorithm {
       Algorithm::P256 => Nid::X9_62_PRIME256V1,
       _ => Nid::SECP384R1,
     };
     let group = EcGroup::from_curve_name(curve).unwrap();
-    // Two numbers, and then those of the point.
-    let point = [&[4], &blob[8..]].concat();
+    let point = [&[4], &point[..]].concat();
     let point = EcPoint::from_bytes(&group, &point, &mut BigNumContext::new().unwrap()).unwrap();
     PKey::from_ec_key(EcKey::from_public_key(&group, &point).unwrap()).unwrap()
   }
@@ -95,6 +92,10 @@ impl Calls for SoftwareKey {
 
   fn pin_cache(&self, _: &Arc<Key>) -> Option<PinCache> {
     Some(PinCache::Normal)
+  }
+
+  fn card_pin(&self, _: &Arc<Key>) -> Option<CardPin> {
+    None
   }
 
   fn give_pin(&self, key: &Arc<Key>, pin: &str) -> Result<(), Code> {

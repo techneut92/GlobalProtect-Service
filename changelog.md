@@ -88,7 +88,7 @@
   Windows does not always say that a PIN is wrong: then the user has to give it
   once more. **After a signature the service remembers the PIN until it ends,** also
   when you disconnect, since Windows does so too. It takes no other PIN for that
-  certificate, unless the card refuses the first: when you change the PIN of your
+  card, unless the card refuses the first: when you change the PIN of your
   card, restart the computer. After three other PINs it takes none from that user
   any more, not even the right one, so that no program can guess the PIN. Restart
   the computer then as well. **A trial for the owner of a card shows whether a

@@ -9,13 +9,18 @@ use std::sync::{
 
 use rustls::DEFAULT_VERSIONS;
 
-use super::*;
+use super::{fake::Card, *};
 use crate::{
   test_support::{logged, only, sign_in_with},
-  testing::verifies,
+  testing::{certify, issue_for, verifies},
   utils::pkcs11::{client_config, protocol_versions},
 };
-use openssl::ssl::SslVersion;
+use openssl::{
+  bn::BigNum,
+  pkey::{PKey, Public},
+  rsa::Rsa,
+  ssl::SslVersion,
+};
 
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
 /// Numbers that no text has by accident.
@@ -27,7 +32,12 @@ fn open(card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
 }
 
 fn open_for(user: u32, card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
-  CardKey::open(card.clone(), &card.chain()[0], pin, user)
+  open_with(&card.chain()[0], user, card, pin)
+}
+
+/// `leaf` is the certificate as the request has it.
+fn open_with(leaf: &[u8], user: u32, card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
+  CardKey::open(card.clone(), leaf, pin, user)
 }
 
 fn ready(card: &FakeCard) -> CardKey<FakeCard> {
@@ -127,12 +137,16 @@ const OTHER_WORDS: [Code; 12] = [
 
 /// How `user` is refused with `pin`, by this process and not by the card.
 fn refused(user: u32, card: &FakeCard, pin: &str) -> TokenError {
+  refused_with(&card.chain()[0], user, card, pin)
+}
+
+fn refused_with(leaf: &[u8], user: u32, card: &FakeCard, pin: &str) -> TokenError {
   let counted = || {
     let card = card.card();
-    (card.opened, card.pins_given, card.asked)
+    (card.pins_given, card.asked)
   };
   let before = counted();
-  let error = open_for(user, card, pin).map(|_| ()).unwrap_err();
+  let error = open_with(leaf, user, card, pin).map(|_| ()).unwrap_err();
   assert_eq!(counted(), before, "the card had a part in it");
   error
 }
@@ -206,6 +220,111 @@ fn the_guesses_of_one_user_are_not_those_of_another() {
   let right = sign_for(ANOTHER, FakeCard::PIN).unwrap_err();
   assert_eq!(right, sign_for(ANOTHER, "guess").unwrap_err());
   sign_for(USER, FakeCard::PIN).unwrap();
+}
+
+/// The caller sends the certificate, so it can be any that fits the key.
+#[test]
+fn another_form_of_the_certificate_gets_no_new_guesses() {
+  for named in [true, false] {
+    let card = FakeCard::new();
+    if !named {
+      card.card().names = None;
+    }
+    let own = card.chain()[0].to_vec();
+    let longer = [&own[..], &[0]].concat();
+    let another = issue_for(card.client.key.clone(), "another", (-1, 1), None, false);
+    let another = another.cert.to_der().unwrap();
+    let first = ready(&card);
+    sign(&first).unwrap();
+    let answers = [&longer, &another, &longer, &another, &own].map(|leaf| refused_with(leaf, USER, &card, "guess"));
+    for leaf in [&longer, &another, &own] {
+      let right = refused_with(leaf, USER, &card, FakeCard::PIN);
+      assert!(answers.iter().all(|answer| *answer == right), "{answers:?}");
+      sign(&open_with(leaf, ANOTHER, &card, FakeCard::PIN).unwrap()).unwrap();
+    }
+    sign(&first).unwrap();
+    assert_eq!(card.card().wrong_tries, 0);
+  }
+}
+
+#[test]
+fn all_keys_with_one_pin_share_its_guesses_and_other_pins_have_their_own() {
+  let card = FakeCard::new();
+  let second = card.with_another_key();
+  sign(&ready(&card)).unwrap();
+  let answer = refused(USER, &second, "guess");
+  refused(USER, &card, "guess");
+  refused(USER, &second, "guess");
+  assert_eq!(refused(USER, &second, FakeCard::PIN), answer);
+  assert_eq!(refused(USER, &card, FakeCard::PIN), answer);
+
+  // Another PIN of this card, which that key has.
+  let third = card.with_another_key();
+  if let Some(names) = &mut third.card().names {
+    names.id += 1;
+  }
+  third.card().pin = "the PIN for signatures".into();
+  sign(&open(&third, "the PIN for signatures").unwrap()).unwrap();
+}
+
+/// Else such a moment would be good for new guesses.
+#[test]
+fn a_card_that_does_not_always_name_its_pin_keeps_the_guesses() {
+  for named_first in [true, false] {
+    let card = FakeCard::new();
+    let names = card.card().names.clone();
+    let name = |named: bool| card.card().names = names.clone().filter(|_| named);
+    name(named_first);
+    sign(&ready(&card)).unwrap();
+    for named in [!named_first, named_first, !named_first] {
+      name(named);
+      refused(USER, &card, "guess");
+    }
+    refused(USER, &card, FakeCard::PIN);
+  }
+}
+
+/// Such as when both wait for the card. Windows has the wrong PIN then.
+#[test]
+fn a_pin_that_came_before_a_refusal_does_not_go_to_the_card_after_it() {
+  /// Before it opens the key, the other one signs.
+  struct Behind(FakeCard, CardKey<FakeCard>);
+
+  impl Calls for Behind {
+    type Key = <FakeCard as Calls>::Key;
+
+    fn open(&self) -> Result<Self::Key, Code> {
+      let digest = Hash::Sha256.digest(b"handshake").unwrap();
+      assert!(self.1.0.run(Some((SCHEME, &digest))).is_err());
+      self.0.open()
+    }
+
+    fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
+      self.0.pin_cache(key)
+    }
+
+    fn card_pin(&self, key: &Self::Key) -> Option<CardPin> {
+      self.0.card_pin(key)
+    }
+
+    fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code> {
+      self.0.give_pin(key, pin)
+    }
+
+    fn sign(&self, key: &Self::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
+      self.0.sign(key, scheme, digest)
+    }
+  }
+
+  let card = FakeCard::new();
+  let behind = Behind(card.clone(), open(&card, "wrong").unwrap());
+  let error = CardKey::open(behind, &card.chain()[0], "wrong", USER)
+    .map(|_| ())
+    .unwrap_err();
+  assert_eq!(error.kind, TokenErrorKind::PinIncorrect);
+  let tries = |card: &Card| (card.pins_given, card.wrong_tries);
+  assert_eq!(tries(&card.card()), (1, 1));
+  sign(&ready(&card)).unwrap();
 }
 
 #[test]
@@ -553,6 +672,63 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
   assert_eq!(card.card().opened, 0);
 }
 
+/// A public key as CNG gives it: `head` numbers of 32 bits, and then `parts`.
+fn blob(head: &[usize], parts: &[&[u8]]) -> Vec<u8> {
+  let head = head.iter().flat_map(|number| (*number as u32).to_le_bytes());
+  head.chain(parts.concat()).collect()
+}
+
+#[test]
+fn the_public_key_on_the_card_is_the_whole_one_of_the_certificate() {
+  let rsa = |modulus: &[u8], exponent: &[u8]| {
+    let head = [0x3141_5352, 8 * modulus.len(), exponent.len(), modulus.len(), 0, 0];
+    PublicKey::read(&blob(&head, &[exponent, modulus]), true).unwrap()
+  };
+  let card = FakeCard::with_rsa();
+  let key = card.client.key.rsa().unwrap();
+  let (modulus, exponent) = (key.n().to_vec(), key.e().to_vec());
+  let of = |certificate: &X509| PublicKey::of(certificate).unwrap();
+  let own = of(&card.client.cert);
+  assert_eq!(rsa(&modulus, &exponent), own);
+  assert_eq!(rsa(&modulus, &[&[0], &exponent[..]].concat()), own);
+
+  // The certificate of somebody who wants the key to fit.
+  let certificate = |modulus: &[u8], exponent: &[u8]| {
+    let [modulus, exponent] = [modulus, exponent].map(|number| BigNum::from_slice(number).unwrap());
+    let key: PKey<Public> = PKey::from_rsa(Rsa::from_public_components(modulus, exponent).unwrap()).unwrap();
+    of(&certify(&key, "client", (-1, 1), &card.ca))
+  };
+  assert_eq!(certificate(&modulus, &exponent), own);
+  for (modulus, exponent) in [
+    (&modulus[1..], &exponent[..]),
+    (&modulus[128..], &exponent),
+    (&modulus, &[3]),
+  ] {
+    assert_ne!(certificate(modulus, exponent), own, "{} bytes", modulus.len());
+  }
+
+  let card = FakeCard::new();
+  let own = of(&card.client.cert);
+  let PublicKey::Ec(point) = &own else {
+    panic!("not on a curve")
+  };
+  let (x, y) = point.split_at(32);
+  let ecdsa = blob(&[0x3153_4345, 32], &[x, y]);
+  assert_eq!(PublicKey::read(&ecdsa, false).unwrap(), own);
+  assert_ne!(PublicKey::read(&blob(&[0, 32], &[y, x]), false).unwrap(), own);
+  assert_ne!(of(&card.with_another_key().client.cert), own);
+
+  // Whatever a driver gives, it is a key or none.
+  let rsa = blob(&[0, 0, exponent.len(), modulus.len(), 0, 0], &[&exponent, &modulus]);
+  for (blob, is_rsa) in [(&rsa, true), (&ecdsa, false)] {
+    for length in 0..blob.len() {
+      assert_eq!(PublicKey::read(&blob[..length], is_rsa), None, "{length} bytes");
+    }
+  }
+  assert_eq!(PublicKey::read(&[0xff; 100], true), None);
+  assert_eq!(PublicKey::read(&[0xff; 100], false), None);
+}
+
 #[test]
 fn every_call_is_made_one_at_a_time_on_one_thread() {
   let card = FakeCard::new();
@@ -641,9 +817,10 @@ fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
     let signer = certified.key.choose_scheme(&[SCHEME]).unwrap();
     shown.push(format!("{:?} {signer:?}", certified.key));
     let key = ready(&card);
+    let others = [(); 4].map(|()| open(&card, "another-pin").unwrap());
     sign(&key).unwrap();
-    for _ in 0..4 {
-      shown.push(format!("{:?}", refused(USER, &card, "another-pin")));
+    for other in others {
+      shown.push(format!("{:?}", other.0.run(None).unwrap_err()));
     }
     for code in [Code::NOT_AUTHENTICATED, Code::SILENT_CONTEXT, Code::WRONG_CHV] {
       card.card().sign_gives.push_back(code);
@@ -668,10 +845,8 @@ fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
 
 #[cfg(windows)]
 mod windows {
-  use openssl::x509::X509;
-
   use super::*;
-  use crate::testing::{Issued, certify, issue};
+  use crate::testing::{Issued, issue};
 
   fn client(algorithm: Algorithm) -> (SoftwareKey, X509, Issued) {
     let ca = issue("ca", (-1, 1), None, true);

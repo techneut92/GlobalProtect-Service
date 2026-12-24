@@ -3,7 +3,7 @@
 
 use std::{ffi::c_void, ptr::null};
 
-use openssl::{bn::BigNumContext, ec::PointConversionForm, x509::X509};
+use openssl::x509::X509;
 use rustls::SignatureScheme;
 use secrecy::zeroize::Zeroizing;
 use windows_sys::{
@@ -11,13 +11,13 @@ use windows_sys::{
     AT_KEYEXCHANGE, AT_SIGNATURE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_PSS_PADDING_INFO,
     BCRYPT_RSAPUBLIC_BLOB, BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA384_ALGORITHM, BCRYPT_SHA512_ALGORITHM,
     MS_SMART_CARD_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE, NCRYPT_PAD_PKCS1_FLAG, NCRYPT_PAD_PSS_FLAG, NCRYPT_PIN_PROPERTY,
-    NCRYPT_SCARD_PIN_INFO, NCRYPT_SILENT_FLAG, NCryptExportKey, NCryptFreeObject, NCryptGetProperty, NCryptOpenKey,
-    NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash,
+    NCRYPT_SCARD_PIN_ID, NCRYPT_SCARD_PIN_INFO, NCRYPT_SILENT_FLAG, NCRYPT_SMARTCARD_GUID_PROPERTY, NCryptExportKey,
+    NCryptFreeObject, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash,
   },
   core::PCWSTR,
 };
 
-use super::{Calls, Code, PinCache, TokenError, TokenErrorKind, card::LONGEST_NAME};
+use super::{Calls, CardPin, Code, PinCache, PublicKey, TokenError, TokenErrorKind, card::LONGEST_NAME};
 use crate::utils::pkcs11::signer::Hash;
 
 pub(super) fn wide(text: &str) -> Vec<u16> {
@@ -55,10 +55,9 @@ pub struct Key {
 }
 
 impl Key {
-  /// The public key, of RSA or on a curve. It ends with the modulus, or with
-  /// the point.
+  /// The public key, of RSA or on a curve.
   #[expect(unsafe_code, reason = "calls CNG")]
-  pub(super) fn public(&self, rsa: bool) -> Result<Vec<u8>, Code> {
+  pub(super) fn public(&self, rsa: bool) -> Result<PublicKey, Code> {
     let blob = if rsa {
       BCRYPT_RSAPUBLIC_BLOB
     } else {
@@ -80,7 +79,7 @@ impl Key {
       )
     })?;
     data.truncate(length as usize);
-    Ok(data)
+    PublicKey::read(&data, rsa).ok_or(Code::BAD_PUBLIC_KEY)
   }
 
   #[expect(unsafe_code, reason = "calls CNG")]
@@ -143,27 +142,47 @@ impl Key {
     Ok(signature)
   }
 
-  /// The driver says it, without a PIN.
+  /// What the driver says of the key without a PIN, when it has `LONGEST` bytes at
+  /// most.
   #[expect(unsafe_code, reason = "calls CNG")]
-  fn pin_cache(&self) -> Option<PinCache> {
-    // PIN_INFO of cardmod.h: nine numbers of 32 bits. The seventh is the kind
-    // of its policy, and the eighth the seconds of that.
-    let mut info = [0u32; 9];
+  fn property(&self, name: PCWSTR) -> Option<Vec<u8>> {
+    const LONGEST: usize = 256;
+    let mut data = vec![0; LONGEST];
     let mut length = 0;
-    // SAFETY: the buffer has the length that it says.
+    // SAFETY: `name` is a constant text with a zero at its end, and the buffer has
+    // the length that it says.
     let got = done(unsafe {
       NCryptGetProperty(
         self.key.0,
-        NCRYPT_SCARD_PIN_INFO,
-        info.as_mut_ptr().cast(),
-        size_of_val(&info) as u32,
+        name,
+        data.as_mut_ptr(),
+        data.len() as u32,
         &raw mut length,
         NCRYPT_SILENT_FLAG,
       )
     });
-    if got.is_err() || length as usize != size_of_val(&info) {
-      return None;
-    }
+    data.truncate(length as usize);
+    (got.is_ok() && !data.is_empty()).then_some(data)
+  }
+
+  /// Numbers of 32 bits, when there are `N`.
+  fn numbers<const N: usize>(&self, name: PCWSTR) -> Option<[u32; N]> {
+    let data = self.property(name)?;
+    let (numbers, rest) = data.as_chunks();
+    let numbers: Vec<_> = numbers.iter().map(|number| u32::from_le_bytes(*number)).collect();
+    numbers.try_into().ok().filter(|_| rest.is_empty())
+  }
+
+  fn card_pin(&self) -> Option<CardPin> {
+    let [id] = self.numbers(NCRYPT_SCARD_PIN_ID)?;
+    let card = self.property(NCRYPT_SMARTCARD_GUID_PROPERTY)?;
+    Some(CardPin { card, id })
+  }
+
+  fn pin_cache(&self) -> Option<PinCache> {
+    // PIN_INFO of cardmod.h: nine numbers. The seventh is the kind of its policy,
+    // and the eighth the seconds of that.
+    let info: [u32; 9] = self.numbers(NCRYPT_SCARD_PIN_INFO)?;
     match info[6] {
       0 => Some(PinCache::Normal),
       1 => Some(PinCache::Timed(info[7])),
@@ -178,38 +197,8 @@ impl Key {
 /// the one of Windows for smart cards.
 pub struct SmartCard {
   container: Vec<u16>,
-  public: Public,
-}
-
-/// What the public key of the certificate ends with, as [`Key::public`].
-struct Public {
-  rsa: bool,
-  end: Vec<u8>,
-}
-
-impl Public {
-  fn of(certificate: &X509) -> Option<Self> {
-    let key = certificate.public_key().ok()?;
-    if let Ok(rsa) = key.rsa() {
-      return Some(Self {
-        rsa: true,
-        end: rsa.n().to_vec(),
-      });
-    }
-    let key = key.ec_key().ok()?;
-    let mut context = BigNumContext::new().ok()?;
-    let form = PointConversionForm::UNCOMPRESSED;
-    let point = key.public_key().to_bytes(key.group(), form, &mut context).ok()?;
-    Some(Self {
-      rsa: false,
-      end: point.get(1..)?.to_vec(),
-    })
-  }
-
-  /// Whether `key` is another one. A provider that does not say is believed.
-  fn differs(&self, key: &Key) -> bool {
-    key.public(self.rsa).is_ok_and(|public| !public.ends_with(&self.end))
-  }
+  /// That of the certificate.
+  public: PublicKey,
 }
 
 impl SmartCard {
@@ -220,7 +209,7 @@ impl SmartCard {
       return Err(wrong("the name of the key on the smart card is not one"));
     }
     let certificate = X509::from_der(leaf).map_err(|_| wrong("the client certificate cannot be read"))?;
-    let public = Public::of(&certificate).ok_or_else(|| wrong("the client certificate has no key to sign with"))?;
+    let public = PublicKey::of(&certificate).ok_or_else(|| wrong("the client certificate has no key to sign with"))?;
     Ok(Self {
       container: wide(container),
       public,
@@ -245,11 +234,13 @@ impl SmartCard {
       key: Handle(key),
       _provider: provider,
     };
-    // Before it gets any PIN.
-    if self.public.differs(&key) {
-      return Err(Code::BAD_PUBLIC_KEY);
+    // Before it gets any PIN. A key that does not show it is not used either.
+    let public = key.public(matches!(self.public, PublicKey::Rsa { .. }))?;
+    if public == self.public {
+      Ok(key)
+    } else {
+      Err(Code::BAD_PUBLIC_KEY)
     }
-    Ok(key)
   }
 }
 
@@ -273,6 +264,10 @@ impl Calls for SmartCard {
 
   fn pin_cache(&self, key: &Key) -> Option<PinCache> {
     key.pin_cache()
+  }
+
+  fn card_pin(&self, key: &Key) -> Option<CardPin> {
+    key.card_pin()
   }
 
   fn give_pin(&self, key: &Key, pin: &str) -> Result<(), Code> {
