@@ -74,7 +74,10 @@
 - **Signing with a smart card on Windows,** through the driver of the card, with the
   rules for the PIN that Linux has: a PIN that the card refused is never given to
   it again. Nothing uses it yet, since it is not known whether a service can sign
-  with the card of the user.
+  with the card of the user. **A trial for the owner of a card finds that out:**
+  `cargo build -p gpapi --example card_trial`, and then the program itself as
+  administrator. It asks for the PIN once, signs as the user and as a test service
+  that it removes again, and is never shipped.
 
 ## [1.8.0] - 2026-12-24
 

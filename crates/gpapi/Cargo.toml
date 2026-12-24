@@ -60,7 +60,27 @@ openssl = { workspace = true, features = ["vendored"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
+gpapi = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# For the trial of a smart card, which is never shipped.
+[target.'cfg(windows)'.dev-dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.101", features = [
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_IO",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+] }
+
+[[example]]
+name = "card_trial"
+test = true
 
 [features]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]

@@ -1008,6 +1008,7 @@ dependencies = [
  "cryptoki",
  "dns-lookup",
  "env_logger",
+ "gpapi",
  "jiff",
  "log",
  "log-reload",
@@ -1037,6 +1038,7 @@ dependencies = [
  "uzers",
  "version-compare",
  "whoami",
+ "windows-service",
  "windows-sys 0.101.0",
  "xmltree",
 ]

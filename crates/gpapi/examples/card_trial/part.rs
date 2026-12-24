@@ -1,0 +1,458 @@
+//! What each of the two, the user and the service, does with the key.
+
+use std::{
+  sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+  thread,
+  time::{Duration, Instant},
+};
+
+use gpapi::{
+  testing::{certify, issue, verifies},
+  utils::{
+    cng::{Algorithm, Calls, CardKey, Code, PinCache, SoftwareKey},
+    pkcs11::{TokenError, TokenErrorKind},
+  },
+};
+use openssl::{error::ErrorStack, nid::Nid, pkey::Id, x509::X509};
+use rustls::SignatureScheme;
+use secrecy::zeroize::Zeroizing;
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::System::{RemoteDesktop::ProcessIdToSessionId, Threading::GetCurrentProcessId};
+
+/// One call, with what it gave.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Step {
+  pub what: String,
+  pub ok: bool,
+  /// The code, or what else there is to say.
+  pub result: String,
+  pub ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Part {
+  pub steps: Vec<Step>,
+  /// How often the card got the PIN.
+  pub pins: u32,
+  /// How many signatures fit the certificate.
+  pub signatures: u32,
+  /// What Windows runs it in: 0 is that of the services.
+  pub session: u32,
+  /// Why it ended before its end.
+  pub stopped: Option<String>,
+  /// The card refused the PIN, or may have done so.
+  pub refused: bool,
+  /// A call did not come back in time.
+  pub hung: bool,
+  /// How often the PIN was still in the memory of a dry run.
+  pub left: Option<usize>,
+}
+
+impl Part {
+  pub fn worked(&self) -> bool {
+    self.stopped.is_none() && self.signatures > 0
+  }
+
+  pub fn failed(why: impl Into<String>) -> Self {
+    Self {
+      stopped: Some(why.into()),
+      ..Self::default()
+    }
+  }
+}
+
+/// The signatures of each part. RSA begins with PKCS#1, which every card does:
+/// once that worked the PIN is right, and a card without PSS can say so. The
+/// last one shows whether Windows still has the PIN.
+pub fn schemes(certificate: &X509) -> Vec<SignatureScheme> {
+  use SignatureScheme as S;
+  let key = certificate.public_key().ok();
+  if key.as_ref().is_some_and(|key| key.id() == Id::RSA) {
+    return vec![S::RSA_PKCS1_SHA256, S::RSA_PSS_SHA256, S::RSA_PKCS1_SHA256];
+  }
+  let curve = key
+    .and_then(|key| key.ec_key().ok())
+    .and_then(|key| key.group().curve_name());
+  match curve {
+    Some(Nid::X9_62_PRIME256V1) => vec![S::ECDSA_NISTP256_SHA256; 2],
+    Some(Nid::SECP384R1) => vec![S::ECDSA_NISTP384_SHA384; 2],
+    Some(Nid::SECP521R1) => vec![S::ECDSA_NISTP521_SHA512; 2],
+    _ => Vec::new(),
+  }
+}
+
+/// How often the PIN can go to the card in one part. When Windows keeps it that
+/// is once, and once more if Windows lost it.
+pub fn most_pins(cache: Option<PinCache>, schemes: &[SignatureScheme]) -> u32 {
+  match cache {
+    Some(PinCache::Normal) => 2,
+    Some(PinCache::AlwaysPrompt) => 0,
+    _ => schemes.len() as u32,
+  }
+}
+
+/// What one part has to do.
+pub struct Work {
+  pub leaf: Vec<u8>,
+  pub pin: Zeroizing<String>,
+  pub most_pins: u32,
+}
+
+/// Opens the key of the certificate, gives it the PIN and signs what is made
+/// here, for `limit` at most. Everything ends at the first failure, but for a
+/// card without PSS.
+pub fn sign_all(calls: impl Calls, work: Work, limit: Duration, shown: bool) -> Part {
+  let log = Log::new(shown);
+  let own = log.clone();
+  let ended = within(limit, move || {
+    let recorded = Recorded {
+      calls,
+      log: own.clone(),
+      most_pins: work.most_pins,
+    };
+    if let Err(error) = signatures(recorded, &work, &own) {
+      let part = &mut own.lock().part;
+      part.refused = error.kind.is_pin();
+      part.stopped = Some(error.to_string());
+    }
+  });
+  log.part(ended.is_some())
+}
+
+fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenError> {
+  let other = |error: ErrorStack| TokenError::new(TokenErrorKind::TokenError, error.to_string());
+  let certificate = X509::from_der(&work.leaf).map_err(other)?;
+  let key = CardKey::open(calls, &work.leaf, &work.pin)?;
+  for scheme in schemes(&certificate) {
+    let mut random = [0; 32];
+    openssl::rand::rand_bytes(&mut random).map_err(other)?;
+    let message = [b"GP Client, trial of a smart card: ".as_slice(), &random].concat();
+    let signature = match key.sign(scheme, &message) {
+      Ok(signature) => signature,
+      Err(error) if scheme == SignatureScheme::RSA_PSS_SHA256 && error.kind == TokenErrorKind::TokenError => {
+        log.note("go on without PSS", true, "the card would need TLS 1.2");
+        continue;
+      }
+      Err(error) => return Err(error),
+    };
+    if !verifies(&certificate, scheme, &message, &signature) {
+      log.note("check the signature", false, "WRONG");
+      let wrong = "a signature does not fit the certificate";
+      return Err(TokenError::new(TokenErrorKind::TokenError, wrong));
+    }
+    log.note("check the signature", true, "right");
+    log.lock().part.signatures += 1;
+  }
+  Ok(())
+}
+
+#[expect(unsafe_code, reason = "asks for the session of the process")]
+fn session() -> u32 {
+  let mut session = u32::MAX;
+  // SAFETY: a number for the call to fill.
+  unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) };
+  session
+}
+
+/// What was done, in its order.
+#[derive(Clone)]
+pub struct Log {
+  entries: Arc<Mutex<Entries>>,
+  shown: bool,
+}
+
+struct Entries {
+  part: Part,
+  /// The call that has not come back yet.
+  pending: Option<(String, Instant)>,
+}
+
+impl Log {
+  pub fn new(shown: bool) -> Self {
+    let part = Part {
+      session: session(),
+      ..Part::default()
+    };
+    Self {
+      entries: Arc::new(Mutex::new(Entries { part, pending: None })),
+      shown,
+    }
+  }
+
+  fn lock(&self) -> MutexGuard<'_, Entries> {
+    self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// All of it. When the work has not `ended`, its last call is in it too.
+  pub fn part(&self, ended: bool) -> Part {
+    let mut entries = self.lock();
+    if !ended {
+      if let Some((what, start)) = entries.pending.take() {
+        self.add(&mut entries, what, false, "NO ANSWER", start);
+      }
+      entries.part.hung = true;
+      entries.part.stopped = Some("Windows or the card did not answer in time".into());
+    }
+    entries.part.clone()
+  }
+
+  fn add(&self, entries: &mut Entries, what: String, ok: bool, result: &str, start: Instant) {
+    let step = Step {
+      what,
+      ok,
+      result: result.into(),
+      ms: start.elapsed().as_millis() as u64,
+    };
+    if self.shown {
+      println!("  {}", crate::report::line(&step));
+    }
+    entries.part.steps.push(step);
+  }
+
+  fn note(&self, what: &str, ok: bool, result: &str) {
+    self.add(&mut self.lock(), what.into(), ok, result, Instant::now());
+  }
+
+  fn call<T>(&self, what: &str, call: impl FnOnce() -> Result<T, Code>) -> Result<T, Code> {
+    let start = Instant::now();
+    self.lock().pending = Some((what.into(), start));
+    let result = call();
+    let entries = &mut *self.lock();
+    // Without it nobody waits for the call any more.
+    if entries.pending.take().is_some() {
+      let text = result.as_ref().err().map_or("ok".into(), Code::to_string);
+      self.add(entries, what.into(), result.is_ok(), &text, start);
+    }
+    result
+  }
+}
+
+/// The calls of `calls`, each written down, and never more PINs than promised.
+pub struct Recorded<C> {
+  pub calls: C,
+  pub log: Log,
+  pub most_pins: u32,
+}
+
+impl<C> Recorded<C> {
+  /// Nothing more goes to the card once the time is over. The key signs nothing
+  /// more after this code.
+  fn goes_on(&self) -> Result<(), Code> {
+    let hung = self.log.lock().part.hung;
+    if hung { Err(Code::CANCELLED_BY_USER) } else { Ok(()) }
+  }
+}
+
+impl<C: Calls> Calls for Recorded<C> {
+  type Key = C::Key;
+
+  fn open(&self) -> Result<C::Key, Code> {
+    self.goes_on()?;
+    self.log.call("open the key", || self.calls.open())
+  }
+
+  fn pin_cache(&self, key: &C::Key) -> Option<PinCache> {
+    self.calls.pin_cache(key)
+  }
+
+  fn give_pin(&self, key: &C::Key, pin: &str) -> Result<(), Code> {
+    self.goes_on()?;
+    // A wrong PIN costs one try, whatever the driver says of it.
+    let proven = self.log.lock().part.signatures > 0;
+    let most = if proven { self.most_pins } else { self.most_pins.min(1) };
+    if self.log.lock().part.pins >= most {
+      let why = if proven {
+        "NOT given: that would be more often than promised"
+      } else {
+        "NOT given again: no signature came of it yet"
+      };
+      self.log.note("give the PIN", false, why);
+      return Err(Code::CANCELLED_BY_USER);
+    }
+    self.log.lock().part.pins += 1;
+    self.log.call("give the PIN", || self.calls.give_pin(key, pin))
+  }
+
+  fn sign(&self, key: &C::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
+    self.goes_on()?;
+    let what = format!("sign, {}", crate::report::scheme(scheme));
+    self.log.call(&what, || self.calls.sign(key, scheme, digest))
+  }
+}
+
+/// What `work` gives, or nothing when it takes longer than `limit`. Then it goes
+/// on by itself, so the process has to end soon.
+pub fn within<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+  let (sender, result) = mpsc::channel();
+  thread::spawn(move || {
+    let _ = sender.send(work());
+  });
+  result.recv_timeout(limit).ok()
+}
+
+/// How long a call hangs in a dry run. The one thread for cards waits for it.
+const HANGS: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3600 });
+
+/// What goes wrong in a dry run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+  Refuse,
+  Hang,
+}
+
+/// The card of a dry run: a key in software that is not stored.
+#[derive(Clone)]
+pub struct DryCard {
+  key: SoftwareKey,
+  pub fault: Option<Fault>,
+}
+
+impl DryCard {
+  /// With its certificate.
+  pub fn new(algorithm: Algorithm, fault: Option<Fault>) -> Result<(Self, Vec<u8>), String> {
+    let key = SoftwareKey::new(algorithm).map_err(|code| code.to_string())?;
+    let authority = issue("dry run", (-1, 1), None, true);
+    let certificate = certify(&key.public_key(), "dry run", (-1, 1), &authority);
+    let der = certificate.to_der().map_err(|error| error.to_string())?;
+    Ok((Self { key, fault }, der))
+  }
+}
+
+impl Calls for DryCard {
+  type Key = <SoftwareKey as Calls>::Key;
+
+  fn open(&self) -> Result<Self::Key, Code> {
+    self.key.open()
+  }
+
+  fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
+    self.key.pin_cache(key)
+  }
+
+  /// The PIN stays here. For a key in software Windows sends it on to another
+  /// process, and the message with it stays in memory.
+  fn give_pin(&self, _: &Self::Key, _: &str) -> Result<(), Code> {
+    match self.fault {
+      Some(Fault::Refuse) => Err(Code::WRONG_CHV),
+      Some(Fault::Hang) => {
+        thread::sleep(HANGS);
+        Ok(())
+      }
+      None => Ok(()),
+    }
+  }
+
+  fn sign(&self, key: &Self::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
+    self.key.sign(key, scheme, digest)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use gpapi::utils::cng::FakeCard;
+
+  use super::*;
+
+  const PIN: &str = "dry-run";
+
+  fn run(algorithm: Algorithm, fault: Option<Fault>, most_pins: u32) -> Part {
+    let (card, leaf) = DryCard::new(algorithm, fault).unwrap();
+    let work = Work {
+      leaf,
+      pin: Zeroizing::new(PIN.into()),
+      most_pins,
+    };
+    let limit = match fault {
+      Some(Fault::Hang) => Duration::from_millis(500),
+      _ => Duration::from_secs(60),
+    };
+    sign_all(card, work, limit, false)
+  }
+
+  #[test]
+  fn every_kind_of_key_signs_with_one_pin() {
+    for (algorithm, signatures) in [(Algorithm::Rsa, 3), (Algorithm::P256, 2), (Algorithm::P384, 2)] {
+      let part = run(algorithm, None, 2);
+      assert!(part.worked(), "{algorithm:?}: {part:?}");
+      assert_eq!((part.pins, part.signatures), (1, signatures), "{algorithm:?}");
+      // To open the key, the PIN, and each signature with its check.
+      assert_eq!(part.steps.len() as u32, 2 + 2 * signatures);
+      assert!(part.steps.iter().all(|step| step.ok));
+    }
+  }
+
+  #[test]
+  fn a_refusal_ends_everything() {
+    let part = run(Algorithm::Rsa, Some(Fault::Refuse), 2);
+    assert!(!part.worked());
+    assert_eq!((part.pins, part.signatures, part.steps.len()), (1, 0, 2), "{part:?}");
+    assert!(part.refused && part.stopped.unwrap().contains("SCARD_W_WRONG_CHV"));
+  }
+
+  #[test]
+  fn the_card_gets_no_more_pins_than_promised() {
+    let part = run(Algorithm::Rsa, None, 0);
+    assert_eq!((part.pins, part.signatures), (0, 0), "{part:?}");
+    assert!(part.stopped.is_some());
+    let schemes = [SignatureScheme::RSA_PKCS1_SHA256; 3];
+    for (cache, most) in [
+      (Some(PinCache::Normal), 2),
+      (Some(PinCache::None), 3),
+      (Some(PinCache::Timed(10)), 3),
+      (None, 3),
+      (Some(PinCache::AlwaysPrompt), 0),
+    ] {
+      assert_eq!(most_pins(cache, &schemes), most, "{cache:?}");
+    }
+  }
+
+  #[test]
+  fn the_pin_is_given_once_until_a_signature_came_of_it() {
+    let card = FakeCard::new();
+    let recorded = Recorded {
+      calls: card.clone(),
+      log: Log::new(false),
+      most_pins: 2,
+    };
+    let give = || recorded.give_pin(&(), FakeCard::PIN);
+    give().unwrap();
+    assert_eq!(give(), Err(Code::CANCELLED_BY_USER));
+    recorded.log.lock().part.signatures = 1;
+    give().unwrap();
+    assert_eq!(give(), Err(Code::CANCELLED_BY_USER));
+    assert_eq!(card.card().pins_given, 2);
+
+    // A card that says at the first signature that it had no PIN.
+    let card = FakeCard::new();
+    card.card().sign_gives.push_back(Code::NOT_AUTHENTICATED);
+    let work = Work {
+      leaf: card.chain()[0].to_vec(),
+      pin: Zeroizing::new(FakeCard::PIN.into()),
+      most_pins: 2,
+    };
+    let part = sign_all(card.clone(), work, Duration::from_secs(60), false);
+    assert_eq!((part.pins, part.worked()), (1, false), "{part:?}");
+    assert_eq!(card.card().pins_given, 1);
+  }
+
+  #[test]
+  fn what_hangs_ends_at_its_limit_and_its_pin_is_counted() {
+    let part = run(Algorithm::Rsa, Some(Fault::Hang), 2);
+    assert!(part.hung && !part.worked(), "{part:?}");
+    assert_eq!((part.pins, part.steps.len()), (1, 2), "{part:?}");
+    let last = part.steps.last().unwrap();
+    assert_eq!(
+      (&*last.what, last.ok, &*last.result),
+      ("give the PIN", false, "NO ANSWER")
+    );
+    assert_eq!(within(Duration::from_secs(60), || 1), Some(1));
+  }
+
+  #[test]
+  fn nothing_in_a_part_shows_the_pin() {
+    for fault in [None, Some(Fault::Refuse)] {
+      let part = run(Algorithm::P256, fault, 2);
+      assert!(!serde_json::to_string(&part).unwrap().contains(PIN));
+    }
+  }
+}
