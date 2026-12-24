@@ -236,7 +236,12 @@ fn lines(certificate: &X509Ref) -> Vec<Line> {
       lines.push(Line::error(format!("Client certificate expires soon at: {date}")));
     }
   }
-  lines.push(Line::info(format!("Using client certificate '{}'", name(certificate))));
+  // It is often the name of a person, and the log of the service on Windows has
+  // numbers for users.
+  lines.push(Line::info(match cfg!(windows) {
+    true => "Using a client certificate".to_owned(),
+    false => format!("Using client certificate '{}'", name(certificate)),
+  }));
   lines
 }
 
@@ -459,7 +464,11 @@ mod tests {
 
   #[test]
   fn the_certificate_and_its_end_get_their_lines() {
-    let using = (Level::Info, "Using client certificate 'client'".to_owned());
+    let text = match cfg!(windows) {
+      true => "Using a client certificate",
+      false => "Using client certificate 'client'",
+    };
+    let using = (Level::Info, text.to_owned());
     let valid = issue("client", (-1, 61), None, false);
     assert_eq!(texts(&valid.cert), std::slice::from_ref(&using));
 

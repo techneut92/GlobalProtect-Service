@@ -56,7 +56,8 @@
   the service. While another program looks at the service, such as the window
   Services, Windows keeps it, stopped, until that lets go of it.
 - **The service on Windows writes a log** in `%ProgramData%\GP Client\logs`, five
-  files of at most 4 MB that only administrators can read. Users are numbers in it.
+  files of at most 4 MB that only administrators can read. Users are numbers in it,
+  and the name in a client certificate is left out.
   What a server said cannot look like a message of the service there: each line
   after the first begins with a mark, and a long message is cut.
 - **On Windows the service says why no tunnel can start before it signs in:**

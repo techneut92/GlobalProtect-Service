@@ -1552,7 +1552,8 @@ on openconnect is refused, and nothing goes past the proxy:
 ## 2026-12-24: gpservice is a service of Windows
 
 - **`apps/gpservice`, on Windows:** the log has a number for a user, and no SID
-  (`caller.rs`, `windows/pipe.rs`).
+  (`caller.rs`, `windows/pipe.rs`). `crates/gpst/src/identity.rs` leaves out the
+  name in the client certificate there.
 - **`apps/gpservice`, on Windows:** `windows/service.rs` (new) is the service that
   Windows starts, and the commands `install` and `uninstall`, with the crate
   `windows-service`. Before it says that it runs, it has taken back what an earlier
