@@ -150,7 +150,9 @@ async fn a_client_signs_in_through_the_program_in_a_console() {
   let end = &states.last().unwrap()["state"]["reason"];
   assert_eq!(end["kind"], "failed", "{end}");
   assert_eq!(end["failure"]["kind"]["code"], "tunnelFailed", "{end}");
-  assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+  // The engine logs out before it ends. The service does so as well, beside the
+  // attempt, since the tunnel never came up: that one can come later.
+  assert!(gateway.records().count(RequestKind::Logout) >= 1);
   println!("the attempt ended with {end}");
   let (state, _) = call(&mut pipe, "State", Value::Null).await;
   assert_eq!(state["result"], *states.last().unwrap());
