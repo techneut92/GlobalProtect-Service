@@ -30,7 +30,7 @@ pub(crate) async fn run() {
     .filter_level(cli.verbose.log_level_filter())
     .init();
   let result = match cli.command {
-    CliCommand::Hip(options) => HipHandler::new(&options).handle(),
+    CliCommand::Hip(options) => HipHandler::new(options).handle(),
   };
   if let Err(err) = result {
     eprintln!("\nError: {err:?}");

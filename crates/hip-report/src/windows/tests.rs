@@ -72,6 +72,12 @@ fn a_failure_names_no_value() {
   assert_eq!(format!("{error:?}"), "the options are not understood");
 }
 
+/// The machine has an ID of its own, which no sign-in sends as it is.
+#[test]
+fn a_session_without_a_host_id_has_none_in_its_report() {
+  assert!(!report_for(&[]).unwrap().contains("<host-id>"));
+}
+
 #[test]
 fn a_time_of_wmi_becomes_that_of_the_clock() {
   let expected = |time: &str| {

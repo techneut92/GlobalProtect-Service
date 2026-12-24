@@ -6,6 +6,8 @@ use std::{
   process::{Command, Output},
 };
 
+use gpapi::utils::host_utils;
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_gpclient");
 
 /// The template for another system describes a Windows that is made up.
@@ -86,5 +88,6 @@ fn a_report_needs_no_tunnel() {
   for name in ["<md5-sum>", "<user-name>", "<client-version>"] {
     assert!(!report.contains(name), "{name} is not known");
   }
-  assert!(report.contains("<host-id>"));
+  let of_a_sign_in = format!("<host-id>{}</host-id>", host_utils::derive_uuid(&[]));
+  assert!(report.contains(&of_a_sign_in), "the host ID is not that of a sign-in");
 }

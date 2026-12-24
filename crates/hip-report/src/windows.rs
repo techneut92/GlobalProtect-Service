@@ -38,7 +38,7 @@ pub struct HipArgs {
   os_version: Option<String>,
 
   #[arg(long, help = "The host ID the sign-in sent, which the report repeats")]
-  host_id: Option<String>,
+  pub host_id: Option<String>,
 
   #[arg(long, help = "The authentication cookie")]
   cookie: Option<String>,
@@ -100,7 +100,7 @@ fn facts(args: &HipArgs) -> Facts {
     md5: args.md5.clone(),
     user_name: cookie.get("user").cloned(),
     client_version: args.client_version.clone(),
-    host_id: args.host_id.clone().or_else(|| machine_uid::get().ok()),
+    host_id: args.host_id.clone(),
     host_name: whoami::devicename().or_else(|_| whoami::hostname()).ok(),
     domain: domain.answer(until),
     // This program runs on no other. The space is in the name of a sign-in too.

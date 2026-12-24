@@ -1458,7 +1458,8 @@ on openconnect is refused, and nothing goes past the proxy:
   the domain and the adapters. Each source has a thread and 20 s, and a line in
   the log when it says nothing. Missing updates are looked for ahead
   (`windows/updates.rs`), and a report without such a search does not speak of
-  them. New dependencies on Windows are `wmi` and
+  them. The host ID is that of the session; `gpclient hip` fills in that of a
+  sign-in on this machine. New dependencies on Windows are `wmi` and
   `windows`, both MIT or Apache-2.0.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.

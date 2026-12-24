@@ -28,7 +28,6 @@ xmltree.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 log.workspace = true
-machine-uid.workspace = true
 netdev.workspace = true
 serde.workspace = true
 serde_urlencoded.workspace = true

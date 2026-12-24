@@ -1,8 +1,10 @@
 //! The HIP report on Windows, which describes the machine as it is.
 
 use clap::Args;
+use gpapi::utils::host_utils;
 
-/// The options of `gpclient hip`. None is needed to see what a gateway gets.
+/// The options of `gpclient hip`. None is needed: the report says all of the
+/// machine without them.
 #[derive(Args)]
 pub(crate) struct HipOptions {
   #[command(flatten)]
@@ -15,21 +17,24 @@ pub(crate) struct HipOptions {
   updates: bool,
 }
 
-pub(crate) struct HipHandler<'a> {
-  options: &'a HipOptions,
+pub(crate) struct HipHandler {
+  options: HipOptions,
 }
 
-impl<'a> HipHandler<'a> {
-  pub(crate) fn new(options: &'a HipOptions) -> Self {
+impl HipHandler {
+  pub(crate) fn new(options: HipOptions) -> Self {
     Self { options }
   }
 
   /// Prints the report. It is about a person's machine, so no log has it.
-  pub(crate) fn handle(&self) -> anyhow::Result<()> {
-    if self.options.updates {
+  pub(crate) fn handle(self) -> anyhow::Result<()> {
+    let HipOptions { mut report, updates } = self.options;
+    if updates {
       hip_report::search_updates()?;
     }
-    println!("{}", hip_report::report(&self.options.report)?);
+    // Each sign-in on this machine sends this one.
+    report.host_id.get_or_insert_with(|| host_utils::derive_uuid(&[]));
+    println!("{}", hip_report::report(&report)?);
     Ok(())
   }
 }
