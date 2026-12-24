@@ -54,6 +54,10 @@ struct State {
   reads: usize,
   allocated: Option<Vec<u8>>,
   written: Vec<Vec<u8>>,
+  /// How many of those the driver has seen.
+  seen: usize,
+  /// The driver goes to sleep just as the next packet is written.
+  misses: bool,
   room: usize,
   calls: Vec<&'static str>,
 }
@@ -68,6 +72,8 @@ impl Fake {
       reads: 0,
       allocated: None,
       written: Vec::new(),
+      seen: 0,
+      misses: false,
       room: usize::MAX,
       calls: Vec::new(),
     }));
@@ -99,9 +105,16 @@ impl Fake {
     self.0.lock().unwrap().room = packets;
   }
 
-  /// Takes what was written, and with that makes room.
+  /// The driver misses the next packet until another one is written.
+  pub fn misses_the_next(&self) {
+    self.0.lock().unwrap().misses = true;
+  }
+
+  /// Takes what was written and seen, and with that makes room.
   pub fn takes(&self) -> Vec<Vec<u8>> {
-    std::mem::take(&mut self.0.lock().unwrap().written)
+    let mut state = self.0.lock().unwrap();
+    let seen = std::mem::take(&mut state.seen);
+    state.written.drain(..seen).collect()
   }
 
   /// How often a packet was asked for.
@@ -246,6 +259,9 @@ unsafe extern "system" fn send(session: Handle, packet: *const u8) {
   let mut state = unsafe { state(session) };
   let sent = state.allocated.take().filter(|sent| sent.as_ptr() == packet);
   state.written.push(sent.expect("not allocated"));
+  if !std::mem::take(&mut state.misses) {
+    state.seen = state.written.len();
+  }
 }
 
 unsafe extern "system" fn delete_driver() -> BOOL {

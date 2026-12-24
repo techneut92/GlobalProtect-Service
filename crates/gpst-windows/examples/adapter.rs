@@ -16,7 +16,8 @@
 //!   behind when it is quiet.
 //! - `--pairs` writes pairs of packets to the adapter, the second about when the
 //!   driver goes to sleep. Wintun 0.14.1 can miss one that comes just then until
-//!   the next packet comes, and this counts how often.
+//!   the next packet comes. So the driver is woken a moment after the last one, and
+//!   this counts how many came by that, and how many came too late all the same.
 //! - `--restart` gives the adapter a new session after that time, as a damaged ring
 //!   does, and says whether its address and route were away in the 10 s after it.
 //!   So it has to come more than 10 s before the end.
@@ -70,6 +71,8 @@ mod windows {
   const PAIRS_PORT: u16 = 7;
   /// A packet that is not here by then waits for the next one.
   const LATE: Duration = Duration::from_millis(50);
+  /// What takes longer came because the driver was woken, or the machine is busy.
+  const WOKEN: Duration = Duration::from_millis(4);
   /// How long the address and the route are watched after a new session.
   const WATCHED: Duration = Duration::from_secs(10);
   const MTU: u32 = 1400;
@@ -176,6 +179,7 @@ mod windows {
           }
           tokio::task::yield_now().await;
         }
+        () = device.unwoken() => device.wake()?,
         () = &mut new_session, if restart.is_some() => {
           restart = None;
           let before = left()?;
@@ -206,9 +210,18 @@ mod windows {
       );
     }
     if let Some(pairs) = pairs {
-      let Pairs { sent, whole, late } = pairs.join().expect("the pairs panicked")?;
+      let Pairs {
+        sent,
+        whole,
+        woken,
+        longest,
+        late,
+      } = pairs.join().expect("the pairs panicked")?;
       println!(
-        "The pairs: {whole} of {sent} came whole, and {late} packets came later than {} ms",
+        "The pairs: {whole} of {sent} came whole, {woken} of them after {} ms or more (the slowest after {} ms), \
+         and {late} packets came later than {} ms",
+        WOKEN.as_millis(),
+        longest.as_millis(),
         LATE.as_millis()
       );
     }
@@ -239,6 +252,9 @@ mod windows {
   struct Pairs {
     sent: u32,
     whole: u32,
+    /// Of the whole ones.
+    woken: u32,
+    longest: Duration,
     late: u32,
   }
 
@@ -255,6 +271,7 @@ mod windows {
         break;
       }
       pairs.sent += 1;
+      let start = Instant::now();
       let (mut copies, mut buffer) = (0, [0; 4]);
       while copies < 2 && socket.recv(&mut buffer).is_ok() {
         if buffer == number {
@@ -263,7 +280,12 @@ mod windows {
           pairs.late += 1;
         }
       }
-      pairs.whole += u32::from(copies == 2);
+      if copies == 2 {
+        let took = start.elapsed();
+        pairs.whole += 1;
+        pairs.woken += u32::from(took >= WOKEN);
+        pairs.longest = pairs.longest.max(took);
+      }
     }
     Ok(pairs)
   }

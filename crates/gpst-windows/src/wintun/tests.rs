@@ -143,6 +143,66 @@ fn a_full_ring_takes_a_packet_later_and_one_of_a_wrong_length_never() {
   assert_eq!(fake.takes(), [b"third"]);
 }
 
+/// Writes `packet` and waits until the driver has to be woken.
+async fn write_and_wait(device: &mut Device, packet: &[u8]) {
+  assert!(device.write(packet).unwrap());
+  timeout(LONG, device.unwoken()).await.expect("it is not woken");
+}
+
+#[test]
+fn the_driver_is_woken_once_after_the_last_packet() {
+  block_on(async {
+    let (mut device, fake) = Fake::device();
+    assert!(timeout(SHORT, device.unwoken()).await.is_err(), "nothing was written");
+    for number in 0..100u8 {
+      assert!(device.write(&[number]).unwrap());
+    }
+    let last = Instant::now();
+    fake.takes();
+    fake.misses_the_next();
+    write_and_wait(&mut device, b"last").await;
+    assert!(last.elapsed() >= WAKE_AFTER);
+    assert!(fake.takes().is_empty(), "it is missed");
+    device.wake().unwrap();
+    assert_eq!(fake.takes(), [&b"last"[..], &WAKE]);
+    assert!(
+      timeout(SHORT, device.unwoken()).await.is_err(),
+      "it goes on without end"
+    );
+  });
+}
+
+#[test]
+fn a_full_ring_is_no_end_of_the_waking() {
+  block_on(async {
+    let (mut device, fake) = Fake::device();
+    fake.has_room(1);
+    write_and_wait(&mut device, b"packet").await;
+    device.wake().unwrap();
+    // Not at once, and again when there is room.
+    let failed = Instant::now();
+    timeout(LONG, device.unwoken()).await.unwrap();
+    assert!(failed.elapsed() >= WAKE_AFTER / 2);
+    assert_eq!(fake.takes(), [b"packet"]);
+    device.wake().unwrap();
+    assert_eq!(fake.takes(), [WAKE]);
+  });
+}
+
+/// The driver looks at the first four bits and the length only, and the system
+/// at the sum before anything else in it.
+#[test]
+fn what_wakes_the_driver_is_a_packet_that_the_system_drops() {
+  assert!(WAKE.len() >= 20 && WAKE[0] >> 4 == 4);
+  assert_eq!(usize::from(u16::from_be_bytes([WAKE[2], WAKE[3]])), WAKE.len());
+  let words = WAKE
+    .as_chunks()
+    .0
+    .iter()
+    .map(|pair| u32::from(u16::from_be_bytes(*pair)));
+  assert_ne!(words.sum::<u32>(), 0xffff);
+}
+
 #[test]
 fn an_adapter_that_goes_wakes_who_waits_and_is_gone() {
   block_on(async {

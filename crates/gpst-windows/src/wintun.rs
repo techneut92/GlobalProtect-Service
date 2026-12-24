@@ -25,6 +25,7 @@ use std::{
   cell::Cell,
   ffi::{CStr, OsStr, c_void},
   fs::{File, OpenOptions},
+  future::pending,
   io::{self, Read as _},
   mem::transmute_copy,
   os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
@@ -38,7 +39,7 @@ use std::{
 
 use log::{Level, info, log, warn};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::sleep};
 use windows_sys::{
   Win32::{
     Devices::DeviceAndDriverInstallation::{CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_NO_SUCH_DEVNODE},
@@ -87,6 +88,15 @@ const PACKET_MAX: u32 = 0xffff;
 const RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// How long an adapter is waited for whose process has ended.
 const LEAVES: Duration = Duration::from_secs(5);
+/// When the driver is woken after the last packet, see [`Device::wake`].
+const WAKE_AFTER: Duration = Duration::from_millis(5);
+/// The header of an IPv4 packet with a wrong checksum. The system drops it without
+/// an answer (RFC 1122, 3.2.1.2).
+///
+/// One byte would wake the driver too. But for what is no IP packet it takes no
+/// other packet until the system gave back all before it, and the system can keep
+/// some for long, such as a fragment that waits for the others.
+const WAKE: [u8; 20] = [0x45, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// An adapter, or a session on one.
 type Handle = *mut c_void;
@@ -469,6 +479,8 @@ pub struct Device {
   adapter: Adapter,
   /// When the ring was found damaged for the last time.
   restarted: Option<Instant>,
+  /// When the last packet was written, until the driver was woken after it.
+  written: Option<Instant>,
 }
 
 impl Device {
@@ -489,6 +501,7 @@ impl Device {
       session: Some(Session::start(&adapter)?),
       adapter,
       restarted: None,
+      written: None,
     })
   }
 
@@ -569,7 +582,29 @@ impl Device {
       room.copy_from_nonoverlapping(packet.as_ptr(), packet.len());
       (session.wintun.send)(session.handle, room);
     }
+    self.written = Some(Instant::now());
     Ok(true)
+  }
+
+  /// Waits until [`wake`](Self::wake) is due, or for ever.
+  pub async fn unwoken(&self) {
+    match self.written {
+      Some(at) => sleep(WAKE_AFTER.saturating_sub(at.elapsed())).await,
+      None => pending().await,
+    }
+  }
+
+  /// Wakes the driver, a moment after the last packet.
+  ///
+  /// `WintunSendPacket` of 0.14.1 can miss that the driver goes to sleep at the
+  /// same moment, and the packet then waits for the next one. By now that sleep
+  /// can be seen, so this one wakes the driver. When it goes to sleep only now, it
+  /// has seen every packet before this one, and nothing but this one can wait.
+  pub fn wake(&mut self) -> io::Result<()> {
+    let woken = self.write(&WAKE)?;
+    // Without room it is worth another try a little later.
+    self.written = (!woken).then(Instant::now);
+    Ok(())
   }
 
   fn session(&self) -> io::Result<&Session> {

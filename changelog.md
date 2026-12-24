@@ -13,7 +13,8 @@
   The DNS settings are worked out, but nothing sets them yet.
 - **A tunnel adapter for Windows,** with the signed `wintun.dll` of wintun.net,
   version 0.14.1. The file is not part of this repository and has to lie beside
-  the program. No other version of it is loaded. The tunnel ends when somebody
+  the program. No other version of it is loaded. A packet that this version
+  leaves waiting now and then comes a moment later. The tunnel ends when somebody
   disables or removes the adapter. **Other programs that use Wintun** can lose
   their adapter to this file: it removes those that old versions made and those
   that are disabled, and replaces an older driver.

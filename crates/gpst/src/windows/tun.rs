@@ -136,9 +136,11 @@ impl Tun {
     Ok(())
   }
 
-  /// Waits until [`flush`](Self::flush) is worth a try.
+  /// Waits until [`flush`](Self::flush) is worth a call.
   pub async fn room(&self) {
     match &self.device {
+      // Its driver can have missed the last packet.
+      Device::Adapter { adapter, .. } if self.queue.is_empty() => adapter.unwoken().await,
       _ if self.queue.is_empty() => pending().await,
       Device::Socket { socket, .. } if !self.no_buffers => drop(socket.writable().await),
       // Nothing tells that there is room again.
@@ -147,6 +149,11 @@ impl Tun {
   }
 
   pub fn flush(&mut self) -> io::Result<()> {
+    if let Device::Adapter { adapter, .. } = &mut self.device
+      && self.queue.is_empty()
+    {
+      return adapter.wake();
+    }
     while let Some(packet) = self.queue.pop_front() {
       if !self.put(&packet)? {
         self.queue.push_front(packet);
@@ -250,7 +257,20 @@ mod tests {
       }
       let seen: Vec<_> = seen.concat();
       assert_eq!(seen, (0..2 + QUEUE as u8).collect::<Vec<_>>());
-      // Nothing waits, so nobody looks for room.
+    });
+  }
+
+  #[test]
+  fn a_packet_that_the_driver_of_an_adapter_misses_comes_soon_and_then_nothing_is_left_to_do() {
+    block_on(async {
+      let (mut tun, driver) = adapter();
+      driver.misses_the_next();
+      tun.write(Packet::new(b"packet")).unwrap();
+      assert!(driver.takes().is_empty());
+      tun.room().await;
+      tun.flush().unwrap();
+      let seen = driver.takes();
+      assert_eq!((seen.len(), seen[0].as_slice()), (2, &b"packet"[..]));
       let room = tokio::time::timeout(Duration::from_millis(50), tun.room());
       assert!(room.await.is_err());
     });

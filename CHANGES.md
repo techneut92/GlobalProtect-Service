@@ -1422,6 +1422,8 @@ on openconnect is refused, and nothing goes past the proxy:
   which lies beside the program and not in the repository, and
   `examples/adapter.rs` tries it alone. It also counts the packets that Wintun
   leaves waiting, and says whether address and route outlive a new session.
+  That version of Wintun can miss the last of some packets, so its driver is woken
+  a moment later, with a packet that the system drops.
   The file that is loaded is the one whose hash was checked, also when a link in
   its path changes. The top of `wintun.rs` says what that DLL does to adapters
   and drivers of other programs that use Wintun.
