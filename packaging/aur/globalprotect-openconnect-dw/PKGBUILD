@@ -8,7 +8,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/techneut92/GlobalProtect-Service"
 license=('GPL-3.0-only' 'MIT' 'GPL-2.0-or-later')
 
-makedepends=('git' 'make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
+makedepends=('git' 'make' 'pkg-config' 'cargo')
 depends=('iproute2' 'opensc' 'pcsclite' 'polkit' 'dbus' 'libsecret' 'openssl')
 optdepends=('xdg-utils: open the default browser for the sign-in')
 
@@ -21,13 +21,11 @@ source=("${pkgname}::git+https://github.com/techneut92/GlobalProtect-Service.git
 
 sha256sums=('SKIP')
 
-# GCC LTO objects of the bundled C libraries cannot be linked by rustc.
+# GCC LTO objects of the C code in ring cannot be linked by rustc.
 options=('!lto' '!strip')
 
 prepare() {
   cd "${pkgname}"
-  git submodule update --init --recursive
-
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 

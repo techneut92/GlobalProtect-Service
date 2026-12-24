@@ -22,7 +22,7 @@ run() {
     fi
     sleep $((try * 15))
   done
-  docker run --rm -e LIBXML2_STATIC=1 -v "$dir:/workspace" "$@"
+  docker run --rm -v "$dir:/workspace" "$@"
 }
 
 # The end of the builds that run as root: the packages, owned as the tarball.

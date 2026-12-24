@@ -4,21 +4,9 @@ Priority: optional
 Maintainer: Dylan Westra <dylanwestra@gmail.com>
 Standards-Version: 4.1.4
 Build-Depends: debhelper (>= 9),
-  autoconf,
-  automake,
-  autopoint,
-  libtool,
-  patch,
   pkg-config,
   make (>= 4),
   libssl-dev,
-  libxml2-dev,
-  zlib1g-dev,
-  liblz4-dev,
-  libgnutls28-dev,
-  libp11-kit-dev,
-  nettle-dev,
-  libgmp-dev,
   rust-@RUST_VERSION@-all | rust-all
 Homepage: https://github.com/techneut92/GlobalProtect-Service
 

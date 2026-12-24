@@ -57,16 +57,10 @@ jobs:
       - name: Install build tools
         run: |
           pacman -Syu --noconfirm --needed \
-            autoconf \
-            automake \
             cargo \
-            file \
-            gettext \
             git \
-            libtool \
             make \
             namcap \
-            patch \
             pkgconf
 
       - name: Save committed .SRCINFO
