@@ -32,6 +32,7 @@ uzers.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 gpst-windows = { path = "../../crates/gpst-windows" }
+hip-report = { path = "../../crates/hip-report" }
 # The frames of the pipe, which can hold secrets.
 serde_json = { workspace = true, features = ["raw_value"] }
 zeroize = "1"

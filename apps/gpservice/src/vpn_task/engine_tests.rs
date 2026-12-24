@@ -647,8 +647,13 @@ impl Told {
       _ => panic!("not the token's"),
     });
     assert_eq!(token, self.token);
-    let hip = mapped.hip.as_ref().map(|hip| (hip.program.as_path(), hip.uid));
-    assert_eq!(hip, wrapper.map(|wrapper| (Path::new(wrapper), 4242)));
+    #[cfg(unix)]
+    {
+      let hip = mapped.hip.as_ref().map(|hip| (hip.program.as_path(), hip.uid));
+      assert_eq!(hip, wrapper.map(|wrapper| (Path::new(wrapper), 4242)));
+    }
+    #[cfg(windows)]
+    assert_eq!(mapped.hip.is_some(), wrapper.is_some());
     assert_eq!(mapped.hip_interval, Duration::ZERO, "the hour of openconnect");
     let timeout = self.reconnect_timeout.unwrap_or(300);
     assert_eq!(mapped.reconnect_timeout, Duration::from_secs(timeout.into()));
@@ -1877,9 +1882,11 @@ pub(crate) fn with_programs(spec: &mut Spec, directory: &Path, [for_script, for_
   });
 }
 
-/// The engine runs no program on Windows.
+/// The engine runs no program on Windows, and gets a report that says nothing.
 #[cfg(windows)]
-pub(crate) fn with_programs(_spec: &mut Spec, _directory: &Path, _lines: [&str; 2]) {}
+pub(crate) fn with_programs(spec: &mut Spec, _directory: &Path, _lines: [&str; 2]) {
+  spec.hip = Some(Arc::new(|_: &[String]| Ok(b"<hip-report></hip-report>".to_vec())));
+}
 
 /// The service's own path, on a runtime with threads as its main one: the
 /// attempt runs on a worker, the engine with its programs on the thread that
@@ -1903,9 +1910,7 @@ fn the_service_runs_the_native_engine_on_a_thread_of_its_own() {
     let rig = native_rig(Arc::clone(&native) as _);
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
-    if cfg!(unix) {
-      until("no HIP report", || gateway.records().count(RequestKind::HipReport) == 1).await;
-    }
+    until("no HIP report", || gateway.records().count(RequestKind::HipReport) == 1).await;
     until("not over ESP", || connected(&rig).transport == TunnelTransport::Esp).await;
     let info = connected(&rig);
     assert_eq!(info.tunnel.gateway_ip, "127.0.0.1");

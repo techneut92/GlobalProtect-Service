@@ -1537,6 +1537,8 @@ on openconnect is refused, and nothing goes past the proxy:
   (new) finds the adapter of another VPN that is up, by its type and by the names
   of two drivers, and then the service does not connect. A test with a
   real adapter runs only when it is asked for (`tests/console.rs`).
+- **`apps/gpservice`, on Windows:** the engine gets the HIP report of
+  `crates/hip-report` from this process, and no program runs for it (`native.rs`).
 
 ### Third-party components
 

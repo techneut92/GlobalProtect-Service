@@ -262,10 +262,8 @@ fn the_proxy_reaches_the_sign_in_and_the_tunnel() {
         info.tunnel.gateway_ip, "127.0.0.2",
         "the proxy stays outside the tunnel"
       );
-      if cfg!(unix) {
-        let reports = || gateway.records().count(RequestKind::HipReport) == 1;
-        wait_until(reports, "no HIP report");
-      }
+      let reports = || gateway.records().count(RequestKind::HipReport) == 1;
+      wait_until(reports, "no HIP report");
       assert_eq!(connected("connected").await.transport, TunnelTransport::Tls);
 
       joined.resumer.resume().await;

@@ -1,6 +1,7 @@
 //! The native engine as a [`Link`] (design 4.1): what a [`TunnelSpec`] is for
 //! gpst, and a [`Tunnel`] behind gpservice's trait.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,9 @@ use openconnect::{csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
 
 use crate::failure::to_use_openconnect;
-use crate::guard::{self, Credential, Vetted};
+#[cfg(unix)]
+use crate::guard::Vetted;
+use crate::guard::{self, Credential};
 #[cfg(windows)]
 use crate::network::TunnelNetwork;
 use crate::vpn_task::{Link, OnConnected, Openconnect, TunnelSpec, scoped_dns_domains};
@@ -178,6 +181,7 @@ fn ip_family(family: u8) -> Result<IpFamily, String> {
   }
 }
 
+#[cfg(unix)]
 fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
   if !spec.hip {
     return Ok(None);
@@ -201,10 +205,14 @@ fn wrapper(vetted: &Vetted) -> Result<PathBuf, String> {
   Ok(wrapper.into())
 }
 
-/// The engine sends no report on Windows yet, and runs no program for one.
+/// The report comes from this process. A program for it is not run on Windows.
 #[cfg(windows)]
-fn wrapper(_vetted: &Vetted) -> Result<PathBuf, String> {
-  Ok(PathBuf::new())
+fn hip(spec: &TunnelSpec) -> Result<Option<HipWrapper>, String> {
+  let report: HipWrapper = Arc::new(|options: &[String]| {
+    let report = hip_report::report_for(options).map_err(|err| err.to_string())?;
+    Ok(report.into_bytes())
+  });
+  Ok(spec.hip.then_some(report))
 }
 
 /// The certificate with its key, both on a token or both from files. Without

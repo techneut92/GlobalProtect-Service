@@ -1102,6 +1102,7 @@ dependencies = [
  "gpapi",
  "gpst",
  "gpst-windows",
+ "hip-report",
  "libc",
  "log",
  "openconnect",
