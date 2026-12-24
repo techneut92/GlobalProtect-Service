@@ -14,10 +14,10 @@
 use std::{
   cell::Cell,
   ffi::{CStr, OsStr, c_void},
-  fs::OpenOptions,
+  fs::{File, OpenOptions},
   io::{self, Read as _},
   mem::{transmute_copy, zeroed},
-  os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+  os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
   path::Path,
   ptr::null_mut,
   slice,
@@ -39,7 +39,7 @@ use windows_sys::{
       IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid, GetIfEntry2, MIB_IF_ROW2},
       Ndis::{IfOperStatusNotPresent, NET_LUID_LH},
     },
-    Storage::FileSystem::FILE_SHARE_READ,
+    Storage::FileSystem::{FILE_SHARE_READ, GetFinalPathNameByHandleW, VOLUME_NAME_DOS},
     System::{
       LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
       Threading::{INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEINWAITTHREAD},
@@ -111,7 +111,7 @@ impl Wintun {
   #[expect(unsafe_code, reason = "loads a DLL")]
   fn load(path: &Path) -> io::Result<Wintun> {
     let failed = |error| told(&format!("Cannot load {}", path.display()), &error);
-    // While it is open here nobody can change it.
+    // While it is open here nobody can change or move it.
     let mut file = OpenOptions::new()
       .read(true)
       .share_mode(FILE_SHARE_READ)
@@ -123,9 +123,11 @@ impl Wintun {
       let other = "it is not the DLL of Wintun 0.14.1 for x64";
       return Err(failed(io::Error::new(io::ErrorKind::InvalidData, other)));
     }
+    // A link in `path` can lead to another file by now.
+    let place = place(&file).map_err(failed)?;
     let search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
     // SAFETY: a path that ends with a zero, of a file whose code we know.
-    let module = unsafe { LoadLibraryExW(wide(path).as_ptr(), null_mut(), search) };
+    let module = unsafe { LoadLibraryExW(place.as_ptr(), null_mut(), search) };
     if module.is_null() {
       return Err(failed(io::Error::last_os_error()));
     }
@@ -148,6 +150,20 @@ impl Wintun {
       (wintun.set_logger)(Some(logged));
       Ok(wintun)
     }
+  }
+}
+
+/// The path of the open `file` without a link in it. It ends with a zero.
+#[expect(unsafe_code, reason = "asks the system")]
+fn place(file: &File) -> io::Result<Vec<u16>> {
+  // No path of Windows is longer.
+  const LONGEST: u32 = 0x8000;
+  let mut path = vec![0; LONGEST as usize];
+  // SAFETY: an open file, and room for as many characters as it says.
+  match unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), LONGEST, VOLUME_NAME_DOS) } {
+    0 => Err(io::Error::last_os_error()),
+    LONGEST.. => Err(io::ErrorKind::InvalidFilename.into()),
+    _ => Ok(path),
   }
 }
 

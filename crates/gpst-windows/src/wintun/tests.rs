@@ -1,5 +1,7 @@
 use std::{
+  fs,
   pin::pin,
+  process::{self, Command},
   task::{Context, Poll, Waker},
 };
 
@@ -230,6 +232,30 @@ fn only_the_dll_that_we_know_is_loaded() {
   let error = Wintun::load(&missing).err().unwrap();
   assert_eq!(error.kind(), io::ErrorKind::NotFound);
   assert!(error.to_string().contains("no such file.dll"), "{error}");
+}
+
+#[test]
+fn what_is_loaded_is_the_file_that_was_read_wherever_a_link_leads() {
+  let folder = std::env::temp_dir().join(format!("gpst-windows-{}", process::id()));
+  for name in ["ours", "other"] {
+    fs::create_dir_all(folder.join(name)).unwrap();
+    fs::write(folder.join(name).join("file"), name).unwrap();
+  }
+  let link = folder.join("link");
+  let lead_to = |name| {
+    let mut command = Command::new("cmd");
+    let made = command.args(["/C", "mklink", "/J"]).args([&link, &folder.join(name)]);
+    assert!(made.output().unwrap().status.success());
+  };
+  lead_to("ours");
+  let file = File::open(link.join("file")).unwrap();
+  fs::remove_dir(&link).unwrap();
+  lead_to("other");
+  let place = String::from_utf16(place(&file).unwrap().split(|unit| *unit == 0).next().unwrap()).unwrap();
+  assert_eq!(fs::read(&place).unwrap(), b"ours", "{place}");
+  assert_eq!(fs::read(link.join("file")).unwrap(), b"other");
+  fs::remove_dir(&link).unwrap();
+  fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Loading it changes nothing on the system.
