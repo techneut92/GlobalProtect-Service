@@ -99,7 +99,7 @@ fn env(gateway: &str) -> Env {
 }
 
 /// The same without exclusions, for a gateway that needs no route.
-fn simple() -> Env {
+pub fn simple() -> Env {
   let mut env = env("127.0.0.1");
   env.retain(|(name, _)| !name.starts_with("CISCO_SPLIT_EXC"));
   env
@@ -264,7 +264,7 @@ fn an_address_that_another_adapter_has_ends_the_start() {
 }
 
 /// Adapters of Wintun, as few calls as these tests need.
-mod device {
+pub mod device {
   use std::{
     ffi::{CStr, c_void},
     io,

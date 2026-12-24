@@ -210,6 +210,10 @@ fn ends_well(mut child: Child, limit: Duration) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod owner;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
   use super::*;

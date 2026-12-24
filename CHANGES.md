@@ -1417,8 +1417,9 @@ on openconnect is refused, and nothing goes past the proxy:
   then the DNS settings (`net/dns.rs`), and takes them back. The rules for names
   lie in volatile keys of the registry with fixed names, so that a restart, the
   next start or an uninstaller removes them. There are none where a policy makes
-  Windows ignore them. `journal.rs` names the routes outside the tunnel in a file
-  before they are made, so that the next start can take back what a process that
+  Windows ignore them. The tests that change the DNS wait for the owner of a
+  machine. `journal.rs` names the routes outside the tunnel in a file before they
+  are made, so that the next start can take back what a process that
   died left. After a change of network an old one goes only when the one in its
   place is there. When IPv6 fails on the adapter, its exclusions are not made
   either. A test can only change 198.18.0.0/15, on an adapter with a fixed name.
