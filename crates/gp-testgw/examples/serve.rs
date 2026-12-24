@@ -4,6 +4,7 @@
 //! `serve [--for <seconds>] [--to <file>] [--suite <name>|none] [--sign-in]`
 //! `[--route <network>] [--rekey <seconds>] [--esp-for <seconds>]`
 //! `[--silent <from>-<until>] [--cut <seconds>] [--session-for <seconds>]`
+//! `[--hip <file>]`
 //!
 //! The first lines are `port=`, `udp_port=`, `pin=` and `cookie=`, on standard
 //! output, or alone in the file, which is there only when it is whole. What
@@ -15,6 +16,7 @@
 //!
 //! - `--suite none` gives no ESP, so the tunnel goes over HTTPS.
 //! - `--sign-in` takes any name and password, once.
+//! - `--hip` asks for a HIP report and keeps the body of the last one in the file.
 //! - `--rekey` is the time between two rekeys of a client that renews its keys at
 //!   the interval of the gateway. By default the client does not.
 //! - `--esp-for` is how long the gateway takes ESP after each configuration. ESP
@@ -40,7 +42,9 @@ use std::{
   time::Duration,
 };
 
-use gp_testgw::{At, Carrier, ConfigTemplate, Fault, Gateway, Setup, Suite, certs::pin, proxy::is_proxy_variable};
+use gp_testgw::{
+  At, Carrier, ConfigTemplate, Fault, Gateway, RequestKind, Setup, Suite, certs::pin, proxy::is_proxy_variable,
+};
 
 /// As a sign-in gives it. The gateway takes any.
 const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&portal=gp-testgw&user=jdoe&computer=host";
@@ -52,6 +56,7 @@ struct Options {
   setup: Setup,
   time: Duration,
   to: Option<PathBuf>,
+  hip: Option<PathBuf>,
 }
 
 fn seconds(text: &str) -> Result<Duration, String> {
@@ -78,7 +83,7 @@ fn options(mut given: impl Iterator<Item = String>) -> Result<Options, String> {
     packets_kept: Some(PACKETS_KEPT),
     ..Setup::default().config(|_| ConfigTemplate::on_an_adapter())
   };
-  let (mut time, mut to, mut routes) = (Duration::from_secs(600), None, Vec::new());
+  let (mut time, mut to, mut hip, mut routes) = (Duration::from_secs(600), None, None, Vec::new());
   while let Some(name) = given.next() {
     let mut value = || given.next().ok_or_else(|| format!("{name} needs a value"));
     match name.as_str() {
@@ -86,6 +91,10 @@ fn options(mut given: impl Iterator<Item = String>) -> Result<Options, String> {
       "--to" => to = Some(value()?.into()),
       "--suite" => setup.esp = suite(&value()?)?,
       "--sign-in" => setup = setup.sign_in(),
+      "--hip" => {
+        hip = Some(value()?.into());
+        setup = setup.fault(Fault::HipReportNeeded);
+      }
       "--route" => routes.push(value()?),
       "--rekey" => {
         let every = seconds(&value()?)?;
@@ -127,7 +136,7 @@ fn options(mut given: impl Iterator<Item = String>) -> Result<Options, String> {
   if !routes.is_empty() {
     setup.config.access_routes = routes;
   }
-  Ok(Options { setup, time, to })
+  Ok(Options { setup, time, to, hip })
 }
 
 /// Whether `text` is a network in 198.18.0.0/15, without bits behind its prefix.
@@ -241,6 +250,15 @@ fn run(options: Options) -> io::Result<()> {
     }
   }
   let records = gateway.stop();
+  let mut requests = records
+    .connections
+    .iter()
+    .flat_map(|connection| &connection.requests)
+    .rev();
+  let report = requests.find(|request| request.kind == RequestKind::HipReport);
+  if let (Some(path), Some(report)) = (&options.hip, report) {
+    fs::write(path, &report.http.body)?;
+  }
   eprintln!(
     "{} packets came and {} went. ESP that was not taken: {:?}",
     records.forgotten_arrivals + records.arrivals.len(),
