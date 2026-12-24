@@ -430,6 +430,13 @@ fn process_of(pipe: &NamedPipeClient) -> u32 {
   id
 }
 
+/// A tunnel that a ping goes through.
+async fn connect(pipe: &mut NamedPipeClient, gateway: &Gateway) {
+  let states = attempt(pipe, sign_in(gateway)).await;
+  assert_eq!(kind(&states), "connected", "{states:#?}");
+  assert!(windows("ping", &["-n", "2", "198.18.0.9"]).contains("TTL="));
+}
+
 /// A program of Windows, which has to succeed.
 fn windows(program: &str, args: &[&str]) -> String {
   let output = Command::new(program).args(args).output().unwrap();
@@ -448,8 +455,8 @@ async fn until_the_address_is_gone() {
 }
 
 /// The whole life of the installed service, under its names for tests: installed,
-/// updated while it runs, killed under a tunnel, stopped under a tunnel, removed.
-/// It needs an administrator and `wintun.dll` beside gpservice.exe.
+/// updated while it runs, left by its client, killed and stopped under a tunnel,
+/// removed. It needs an administrator and `wintun.dll` beside gpservice.exe.
 #[tokio::test]
 #[ignore = "installs a service and makes an adapter"]
 async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
@@ -462,28 +469,34 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
   installed.run("install");
   let (mut pipe, second) = app().await;
   assert_ne!(first, second);
-  let (one, other) = (gateway(), gateway());
-  let states = attempt(&mut pipe, sign_in(&one)).await;
-  assert_eq!(kind(&states), "connected", "{states:#?}");
-  assert!(windows("ping", &["-n", "2", "198.18.0.9"]).contains("TTL="));
+  let gateways = [gateway(), gateway(), gateway()];
+  let logouts = |of: usize| gateways[of].records().count(RequestKind::Logout);
+  connect(&mut pipe, &gateways[0]).await;
 
+  // Windows does this when the app is killed or the user signs out.
+  drop(pipe);
+  until_the_address_is_gone().await;
+  assert!(logouts(0) >= 1, "it did not log out when the app was gone");
+
+  let (mut pipe, _) = app().await;
+  connect(&mut pipe, &gateways[1]).await;
   windows("taskkill", &["/F", "/PID", &second.to_string()]);
   let killed = Instant::now();
   until_the_address_is_gone().await;
   let (mut pipe, third) = app().await;
   println!("after the kill it was back in {:?}", killed.elapsed());
   assert_ne!(second, third);
-  let states = attempt(&mut pipe, sign_in(&other)).await;
-  assert_eq!(kind(&states), "connected", "{states:#?}");
-  assert!(windows("ping", &["-n", "2", "198.18.0.9"]).contains("TTL="));
 
   // As the installer does it.
+  connect(&mut pipe, &gateways[2]).await;
+  let asked = Instant::now();
   windows("net", &["stop", SERVICE]);
+  println!("it stopped in {:?}", asked.elapsed());
   let mut states = Vec::new();
   while !ended(&states) {
     states.push(read(&mut pipe).await["data"].take());
   }
-  assert!(other.records().count(RequestKind::Logout) >= 1, "it did not log out");
+  assert!(logouts(2) >= 1, "it did not log out when it stopped");
   until_the_address_is_gone().await;
   windows("net", &["start", SERVICE]);
   app().await;
