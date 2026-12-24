@@ -6,7 +6,7 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -36,6 +36,11 @@ use crate::attempt::fake;
 use crate::client_identity::RefusedPin;
 use crate::guard;
 use crate::proxy::fake::{chosen, options};
+#[cfg(windows)]
+use {
+  crate::network::fake::FakeNetwork,
+  gpst::{ScriptReason, ScriptStatus},
+};
 #[cfg(unix)]
 use {
   crate::{
@@ -55,6 +60,22 @@ const COOKIE: &str = "authcookie=0123456789abcdef0123456789abcdef&persistent-coo
 const EKEYREJECTED: i32 = 129;
 /// Longer than anything here takes, on a busy machine too.
 const LONG: Duration = Duration::from_secs(30);
+
+/// The builder of the service.
+fn builder() -> native::Builder {
+  #[cfg(unix)]
+  return native::Builder::default();
+  #[cfg(windows)]
+  native::Builder::new(TunnelNetwork::fake(Arc::<FakeNetwork>::default(), || None))
+}
+
+fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
+  native::gpst_spec(
+    spec,
+    #[cfg(windows)]
+    &TunnelNetwork::fake(Arc::<FakeNetwork>::default(), || None),
+  )
+}
 
 /// Builds native tunnels to `gateway`, whatever gateway their spec names,
 /// with `change`, and counts them.
@@ -109,7 +130,7 @@ impl Native {
       hooks
     };
     Arc::new(Native {
-      builder: native::Builder::injected(Box::new(inject)),
+      builder: builder().injected(Box::new(inject)),
       built,
       refused_pin: Mutex::default(),
     })
@@ -646,7 +667,14 @@ impl Told {
     else {
       panic!("no tun device");
     };
+    #[cfg(unix)]
     assert_eq!((interface, mapped_script.as_path()), (None, Path::new(script)));
+    #[cfg(windows)]
+    {
+      let ran = mapped_script.run(ScriptReason::PreInit, &Vec::new());
+      let expected = (Some("tun0"), "", ScriptStatus::Exited(0));
+      assert_eq!((interface.as_deref(), script, ran), expected);
+    }
     assert_eq!(dns_domains.as_deref(), self.dns_domains.1);
   }
 }
@@ -746,7 +774,7 @@ fn the_spec_reaches_the_chosen_engine() {
     let spec = told.spec();
     #[cfg(unix)]
     assert!(vpn_builder(&spec) == told.for_openconnect(), "{name}");
-    match (native::gpst_spec(&spec), told.programs()) {
+    match (gpst_spec(&spec), told.programs()) {
       (Ok(mapped), Ok(programs)) => told.check_native(mapped, programs),
       (mapped, programs) => assert_eq!(mapped.err().as_deref(), programs.err(), "{name}"),
     }
@@ -771,7 +799,7 @@ fn a_proxy_reaches_the_native_engine_and_is_an_error_for_openconnect() {
     proxy: Some(chosen(&login)),
     ..spec()
   };
-  let mapped = native::gpst_spec(&through).unwrap();
+  let mapped = gpst_spec(&through).unwrap();
   let proxy = mapped.proxy.unwrap();
   assert_eq!(proxy.to_string(), "socks5://proxy.example.com:1080");
   let given = proxy.login().map(|login| (login.username(), login.password()));
@@ -784,7 +812,7 @@ fn a_proxy_reaches_the_native_engine_and_is_an_error_for_openconnect() {
     assert!(Library.build(&without).is_ok());
   }
 
-  let mapped = native::gpst_spec(&without).unwrap();
+  let mapped = gpst_spec(&without).unwrap();
   assert_eq!((mapped.proxy, mapped.advice), (None, TO_USE_OPENCONNECT));
 }
 
@@ -813,7 +841,7 @@ fn a_spec_that_no_engine_can_take_is_refused() {
     os: Some("beos".into()),
     ..spec()
   };
-  assert!(native::gpst_spec(&os).is_err());
+  assert!(gpst_spec(&os).is_err());
 }
 
 /// The PIN of a URI goes first, else the key password.
@@ -825,7 +853,7 @@ fn the_client_certificate_reaches_the_native_engine_with_its_user() {
     spec.vetted.certificate = certificate;
     spec.vetted.sslkey = sslkey;
     spec.key_password = password.map(Secret::new);
-    native::gpst_spec(&spec).map(|spec| spec.client_cert)
+    gpst_spec(&spec).map(|spec| spec.client_cert)
   };
   let uri = "pkcs11:token=card;object=me";
   let with_pin = "pkcs11:token=card;object=me?pin-value=1234";
@@ -1881,6 +1909,7 @@ fn the_service_runs_the_native_engine_on_a_thread_of_its_own() {
     until("not over ESP", || connected(&rig).transport == TunnelTransport::Esp).await;
     let info = connected(&rig);
     assert_eq!(info.tunnel.gateway_ip, "127.0.0.1");
+    #[cfg(unix)]
     assert_eq!(rig.host.noted("capture 127.0.0.1"), 1, "{:?}", rig.host.log());
 
     rig.resumer.resume().await;
@@ -2066,5 +2095,5 @@ fn statistics_of_the_native_engine_answer_at_once() {
 /// device.
 #[test]
 fn no_test_opens_dev_net_tun() {
-  assert!(native::Builder::default().build(&spec()).is_err());
+  assert!(builder().build(&spec()).is_err());
 }

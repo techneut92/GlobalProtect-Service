@@ -1456,9 +1456,8 @@ on openconnect is refused, and nothing goes past the proxy:
   Windows without these, without D-Bus and with protocol 6 only
   (`gpservice --protocol` prints `6 6`), but nothing can call it there yet. It
   refuses a request that names a vpnc-script or the engine openconnect there
-  (`windows/files.rs`, new), and changes no route and no DNS
-  (`windows/gateway_pin.rs`, new). `windows/identity.rs` (new) tells which user
-  is at the other end of a named pipe, and refuses one that hides it.
+  (`windows/files.rs`, new). `windows/identity.rs` (new) tells which user is at
+  the other end of a named pipe, and refuses one that hides it.
 - **`apps/gpclient`:** builds on Windows with one command, `hip`
   (`src/windows`), which prints the report of the machine. The template of the
   report for other systems, whose Windows part is made up, is not in a build for
@@ -1510,9 +1509,8 @@ on openconnect is refused, and nothing goes past the proxy:
   when its client does not read. A client that is behind gets the end of an
   attempt before the state of the next one, and one that said nothing yet does not
   hold up the end of the service. The console refuses the name of the pipe of the
-  installed service, which does not exist yet. A tunnel ends in a failure after
-  the sign-in, since the engine has no device there. `zeroize` is a direct
-  dependency now.
+  installed service, which does not exist yet. `zeroize` is a direct dependency
+  now.
 
 ## 2026-12-24: The service on Windows gives each tunnel its network
 
@@ -1525,6 +1523,17 @@ on openconnect is refused, and nothing goes past the proxy:
   reason.
 - **`crates/gpst-windows`:** `wintun::check` looks at the DLL without loading it.
   `Machine::repair` tries again to take back what a tunnel left when none is up.
+- **`apps/gpservice`, on Windows:** `windows/network.rs` (new) is the network of
+  the tunnels, a `Machine` of `gpst-windows` with the name of its adapter. Who
+  starts the service chooses it before there is a pipe. A console gets one for
+  tests, on the adapter "GP Client Test" in 198.18.0.0/15, unless
+  `--real-network` says otherwise, and `--state` names the folder of its journal
+  (`cli.rs`). `windows/folder.rs` (new) makes the folders of the service in
+  `%ProgramData%\GP Client`, and refuses one that is a link, that somebody else
+  owns or that others can change. Before the engine reconnects after a wake-up,
+  the service gives the gateway its way outside the tunnel again, and without a
+  tunnel it takes back what one left (`vpn_task.rs`). The route that Linux keeps
+  for that is not there on Windows (`gateway_pin.rs`).
 
 ### Third-party components
 

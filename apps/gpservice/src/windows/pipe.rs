@@ -81,6 +81,29 @@ pub(crate) struct Server {
   free: NamedPipeServer,
 }
 
+/// The name of the pipe of a service in a console, which is another one than that
+/// of the installed service. The name of a file can have it too.
+pub(crate) struct ConsoleName(String);
+
+impl ConsoleName {
+  pub(crate) fn new(name: &str) -> anyhow::Result<Self> {
+    // Windows would read other characters as another name, such as a dot at the
+    // end, which it leaves out.
+    let plain = name
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    ensure!(
+      plain && !name.is_empty() && !name.ends_with('.'),
+      "the name of the pipe may have letters, digits, dots, dashes and underscores, and no dot at its end"
+    );
+    ensure!(
+      !name.eq_ignore_ascii_case(INSTALLED),
+      "{INSTALLED} is the pipe of the installed service: choose another name"
+    );
+    Ok(Self(name.to_owned()))
+  }
+}
+
 struct Shared {
   api: Api,
   identify: Identify,
@@ -96,24 +119,10 @@ struct Shared {
 }
 
 impl Server {
-  /// For a service in a console, whose pipe has another name than that of the
-  /// installed one.
-  pub(crate) fn in_console(name: &str, machine: Machine) -> anyhow::Result<Self> {
-    // Windows would read other characters as another name, such as a dot at the
-    // end, which it leaves out.
-    let plain = name
-      .bytes()
-      .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
-    ensure!(
-      plain && !name.is_empty() && !name.ends_with('.'),
-      "the name of the pipe may have letters, digits, dots, dashes and underscores, and no dot at its end"
-    );
-    ensure!(
-      !name.eq_ignore_ascii_case(INSTALLED),
-      "{INSTALLED} is the pipe of the installed service: choose another name"
-    );
+  /// For a service in a console.
+  pub(crate) fn in_console(ConsoleName(name): ConsoleName, machine: Machine) -> anyhow::Result<Self> {
     let api = Api::new(machine, Anchor::system());
-    Self::new(name, api, Box::new(identity::of_client)).map_err(|err| {
+    Self::new(&name, api, Box::new(identity::of_client)).map_err(|err| {
       anyhow::anyhow!("the service cannot make the pipe {name}, which another program may have already: {err}")
     })
   }

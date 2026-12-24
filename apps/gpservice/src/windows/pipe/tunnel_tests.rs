@@ -1,0 +1,295 @@
+//! The whole service over its pipe: the real sign-in, the real engine and
+//! gp-testgw on loopback. Only the adapter is not there: one end of a pair of
+//! sockets stands for it. The network is a fake, or the one for tests, which
+//! refuses these gateways before it makes a call.
+
+use std::path::Path;
+
+use gp_protocol::{AuthCredential, ConnectedInfo, Failure, Secret, TunnelTransport};
+use gp_testgw::device::{self, Device};
+use gp_testgw::scenario::DeviceKnobs;
+use gp_testgw::{At, ConfigTemplate, Fault, Gateway, RequestKind, Setup};
+use gpst::{Network as Tun, ScriptReason, ScriptStatus, Spec, TestHooks};
+
+use super::*;
+use crate::auth_flow::GatewayAuth;
+use crate::native;
+use crate::network::TunnelNetwork;
+use crate::network::fake::FakeNetwork;
+use crate::vpn_task::{Resumer, System, VpnTunnel};
+
+/// The service with `network`. A program pings through each tunnel.
+fn service(network: TunnelNetwork) -> Front<Resumer> {
+  let programs = Mutex::new(Vec::new());
+  let inject = move |spec: &mut Spec| {
+    let (tun, device) = device::pair().unwrap();
+    let knobs = DeviceKnobs {
+      interval: Duration::from_millis(20),
+      ..DeviceKnobs::default()
+    };
+    locked(&programs).push(Device::start(device, Instant::now(), &knobs).unwrap());
+    let Tun::Device { script, .. } = &spec.network else {
+      unreachable!();
+    };
+    spec.network = Tun::Injected {
+      fd: tun.into(),
+      script: Some(Arc::clone(script)),
+    };
+    TestHooks::default()
+  };
+  let engine = native::Builder::new(network.clone()).injected(Box::new(inject));
+  let tunnel = VpnTunnel::with(Arc::new(engine), Arc::new(System { network }));
+  let resumer = tunnel.resumer();
+  let auth = GatewayAuth {
+    settings: fake::no_settings(),
+  };
+  front_of(resumer, Machine::new(auth, tunnel))
+}
+
+fn faked(network: &Arc<FakeNetwork>) -> Front<Resumer> {
+  service(TunnelNetwork::fake(Arc::clone(network) as _, || None))
+}
+
+/// The app has looked at the gateway, which takes one look only, and then any
+/// number of sign-ins.
+async fn app_for<R>(front: &Front<R>, gateway: &Gateway) -> App {
+  let mut app = front.app(me()).await;
+  let params = json!({ "target": sign_in(gateway)["target"] });
+  let prompt = app.call(Method::Probe, params).await.unwrap();
+  assert_eq!(prompt["prompt"]["kind"], "password", "{prompt}");
+  app
+}
+
+fn sign_in(gateway: &Gateway) -> Value {
+  let mut request = fake::request();
+  request.target.server = format!("127.0.0.1:{}", gateway.port());
+  request.target.as_gateway = true;
+  request.target.client_certificate = None;
+  request.target.ignore_tls_errors = true;
+  request.credential = AuthCredential::Password {
+    username: "jdoe".into(),
+    password: Secret::new("the password of a test"),
+  };
+  serde_json::to_value(request).unwrap()
+}
+
+fn info(state: ServiceState) -> ConnectedInfo {
+  match state.state {
+    VpnState::Connected { info } => *info,
+    other => panic!("{other:?}"),
+  }
+}
+
+/// Why the attempt that the app starts now fails.
+async fn failure(app: &mut App, gateway: &Gateway) -> Failure {
+  app.call(Method::ConnectAuth, sign_in(gateway)).await.unwrap();
+  match reason(&app.until("disconnected").await) {
+    DisconnectReason::Failed { failure } => failure.clone(),
+    other => panic!("{other:?}"),
+  }
+}
+
+/// Waits until an answer to a ping came out of the tunnel after `bytes`, and
+/// returns how many came by then.
+async fn traffic(app: &mut App, bytes: u64) -> u64 {
+  let deadline = Instant::now() + WAIT;
+  loop {
+    let counters = app.call(Method::Statistics, Value::Null).await.unwrap();
+    let received = counters["rxBytes"].as_u64().unwrap();
+    if received > bytes && counters["txBytes"].as_u64() > Some(0) {
+      return received;
+    }
+    assert!(Instant::now() < deadline, "no traffic: {counters}");
+    sleep(Duration::from_millis(5)).await;
+  }
+}
+
+#[test]
+fn each_tunnel_gets_the_network_and_gives_it_back() {
+  block_on(async {
+    let network = Arc::<FakeNetwork>::default();
+    let front = faked(&network);
+    let gateway = Gateway::start(Setup::default().sign_in());
+    let mut app = app_for(&front, &gateway).await;
+    // Over ESP the engine asks for no network after a wake-up, so what the
+    // service does itself is all that repairs the way to the gateway.
+    for (attempt, transport, again) in [
+      (1, TunnelTransport::Esp, &["repair"][..]),
+      (
+        2,
+        TunnelTransport::Tls,
+        &["repair", "attempt-reconnect", "reconnect"][..],
+      ),
+    ] {
+      let mut request = sign_in(&gateway);
+      request["tunnel"]["noDtls"] = json!(transport != TunnelTransport::Esp);
+      let started = app.call(Method::ConnectAuth, request).await;
+      assert_eq!(started.unwrap(), json!(attempt));
+      let mut up = info(app.until("connected").await);
+      assert_eq!(network.take(), ["pre-init", "connect"]);
+      while up.transport != transport {
+        up = info(app.until("connected").await);
+      }
+      assert_eq!(up.tunnel.ipv4.unwrap().address, "10.0.0.2");
+      assert_eq!(up.tunnel.gateway_ip, "127.0.0.1");
+      let received = traffic(&mut app, 0).await;
+
+      front.rig.resume().await;
+      app.until("reconnecting").await;
+      app.until("connected").await;
+      wait_until("no reconnect", || network.asked().len() >= again.len()).await;
+      traffic(&mut app, received).await;
+      assert_eq!(network.take(), again);
+
+      app.call(Method::Disconnect, Value::Null).await.unwrap();
+      assert_eq!(reason(&app.until("disconnected").await), &DisconnectReason::User);
+      let after = network.take();
+      assert_eq!(after.iter().filter(|asked| *asked == "disconnect").count(), 1);
+      // The names first, as the logout can wait for a gateway that is gone.
+      assert_eq!(after.first().map(String::as_str), Some("revert DNS"), "{after:?}");
+      assert_eq!(gateway.records().count(RequestKind::Logout), attempt);
+      assert_eq!(app.call(Method::Statistics, Value::Null).await.unwrap(), Value::Null);
+    }
+
+    // What the last one could not take back, a wake-up without a tunnel does.
+    network.take();
+    front.rig.resume().await;
+    assert_eq!(network.take(), ["repair"]);
+  });
+}
+
+#[test]
+fn a_connection_that_the_gateway_ends_comes_back_with_the_routes_repaired() {
+  block_on(async {
+    let network = Arc::<FakeNetwork>::default();
+    let front = faked(&network);
+    let cut = Fault::CloseTunnel {
+      at: At::Config(1, Duration::from_secs(1)),
+    };
+    let gateway = Gateway::start(Setup::tls_only().fault(cut).sign_in());
+    let mut app = app_for(&front, &gateway).await;
+    app.call(Method::ConnectAuth, sign_in(&gateway)).await.unwrap();
+    app.until("connected").await;
+    let received = traffic(&mut app, 0).await;
+    let all = ["pre-init", "connect", "attempt-reconnect", "reconnect"];
+    wait_until("no reconnect", || network.asked().len() >= all.len()).await;
+    assert_eq!(network.take(), all);
+    traffic(&mut app, received).await;
+    app.call(Method::Disconnect, Value::Null).await.unwrap();
+  });
+}
+
+/// The app shows the kind. The rest is for its log, and has to say what is
+/// wrong with this machine.
+#[test]
+fn a_network_that_cannot_be_set_up_says_why_and_the_next_one_can() {
+  let reason_of_windows = "the address of IPv4: an adapter has it already";
+  block_on(async {
+    let network = Arc::<FakeNetwork>::default();
+    let front = faked(&network);
+    let gateway = Gateway::start(Setup::default().sign_in());
+    let mut app = app_for(&front, &gateway).await;
+    for (at, name, asked) in [
+      (ScriptReason::PreInit, "pre-init", &["pre-init"][..]),
+      (
+        ScriptReason::Connect,
+        "connect",
+        &["pre-init", "connect", "disconnect"][..],
+      ),
+    ] {
+      let refused = ScriptStatus::NotStarted(reason_of_windows.into());
+      *locked(&network.fails) = Some((at, refused));
+      let failure = failure(&mut app, &gateway).await;
+      assert_eq!(failure.kind, FailureKind::TunnelFailed);
+      let detail = format!("The network cannot be set up ({name}): {reason_of_windows}");
+      assert_eq!(failure.detail, detail);
+      assert_eq!(failure.server, Some(format!("127.0.0.1:{}", gateway.port())));
+      let mut done = network.take();
+      done.retain(|asked| asked != "revert DNS");
+      assert_eq!(done, asked);
+    }
+    locked(&network.fails).take();
+    app.call(Method::ConnectAuth, sign_in(&gateway)).await.unwrap();
+    app.until("connected").await;
+    app.call(Method::Disconnect, Value::Null).await.unwrap();
+  });
+}
+
+#[test]
+fn a_machine_that_can_have_no_tunnel_now_asks_the_gateway_nothing() {
+  const WHY: &str = "Another VPN is up on the adapter Office (Example Tunnel). Disconnect it first";
+  block_on(async {
+    let network = Arc::<FakeNetwork>::default();
+    let front = service(TunnelNetwork::fake(Arc::clone(&network) as _, || Some(WHY.into())));
+    let gateway = Gateway::start(Setup::default().sign_in());
+    let mut app = front.app(me()).await;
+    let failure = failure(&mut app, &gateway).await;
+    assert_eq!(
+      (failure.kind, failure.detail.as_str()),
+      (FailureKind::TunnelFailed, WHY)
+    );
+    assert!(gateway.records().connections.is_empty());
+    assert!(network.asked().is_empty(), "{:?}", network.asked());
+  });
+}
+
+/// It is the real network of a service for tests. Each of these is refused
+/// before the first call that would change something.
+#[test]
+fn the_network_for_tests_takes_no_other_address_and_no_default_route() {
+  let state = tempfile::tempdir().unwrap();
+  block_on(async {
+    let front = service(TunnelNetwork::for_tests(state.path()).unwrap());
+    for (what, config) in [
+      (
+        "the address 10.0.0.2/32",
+        ConfigTemplate {
+          ip_address: Some("10.0.0.2".into()),
+          ..ConfigTemplate::on_an_adapter()
+        },
+      ),
+      (
+        "the default route of IPv4",
+        ConfigTemplate {
+          access_routes: Vec::new(),
+          ..ConfigTemplate::on_an_adapter()
+        },
+      ),
+      (
+        "the DNS servers",
+        ConfigTemplate {
+          dns: vec!["198.18.255.1".into()],
+          ..ConfigTemplate::on_an_adapter()
+        },
+      ),
+      (
+        "the route 198.0.0.0/8",
+        ConfigTemplate {
+          access_routes: vec!["198.0.0.0/8".into()],
+          ..ConfigTemplate::on_an_adapter()
+        },
+      ),
+    ] {
+      let gateway = Gateway::start(Setup::default().config(|_| config).sign_in());
+      let mut app = app_for(&front, &gateway).await;
+      let failure = failure(&mut app, &gateway).await;
+      assert_eq!(failure.kind, FailureKind::TunnelFailed);
+      let refused = format!("The network cannot be set up (pre-init): this run is not allowed to set {what} (");
+      assert!(failure.detail.starts_with(&refused), "{what}: {}", failure.detail);
+    }
+  });
+}
+
+/// So it does not matter who can write in the folder that an option names.
+#[test]
+fn the_network_for_tests_deletes_no_route_that_its_folder_names() {
+  let state = tempfile::tempdir().unwrap();
+  let journal: &Path = &state.path().join("routes.journal");
+  // On an interface that no machine has.
+  let route = "gpst-windows routes 1\n+ 192.0.2.10/32 192.0.2.1 1\n";
+  std::fs::write(journal, route).unwrap();
+  let network = TunnelNetwork::for_tests(state.path()).unwrap();
+  assert!(!network.repair(), "it says that a route is still there");
+  drop(network);
+  assert_eq!(std::fs::read_to_string(journal).unwrap(), route, "it was deleted");
+}

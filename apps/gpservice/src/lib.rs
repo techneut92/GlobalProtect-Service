@@ -13,7 +13,10 @@ pub mod compat_v5;
 #[cfg(unix)]
 mod dbus;
 mod failure;
-#[cfg_attr(windows, path = "windows/gateway_pin.rs")]
+#[cfg(windows)]
+#[path = "windows/folder.rs"]
+mod folder;
+#[cfg(unix)]
 mod gateway_pin;
 mod gateway_sessions;
 mod guard;
@@ -23,6 +26,9 @@ mod identity;
 #[cfg(unix)]
 mod library;
 mod native;
+#[cfg(windows)]
+#[path = "windows/network.rs"]
+mod network;
 #[cfg(windows)]
 #[path = "windows/pipe.rs"]
 mod pipe;

@@ -6,7 +6,9 @@
 //! has an engine running at a time: a new tunnel waits for the previous one to
 //! end its teardown, so the two never share the tun device, routes or DNS.
 
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::net::IpAddr;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
@@ -30,11 +32,14 @@ use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEve
 use crate::backoff::{self, Budget};
 use crate::client_identity::RefusedPin;
 use crate::failure;
+#[cfg(unix)]
 use crate::gateway_pin::GatewayRoute;
 use crate::guard::{Credential, Vetted};
 #[cfg(unix)]
 use crate::library::Library;
 use crate::native;
+#[cfg(windows)]
+use crate::network::TunnelNetwork;
 
 /// openconnect's own reconnect timeout when the request names none. For this
 /// long openconnect reconnects in place while the state stays `Connected`
@@ -302,16 +307,29 @@ pub(crate) trait Host: Send + Sync {
   /// Whether `host` answers a TCP connection on `port`, trying the addresses
   /// of `family` (4, 6 or 0 for any) first.
   fn reachable(&self, host: &str, port: u16, family: u8) -> bool;
+  #[cfg(unix)]
   fn capture_route(&self, gateway_ip: &str) -> Option<GatewayRoute>;
+  #[cfg(unix)]
   fn reassert_route(&self, route: &GatewayRoute) -> bool;
-  /// Drops the DNS settings the vpnc-script gave `interface`.
+  /// Gives the gateway the way outside the tunnel that the network has for it
+  /// now. False when there is none. Without a tunnel it takes back what an
+  /// earlier one left.
+  #[cfg(windows)]
+  fn repair_routes(&self) -> bool;
+  /// Why no tunnel can start on this computer now.
+  #[cfg(windows)]
+  fn refusal(&self) -> Option<String>;
+  /// Drops the DNS settings that `interface` got for the tunnel.
   fn revert_dns(&self, interface: &str);
   fn token_present(&self, uri: &str) -> bool;
   /// What `tunnel.conf` says now.
   fn engine_settings(&self) -> EngineSettings;
 }
 
-struct System;
+pub(crate) struct System {
+  #[cfg(windows)]
+  pub(crate) network: TunnelNetwork,
+}
 
 impl Host for System {
   fn now(&self) -> u64 {
@@ -338,16 +356,35 @@ impl Host for System {
       .any(|address| TcpStream::connect_timeout(address, PROBE_TIMEOUT).is_ok())
   }
 
+  #[cfg(unix)]
   fn capture_route(&self, gateway_ip: &str) -> Option<GatewayRoute> {
     GatewayRoute::capture(gateway_ip)
   }
 
+  #[cfg(unix)]
   fn reassert_route(&self, route: &GatewayRoute) -> bool {
     route.reassert()
   }
 
+  #[cfg(windows)]
+  fn repair_routes(&self) -> bool {
+    self.network.repair()
+  }
+
+  #[cfg(windows)]
+  fn refusal(&self) -> Option<String> {
+    self.network.refusal()
+  }
+
+  #[cfg(unix)]
   fn revert_dns(&self, interface: &str) {
     revert_tun_dns(interface);
+  }
+
+  /// The network knows its tunnel.
+  #[cfg(windows)]
+  fn revert_dns(&self, _interface: &str) {
+    self.network.revert_dns();
   }
 
   fn token_present(&self, uri: &str) -> bool {
@@ -399,10 +436,6 @@ fn revert_tun_dns(interface: &str) {
     Err(err) => log::debug!("resolvectl is not available, so no DNS revert: {err}"),
   }
 }
-
-/// Nothing sets the DNS of the tunnel on Windows yet.
-#[cfg(windows)]
-fn revert_tun_dns(_interface: &str) {}
 
 /// A stop request a tunnel's waits wake up for.
 #[derive(Default)]
@@ -469,16 +502,20 @@ pub(crate) struct VpnTunnel {
 }
 
 impl VpnTunnel {
+  #[cfg(unix)]
   pub(crate) fn new() -> Self {
-    let native = Arc::new(native::Builder::default());
-    #[cfg(unix)]
-    let engine = Arc::new(Engines {
+    let engines = Engines {
       openconnect: Arc::new(Library),
-      native,
-    });
-    #[cfg(windows)]
-    let engine = native;
-    Self::with(engine, Arc::new(System))
+      native: Arc::new(native::Builder::default()),
+    };
+    Self::with(Arc::new(engines), Arc::new(System {}))
+  }
+
+  /// Each tunnel gets `network`.
+  #[cfg(windows)]
+  pub(crate) fn new(network: TunnelNetwork) -> Self {
+    let native = Arc::new(native::Builder::new(network.clone()));
+    Self::with(native, Arc::new(System { network }))
   }
 
   pub(crate) fn with(openconnect: Arc<dyn Openconnect>, host: Arc<dyn Host>) -> Self {
@@ -494,6 +531,8 @@ impl VpnTunnel {
   pub(crate) fn resumer(&self) -> Resumer {
     Resumer {
       hub: Arc::clone(&self.hub),
+      #[cfg(windows)]
+      host: Arc::clone(&self.host),
     }
   }
 
@@ -530,6 +569,7 @@ impl VpnTunnel {
       engine,
       advised_engine: advice.and_then(Advice::engine),
       server: spec.gateway.clone(),
+      #[cfg(unix)]
       proxied: spec.proxy.is_some(),
       portal: spec.portal.clone(),
       host: Arc::clone(&self.host),
@@ -544,6 +584,7 @@ impl VpnTunnel {
       up: AtomicBool::new(false),
       up_once: AtomicBool::new(false),
       tunnel: Mutex::new(None),
+      #[cfg(unix)]
       route: Mutex::new(None),
       ended: watch::channel(false).0,
     });
@@ -583,12 +624,19 @@ impl<S: TunnelSession> Tunnel<S> for VpnTunnel {
   fn busy(&self) -> bool {
     self.hub.running.load(Ordering::SeqCst) > 0
   }
+
+  #[cfg(windows)]
+  fn refusal(&self) -> Option<String> {
+    self.host.refusal()
+  }
 }
 
 /// Reconnects the tunnel after a resume from sleep.
 #[derive(Clone)]
 pub(crate) struct Resumer {
   hub: Arc<Hub>,
+  #[cfg(windows)]
+  host: Arc<dyn Host>,
 }
 
 impl Resumer {
@@ -600,6 +648,16 @@ impl Resumer {
     let run = self.hub.current().clone();
     let Some(run) = run else {
       info!("No tunnel runs; nothing to reconnect after the resume");
+      #[cfg(windows)]
+      {
+        let host = Arc::clone(&self.host);
+        if !matches!(
+          tokio::task::spawn_blocking(move || host.repair_routes()).await,
+          Ok(true)
+        ) {
+          warn!("Not all that an earlier tunnel left could be taken back");
+        }
+      }
       return;
     };
     if let Err(err) = tokio::task::spawn_blocking(move || run.resume()).await {
@@ -634,6 +692,7 @@ struct Run {
   server: String,
   /// The engine connects to a proxy, and the gateway address it reports is
   /// that one's.
+  #[cfg(unix)]
   proxied: bool,
   portal: PortalSession,
   host: Arc<dyn Host>,
@@ -647,6 +706,7 @@ struct Run {
   up_once: AtomicBool,
   /// The configuration last reported.
   tunnel: Mutex<Option<TunnelConfiguration>>,
+  #[cfg(unix)]
   route: Mutex<Option<GatewayRoute>>,
   ended: watch::Sender<bool>,
 }
@@ -711,6 +771,7 @@ impl Run {
     self.up.store(true, Ordering::SeqCst);
     locked(&self.retrying).take();
     let configuration = link.configuration();
+    #[cfg(unix)]
     let gateway_ip = configuration
       .as_ref()
       .and_then(|configuration| configuration.gateway_ip.clone());
@@ -718,11 +779,14 @@ impl Run {
     if !tunnel.interface.is_empty() {
       self.slot().interface = Some(tunnel.interface.clone());
     }
-    // A proxy on this machine has no route to lose.
-    let local = |ip: &String| self.proxied && ip.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback());
-    *locked(&self.route) = gateway_ip
-      .filter(|ip| !local(ip))
-      .and_then(|ip| self.host.capture_route(&ip));
+    #[cfg(unix)]
+    {
+      // A proxy on this machine has no route to lose.
+      let local = |ip: &String| self.proxied && ip.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback());
+      *locked(&self.route) = gateway_ip
+        .filter(|ip| !local(ip))
+        .and_then(|ip| self.host.capture_route(&ip));
+    }
     // A later connection reports the session again only with an absolute
     // expiry: its lifetime counts from the sign-in, not from now.
     let session = (first || info.user_expires.is_some()).then(|| session_info(&info, &self.portal, self.host.now()));
@@ -794,31 +858,48 @@ impl Run {
       retry: 1,
       gives_up_at: budget.gives_up_at(),
     });
-    let route = locked(&self.route).clone();
-    match route {
-      Some(route) => {
-        let mut pinned = false;
-        for attempt in 1..=RESUME_PIN_TRIES {
-          if self.host.reassert_route(&route) {
-            pinned = true;
-            break;
-          }
-          info!("Waiting for the network to return before the reconnect ({attempt}/{RESUME_PIN_TRIES})");
-          if self.host.wait(&self.stop, Duration::from_secs(1)) {
-            return;
-          }
-        }
-        if !pinned {
-          warn!("The network is still down after {RESUME_PIN_TRIES} s; reconnecting anyway");
-        }
-      }
-      None if self.proxied => info!("There is no route to the proxy to pin again before the reconnect"),
-      None => warn!("No gateway route was captured to pin again; the reconnect may be slow"),
+    if self.pin_again() {
+      return;
     }
     if let Some(link) = self.link() {
       info!("Resume: reconnecting the tunnel of attempt {} in place", self.attempt);
       link.pause();
     }
+  }
+
+  /// True when the tunnel was stopped meanwhile.
+  #[cfg(unix)]
+  fn pin_again(&self) -> bool {
+    let route = locked(&self.route).clone();
+    match route {
+      Some(route) => return self.wait_for_network(|| self.host.reassert_route(&route)),
+      None if self.proxied => info!("There is no route to the proxy to pin again before the reconnect"),
+      None => warn!("No gateway route was captured to pin again; the reconnect may be slow"),
+    }
+    false
+  }
+
+  /// The network of the tunnel knows the gateway, and passes over one that needs
+  /// no route.
+  #[cfg(windows)]
+  fn pin_again(&self) -> bool {
+    self.wait_for_network(|| self.host.repair_routes())
+  }
+
+  /// Tries `pin` until the network is back for it. True when the tunnel was
+  /// stopped meanwhile.
+  fn wait_for_network(&self, pin: impl Fn() -> bool) -> bool {
+    for attempt in 1..=RESUME_PIN_TRIES {
+      if pin() {
+        return false;
+      }
+      info!("Waiting for the network to return before the reconnect ({attempt}/{RESUME_PIN_TRIES})");
+      if self.host.wait(&self.stop, Duration::from_secs(1)) {
+        return true;
+      }
+    }
+    warn!("The network is still down after {RESUME_PIN_TRIES} s; reconnecting anyway");
+    false
   }
 }
 
@@ -1543,14 +1624,27 @@ pub(crate) mod openconnect_fake {
       self.reachable.load(Ordering::SeqCst)
     }
 
+    #[cfg(unix)]
     fn capture_route(&self, gateway_ip: &str) -> Option<GatewayRoute> {
       self.note(format!("capture {gateway_ip}"));
       Some(GatewayRoute::fixed(gateway_ip, "eth0"))
     }
 
+    #[cfg(unix)]
     fn reassert_route(&self, route: &GatewayRoute) -> bool {
       self.note(format!("pin {}", route.gateway_ip()));
       self.pinned.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    fn repair_routes(&self) -> bool {
+      self.note("repair".to_string());
+      self.pinned.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    fn refusal(&self) -> Option<String> {
+      None
     }
 
     fn revert_dns(&self, interface: &str) {
@@ -1811,6 +1905,7 @@ mod tests {
       assert_eq!(session.expires_at, Some(START + 3_600));
       assert_eq!(session.lifetime_warning.unwrap().prior_secs, 300);
       assert!(!session.can_extend);
+      #[cfg(unix)]
       assert!(rig.host.log().contains(&"capture 192.0.2.1".to_string()));
 
       let spec = rig.openconnect.spec(0);
@@ -1996,6 +2091,7 @@ mod tests {
         let link = rig.start(input).await;
         link.act(Act::Up(session_from_openconnect("tun0")));
         rig.reaches("connected").await;
+        #[cfg(unix)]
         assert_eq!(
           rig.host.noted("capture 192.0.2.1"),
           1,
@@ -2165,6 +2261,9 @@ mod tests {
     });
   }
 
+  /// What the host notes when the gateway gets its route again.
+  const PINNED: &str = if cfg!(unix) { "pin 192.0.2.1" } else { "repair" };
+
   #[test]
   fn a_resume_pins_the_gateway_route_and_reconnects_in_place() {
     runtime().block_on(async {
@@ -2173,7 +2272,7 @@ mod tests {
       rig.resumer.resume().await;
       rig.reaches("reconnecting").await;
       assert_eq!(rig.reconnects(), [(1, START + 600)]);
-      assert_eq!(rig.host.noted("pin 192.0.2.1"), 1);
+      assert_eq!(rig.host.noted(PINNED), 1);
       assert_eq!(link.pauses.load(Ordering::SeqCst), 1);
       link.act(Act::Reconnected);
       rig.reaches("connected").await;
@@ -2183,12 +2282,16 @@ mod tests {
       // reconnected anyway.
       rig.host.pinned.store(false, Ordering::SeqCst);
       rig.resumer.resume().await;
-      assert_eq!(rig.host.noted("pin 192.0.2.1"), 1 + RESUME_PIN_TRIES as usize);
+      let pinned = 1 + RESUME_PIN_TRIES as usize;
+      assert_eq!(rig.host.noted(PINNED), pinned);
       assert_eq!(link.pauses.load(Ordering::SeqCst), 2);
       rig.end().await;
 
       rig.resumer.resume().await;
       assert_eq!(link.pauses.load(Ordering::SeqCst), 2, "nothing runs to reconnect");
+      // Windows can still have the routes of a tunnel that ended.
+      let after = usize::from(cfg!(windows));
+      assert_eq!(rig.host.noted(PINNED), pinned + after);
     });
   }
 

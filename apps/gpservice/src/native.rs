@@ -13,6 +13,8 @@ use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Tra
 
 use crate::failure::to_use_openconnect;
 use crate::guard::{self, Credential, Vetted};
+#[cfg(windows)]
+use crate::network::TunnelNetwork;
 use crate::vpn_task::{Link, OnConnected, Openconnect, TunnelSpec, scoped_dns_domains};
 
 impl Link for Tunnel {
@@ -70,8 +72,11 @@ impl Link for Tunnel {
 }
 
 /// Builds the tunnels of the native engine.
-#[derive(Default)]
+#[cfg_attr(unix, derive(Default))]
 pub(crate) struct Builder {
+  /// Chosen as the service starts, never by a request.
+  #[cfg(windows)]
+  network: TunnelNetwork,
   /// Gives each tunnel of a test its hooks, and one end of a socketpair for
   /// its tun device. Without it a test gets no tunnel.
   #[cfg(test)]
@@ -82,15 +87,29 @@ pub(crate) struct Builder {
 pub(crate) type Inject = Box<dyn Fn(&mut Spec) -> gpst::TestHooks + Send + Sync>;
 
 impl Builder {
+  #[cfg(windows)]
+  pub(crate) fn new(network: TunnelNetwork) -> Self {
+    Self {
+      network,
+      #[cfg(test)]
+      inject: None,
+    }
+  }
+
   #[cfg(test)]
-  pub(crate) fn injected(inject: Inject) -> Self {
-    Self { inject: Some(inject) }
+  pub(crate) fn injected(mut self, inject: Inject) -> Self {
+    self.inject = Some(inject);
+    self
   }
 }
 
 impl Openconnect for Builder {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
-    let spec = gpst_spec(spec)?;
+    let spec = gpst_spec(
+      spec,
+      #[cfg(windows)]
+      &self.network,
+    )?;
     #[cfg(test)]
     let tunnel = {
       let mut spec = spec;
@@ -106,11 +125,15 @@ impl Openconnect for Builder {
 
 /// `spec` for gpst (design 4.3), or why no tunnel can start with it. What it
 /// leaves open has the default of [`Spec::new`].
-pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
+pub(crate) fn gpst_spec(spec: &TunnelSpec, #[cfg(windows)] network: &TunnelNetwork) -> Result<Spec, String> {
   let vetted = &spec.vetted;
+  #[cfg(unix)]
+  let (interface, script) = (None, script(vetted)?);
+  #[cfg(windows)]
+  let (interface, script) = (Some(network.adapter().to_owned()), network.setup());
   let network = Network::Device {
-    interface: None,
-    script: script(vetted)?,
+    interface,
+    script,
     dns_domains: scoped_dns_domains(&spec.dns_domains),
   };
   Ok(Spec {
@@ -178,13 +201,7 @@ fn wrapper(vetted: &Vetted) -> Result<PathBuf, String> {
   Ok(wrapper.into())
 }
 
-/// The engine has no tunnel device and no report on Windows yet. It says so
-/// itself when a tunnel gets that far, and runs no program.
-#[cfg(windows)]
-fn script(_vetted: &Vetted) -> Result<PathBuf, String> {
-  Ok(PathBuf::new())
-}
-
+/// The engine sends no report on Windows yet, and runs no program for one.
 #[cfg(windows)]
 fn wrapper(_vetted: &Vetted) -> Result<PathBuf, String> {
   Ok(PathBuf::new())

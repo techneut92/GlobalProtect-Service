@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::sync::Arc;
+#[cfg(windows)]
+use std::{env, path::PathBuf};
 
 use clap::Parser;
 #[cfg(windows)]
@@ -10,14 +12,19 @@ use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
 use gpapi::utils::redact::Redaction;
 use gpapi::utils::shutdown_signal;
-use log::info;
-use tunnel_types::settings_file::Anchor;
+use log::{info, warn};
 #[cfg(unix)]
-use {log::warn, tokio::sync::mpsc};
+use tokio::sync::mpsc;
+use tunnel_types::settings_file::Anchor;
 
 use crate::attempt::Machine;
 use crate::auth_flow::GatewayAuth;
 use crate::vpn_task::VpnTunnel;
+#[cfg(windows)]
+use crate::{
+  network::TunnelNetwork,
+  pipe::{ConsoleName, Server},
+};
 
 /// `<package version> (<short commit>)`, which `--version` and the
 /// `Version` property report.
@@ -52,6 +59,18 @@ struct Cli {
   #[cfg(windows)]
   #[clap(long, value_name = "NAME", requires = "console")]
   pipe: Option<String>,
+  /// Give the tunnels of this console the whole network of the computer, as the
+  /// installed service does: its default route, its routes and its DNS settings.
+  /// Without this a tunnel only gets an adapter for tests, with addresses and
+  /// routes in 198.18.0.0/15, and a gateway that asks for more is refused.
+  #[cfg(windows)]
+  #[clap(long, requires = "console")]
+  real_network: bool,
+  /// The folder for what a tunnel without --real-network keeps on the disk. By
+  /// default it is one for this pipe in the folder for temporary files.
+  #[cfg(windows)]
+  #[clap(long, value_name = "FOLDER", requires = "console", conflicts_with = "real_network")]
+  state: Option<PathBuf>,
   #[command(flatten)]
   verbose: InfoLevelVerbosity,
 }
@@ -80,13 +99,21 @@ impl Cli {
         "gpservice is a service, which Windows starts. To run it in this console: gpservice --console --pipe NAME"
       );
     };
+    let pipe = ConsoleName::new(name)?;
+    let network = if self.real_network {
+      warn!("The tunnels of this console change the whole network of this computer");
+      TunnelNetwork::of_this_computer()?
+    } else {
+      let folder = self.state.clone();
+      let folder = folder.unwrap_or_else(|| env::temp_dir().join(format!("gpservice-{name}")));
+      info!("The tunnels are for tests: they get nothing outside 198.18.0.0/15");
+      TunnelNetwork::for_tests(&folder)?
+    };
     let auth = GatewayAuth {
       settings: Anchor::system(),
     };
-    let machine = Machine::new(auth, VpnTunnel::new());
-    crate::pipe::Server::in_console(name, machine)?
-      .run(shutdown_signal())
-      .await;
+    let machine = Machine::new(auth, VpnTunnel::new(network));
+    Server::in_console(pipe, machine)?.run(shutdown_signal()).await;
     Ok(())
   }
 
@@ -167,4 +194,32 @@ pub async fn run() -> u8 {
     log::error!("gpservice error: {err}");
     1
   })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+  use super::*;
+
+  /// It only reads the options: with the real network the program itself would
+  /// change this machine.
+  #[test]
+  fn only_an_option_of_its_own_gives_a_console_the_real_network() {
+    let read = |args: &str| Cli::try_parse_from(format!("gpservice {args}").split_whitespace());
+    let console = "--console --pipe test";
+    for (args, real) in [
+      (console.to_string(), false),
+      (format!("{console} --state folder"), false),
+      (format!("{console} --real-network"), true),
+    ] {
+      assert_eq!(read(&args).unwrap().real_network, real, "{args}");
+    }
+    for args in [
+      "--real-network".to_string(),
+      "--state folder".to_string(),
+      format!("{console} --real-network --state folder"),
+      format!("{console} --real"),
+    ] {
+      assert!(read(&args).is_err(), "{args}");
+    }
+  }
 }

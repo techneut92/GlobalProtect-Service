@@ -21,6 +21,9 @@ use crate::attempt::TunnelEvent;
 use crate::attempt::fake::{self, Rig, SAML_SENTINEL, SECRET_SENTINELS, Step};
 use crate::vpn_task::engine_tests::{keep_log, logged};
 
+#[path = "tunnel_tests.rs"]
+mod tunnel;
+
 const UID: u32 = 4242;
 /// For what has to come at once, also on a machine with much to do.
 const WAIT: Duration = Duration::from_secs(20);
@@ -74,8 +77,8 @@ fn path(name: &str) -> String {
   format!(r"\\.\pipe\{name}")
 }
 
-struct Front {
-  rig: Rig,
+struct Front<R = Rig> {
+  rig: R,
   name: String,
   shared: Arc<Shared>,
   /// Who the next client is that says `Hello`.
@@ -86,10 +89,16 @@ struct Front {
 
 fn front() -> Front {
   let rig = fake::rig(true);
+  let machine = rig.machine.clone();
+  front_of(rig, machine)
+}
+
+/// Serves `machine`. `rig` is what the test drives it with.
+fn front_of<R>(rig: R, machine: Machine) -> Front<R> {
   let name = name();
   let user = Arc::new(Mutex::new(None));
   let told = Arc::clone(&user);
-  let api = Api::new(rig.machine.clone(), fake::no_settings());
+  let api = Api::new(machine, fake::no_settings());
   let identify = move |_: BorrowedHandle<'_>| {
     let user: Option<Caller> = *locked(&told);
     user.ok_or_else(|| ErrorKind::PermissionDenied.into())
@@ -110,7 +119,7 @@ fn front() -> Front {
   }
 }
 
-impl Front {
+impl<R> Front<R> {
   /// A client that said nothing yet.
   async fn open(&self) -> App {
     let deadline = Instant::now() + WAIT;
@@ -144,7 +153,9 @@ impl Front {
     answer.unwrap();
     app
   }
+}
 
+impl Front {
   /// An app of `me` with an attempt whose tunnel is up.
   async fn connected(&self) -> App {
     let mut app = self.app(me()).await;
@@ -367,7 +378,7 @@ fn the_user_of_a_real_client_is_that_of_this_process() {
   block_on(async {
     let rig = fake::rig(false);
     let name = name();
-    let server = Server::in_console(&name, rig.machine.clone()).unwrap();
+    let server = Server::in_console(ConsoleName::new(&name).unwrap(), rig.machine.clone()).unwrap();
     let shared = Arc::clone(&server.shared);
     tokio::spawn(server.run(std::future::pending()));
     let mut app = App {
@@ -1010,7 +1021,10 @@ fn a_name_that_a_program_has_is_not_served() {
       let api = Api::new(rig.machine.clone(), fake::no_settings());
       let refused = Server::new(name, api, Box::new(|_| Ok(me()))).err().unwrap();
       assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32), "{refused}");
-      let said = Server::in_console(name, rig.machine).err().unwrap().to_string();
+      let said = Server::in_console(ConsoleName::new(name).unwrap(), rig.machine)
+        .err()
+        .unwrap()
+        .to_string();
       assert!(said.contains(name), "{said}");
     };
     let front = front();
@@ -1022,7 +1036,7 @@ fn a_name_that_a_program_has_is_not_served() {
     denied(&taken);
     drop(other);
     let rig = fake::rig(false);
-    Server::in_console(&taken, rig.machine).unwrap();
+    Server::in_console(ConsoleName::new(&taken).unwrap(), rig.machine).unwrap();
   });
 }
 
@@ -1113,28 +1127,23 @@ fn the_access_list_gives_users_no_right_to_make_a_pipe() {
 
 #[test]
 fn a_console_does_not_take_the_name_of_the_installed_service() {
-  block_on(async {
-    let refused = |name: &str| {
-      let rig = fake::rig(false);
-      Server::in_console(name, rig.machine).err().unwrap().to_string()
-    };
-    for name in [INSTALLED, "IO.GitHub.Techneut92.gpservice"] {
-      let said = refused(name);
-      assert!(said.contains("the installed service"), "{said}");
-    }
-    for name in [
-      "",
-      "io.github.techneut92.GPService.",
-      "io.github.techneut92.GPService ",
-      r"x\..\io.github.techneut92.GPService",
-      "./io.github.techneut92.GPService",
-      r"ProtectedPrefix\Administrators\x",
-      "gps\u{212a}",
-    ] {
-      let said = refused(name);
-      assert!(said.contains("letters, digits"), "{name}: {said}");
-    }
-  });
+  let refused = |name: &str| ConsoleName::new(name).err().unwrap().to_string();
+  for name in [INSTALLED, "IO.GitHub.Techneut92.gpservice"] {
+    let said = refused(name);
+    assert!(said.contains("the installed service"), "{said}");
+  }
+  for name in [
+    "",
+    "io.github.techneut92.GPService.",
+    "io.github.techneut92.GPService ",
+    r"x\..\io.github.techneut92.GPService",
+    "./io.github.techneut92.GPService",
+    r"ProtectedPrefix\Administrators\x",
+    "gps\u{212a}",
+  ] {
+    let said = refused(name);
+    assert!(said.contains("letters, digits"), "{name}: {said}");
+  }
 }
 
 #[test]

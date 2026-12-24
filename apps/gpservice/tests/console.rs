@@ -1,13 +1,14 @@
 //! The built program in a console on Windows, as a client on its pipe has it.
 #![cfg(windows)]
 
+use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use gp_protocol::pipe::RANGE;
-use gp_testgw::{Gateway, RequestKind, Setup};
+use gp_testgw::{ConfigTemplate, Gateway, RequestKind, Setup};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -112,16 +113,50 @@ fn send_ctrl_break(child: &Child) -> bool {
   unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) != 0 }
 }
 
+fn pipe_name() -> String {
+  let random = RandomState::new().build_hasher().finish();
+  format!("gpservice-test.{}.{random:x}", std::process::id())
+}
+
+/// Signs in to `gateway` as the app does, with `request`. Returns the states
+/// until the end of the attempt.
+async fn attempt(pipe: &mut NamedPipeClient, request: Value) -> Vec<Value> {
+  // The gateway answers one prelogin, which this takes.
+  let (probe, _) = call(pipe, "Probe", json!({ "target": request["target"] })).await;
+  assert_eq!(probe["result"]["prompt"]["kind"], "password", "{probe}");
+  let (started, mut states) = call(pipe, "ConnectAuth", request).await;
+  assert!(started["result"].is_number(), "{started}");
+  while states
+    .last()
+    .is_none_or(|state| state["state"]["kind"] != "disconnected")
+  {
+    states.push(read(pipe).await["data"].take());
+  }
+  states
+}
+
+/// Why it failed, for the log of the app.
+fn detail(states: &[Value]) -> String {
+  let end = &states.last().unwrap()["state"]["reason"];
+  assert_eq!(end["kind"], "failed", "{end}");
+  assert_eq!(end["failure"]["kind"]["code"], "tunnelFailed", "{end}");
+  end["failure"]["detail"].as_str().unwrap().to_owned()
+}
+
+/// The program, which has no `--real-network`, refuses these gateways before
+/// there is an adapter.
 #[tokio::test]
 async fn a_client_signs_in_through_the_program_in_a_console() {
-  let random = RandomState::new().build_hasher().finish();
-  let name = format!("gpservice-test.{}.{random:x}", std::process::id());
-  let child = gpservice(&["--console", "--pipe", &name])
+  let name = pipe_name();
+  let folder = tempfile::tempdir().unwrap();
+  let state = folder.path().join("state");
+  let child = gpservice(&["--console", "--pipe", &name, "--state", state.to_str().unwrap()])
     .creation_flags(CREATE_NEW_PROCESS_GROUP)
     .spawn()
     .unwrap();
   let mut running = Running(Some(child));
   let mut pipe = open(&format!(r"\\.\pipe\{name}")).await;
+  assert!(state.join("routes.journal").exists(), "it keeps its journal elsewhere");
 
   let (hello, _) = call(&mut pipe, "Hello", json!({ "range": RANGE })).await;
   assert_eq!(hello["result"]["range"], json!(RANGE), "{hello}");
@@ -131,31 +166,41 @@ async fn a_client_signs_in_through_the_program_in_a_console() {
   let idle = json!({"attempt": 0, "state": {"kind": "disconnected", "reason": {"kind": "idle"}}});
   assert_eq!(state["result"], idle);
 
-  let gateway = Gateway::start(Setup::default().sign_in());
-  let request = sign_in(&gateway);
-  // As the app does. It takes the one prelogin that the gateway answers.
-  let (probe, _) = call(&mut pipe, "Probe", json!({ "target": request["target"] })).await;
-  assert_eq!(probe["result"]["prompt"]["kind"], "password", "{probe}");
-  let (started, mut states) = call(&mut pipe, "ConnectAuth", request).await;
-  assert_eq!(started["result"], 1, "{started}");
-  while states
-    .last()
-    .is_none_or(|state| state["state"]["kind"] != "disconnected")
-  {
-    states.push(read(&mut pipe).await["data"].take());
+  for (config, refused) in [
+    (
+      ConfigTemplate {
+        ip_address: Some("10.0.0.2".into()),
+        ..ConfigTemplate::on_an_adapter()
+      },
+      "the address 10.0.0.2/32",
+    ),
+    (
+      ConfigTemplate {
+        access_routes: Vec::new(),
+        ..ConfigTemplate::on_an_adapter()
+      },
+      "the default route of IPv4",
+    ),
+  ] {
+    let gateway = Gateway::start(Setup::default().config(|_| config).sign_in());
+    let mut request = sign_in(&gateway);
+    // Nothing that a client sends gives it more, whatever it calls that.
+    for name in ["realNetwork", "real-network", "network", "interface", "state"] {
+      request[name] = json!(true);
+      request["tunnel"][name] = json!("GP Client");
+    }
+    let states = attempt(&mut pipe, request).await;
+    let seen = |kind: &str| states.iter().any(|state| state["state"]["kind"] == kind);
+    assert!(seen("authenticating") && seen("connecting"), "{states:#?}");
+    let detail = detail(&states);
+    let expected = format!("this run is not allowed to set {refused} (1 refused)");
+    assert!(detail.ends_with(&expected), "{detail}");
+    // The engine logs out before it ends. The service does so as well, beside the
+    // attempt, since the tunnel never came up: that one can come later.
+    assert!(gateway.records().count(RequestKind::Logout) >= 1);
+    let (state, _) = call(&mut pipe, "State", Value::Null).await;
+    assert_eq!(state["result"], *states.last().unwrap());
   }
-  let seen = |kind: &str| states.iter().any(|state| state["state"]["kind"] == kind);
-  assert!(seen("authenticating") && seen("connecting"), "{states:#?}");
-  // It signs in and logs in to the tunnel, for which there is no device yet.
-  let end = &states.last().unwrap()["state"]["reason"];
-  assert_eq!(end["kind"], "failed", "{end}");
-  assert_eq!(end["failure"]["kind"]["code"], "tunnelFailed", "{end}");
-  // The engine logs out before it ends. The service does so as well, beside the
-  // attempt, since the tunnel never came up: that one can come later.
-  assert!(gateway.records().count(RequestKind::Logout) >= 1);
-  println!("the attempt ended with {end}");
-  let (state, _) = call(&mut pipe, "State", Value::Null).await;
-  assert_eq!(state["result"], *states.last().unwrap());
 
   let mut child = running.0.take().unwrap();
   let asked = send_ctrl_break(&child);
@@ -170,6 +215,42 @@ async fn a_client_signs_in_through_the_program_in_a_console() {
   assert!(!asked || said.contains("gpservice stopped"), "{said}");
   assert!(!said.contains(PASSWORD) && !said.contains(COOKIE), "{said}");
   assert!(said.contains(&name), "{said}");
+}
+
+/// A copy of the program in a folder of its own, so that the DLL of Wintun is
+/// surely not beside it. Everything the gateway asks for is allowed here, and no
+/// adapter can come up.
+#[tokio::test]
+async fn without_the_dll_of_the_adapter_it_says_which_file_is_wrong() {
+  let folder = tempfile::tempdir().unwrap();
+  let program = folder.path().join("gpservice.exe");
+  let dll = folder.path().join("wintun.dll");
+  fs::copy(env!("CARGO_BIN_EXE_gpservice"), &program).unwrap();
+  let name = pipe_name();
+  let child = Command::new(&program)
+    .args(["--console", "--pipe", &name, "--state"])
+    .arg(folder.path().join("state"))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let _running = Running(Some(child));
+  let mut pipe = open(&format!(r"\\.\pipe\{name}")).await;
+  call(&mut pipe, "Hello", json!({ "range": RANGE })).await;
+  for other in [false, true] {
+    if other {
+      fs::write(&dll, "another version").unwrap();
+    }
+    let gateway = Gateway::start(Setup::default().config(|_| ConfigTemplate::on_an_adapter()).sign_in());
+    let detail = detail(&attempt(&mut pipe, sign_in(&gateway)).await);
+    let named = format!(
+      "The adapter of the tunnel cannot be opened: Cannot load {}: ",
+      dll.display()
+    );
+    assert!(detail.starts_with(&named), "{detail}");
+    let version = detail.contains("it is not the DLL of Wintun 0.14.1 for x64");
+    assert_eq!(version, other, "{detail}");
+  }
 }
 
 #[test]

@@ -38,8 +38,15 @@
   the end of the session come at the times that its options give.
 - **The first parts build and pass their tests on Windows,** the service among
   them. `gpservice --console --pipe NAME` runs it in a console, and a client on
-  that named pipe can sign in through it. The tunnel does not come up there yet,
-  and there is no service to install.
+  that named pipe can connect through it. A tunnel there is one for tests: it
+  gets an adapter of its own and nothing outside 198.18.0.0/15, and a gateway that
+  asks for more is refused. Only the option `--real-network` gives it the network
+  of the computer. There is no service to install yet.
+- **On Windows the service says before the sign-in** that `wintun.dll` is missing
+  or is another version.
+- **What the service has to take back on Windows** is in
+  `%ProgramData%\GP Client\state`, a folder that only administrators can change.
+  When others can, the service does not start and says so.
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.

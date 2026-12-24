@@ -1101,6 +1101,7 @@ dependencies = [
  "gp-testgw",
  "gpapi",
  "gpst",
+ "gpst-windows",
  "libc",
  "log",
  "openconnect",
