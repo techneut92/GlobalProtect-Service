@@ -10,6 +10,8 @@ use gp_testgw::{
 use gpst::{ConnectEnd, RekeyPolicy, Transport, Tunnel};
 use log::Level;
 
+#[cfg(windows)]
+use crate::support::CODE_INVALID;
 use crate::support::{LONG, Run, Seen, client, idle_wrapper, limits};
 
 fn setup(suite: Option<Suite>) -> Setup {
@@ -377,4 +379,31 @@ fn a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel() {
   run.wait_line("Tunnel re-established");
   run.wait("the device's packets go on", || (sent(&run) > last).then_some(()));
   run.disconnect();
+}
+
+/// The client asks nobody for a report then, and the tunnel comes up.
+#[test]
+fn a_report_that_nobody_can_write_is_not_sent_and_the_log_says_so() {
+  let gateway = Gateway::start(setup(None).fault(Fault::HipReportNeeded));
+  let run = Run::start(&gateway, |_, _| ());
+  run.up();
+  let ended = run.disconnect();
+  let line = "Gateway requested a HIP report, but HIP reporting is not configured. \
+              VPN connectivity may be disabled or limited without HIP report submission.";
+  assert!(ended.has(Level::Warn, line), "{:#?}", ended.lines);
+  let records = gateway.stop();
+  assert_eq!(records.count(RequestKind::HipCheck), 1);
+  assert_eq!(records.count(RequestKind::HipReport), 0);
+}
+
+/// Not even a setting that asks for one makes a report on Windows.
+#[cfg(windows)]
+#[test]
+fn windows_has_no_report_to_send() {
+  let gateway = Gateway::start(setup(None).fault(Fault::HipReportNeeded));
+  let run = Run::start(&gateway, |spec, _| spec.hip = Some(idle_wrapper()));
+  let ended = run.ended();
+  assert_eq!(ended.end, CODE_INVALID);
+  ended.position("Failed to run the HIP script: this version has no report for Windows");
+  assert_eq!(gateway.stop().count(RequestKind::HipReport), 0);
 }

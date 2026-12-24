@@ -1442,6 +1442,11 @@ on openconnect is refused, and nothing goes past the proxy:
   against `serve` on the same machine and against nothing else.
   `apps/gpservice/tests/shipped_features.rs` looks for test features in the
   builds for Linux and for Windows, on either system.
+- **`apps/gpclient`:** builds on Windows with one command, `hip`
+  (`src/windows`), which says that there is no report. The template of the
+  report, whose Windows part is made up, is not in a build for Windows, and a
+  test looks for it in the program. A test of `crates/gpst` sees that a gateway
+  that asks for a report gets none.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,

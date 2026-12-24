@@ -6,6 +6,9 @@
 
 - **The first parts build and pass their tests on Windows.** Nothing can connect
   there yet.
+- **No HIP report goes out from Windows.** The one that this program can make for a
+  client that calls itself Windows is made up, so it is no part of a build for
+  Windows. A gateway that asks for a report gets none, and the log says so.
 - **The address, the MTU and the routes of a tunnel can be set on Windows** from
   what the gateway sends, and are taken back at the end, or at the next start
   after a crash. What cannot be used is left out, and the rest stays. After a
