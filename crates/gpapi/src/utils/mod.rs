@@ -2,6 +2,8 @@ pub mod xml;
 
 pub mod base64;
 pub mod checksum;
+#[cfg(any(windows, test, feature = "test-support"))]
+pub mod cng;
 pub mod crypto;
 pub mod env_utils;
 pub mod host_utils;

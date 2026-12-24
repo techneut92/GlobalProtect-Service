@@ -71,6 +71,10 @@
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.
+- **Signing with a smart card on Windows,** through the driver of the card, with the
+  rules for the PIN that Linux has: a PIN that the card refused is never given to
+  it again. Nothing uses it yet, since it is not known whether a service can sign
+  with the card of the user.
 
 ## [1.8.0] - 2026-12-24
 
