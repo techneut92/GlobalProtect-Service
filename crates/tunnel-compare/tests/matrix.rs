@@ -44,7 +44,6 @@ use gp_testgw::{
   scenario::ClientAction,
 };
 use gpst::{Spec, TestHooks};
-use openconnect::Transport;
 use tunnel_compare::{
   build_id::{self, build_id},
   compare::{self, Difference},
@@ -53,7 +52,7 @@ use tunnel_compare::{
   run::{self, Client, ProxyRun, Run, Tools},
   vectors, watch,
 };
-use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, VpnSessionInfo};
+use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, Transport, VpnSessionInfo};
 
 use RequestKind::{
   Getconfig as GETCONFIG, HipCheck as HIP_CHECK, HipReport as HIP_REPORT, Logout as LOGOUT, TunnelGet as TUNNEL_GET,

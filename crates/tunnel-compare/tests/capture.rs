@@ -22,12 +22,13 @@ use gp_testgw::{
   frame,
   nlb::Line,
 };
-use openconnect::{ConnectEnd, LOGOUT_TIMEOUT, VpnBuilder};
+use openconnect::VpnBuilder;
 use tunnel_compare::{
   build_id::build_id,
   run::{self, Client, Run, Tools},
   vectors::{self, ESP_PACKETS, USER_MTU, corpus, escape, escape_line, frame_packets, hex, stem, suite_name},
 };
+use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, LOGOUT_TIMEOUT};
 
 /// What `/bin/sh`, which starts the tun program, sets itself.
 const SHELL_VARIABLES: [&str; 3] = ["PWD", "SHLVL", "_"];
@@ -511,9 +512,9 @@ fn environment_run(tools: &Tools, scenario: &Scenario, document: &str, user_mtu:
   run
 }
 
-fn configuration_lines(configuration: &openconnect::Configuration) -> String {
+fn configuration_lines(configuration: &Configuration) -> String {
   let mut text = String::new();
-  let address = |address: &Option<openconnect::InterfaceAddress>| {
+  let address = |address: &Option<InterfaceAddress>| {
     address
       .as_ref()
       .map_or_else(|| "none".to_owned(), |a| format!("{}/{}", a.address, a.prefix_length))

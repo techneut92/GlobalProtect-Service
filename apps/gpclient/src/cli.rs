@@ -2,7 +2,7 @@ use std::{
   env::{args_os, temp_dir},
   ffi::OsString,
   fs::File,
-  path::Path,
+  path::{Path, PathBuf},
   str::FromStr,
 };
 
@@ -17,26 +17,54 @@ use log::info;
 use sysinfo::{Pid, System};
 use tempfile::NamedTempFile;
 use tokio::fs;
+#[cfg(target_os = "linux")]
+use tunnel_types::settings_file::Anchor;
 
 use crate::{
-  connect::{ConnectArgs, ConnectHandler, Files},
-  disconnect::{DisconnectArgs, DisconnectHandler},
+  GP_CLIENT_LOCK_FILE,
   hip::{HipArgs, HipHandler},
   launch_gui::{LaunchGuiArgs, LaunchGuiHandler},
+};
+#[cfg(target_os = "linux")]
+use crate::{
+  connect::{ConnectArgs, ConnectHandler},
+  disconnect::{DisconnectArgs, DisconnectHandler},
 };
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
 
+#[cfg(target_os = "linux")]
 pub(crate) struct SharedArgs<'a> {
   pub(crate) fix_openssl: bool,
   pub(crate) ignore_tls_errors: bool,
   pub(crate) verbose: &'a InfoLevelVerbosity,
 }
 
+/// The files of the machine that the commands use.
+pub(crate) struct Files {
+  /// Holds the PID while the tunnel is up.
+  pub(crate) lock: PathBuf,
+  /// Where `tunnel.conf` is.
+  #[cfg(target_os = "linux")]
+  pub(crate) settings: Anchor,
+}
+
+impl Default for Files {
+  fn default() -> Self {
+    Self {
+      lock: PathBuf::from(GP_CLIENT_LOCK_FILE),
+      #[cfg(target_os = "linux")]
+      settings: Anchor::system(),
+    }
+  }
+}
+
 #[derive(Subcommand)]
 enum CliCommand {
+  #[cfg(target_os = "linux")]
   #[command(about = "Connect to a portal server")]
   Connect(Box<ConnectArgs>),
+  #[cfg(target_os = "linux")]
   #[command(about = "Disconnect from the server")]
   Disconnect(DisconnectArgs),
   #[command(about = "Launch the GUI")]
@@ -95,9 +123,12 @@ impl Cli {
   /// serves its sign-in.
   fn can_run_alongside_client(&self) -> bool {
     match &self.command {
+      #[cfg(target_os = "linux")]
       CliCommand::Connect(_) => false,
+      #[cfg(target_os = "linux")]
+      CliCommand::Disconnect(_) => true,
       CliCommand::LaunchGui(args) => args.auth_data.as_deref().is_some_and(|data| !data.is_empty()),
-      CliCommand::Disconnect(_) | CliCommand::Hip(_) => true,
+      CliCommand::Hip(_) => true,
     }
   }
 
@@ -140,18 +171,22 @@ impl Cli {
     // The temp file will be dropped automatically when the file handle is dropped
     // So, declare it here to ensure it's not dropped
     let _file = self.fix_openssl()?;
-    let shared_args = SharedArgs {
-      fix_openssl: self.fix_openssl,
-      ignore_tls_errors: self.ignore_tls_errors,
-      verbose: &self.verbose,
-    };
 
     if self.ignore_tls_errors {
       info!("TLS errors will be ignored");
     }
 
     match &self.command {
-      CliCommand::Connect(args) => ConnectHandler::new(args, &shared_args, files).handle().await,
+      #[cfg(target_os = "linux")]
+      CliCommand::Connect(args) => {
+        let shared_args = SharedArgs {
+          fix_openssl: self.fix_openssl,
+          ignore_tls_errors: self.ignore_tls_errors,
+          verbose: &self.verbose,
+        };
+        ConnectHandler::new(args, &shared_args, files).handle().await
+      }
+      #[cfg(target_os = "linux")]
       CliCommand::Disconnect(args) => DisconnectHandler::new(args).handle().await,
       CliCommand::LaunchGui(args) => LaunchGuiHandler::new(args).handle().await,
       CliCommand::Hip(args) => HipHandler::new(args).handle().await,
@@ -204,7 +239,7 @@ mod tests {
   }
 
   #[test]
-  fn hip_disconnect_and_the_sso_callback_run_beside_a_connection() {
+  fn hip_and_the_sso_callback_run_beside_a_connection() {
     let hip = [
       "hip",
       "--client-version",
@@ -221,10 +256,15 @@ mod tests {
       "0123",
     ];
     assert!(parse(&hip).can_run_alongside_client());
-    assert!(parse(&["disconnect"]).can_run_alongside_client());
     assert!(parse(&["launch-gui", "globalprotectcallback:abc"]).can_run_alongside_client());
 
     assert!(!parse(&["launch-gui"]).can_run_alongside_client());
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn a_disconnect_runs_beside_a_connection_and_another_connect_does_not() {
+    assert!(parse(&["disconnect"]).can_run_alongside_client());
     assert!(!parse(&["connect", "vpn.example.com"]).can_run_alongside_client());
   }
 }

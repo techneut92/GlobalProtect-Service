@@ -20,8 +20,9 @@ use std::{
 use gp_testgw::Suite;
 use gpst::{Network, Spec, TestHooks, Tunnel};
 use mini::{Esp, Mini, flood, numbered};
-use openconnect::{ConnectEnd, Vpn};
+use openconnect::Vpn;
 use tunnel_compare::run::COOKIE;
+use tunnel_types::ConnectEnd;
 
 #[allow(dead_code, reason = "gpst's other tests use the rest")]
 #[path = "../../gpst/tests/l3/mini.rs"]

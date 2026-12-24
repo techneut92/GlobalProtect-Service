@@ -34,7 +34,7 @@ use gpapi::{
 };
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
 use tempfile::TempDir;
-use tunnel_types::testing::ways;
+use tunnel_types::{settings_file::Anchor, testing::ways};
 
 use super::*;
 use crate::cli;

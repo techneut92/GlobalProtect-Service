@@ -1,11 +1,11 @@
 //! The tunnel of a connect, on the engine chosen for it.
 
 use gpapi::error::{TokenError, TokenErrorKind};
-use openconnect::{ConnectEnd, Vpn, VpnSessionInfo};
+use openconnect::Vpn;
+use tunnel_types::{ConnectEnd, VpnSessionInfo};
 
 pub(crate) enum Tunnel {
   Openconnect(Box<Vpn>),
-  #[cfg(target_os = "linux")]
   Native(Box<gpst::Tunnel>),
 }
 
@@ -16,7 +16,6 @@ impl Tunnel {
       Self::Openconnect(vpn) => vpn.connect(on_connected),
       // The engine starts a runtime of its own, which a thread of gpclient's
       // runtime must not.
-      #[cfg(target_os = "linux")]
       Self::Native(tunnel) => std::thread::scope(|scope| {
         let end = scope.spawn(|| tunnel.connect(on_connected)).join();
         end.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -27,7 +26,6 @@ impl Tunnel {
   pub(crate) fn disconnect(&self) {
     match self {
       Self::Openconnect(vpn) => vpn.disconnect(),
-      #[cfg(target_os = "linux")]
       Self::Native(tunnel) => tunnel.disconnect(),
     }
   }
@@ -37,7 +35,6 @@ impl Tunnel {
   pub(crate) fn cannot_serve(&self) -> Option<String> {
     match self {
       Self::Openconnect(_) => None,
-      #[cfg(target_os = "linux")]
       Self::Native(tunnel) => {
         let reason = tunnel.unsupported()?;
         Some(tunnel.last_error_line().unwrap_or(reason))
@@ -49,7 +46,6 @@ impl Tunnel {
   pub(crate) fn last_error_line(&self) -> Option<String> {
     match self {
       Self::Openconnect(vpn) => vpn.last_error_line(),
-      #[cfg(target_os = "linux")]
       Self::Native(tunnel) => tunnel.last_error_line(),
     }
   }
@@ -60,7 +56,6 @@ impl Tunnel {
   pub(crate) fn logged_out(&self) -> bool {
     match self {
       Self::Openconnect(_) => false,
-      #[cfg(target_os = "linux")]
       Self::Native(tunnel) => tunnel.transport().is_some(),
     }
   }
@@ -70,7 +65,6 @@ impl Tunnel {
   pub(crate) fn refused_pin(&self) -> Option<TokenErrorKind> {
     match self {
       Self::Openconnect(_) => None,
-      #[cfg(target_os = "linux")]
       Self::Native(tunnel) => tunnel.refused_pin(),
     }
   }
@@ -78,10 +72,8 @@ impl Tunnel {
   /// Tells the tunnel when `error` is a refused PIN, so that it does not give
   /// the card that PIN again.
   pub(crate) fn note_refused_pin(&self, error: &anyhow::Error) {
-    match (self, TokenError::from_error(error)) {
-      #[cfg(target_os = "linux")]
-      (Self::Native(tunnel), Some(error)) => tunnel.refuse_pin(error),
-      _ => (),
+    if let (Self::Native(tunnel), Some(error)) = (self, TokenError::from_error(error)) {
+      tunnel.refuse_pin(error);
     }
   }
 }

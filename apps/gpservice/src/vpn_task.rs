@@ -19,13 +19,13 @@ use gp_protocol::{
 };
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
-use openconnect::{
-  CertificateProblem, Configuration, ConnectEnd, InterfaceAddress, PeerCertRejection, Statistics, Transport, Vpn,
-  VpnBuilder, VpnSessionInfo,
-};
+use openconnect::{Vpn, VpnBuilder};
 use tokio::sync::{mpsc, watch};
 use tunnel_types::settings_file::{self, Advice, Anchor, ChosenProxy, EngineSettings, Requested};
-use tunnel_types::{Engine, RekeyPolicy, WITHOUT_A_PIN, host_port};
+use tunnel_types::{
+  CertificateProblem, Configuration, ConnectEnd, Engine, InterfaceAddress, PeerCertRejection, RekeyPolicy, Statistics,
+  Transport, VpnSessionInfo, WITHOUT_A_PIN, host_port,
+};
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
 use crate::backoff::{self, Budget};
@@ -1363,7 +1363,7 @@ pub(crate) mod openconnect_fake {
 
   use std::collections::VecDeque;
 
-  use openconnect::VpnSessionWarning;
+  use tunnel_types::VpnSessionWarning;
 
   use super::*;
 

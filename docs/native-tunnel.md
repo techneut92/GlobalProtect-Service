@@ -50,7 +50,7 @@ All protocol logic is in a state machine without IO, so every rule can be tested
 |---|---|
 | Prelogin, portal and gateway login | gpapi does it; the engine starts from the issued cookie |
 | Making the HIP report | the wrapper makes it, as the user (§3.9) |
-| Windows and macOS | the driver's tun, clock and scripts are Linux's. The other engine runs there (§4.9) |
+| Windows and macOS | the driver's tun, clock and scripts are Linux's. gpclient has no `connect` there (§4.11) |
 | vhost-net, GSO, GRO, `recvmmsg`, a tun with several queues | they change the speed, not the behaviour (§8.10, §10) |
 | Keeping the old tunnel until a rekey's getconfig is answered | how a gateway treats two tunnels of one cookie is not known (§3.10) |
 
@@ -383,7 +383,7 @@ The schemes on offer come from what the token says of each mechanism the signer 
 | `trusted_file` | the trust checks that both readers share (§7.6) |
 | `testing` | with the feature `testing`: the table of the ways to an engine, for the tests of this crate, gpservice and gpclient |
 
-The crate of the other engine re-exports the shared types, and parts of gpservice and gpclient import them from there. gpservice and gpclient find the packaged vpnc-script and HIP wrapper and give gpst their paths (§4.2).
+gpservice and gpclient find the packaged vpnc-script and HIP wrapper and give gpst their paths (§4.2).
 
 ## 3. Behaviour
 
@@ -1498,12 +1498,11 @@ The workspace pins `gp-protocol = "=1.8.0"`. For the engine it has:
 
 What the product has of it now:
 
-- it is the only engine of gpclient on macOS and Windows, where `Engine::default()` is `Openconnect`;
-- on Linux it runs only by one of the choices of §4.6, with the advice in the log and `advised_engine` for the app;
+- it runs only by one of the choices of §4.6, with the advice in the log and `advised_engine` for the app;
 - it takes no proxy, and it reports neither a refused PIN nor a reason of §4.7;
 - `crates/tunnel-compare` compares this engine with it (§8.6).
 
-#115 removes it, once no gateway is known that only openconnect serves and it is decided what gpclient does on macOS and Windows. With it go `crates/openconnect`, `Engine`, the keys `engine`, `gateways` and `native` of the file, `--engine`, the advice and the refusal of §4.6, and the advice of §4.7.
+#115 removes it, once no gateway is known that only openconnect serves. With it go `crates/openconnect`, `Engine`, the keys `engine`, `gateways` and `native` of the file, `--engine`, the advice and the refusal of §4.6, and the advice of §4.7.
 
 ### 4.10 Packaging
 
@@ -1533,7 +1532,7 @@ What the product has of it now:
   - The credentials file belongs to root or to the caller; with sudo that is the user behind it.
   - Neither gpauth nor the vpnc-script, the HIP wrapper or the program of `--script-tun` gets the login, in an argument or in the environment.
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
-- **On macOS and Windows** there is no `--engine`, `tunnel.conf` is not read, and `--proxy` is an error: "--proxy needs the native tunnel engine, which this system does not have. Connect without it".
+- **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` and `launch-gui` are there on every system.
 
 Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; it runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
@@ -2348,7 +2347,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | No ESP behind a proxy (§3.19) | UDP ASSOCIATE of SOCKS5 | HTTP CONNECT carries no UDP, and not every SOCKS5 proxy offers it |
 | Basic, or the user name and password of SOCKS5, and no other scheme (§3.19) | NTLM, Digest, Negotiate | a relay on the machine can do those |
 | No proxy settings of the desktop and no PAC file | read them, or suggest them in the app | a root service has no desktop session, and a PAC file is a script from the network |
-| The engine runs on Linux only | a driver with Wintun, one with utun; the core needs no change | the removal of the other engine asks for a decision here (§4.9) |
+| The engine runs on Linux only | a driver with Wintun, one with utun; the core needs no change | `gpclient connect` is for Linux only (§4.11) |
 
 ## 11. Risks
 

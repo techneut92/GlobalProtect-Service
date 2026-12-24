@@ -260,8 +260,8 @@ mod tests {
 
   use super::*;
   use crate::{
-    cli::SharedArgs,
-    connect::{Files, tests::connect_args},
+    cli::{Files, SharedArgs},
+    connect::tests::connect_args,
   };
 
   /// What `with` gives for a handler of `args`.

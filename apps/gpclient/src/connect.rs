@@ -31,26 +31,19 @@ use gpapi::{
 };
 use inquire::{Password, PasswordDisplayMode, Select, Text};
 use log::{info, warn};
-use openconnect::{ConnectEnd, Vpn};
+use openconnect::Vpn;
 use tokio::{runtime::Handle, task::JoinHandle};
-#[cfg(target_os = "linux")]
-use tunnel_types::{
-  Engine,
-  settings_file::{Anchor, AttemptProxy},
-};
+use tunnel_types::{ConnectEnd, Engine, settings_file::AttemptProxy};
 
 use crate::{
-  GP_CLIENT_LOCK_FILE,
-  cli::SharedArgs,
+  cli::{Files, SharedArgs},
   session::{SessionContextInput, build_session_context, session_info_from_vpn, spawn_session_runtime_with_info},
   tunnel::Tunnel,
 };
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod engine_tests;
-#[cfg(target_os = "linux")]
 mod native;
-#[cfg(target_os = "linux")]
 mod proxy;
 
 /// The exit code after a signal with no tunnel to stop, as a shell tells it.
@@ -115,7 +108,6 @@ pub(crate) struct ConnectArgs {
   #[arg(long, short = 'S', help = "Pass traffic to '--script' program, not tun")]
   script_tun: bool,
 
-  #[cfg(target_os = "linux")]
   #[arg(
     long,
     value_enum,
@@ -130,7 +122,6 @@ pub(crate) struct ConnectArgs {
   )]
   proxy: Option<String>,
 
-  #[cfg(target_os = "linux")]
   #[arg(
     long,
     value_name = "PATH",
@@ -187,7 +178,7 @@ pub(crate) struct ConnectArgs {
   )]
   user_agent: Option<String>,
 
-  #[arg(long, value_enum, default_value_t = ConnectArgs::default_os())]
+  #[arg(long, value_enum, default_value_t = Os::Linux)]
   os: Os,
 
   #[arg(long, help = "If not specified, it will be computed based on the --os option")]
@@ -227,15 +218,6 @@ pub(crate) struct ConnectArgs {
 }
 
 impl ConnectArgs {
-  fn default_os() -> Os {
-    #[cfg(target_os = "macos")]
-    return Os::Mac;
-    #[cfg(target_os = "windows")]
-    return Os::Windows;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return Os::Linux;
-  }
-
   fn os_version(&self) -> &str {
     if let Some(os_version) = self.os_version.as_deref() {
       return os_version;
@@ -263,25 +245,6 @@ impl ConnectArgs {
   }
 }
 
-/// The files of the machine that a connect uses.
-pub(crate) struct Files {
-  /// Holds the PID while the tunnel is up.
-  pub(crate) lock: PathBuf,
-  /// Where `tunnel.conf` is.
-  #[cfg(target_os = "linux")]
-  pub(crate) settings: Anchor,
-}
-
-impl Default for Files {
-  fn default() -> Self {
-    Self {
-      lock: PathBuf::from(GP_CLIENT_LOCK_FILE),
-      #[cfg(target_os = "linux")]
-      settings: Anchor::system(),
-    }
-  }
-}
-
 pub(crate) struct ConnectHandler<'a> {
   args: &'a ConnectArgs,
   shared_args: &'a SharedArgs<'a>,
@@ -294,10 +257,8 @@ pub(crate) struct ConnectHandler<'a> {
   /// A task waits for these signals.
   listens: Cell<bool>,
   /// The advice to change to another engine is in the log.
-  #[cfg(target_os = "linux")]
   advised: Cell<bool>,
   /// What every request and the tunnel go through.
-  #[cfg(target_os = "linux")]
   proxy: RefCell<Option<AttemptProxy>>,
 }
 
@@ -312,9 +273,7 @@ impl<'a> ConnectHandler<'a> {
       cookie_from_stdin: Default::default(),
       on_signal: Default::default(),
       listens: Default::default(),
-      #[cfg(target_os = "linux")]
       advised: Default::default(),
-      #[cfg(target_os = "linux")]
       proxy: Default::default(),
     }
   }
@@ -357,7 +316,6 @@ impl<'a> ConnectHandler<'a> {
     if let Some(local_hostname) = self.args.local_hostname.as_deref() {
       builder.computer(local_hostname);
     }
-    #[cfg(target_os = "linux")]
     builder.proxy(self.proxy());
 
     builder.build()
@@ -383,12 +341,7 @@ impl<'a> ConnectHandler<'a> {
       );
     }
 
-    #[cfg(target_os = "linux")]
     self.settle_proxy()?;
-    #[cfg(not(target_os = "linux"))]
-    if self.args.proxy.is_some() {
-      bail!("--proxy needs the native tunnel engine, which this system does not have. Connect without it");
-    }
 
     self.latest_key_password.replace(self.args.key_password.clone());
 
@@ -655,7 +608,6 @@ impl<'a> ConnectHandler<'a> {
     allow_extend_session: bool,
     context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
     self.proxy_allowed(Some(gateway))?;
     info!("Performing the gateway authentication...");
 
@@ -707,7 +659,6 @@ impl<'a> ConnectHandler<'a> {
     gp_params: &GpParams,
     context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<GatewayLoginSession> {
-    #[cfg(target_os = "linux")]
     self.proxy_allowed(Some(gateway))?;
     let mut gp_params = gp_params.clone();
 
@@ -782,10 +733,7 @@ impl<'a> ConnectHandler<'a> {
       .unwrap_or_else(|| client_os.default_client_version())
       .to_owned();
     let pin = authentication.peer_cert_pin();
-    #[cfg(target_os = "linux")]
     let hint = self.certificate_hint(pin.as_deref());
-    #[cfg(not(target_os = "linux"))]
-    let hint = None;
     let tunnel = match self.tunnel(gateway, cookie, pin, &client_version) {
       Ok(tunnel) => tunnel,
       Err(err) => {
@@ -899,18 +847,15 @@ impl<'a> ConnectHandler<'a> {
     peer_cert_pin: Option<String>,
     client_version: &str,
   ) -> anyhow::Result<Tunnel> {
-    #[cfg(target_os = "linux")]
-    {
-      let choice = self.choose_engine(gateway);
-      info!("Tunnel engine {choice}");
-      self.proxy_fits(&choice)?;
-      if let Some(advice) = self.new_advice(&choice) {
-        warn!("{advice}");
-      }
-      if choice.engine == Engine::Native {
-        let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
-        return Ok(Tunnel::Native(tunnel.into()));
-      }
+    let choice = self.choose_engine(gateway);
+    info!("Tunnel engine {choice}");
+    self.proxy_fits(&choice)?;
+    if let Some(advice) = self.new_advice(&choice) {
+      warn!("{advice}");
+    }
+    if choice.engine == Engine::Native {
+      let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
+      return Ok(Tunnel::Native(tunnel.into()));
     }
     let vpn = self.openconnect_tunnel(gateway, cookie, peer_cert_pin, client_version)?;
     Ok(Tunnel::Openconnect(vpn.into()))
@@ -1170,11 +1115,8 @@ fn tunnel_cert_refused(gateway: &str, hint: Option<&'static str>) -> anyhow::Err
 /// serve or connect to through the proxy either: another sign-in ends the same
 /// way.
 fn may_fall_back(err: &anyhow::Error) -> bool {
-  #[cfg(target_os = "linux")]
-  if err.is::<proxy::ProxyRefused>() {
-    return false;
-  }
-  TokenError::from_error(err).is_none()
+  !err.is::<proxy::ProxyRefused>()
+    && TokenError::from_error(err).is_none()
     && !ProxyError::from_error(err).is_some_and(ProxyError::is_for_every_server)
     && !err.is::<ProtocolError>()
     && !err.is::<NonTunnelGateway>()
@@ -1230,28 +1172,6 @@ mod tests {
   pub(super) fn connect_args(args: &[&str]) -> Result<ConnectArgs, clap::Error> {
     use clap::Parser;
     TestCli::try_parse_from([&["gpclient"], args].concat()).map(|cli| cli.args)
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[test]
-  fn there_is_no_engine_to_choose_on_other_systems() {
-    assert!(connect_args(&["vpn.example.com"]).is_ok());
-    assert!(connect_args(&["--engine", "openconnect", "vpn.example.com"]).is_err());
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[tokio::test]
-  async fn a_proxy_is_an_error_on_other_systems() {
-    let args = connect_args(&["--proxy", "http://127.0.0.1:9", "vpn.example.com"]).unwrap();
-    let verbose = InfoLevelVerbosity::new(0, 0);
-    let shared_args = SharedArgs {
-      fix_openssl: false,
-      ignore_tls_errors: false,
-      verbose: &verbose,
-    };
-    let files = Files::default();
-    let error = ConnectHandler::new(&args, &shared_args, &files).handle().await;
-    assert!(error.unwrap_err().to_string().starts_with("--proxy needs "));
   }
 
   #[test]
@@ -1328,7 +1248,6 @@ mod tests {
     assert!(!is_network_error(&anyhow::Error::new(PortalError::TlsError)));
   }
 
-  #[cfg(target_os = "linux")]
   #[test]
   fn no_test_uses_the_proxy_of_this_machine() {
     let tests = ["connect::tests::only_a_request_without_an_answer_is_a_network_error"];
