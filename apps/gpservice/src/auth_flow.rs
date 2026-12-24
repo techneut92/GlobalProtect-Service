@@ -1356,7 +1356,7 @@ mod tests {
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
   use tokio::net::TcpSocket;
   use tokio::sync::mpsc;
-  use tunnel_types::{ConnectEnd, Engine, RekeyPolicy};
+  use tunnel_types::{ConnectEnd, RekeyPolicy};
 
   use super::*;
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
@@ -2718,8 +2718,8 @@ mod tests {
     assert!(spec.no_dtls && spec.hip && spec.disable_ipv6);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 6);
-    assert_eq!(spec.requested.engine, Some(Engine::Native));
-    assert_eq!(spec.requested.rekey, RekeyPolicy::every(3600));
+    assert_eq!(spec.requested_engine, Some(TunnelEngine::Native));
+    assert_eq!(spec.requested_rekey, RekeyPolicy::every(3600));
     assert_eq!(spec.os.as_deref(), Some("linux"));
     assert_eq!(spec.os_version.as_deref(), Some("Fedora 44"));
     assert_eq!(

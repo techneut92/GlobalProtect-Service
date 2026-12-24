@@ -1,12 +1,12 @@
-//! The reader of `/etc/gpservice/tunnel.conf` and the choice an attempt gets
-//! from it (design §4.5, §4.6). It logs nothing: the caller gets the warnings,
-//! which name a line and what it may hold, never what it holds.
+//! The reader of `/etc/gpservice/tunnel.conf` and what an attempt gets from it
+//! (design §4.5, §4.6). It logs nothing: the caller gets the warnings, which
+//! name a line and what it may hold, never what it holds.
 
 use std::fmt;
 
 pub use crate::trusted_file::Anchor;
 use crate::{
-  Engine, InvalidProxy, Proxy, RekeyPolicy, proxy_credentials,
+  InvalidProxy, Proxy, RekeyPolicy, proxy_credentials,
   trusted_file::{self, Access},
 };
 
@@ -21,13 +21,6 @@ pub struct EngineSettings {
   pub openconnect: bool,
   /// `native = off` is, which does nothing either.
   pub native_off: bool,
-}
-
-/// What the request of an attempt asks for; None leaves it to the file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Requested {
-  pub engine: Option<Engine>,
-  pub rekey: Option<RekeyPolicy>,
 }
 
 /// What decided the rekey policy or the proxy of an attempt.
@@ -57,53 +50,33 @@ pub struct ChosenProxy {
   pub from: Source,
 }
 
-/// The engine and the rekey policy of one attempt.
+/// The rekey policy of one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Choice {
-  pub engine: Engine,
-  pub rekey: RekeyPolicy,
-  pub rekey_from: Source,
-  /// The request or the file asks for openconnect, which no attempt gets.
-  pub asked_openconnect: bool,
+pub struct ChosenRekey {
+  pub policy: RekeyPolicy,
+  pub from: Source,
 }
 
-impl fmt::Display for Choice {
+impl fmt::Display for ChosenRekey {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let Choice {
-      engine,
-      rekey,
-      rekey_from,
-      asked_openconnect: _,
-    } = self;
-    write!(f, "{engine}, rekey {rekey} (from {rekey_from})")
+    write!(f, "rekey {} (from {})", self.policy, self.from)
   }
 }
 
 impl EngineSettings {
-  /// The choice for an attempt whose request asked for `requested`: the native
-  /// engine, whatever the request and the file say.
-  pub fn choose(&self, requested: Requested) -> Choice {
-    let (rekey, rekey_from) = match (requested.rekey, self.rekey) {
-      (Some(rekey), _) => (rekey, Source::Request),
-      (None, Some(rekey)) => (rekey, Source::File),
+  /// The rekey policy for an attempt whose request asks for `requested`; None
+  /// leaves it to the file.
+  pub fn choose_rekey(&self, requested: Option<RekeyPolicy>) -> ChosenRekey {
+    let (policy, from) = match (requested, self.rekey) {
+      (Some(policy), _) => (policy, Source::Request),
+      (None, Some(policy)) => (policy, Source::File),
       (None, None) => (RekeyPolicy::default(), Source::Default),
     };
-    // The request went before `engine` in the file, and `native = off` before
-    // both.
-    let asked_openconnect = match requested.engine {
-      Some(engine) => engine == Engine::Openconnect,
-      None => self.openconnect,
-    };
-    Choice {
-      engine: Engine::Native,
-      rekey,
-      rekey_from,
-      asked_openconnect: asked_openconnect || self.native_off,
-    }
+    ChosenRekey { policy, from }
   }
 }
 
-/// The settings of the engines in the file and what to warn about. A file that
+/// The settings of the engine in the file and what to warn about. A file that
 /// is not trusted gives no setting at all; one that is not there gives no
 /// warning.
 pub fn read(anchor: &Anchor) -> (EngineSettings, Vec<String>) {
@@ -478,15 +451,16 @@ mod tests {
 
   #[test]
   fn an_old_choice_of_an_engine_does_nothing_but_warn_with_its_line() {
+    let (engine, native) = ((true, false), (false, true));
     for (line, key, asks) in [
-      ("engine = openconnect", "engine", true),
-      ("\tENGINE = OpenConnect # for now", "engine", true),
-      ("engine = native", "engine", false),
-      ("engine = hunter2", "engine", false),
-      ("gateways = vpn1.example.com", "gateways", false),
-      ("gateways =", "gateways", false),
-      ("native = off", "native", true),
-      ("native = allowed", "native", false),
+      ("engine = openconnect", "engine", engine),
+      ("\tENGINE = OpenConnect # for now", "engine", engine),
+      ("engine = native", "engine", (false, false)),
+      ("engine = hunter2", "engine", (false, false)),
+      ("gateways = vpn1.example.com", "gateways", (false, false)),
+      ("gateways =", "gateways", (false, false)),
+      ("native = off", "native", native),
+      ("native = allowed", "native", (false, false)),
     ] {
       let (settings, warnings) = read(&Tree::with(format!("# the office\n{line}\nrekey = off\n")).anchor);
       assert_eq!(settings.rekey, Some(RekeyPolicy::Off), "{line}");
@@ -495,12 +469,7 @@ mod tests {
          remove the line"
       );
       assert_eq!(warnings, [warning], "{line}");
-      let choice = settings.choose(Requested::default());
-      assert_eq!(
-        (choice.engine, choice.asked_openconnect),
-        (Engine::Native, asks),
-        "{line}"
-      );
+      assert_eq!((settings.openconnect, settings.native_off), asks, "{line}");
     }
     let (_, warnings) = read(&Tree::with("engine = openconnect\ngateways = vpn1.example.com\nnative = off\n").anchor);
     assert_eq!(warnings.len(), 3, "one for each line: {warnings:?}");
@@ -910,66 +879,25 @@ mod tests {
         Source::Request,
       ),
     ] {
-      // The engine that the request asks for says nothing about the policy.
-      for engine in [None, Some(Engine::Openconnect), Some(Engine::Native)] {
-        let settings = EngineSettings {
-          rekey: file,
-          ..EngineSettings::default()
-        };
-        let choice = settings.choose(Requested { engine, rekey: asked });
-        assert_eq!(
-          (choice.rekey, choice.rekey_from),
-          (rekey, from),
-          "{file:?} {asked:?} {engine:?}"
-        );
-      }
+      let settings = EngineSettings {
+        rekey: file,
+        ..EngineSettings::default()
+      };
+      let chosen = settings.choose_rekey(asked);
+      assert_eq!((chosen.policy, chosen.from), (rekey, from), "{file:?} {asked:?}");
     }
   }
 
   #[test]
-  fn a_choice_reads_as_the_log_shows_it() {
+  fn a_chosen_rekey_policy_reads_as_the_log_shows_it() {
     let lifetime = settings("rekey = lifetime");
     let nothing = EngineSettings::default();
     for (settings, rekey, text) in [
-      (&nothing, None, "native, rekey on-loss (from the default)"),
-      (&lifetime, None, "native, rekey lifetime (from tunnel.conf)"),
-      (
-        &lifetime,
-        RekeyPolicy::every(3600),
-        "native, rekey 3600 (from the request)",
-      ),
+      (&nothing, None, "rekey on-loss (from the default)"),
+      (&lifetime, None, "rekey lifetime (from tunnel.conf)"),
+      (&lifetime, RekeyPolicy::every(3600), "rekey 3600 (from the request)"),
     ] {
-      for engine in [None, Some(Engine::Openconnect), Some(Engine::Native)] {
-        let choice = settings.choose(Requested { engine, rekey });
-        assert_eq!(choice.to_string(), text, "{engine:?}");
-      }
-    }
-  }
-
-  /// Whoever ran on openconnect is told that it is gone, and nobody else.
-  #[test]
-  fn an_attempt_that_asks_for_openconnect_is_known_as_one_and_gets_the_native_engine() {
-    let (native, openconnect) = (Some(Engine::Native), Some(Engine::Openconnect));
-    for (text, engine, asks) in [
-      ("", None, false),
-      ("", native, false),
-      ("", openconnect, true),
-      ("engine = native", None, false),
-      ("engine = native", openconnect, true),
-      ("engine = openconnect", None, true),
-      ("engine = openconnect", native, false),
-      ("engine = openconnect", openconnect, true),
-      ("native = off", None, true),
-      ("native = off", native, true),
-      ("native = off", openconnect, true),
-    ] {
-      let (settings, _) = read(&Tree::with(text).anchor);
-      let choice = settings.choose(Requested { engine, rekey: None });
-      assert_eq!(
-        (choice.engine, choice.asked_openconnect),
-        (Engine::Native, asks),
-        "{text:?} {engine:?}"
-      );
+      assert_eq!(settings.choose_rekey(rekey).to_string(), text);
     }
   }
 

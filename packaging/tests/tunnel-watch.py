@@ -200,7 +200,7 @@ class Lines(unittest.TestCase):
             if engines == 2:
                 self.assertIn(word, engine)
         service = text("apps/gpservice/src/*.rs", "crates/tunnel-types/src/*.rs")
-        for word in ("tunnel engine {choice}", 'Attempt {} started for', "Ignoring {PATH}: "):
+        for word in ("tunnel engine native, {rekey}", 'Attempt {} started for', "Ignoring {PATH}: "):
             self.assertIn(word, service)
         own = ("retired after", "rekey policy", "fetching new keys", "until the next reconnect")
         for word in (*own, "Resuming after a pause", "did not answer {what} within"):

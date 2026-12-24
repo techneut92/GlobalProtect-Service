@@ -624,7 +624,11 @@ pub(crate) mod tests {
     assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 0);
-    assert_eq!(spec.requested, Default::default(), "protocol 5 has no engine");
+    assert_eq!(
+      (spec.requested_engine, spec.requested_rekey),
+      (None, None),
+      "protocol 5 has neither"
+    );
     assert_eq!(spec.host_id, None, "the cookie comes from a sign-in elsewhere");
     assert_eq!(spec.peer_cert_pin, None);
     assert_eq!(spec.portal, Default::default(), "the service does not extend it");

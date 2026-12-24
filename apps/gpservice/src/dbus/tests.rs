@@ -1600,7 +1600,6 @@ fn tunnel_up() -> TunnelEvent {
   TunnelEvent::Up(Box::new(TunnelUp {
     tunnel,
     transport: TunnelTransport::Esp,
-    engine: TunnelEngine::Openconnect,
     advised_engine: Some(TunnelEngine::Native),
     session: Some(SessionInfo {
       expires_at: Some(1_700_000_000),

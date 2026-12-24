@@ -117,7 +117,6 @@ pub(crate) enum TunnelEvent {
 pub(crate) struct TunnelUp {
   pub tunnel: TunnelConfiguration,
   pub transport: TunnelTransport,
-  pub engine: TunnelEngine,
   /// See [`ConnectedInfo::advised_engine`].
   pub advised_engine: Option<TunnelEngine>,
   pub session: Option<SessionInfo>,
@@ -1107,7 +1106,7 @@ where
       transport: up.transport,
       skipped,
       sign_in: if issued { SignInUse::Issued } else { sign_in },
-      engine: Some(up.engine),
+      engine: Some(TunnelEngine::Native),
       advised_engine: up.advised_engine,
     },
     session: auth.up(&session, up.session),
@@ -1136,7 +1135,6 @@ where
           reconnecting = false;
           shown.info.tunnel = up.tunnel;
           shown.info.transport = up.transport;
-          shown.info.engine = Some(up.engine);
           shown.info.advised_engine = up.advised_engine;
           shown.session = auth.up(&session, up.session).or(shown.session.take());
           attempt.set(shown.connected());
@@ -1587,7 +1585,6 @@ pub(crate) mod fake {
         truncated: false,
       },
       transport: TunnelTransport::Esp,
-      engine: TunnelEngine::Native,
       advised_engine: None,
       session: Some(SessionInfo {
         expires_at: Some(UP_EXPIRES_AT),
@@ -2495,10 +2492,9 @@ mod tests {
             unreachable!();
           };
           if random.below(2) == 0 {
-            up.engine = TunnelEngine::Openconnect;
             up.advised_engine = Some(TunnelEngine::Native);
           }
-          let engines = (Some(up.engine), up.advised_engine);
+          let engines = (Some(TunnelEngine::Native), up.advised_engine);
           rig.tunnel(TunnelEvent::Up(up));
           settle().await;
           if let VpnState::Connected { info } = rig.machine.current().state {

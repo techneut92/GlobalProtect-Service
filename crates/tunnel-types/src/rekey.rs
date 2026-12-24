@@ -1,16 +1,6 @@
 use std::{fmt, ops::RangeInclusive, time::Duration};
 
-/// The tunnel engine an attempt runs on. The default is the native one where
-/// it exists, on Linux.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Engine {
-  #[cfg_attr(not(target_os = "linux"), default)]
-  Openconnect,
-  #[cfg_attr(target_os = "linux", default)]
-  Native,
-}
-
-/// When the native engine fetches new keys while the tunnel runs.
+/// When the engine fetches new keys while the tunnel runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RekeyPolicy {
   /// Once ESP, which carried the tunnel, was lost and the tunnel has run over
@@ -40,16 +30,6 @@ impl RekeyPolicy {
 }
 
 /// As `tunnel.conf` writes it.
-impl fmt::Display for Engine {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(match self {
-      Engine::Openconnect => "openconnect",
-      Engine::Native => "native",
-    })
-  }
-}
-
-/// As `tunnel.conf` writes it.
 impl fmt::Display for RekeyPolicy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -65,13 +45,6 @@ impl fmt::Display for RekeyPolicy {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn the_default_is_the_engine_that_the_system_has() {
-    let native = cfg!(target_os = "linux");
-    let expected = if native { Engine::Native } else { Engine::Openconnect };
-    assert_eq!(Engine::default(), expected);
-  }
 
   #[test]
   fn a_policy_reads_as_in_tunnel_conf() {

@@ -10,7 +10,7 @@ use gpapi::{
 };
 use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec, csd_wrapper, vpnc_script};
 use log::{info, warn};
-use tunnel_types::settings_file::{self, Choice, Requested};
+use tunnel_types::settings_file::{self, ChosenRekey};
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
 use crate::tunnel::Tunnel;
@@ -25,20 +25,20 @@ impl ConnectHandler<'_> {
     peer_cert_pin: Option<String>,
     client_version: &str,
   ) -> anyhow::Result<Tunnel> {
-    let choice = self.choose_engine();
-    info!("Tunnel engine {choice}");
+    let rekey = self.choose_rekey();
+    info!("Tunnel engine native, {rekey}");
     for warning in self.argument_warnings() {
       warn!("{warning}");
     }
-    Tunnel::new(self.native_spec(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?)
+    Tunnel::new(self.native_spec(gateway, cookie, peer_cert_pin, client_version, rekey.policy)?)
   }
 
-  fn choose_engine(&self) -> Choice {
+  fn choose_rekey(&self) -> ChosenRekey {
     let (settings, warnings) = settings_file::read(&self.files.settings);
     for warning in warnings {
       warn!("{warning}");
     }
-    settings.choose(Requested::default())
+    settings.choose_rekey(None)
   }
 
   /// Names every argument, so that a new one is not forgotten here.

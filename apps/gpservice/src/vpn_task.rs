@@ -20,10 +20,10 @@ use gp_protocol::{
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
-use tunnel_types::settings_file::{self, Anchor, ChosenProxy, EngineSettings, Requested};
+use tunnel_types::settings_file::{self, Anchor, ChosenProxy, EngineSettings};
 use tunnel_types::{
-  CertificateProblem, Configuration, ConnectEnd, Engine, ISSUES, InterfaceAddress, PeerCertRejection, RekeyPolicy,
-  Statistics, Transport, VpnSessionInfo, WITHOUT_A_PIN, host_port,
+  CertificateProblem, Configuration, ConnectEnd, ISSUES, InterfaceAddress, PeerCertRejection, RekeyPolicy, Statistics,
+  Transport, VpnSessionInfo, WITHOUT_A_PIN, host_port,
 };
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
@@ -56,10 +56,11 @@ const RESUME_PIN_TRIES: u32 = 10;
 /// from `vetted` only.
 #[derive(Debug, Clone)]
 pub(crate) struct TunnelSpec {
-  /// What the sign-in request asks of the next two.
-  pub requested: Requested,
+  /// What the sign-in request names, for the notices that openconnect is gone.
+  pub requested_engine: Option<TunnelEngine>,
+  /// None leaves it to `tunnel.conf`.
+  pub requested_rekey: Option<RekeyPolicy>,
   /// Chosen once per attempt, as it starts.
-  pub engine: Engine,
   pub rekey: RekeyPolicy,
   /// The gateway address the engine connects to.
   pub gateway: String,
@@ -103,8 +104,8 @@ pub(crate) struct PortalSession {
 impl TunnelSpec {
   pub(crate) fn new(gateway: impl Into<String>, cookie: Secret, vetted: Vetted) -> Self {
     Self {
-      requested: Requested::default(),
-      engine: Engine::default(),
+      requested_engine: None,
+      requested_rekey: None,
       rekey: RekeyPolicy::default(),
       gateway: gateway.into(),
       cookie,
@@ -133,10 +134,8 @@ impl TunnelSpec {
   /// The tunnel options of a sign-in request, but for `local_hostname` and
   /// `no_xmlpost`, which the engine has no use for.
   pub(crate) fn with_options(mut self, options: &TunnelOptions) -> Self {
-    self.requested = Requested {
-      engine: requested_engine(options),
-      rekey: options.rekey.map(rekey_policy),
-    };
+    self.requested_engine = options.engine;
+    self.requested_rekey = options.rekey.map(rekey_policy);
     self.hip = options.hip;
     if options.reconnect_timeout_secs > 0 {
       self.reconnect_timeout = options.reconnect_timeout_secs;
@@ -151,11 +150,14 @@ impl TunnelSpec {
   }
 }
 
-fn requested_engine(options: &TunnelOptions) -> Option<Engine> {
-  options.engine.map(|engine| match engine {
-    TunnelEngine::Openconnect => Engine::Openconnect,
-    TunnelEngine::Native => Engine::Native,
-  })
+/// Whether an attempt asks for openconnect, which none gets any more. The
+/// request went before `engine` in the file, and `native = off` before both.
+fn asks_for_openconnect(requested: Option<TunnelEngine>, settings: &EngineSettings) -> bool {
+  let asked = match requested {
+    Some(engine) => engine == TunnelEngine::Openconnect,
+    None => settings.openconnect,
+  };
+  asked || settings.native_off
 }
 
 fn rekey_policy(rekey: TunnelRekey) -> RekeyPolicy {
@@ -454,27 +456,27 @@ impl VpnTunnel {
     mut spec: TunnelSpec,
     events: mpsc::UnboundedSender<TunnelEvent>,
   ) -> Result<Arc<Run>, Failure> {
-    let choice = self.host.engine_settings().choose(spec.requested);
-    info!("Attempt {attempt}: tunnel engine {choice}");
+    let settings = self.host.engine_settings();
+    let rekey = settings.choose_rekey(spec.requested_rekey);
+    info!("Attempt {attempt}: tunnel engine native, {rekey}");
     // About the file its reader has warned.
-    if spec.requested.engine == Some(Engine::Openconnect) && self.hub.warned.swap(attempt, Ordering::SeqCst) != attempt
+    if spec.requested_engine == Some(TunnelEngine::Openconnect)
+      && self.hub.warned.swap(attempt, Ordering::SeqCst) != attempt
     {
       warn!(
         "Attempt {attempt}: the request asks for openconnect, which is no longer a tunnel engine; using the native \
          engine. If that does not work, report it at {ISSUES}"
       );
     }
-    (spec.engine, spec.rekey) = (choice.engine, choice.rekey);
-    let engine = spec.engine;
+    spec.rekey = rekey.policy;
     let link = self.links.build(&spec).map_err(|err| {
-      warn!("Attempt {attempt}: the {engine} tunnel cannot take the request: {err}");
+      warn!("Attempt {attempt}: the native tunnel cannot take the request: {err}");
       tunnel_failed(&format!("The tunnel cannot start: {err}"), &spec.gateway)
     })?;
     let run = Arc::new(Run {
       id: self.hub.ids.fetch_add(1, Ordering::SeqCst) + 1,
       attempt,
-      engine,
-      advised_engine: choice.asked_openconnect.then_some(Engine::Native),
+      advised_engine: asks_for_openconnect(spec.requested_engine, &settings).then_some(TunnelEngine::Native),
       server: spec.gateway.clone(),
       proxied: spec.proxy.is_some(),
       portal: spec.portal.clone(),
@@ -505,7 +507,7 @@ impl VpnTunnel {
       .name(format!("tunnel-{attempt}"))
       .spawn(move || worker.work(link))
       .map_err(|err| tunnel_failed(&format!("cannot start the tunnel thread: {err}"), &run.server))?;
-    info!("Attempt {attempt}: the {engine} tunnel started for {}", run.server);
+    info!("Attempt {attempt}: the native tunnel started for {}", run.server);
     Ok(run)
   }
 }
@@ -573,10 +575,9 @@ struct Slot {
 struct Run {
   id: u64,
   attempt: u64,
-  engine: Engine,
   /// The native one when the attempt asked for openconnect, though it has got
   /// it already: GP Client 2.1.0 shows its notice about openconnect for this.
-  advised_engine: Option<Engine>,
+  advised_engine: Option<TunnelEngine>,
   server: String,
   /// The engine connects to a proxy, and the gateway address it reports is
   /// that one's.
@@ -680,8 +681,7 @@ impl Run {
     self.emit(TunnelEvent::Up(Box::new(TunnelUp {
       tunnel,
       transport: tunnel_transport(link.transport()),
-      engine: tunnel_engine(self.engine),
-      advised_engine: self.advised_engine.map(tunnel_engine),
+      advised_engine: self.advised_engine,
       session,
     })));
   }
@@ -713,8 +713,7 @@ impl Run {
     self.emit(TunnelEvent::Up(Box::new(TunnelUp {
       tunnel,
       transport: tunnel_transport(transport),
-      engine: tunnel_engine(self.engine),
-      advised_engine: self.advised_engine.map(tunnel_engine),
+      advised_engine: self.advised_engine,
       session: None,
     })));
   }
@@ -1113,13 +1112,6 @@ fn certificate_reason(problem: CertificateProblem) -> CertificateReason {
     CertificateProblem::NotYetValid => CertificateReason::NotYetValid,
     CertificateProblem::HostnameMismatch => CertificateReason::HostnameMismatch,
     CertificateProblem::Invalid => CertificateReason::Invalid,
-  }
-}
-
-fn tunnel_engine(engine: Engine) -> TunnelEngine {
-  match engine {
-    Engine::Openconnect => TunnelEngine::Openconnect,
-    Engine::Native => TunnelEngine::Native,
   }
 }
 

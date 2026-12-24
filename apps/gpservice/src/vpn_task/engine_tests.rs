@@ -1003,6 +1003,28 @@ fn engines_shown<E>(rig: &Rig<E>) -> Vec<(String, [Option<TunnelEngine>; 2])> {
     .collect()
 }
 
+/// Whoever ran on openconnect is told that it is gone, and nobody else.
+#[test]
+fn an_attempt_that_asks_for_openconnect_is_known_as_one() {
+  let (native, openconnect) = (Some(TunnelEngine::Native), Some(TunnelEngine::Openconnect));
+  for (text, engine, asks) in [
+    ("", None, false),
+    ("", native, false),
+    ("", openconnect, true),
+    ("engine = native", None, false),
+    ("engine = native", openconnect, true),
+    ("engine = openconnect", None, true),
+    ("engine = openconnect", native, false),
+    ("engine = openconnect", openconnect, true),
+    ("native = off", None, true),
+    ("native = off", native, true),
+    ("native = off", openconnect, true),
+  ] {
+    let settings = settings_in(Some(text), 0o644, false);
+    assert_eq!(asks_for_openconnect(engine, &settings), asks, "{text:?} {engine:?}");
+  }
+}
+
 /// The native engine as the advice makes GP Client 2.1.0 show its notice that
 /// openconnect goes away.
 #[test]
