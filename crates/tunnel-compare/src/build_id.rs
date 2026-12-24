@@ -7,6 +7,8 @@ use std::{
   process::Command,
 };
 
+use crate::vectors::digest;
+
 unsafe extern "C" {
   fn gnutls_check_version(required: *const c_char) -> *const c_char;
 }
@@ -101,26 +103,19 @@ fn git(dir: &Path, args: &[&str]) -> String {
     .unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// FNV-1a over the names and contents of the patches, in the order the
-/// build applies them.
+/// A digest of the names and contents of the patches, in the order the build
+/// applies them.
 fn patch_digest(dir: &Path) -> u64 {
   let mut patches: Vec<PathBuf> = fs::read_dir(dir)
     .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
     .unwrap_or_default();
   patches.retain(|path| path.extension().is_some_and(|extension| extension == "patch"));
   patches.sort();
-  fnv1a(patches.iter().flat_map(|patch| {
+  digest(patches.iter().flat_map(|patch| {
     let name = patch.file_name().map(|name| name.as_encoded_bytes().to_vec());
     let contents = fs::read(patch).unwrap_or_default();
     name.into_iter().flatten().chain(contents)
   }))
-}
-
-/// The 64-bit FNV-1a hash of `bytes`.
-fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
-  bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-  })
 }
 
 fn gnutls_version() -> String {

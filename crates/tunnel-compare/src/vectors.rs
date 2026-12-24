@@ -66,6 +66,13 @@ pub fn stem(path: &Path) -> String {
   path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
+/// The 64-bit FNV-1a hash of `bytes`.
+pub fn digest(bytes: impl IntoIterator<Item = u8>) -> u64 {
+  bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+  })
+}
+
 pub fn hex(bytes: &[u8]) -> String {
   bytes
     .iter()

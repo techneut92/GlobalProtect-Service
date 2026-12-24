@@ -48,11 +48,14 @@ fn every_vector_is_from_the_openconnect_of_this_tree() {
 #[test]
 #[ignore = "fails after a change to openconnect, until the matrix is recorded again"]
 fn every_recorded_run_is_from_the_openconnect_of_this_tree() {
-  let stale = stale(matrix::ROWS.iter().map(|row| reference::row(row)).collect());
+  let mut recordings = vectors::files(&reference::dir(), "txt");
+  assert_eq!(recordings.len(), 2, "documents.txt and an_eventful_run.txt");
+  recordings.extend(matrix::ROWS.iter().map(|row| reference::row(row)));
+  let stale = stale(recordings);
   assert!(
     stale.is_empty(),
     "not from {}: {stale:#?}\nrecord them again: RECORD_REFERENCE=1 cargo test -p tunnel-compare --test matrix -- \
-     --ignored openconnect_",
+     --ignored openconnect_, and --test parity -- --ignored record_",
     openconnect_id()
   );
 }
