@@ -24,9 +24,11 @@ use gp_testgw::{
 };
 use openconnect::VpnBuilder;
 use tunnel_compare::{
-  build_id::build_id,
+  build_id::{build_id, reference_header},
   run::{self, Client, Run, Tools},
-  vectors::{self, ESP_PACKETS, USER_MTU, corpus, escape, escape_line, frame_packets, hex, stem, suite_name},
+  vectors::{
+    self, ESP_PACKETS, USER_MTU, corpus, escape, escape_line, frame_packets, hex, mtu_and_routes, stem, suite_name,
+  },
 };
 use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, LOGOUT_TIMEOUT};
 
@@ -54,6 +56,25 @@ fn capture_vectors() {
   files.extend(capture_requests(&tools, &build));
   files.extend(capture_environments(&tools, &build));
   write_files(&files);
+}
+
+/// What the C oracles give for fixed MTUs and routes.
+#[test]
+#[ignore = "captures the MTUs and the routes from openconnect; CAPTURE_VECTORS=1 writes them"]
+fn capture_mtus_and_routes() {
+  write_files(&[
+    (
+      PathBuf::from("mtu.txt"),
+      reference_header(
+        "The MTU of the tunnel per carrier and address family of the gateway, from the reference engine.",
+      ) + &mtu_and_routes::mtu_blocks(),
+    ),
+    (
+      PathBuf::from("routes.txt"),
+      reference_header("Split routes as the script gets them from the reference engine, each before the route given.")
+        + &mtu_and_routes::route_blocks(),
+    ),
+  ]);
 }
 
 /// The control exchange and the answers to a tunnel GET as openconnect's NLB

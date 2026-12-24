@@ -7,9 +7,10 @@ mod nlb;
 
 use gp_testgw::Suite as TestSuite;
 use gpst_core::esp::{PathInfo, ReplayWindow, Suite, mtu};
-use tunnel_compare::oracle::{self, Family};
-
-const USER_MTUS: [u32; 9] = [1, 100, 576, 1000, 1279, 1280, 1300, 1400, 9000];
+use tunnel_compare::{
+  oracle::{self, Family},
+  vectors::mtu_and_routes::{self, ADDRESSES, MASKS, USER_MTUS},
+};
 
 fn suite(test: TestSuite) -> Suite {
   Suite::from_names(test.enc_algo(), test.hmac_algo()).unwrap_or_else(|| panic!("{test:?}"))
@@ -150,72 +151,9 @@ fn the_replay_window_equals_openconnects() {
   }
 }
 
-const ADDRESSES: [&str; 22] = [
-  "10.1.2.3",
-  "0.0.0.0",
-  "255.255.255.255",
-  "192.168.1.77",
-  "10",
-  "10.1",
-  "0x0a.0x01.0.1",
-  "012.1.2.3",
-  "1.2.3.4.5",
-  "1.2.3.4.5.6.7.8.9.10.11",
-  "256.1.1.1",
-  " 10.0.0.1",
-  "10.0.0.1 ",
-  "",
-  "x",
-  "fd00::1",
-  "fd00:20::",
-  "::",
-  "::ffff:10.0.0.1",
-  "fe80::1%eth0",
-  "fd00::1::2",
-  "2001:db8:0:0:0:0:0:1",
-];
-
-const MASKS: [&str; 30] = [
-  "",
-  "/",
-  "/0",
-  "/1",
-  "/8",
-  "/31",
-  "/32",
-  "/33",
-  "/64",
-  "/127",
-  "/128",
-  "/129",
-  "/-1",
-  "/-99999999999999999999",
-  "/4294967312",
-  "/ 16",
-  "/16 ",
-  "/16x",
-  "/16.",
-  "/+24",
-  "/0x10",
-  "/255.255.0.0",
-  "/255.0.255.0",
-  "/0.0.0.0",
-  "/255.255.255.255",
-  "/ffff:ffff::",
-  "/ffff:fe00::",
-  "/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-  "/::1",
-  "//8",
-];
-
 #[test]
 fn split_routes_equal_openconnects() {
-  let mut routes: Vec<String> = Vec::new();
-  for address in ADDRESSES {
-    for mask in MASKS {
-      routes.push(format!("{address}{mask}"));
-    }
-  }
+  let mut routes: Vec<String> = mtu_and_routes::routes().collect();
   let mut rng = SplitMix64(86);
   let alphabet = b"0123456789abcdefx.:/ -+\t%";
   for _ in 0..20_000 {

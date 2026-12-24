@@ -29,7 +29,9 @@ fn stale(recordings: Vec<PathBuf>) -> Vec<PathBuf> {
 /// openconnect that ships.
 #[test]
 fn every_vector_is_from_the_openconnect_of_this_tree() {
-  let mut recordings = vec![vectors::dir().join("frames.txt")];
+  let mut recordings = ["frames.txt", "mtu.txt", "routes.txt"]
+    .map(|file| vectors::dir().join(file))
+    .to_vec();
   for kind in ["esp", "requests", "env", "nlb"] {
     recordings.extend(vectors::files(&vectors::dir().join(kind), "txt"));
   }
@@ -120,15 +122,17 @@ fn the_frame_vectors_carry_the_packets_written() {
   );
 }
 
-/// The committed NLB vectors are what openconnect's code gives now.
+/// The committed vectors of openconnect's functions are what they give now.
 #[test]
-fn the_nlb_vectors_are_openconnects() {
+fn the_vectors_of_functions_are_openconnects() {
   for (file, current) in [
-    ("requests", vectors::nlb::request_blocks()),
-    ("responses", vectors::nlb::response_blocks()),
-    ("answers", vectors::nlb::answer_blocks()),
+    ("mtu", vectors::mtu_and_routes::mtu_blocks()),
+    ("routes", vectors::mtu_and_routes::route_blocks()),
+    ("nlb/requests", vectors::nlb::request_blocks()),
+    ("nlb/responses", vectors::nlb::response_blocks()),
+    ("nlb/answers", vectors::nlb::answer_blocks()),
   ] {
-    let text = fs::read_to_string(vectors::dir().join(format!("nlb/{file}.txt"))).unwrap();
+    let text = fs::read_to_string(vectors::dir().join(format!("{file}.txt"))).unwrap();
     assert_eq!(blocks(&text), blocks(&current), "{file}");
   }
 }

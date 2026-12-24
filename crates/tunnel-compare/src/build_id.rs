@@ -14,13 +14,15 @@ unsafe extern "C" {
 /// What the baseline and the capture write. A change there leaves the tree
 /// they were recorded from as it was, so recording one row after another
 /// keeps the same build id.
-const OUTPUTS: [&str; 6] = [
+const OUTPUTS: [&str; 8] = [
   "crates/tunnel-compare/baseline",
   "crates/gpst-core/tests/vectors/esp",
   "crates/gpst-core/tests/vectors/frames.txt",
   "crates/gpst-core/tests/vectors/requests",
   "crates/gpst-core/tests/vectors/env",
   "crates/gpst-core/tests/vectors/nlb",
+  "crates/gpst-core/tests/vectors/mtu.txt",
+  "crates/gpst-core/tests/vectors/routes.txt",
 ];
 
 /// The repository's commit, with `-dirty` for changes on top of it but in
@@ -37,17 +39,32 @@ pub fn build_id() -> String {
 /// The openconnect of this tree: the submodule's commit and a digest of the
 /// patches the build applies to it.
 pub fn openconnect_id() -> String {
+  format!("openconnect {}", engine_id())
+}
+
+fn engine_id() -> String {
   let deps = root().join("crates/openconnect/deps");
   let commit = git(&deps.join("openconnect"), &["rev-parse", "--short=12", "HEAD"]);
   let patches = patch_digest(&deps.join("patches"));
-  format!("openconnect {commit} with patches {patches:016x}")
+  format!("{commit} with patches {patches:016x}")
+}
+
+/// The first lines of a recording that outlives openconnect in this
+/// repository. They call it the reference engine.
+pub fn reference_header(what: &str) -> String {
+  format!(
+    "# {what}\n# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with \
+     test keys only.\n# build: reference engine {}, GnuTLS {}\n",
+    engine_id(),
+    gnutls_version()
+  )
 }
 
 /// Whether the build id in `recording`, a baseline or a vector, names the
 /// openconnect of this tree. Without git only the patches are compared.
 pub fn is_from_this_openconnect(recording: &str) -> bool {
-  let current = openconnect_id();
-  let current = current.strip_prefix("openconnect unknown ").unwrap_or(&current);
+  let current = engine_id();
+  let current = current.strip_prefix("unknown ").unwrap_or(&current);
   recording
     .lines()
     .any(|line| line.starts_with("# build: ") && line.contains(current))
