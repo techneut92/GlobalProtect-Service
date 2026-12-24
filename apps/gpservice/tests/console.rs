@@ -432,6 +432,15 @@ fn process_of(pipe: &NamedPipeClient) -> u32 {
 
 /// A tunnel that a ping goes through.
 async fn connect(pipe: &mut NamedPipeClient, gateway: &Gateway) {
+  // The address goes before the logout of the attempt before this one.
+  let ends = async {
+    while call(pipe, "State", Value::Null).await.0["result"]["state"]["kind"] != "disconnected" {
+      sleep(Duration::from_millis(20)).await;
+    }
+  };
+  timeout(WAIT, ends)
+    .await
+    .expect("the attempt before this one does not end");
   let states = attempt(pipe, sign_in(gateway)).await;
   assert_eq!(kind(&states), "connected", "{states:#?}");
   assert!(windows("ping", &["-n", "2", "198.18.0.9"]).contains("TTL="));
