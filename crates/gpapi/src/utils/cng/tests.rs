@@ -113,6 +113,32 @@ const OTHER_WORDS: [Code; 12] = [
   Code(0x1234),
 ];
 
+/// Windows has the right PIN for this process by then, so a signature would say
+/// nothing of the one that came with this request, perhaps of another user.
+#[test]
+fn another_pin_than_the_one_that_signed_is_refused_without_the_card() {
+  let card = FakeCard::new();
+  let first = ready(&card);
+  let unknown = open(&card, "another-pin").map(|_| ());
+  assert!(unknown.is_ok(), "nothing signed yet");
+  sign(&first).unwrap();
+  let counted = || {
+    let card = card.card();
+    (card.opened, card.pins_given)
+  };
+  let before = counted();
+  let error = open(&card, "another-pin").map(|_| ()).unwrap_err();
+  assert_eq!(error.kind, TokenErrorKind::PinIncorrect);
+  assert!(!error.to_string().contains("another-pin"), "{error}");
+  assert_eq!(counted(), before);
+  sign(&ready(&card)).unwrap();
+
+  // The card has a new PIN. Once it refused the old one, the new one may go to it.
+  card.card().pin = "a-new-pin".into();
+  assert!(sign(&first).unwrap_err().kind.is_pin());
+  sign(&open(&card, "a-new-pin").unwrap()).unwrap();
+}
+
 #[test]
 fn a_wrong_pin_costs_one_try_whatever_windows_says_of_it() {
   for says in OTHER_WORDS {

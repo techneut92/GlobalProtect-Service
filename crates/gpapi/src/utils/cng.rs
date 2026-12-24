@@ -109,6 +109,9 @@ struct Known {
   pss: Option<bool>,
   refusals: u32,
   last: Option<TokenError>,
+  /// The PIN that it signed with last. Windows keeps that one for the process, and
+  /// nobody knows whether it would look at another.
+  signed_with: Option<SecretString>,
 }
 
 /// By the hash of the certificate. Only a card that has the key adds to it.
@@ -234,6 +237,13 @@ impl<C: Calls> CardKey<C> {
       return Err(unusable("a PIN is required for the smart card"));
     }
     let certificate = X509::from_der(leaf).map_err(|_| unusable("the client certificate cannot be read"))?;
+    if let Some(known) = lock(&KNOWN).get(&openssl::sha::sha256(leaf))
+      && let Some(other) = &known.signed_with
+      && other.expose_secret() != pin
+    {
+      let why = "the card took another PIN before. When its PIN is a new one, restart the computer";
+      return Err(TokenError::new(TokenErrorKind::PinIncorrect, why));
+    }
     let key = Self(Arc::new(Inner {
       calls,
       pin: pin.into(),
@@ -411,6 +421,8 @@ impl<C: Calls> Inner<C> {
       .sign(&open.key, scheme, digest)
       .map_err(|code| Failed::At(Call::Sign, code))?;
     *unproven = false;
+    let mut known = lock(&KNOWN);
+    known.entry(self.certificate).or_default().signed_with = Some(self.pin.clone());
     Ok(signature)
   }
 
@@ -443,6 +455,7 @@ impl<C: Calls> Inner<C> {
     let known = known.entry(self.certificate).or_default();
     known.refusals = known.refusals.wrapping_add(1);
     known.last = Some(error.clone());
+    known.signed_with = None;
     state.session = KeySession::Refused(error.clone());
     error
   }
