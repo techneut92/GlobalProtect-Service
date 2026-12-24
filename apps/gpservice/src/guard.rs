@@ -8,10 +8,14 @@
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(windows)]
+use gp_protocol::SecretBytes;
 use gp_protocol::{
   AuthCredential as WireCredential, ClientCertificate, ConnectAuthRequest as WireRequest, Failure, FailureKind,
   GatewayMode, RejectedField, Secret, Target,
 };
+#[cfg(windows)]
+use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::pkcs11::{Pkcs11Component, is_pkcs11_uri, pkcs11_attribute_names};
 use gpapi::utils::redact::redact_pkcs11_pin;
 use log::warn;
@@ -142,6 +146,9 @@ impl fmt::Display for Pkcs11Attribute {
 #[derive(Clone)]
 pub enum Credential {
   Pkcs11(String),
+  /// On a smart card, with its PIN.
+  #[cfg(windows)]
+  Card(CardIdentity),
   /// A sealed in-memory copy of a caller file, read when it was checked.
   File(Arc<Sealed>),
 }
@@ -151,6 +158,8 @@ impl fmt::Debug for Credential {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Credential::Pkcs11(uri) => f.debug_tuple("Pkcs11").field(&redact_pkcs11_pin(uri)).finish(),
+      #[cfg(windows)]
+      Credential::Card(card) => card.fmt(f),
       Credential::File(copy) => f.debug_tuple("File").field(copy).finish(),
     }
   }
@@ -253,6 +262,30 @@ pub(crate) fn vet_target(target: &Target, caller: Caller) -> Result<(), Refusal>
         .map_err(|rejection| Refusal::of(caller, rejection))?;
       pkcs11_object(uri)
     }
+    #[cfg(windows)]
+    Some(ClientCertificate::SmartCard { container, chain, pin }) => {
+      plain_text([
+        ("name of the key", Some(container.as_str())),
+        ("PIN", pin.as_ref().map(Secret::expose)),
+      ])
+      .map_err(|rejection| Refusal::of(caller, rejection))?;
+      if CardIdentity::is_one(container, chain.iter().map(SecretBytes::expose)) {
+        return Ok(());
+      }
+      Err(refused(
+        FailureKind::RequestRejected {
+          field: RejectedField::Certificate,
+        },
+        "The certificate of the smart card cannot be read",
+      ))
+    }
+    #[cfg(not(windows))]
+    Some(ClientCertificate::SmartCard { .. }) => Err(refused(
+      FailureKind::RequestRejected {
+        field: RejectedField::Certificate,
+      },
+      "Only a service on Windows takes a smart card this way",
+    )),
     Some(ClientCertificate::File {
       certificate,
       key,
@@ -398,6 +431,34 @@ mod tests {
       Refusal::Rejected(failure) => failure.kind,
       Refusal::Invalid(message) => panic!("invalid: {message}"),
     }
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_smart_card_names_a_key_and_has_certificates() {
+    let bytes = |data: &[u8]| SecretBytes::new(data.to_vec()).unwrap();
+    let good = bytes(&gpapi::utils::cng::FakeCard::new().chain()[0]);
+    let vetted = |container: &str, chain: Vec<SecretBytes>| {
+      let certificate = ClientCertificate::SmartCard {
+        container: container.to_string(),
+        chain,
+        pin: Some(Secret::new("1234")),
+      };
+      vet_target(&wire_request(Some(certificate), None).target, me())
+    };
+    vetted("a key", vec![good.clone()]).unwrap();
+    for (container, chain) in [
+      ("", vec![good.clone()]),
+      (&*"k".repeat(513), vec![good.clone()]),
+      ("a key", vec![]),
+      ("a key", vec![good.clone(); 17]),
+      ("a key", vec![good.clone(), bytes(b"no certificate")]),
+    ] {
+      let kind = rejected_kind(vetted(container, chain).unwrap_err());
+      let field = RejectedField::Certificate;
+      assert_eq!(kind, FailureKind::RequestRejected { field });
+    }
+    assert!(matches!(vetted("a key\0", vec![good]), Err(Refusal::Invalid(_))));
   }
 
   #[test]

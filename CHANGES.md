@@ -1565,6 +1565,12 @@ on openconnect is refused, and nothing goes past the proxy:
   error stream (`cli.rs`). The console reads two words, to do what a wake-up does
   and to panic. A message of more than one line has a mark before each line after
   the first, and a long one is cut.
+- **`crates/gpapi`, `crates/gpst` and `apps/gpservice`, on Windows:** a client
+  certificate can be one on a smart card, as Windows lists it
+  (`utils/cng/card.rs`, new). The request names its key and brings the
+  certificates and the PIN. `guard.rs` checks them, and `gp_params.rs` and
+  `spec.rs` sign with the card. The signer refuses another PIN than the one that
+  signed before (`utils/cng.rs`). On other systems such a certificate is refused.
 - **`apps/gpservice`, on Windows:** the installed service looks for missing
   updates at its start and once a day, for the HIP report (`windows/service.rs`).
 - **`apps/gpservice`, on Windows:** `gpservice uninstall` goes on when the service

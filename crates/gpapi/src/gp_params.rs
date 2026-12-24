@@ -11,6 +11,8 @@ use tunnel_types::{Proxy, ProxyKind};
 use urlencoding::encode;
 
 use crate::portal::PreloginBrowserMode;
+#[cfg(windows)]
+use crate::utils::cng::CardIdentity;
 use crate::utils::host_utils;
 use crate::utils::redact::redact_pkcs11_pin;
 use crate::utils::request::ClientCertificateData;
@@ -118,6 +120,10 @@ pub struct GpParams {
   /// process's user when unset.
   #[serde(skip)]
   pkcs11_user: Option<u32>,
+  /// A client certificate whose key is on a smart card, as Windows lists it.
+  #[cfg(windows)]
+  #[serde(skip)]
+  card: Option<CardIdentity>,
   /// Its password is never written to the wire.
   #[serde(skip)]
   proxy: Option<Proxy>,
@@ -130,7 +136,10 @@ pub struct GpParams {
 /// show.
 impl fmt::Debug for GpParams {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("GpParams")
+    let mut debug = f.debug_struct("GpParams");
+    #[cfg(windows)]
+    debug.field("card", &self.card);
+    debug
       .field("is_gateway", &self.is_gateway)
       .field("user_agent", &self.user_agent)
       .field("client_os", &self.client_os)
@@ -184,6 +193,10 @@ impl GpParams {
   }
 
   pub(crate) fn has_client_identity(&self) -> bool {
+    #[cfg(windows)]
+    if self.card.is_some() {
+      return true;
+    }
     self.certificate.is_some() || self.certificate_data.is_some()
   }
 
@@ -289,6 +302,8 @@ pub struct GpParamsBuilder {
   key_password: Option<String>,
   certificate_data: Option<ClientCertificateData>,
   pkcs11_user: Option<u32>,
+  #[cfg(windows)]
+  card: Option<CardIdentity>,
   proxy: Option<Proxy>,
 }
 
@@ -312,6 +327,8 @@ impl GpParamsBuilder {
       key_password: Default::default(),
       certificate_data: Default::default(),
       pkcs11_user: Default::default(),
+      #[cfg(windows)]
+      card: Default::default(),
       proxy: Default::default(),
     }
   }
@@ -396,6 +413,14 @@ impl GpParamsBuilder {
     self
   }
 
+  /// A client certificate whose key is on a smart card, used instead of a
+  /// `certificate` path.
+  #[cfg(windows)]
+  pub fn card(&mut self, card: CardIdentity) -> &mut Self {
+    self.card = Some(card);
+    self
+  }
+
   /// The proxy that every request goes through, in place of the one that the
   /// environment names. It looks the names up as well.
   pub fn proxy(&mut self, proxy: Option<Proxy>) -> &mut Self {
@@ -420,6 +445,8 @@ impl GpParamsBuilder {
       key_password: self.key_password.clone(),
       certificate_data: self.certificate_data.clone(),
       pkcs11_user: self.pkcs11_user,
+      #[cfg(windows)]
+      card: self.card.clone(),
       proxy: self.proxy.clone(),
       input_str: Default::default(),
       otp: Default::default(),
@@ -503,6 +530,10 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
 fn tls_config(value: &GpParams) -> anyhow::Result<rustls::ClientConfig> {
   use crate::utils::pkcs11;
 
+  if let Some(card) = &value.card {
+    info!("Using smart-card client certificate authentication...");
+    return pkcs11::client_config(card.client_cert_resolver()?, value.ignore_tls_errors);
+  }
   let password = value.key_password.as_deref();
   let identity = if let Some(data) = value.certificate_data.as_ref() {
     openssl_identity(data.certificate(), data.key(), password)?

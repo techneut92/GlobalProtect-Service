@@ -71,12 +71,16 @@
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.
-- **Signing with a smart card on Windows,** through the driver of the card, with the
-  rules for the PIN that Linux has: a PIN that the card refused is never given to
-  it again. Nor is one that no signature came of, since Windows does not always
-  say that a PIN is wrong: then the user has to give it once more. Nothing uses
-  this signer yet, since it is not known whether a service can sign with the card
-  of the user. **A trial for the owner of a card finds that out:**
+- **Signing in with a smart card on Windows.** The service signs with it through the
+  driver of the card, from the first look at the server to the logout, with a
+  certificate that Windows lists and the PIN of the user. It needs a client with
+  the newest protocol. The rules for the PIN are those of Linux: one that the card
+  refused is never given to it again. Nor is one that no signature came of, since
+  Windows does not always say that a PIN is wrong: then the user has to give it
+  once more. After a signature the service takes no other PIN for that card, until
+  the card refuses the first. Windows remembers the PIN for the service, and
+  nobody knows whether it would look at the other. **A trial for the owner of a
+  card shows whether a service can sign with it:**
   `cargo build -p gpapi --example card_trial`, and then the program itself as
   administrator. It asks for the PIN once, signs as the user and as a test service
   that it removes again, each with a pause as before a reconnect, and is never

@@ -17,11 +17,8 @@ use windows_sys::{
   core::PCWSTR,
 };
 
-use super::{Calls, Code, PinCache, TokenError, TokenErrorKind};
+use super::{Calls, Code, PinCache, TokenError, TokenErrorKind, card::LONGEST_NAME};
 use crate::utils::pkcs11::signer::Hash;
-
-/// More than the names of keys that Windows takes.
-const LONGEST_NAME: usize = 512;
 
 pub(super) fn wide(text: &str) -> Vec<u16> {
   text.encode_utf16().chain([0]).collect()

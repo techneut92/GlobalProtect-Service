@@ -2,9 +2,9 @@
 //! the rule about a refused PIN. It counts what reaches the card.
 
 use std::{
-  collections::{HashSet, VecDeque},
+  collections::{HashMap, HashSet, VecDeque},
   mem,
-  sync::{Arc, Mutex, MutexGuard},
+  sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
   thread::{self, ThreadId},
   time::{Duration, Instant},
 };
@@ -24,6 +24,9 @@ use crate::{
   testing::{Issued, issue, issue_for},
   utils::pkcs11::signer::Hash,
 };
+
+/// The cards that a [`super::CardIdentity`] finds, by the name of their key.
+static INSERTED: LazyLock<Mutex<HashMap<String, FakeCard>>> = LazyLock::new(Mutex::default);
 
 /// Its clones are the same card.
 #[derive(Clone)]
@@ -119,6 +122,18 @@ impl FakeCard {
 
   pub fn card(&self) -> MutexGuard<'_, Card> {
     self.card.lock().unwrap()
+  }
+
+  /// Lets a [`super::CardIdentity`] with this `container` find the card. The
+  /// tests of a program share the names.
+  pub fn insert(&self, container: &str) {
+    let mut inserted = INSERTED.lock().unwrap_or_else(PoisonError::into_inner);
+    inserted.insert(container.into(), self.clone());
+  }
+
+  pub(super) fn inserted(container: &str) -> Option<Self> {
+    let inserted = INSERTED.lock().unwrap_or_else(PoisonError::into_inner);
+    inserted.get(container).cloned()
   }
 
   /// The certificate of the client, for a chain.

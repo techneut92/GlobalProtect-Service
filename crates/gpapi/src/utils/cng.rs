@@ -34,6 +34,7 @@ use super::pkcs11::{
 
 #[cfg(windows)]
 mod calls;
+mod card;
 mod code;
 #[cfg(any(test, feature = "test-support"))]
 mod fake;
@@ -46,6 +47,7 @@ mod tests;
 
 #[cfg(windows)]
 pub use calls::SmartCard;
+pub use card::CardIdentity;
 pub use code::Code;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeCard;

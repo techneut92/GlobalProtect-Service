@@ -19,6 +19,8 @@ use gp_protocol::{
   CertificateReason, Extension, Failure, FailureKind, IpPreference, Secret, SessionInfo, SessionWarning, TunnelAddress,
   TunnelConfiguration, TunnelEngine, TunnelOptions, TunnelRekey, TunnelStatistics, TunnelTransport,
 };
+#[cfg(windows)]
+use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
@@ -322,6 +324,10 @@ pub(crate) trait Host: Send + Sync {
   /// Drops the DNS settings that `interface` got for the tunnel.
   fn revert_dns(&self, interface: &str);
   fn token_present(&self, uri: &str) -> bool;
+  #[cfg(windows)]
+  fn card_present(&self, card: &CardIdentity) -> bool {
+    card.present()
+  }
   /// What `tunnel.conf` says now.
   fn engine_settings(&self) -> EngineSettings;
 }
@@ -1081,10 +1087,13 @@ impl Worker {
   /// Ends the tunnel when its smart card is gone: no reconnect can sign the
   /// handshake without it.
   fn smart_card_removed(&self) -> bool {
-    let Some(Credential::Pkcs11(uri)) = &self.spec.vetted.certificate else {
-      return false;
+    let present = match &self.spec.vetted.certificate {
+      Some(Credential::Pkcs11(uri)) => self.run.host.token_present(uri),
+      #[cfg(windows)]
+      Some(Credential::Card(card)) => self.run.host.card_present(card),
+      _ => true,
     };
-    if self.run.host.token_present(uri) {
+    if present {
       return false;
     }
     warn!(

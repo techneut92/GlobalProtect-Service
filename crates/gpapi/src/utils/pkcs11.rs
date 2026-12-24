@@ -784,7 +784,7 @@ pub(crate) fn build_client_config_without_certificate(ignore_tls_errors: bool) -
   client_config(Arc::new(NoClientCert), ignore_tls_errors)
 }
 
-pub(super) fn client_config(resolver: Arc<dyn ResolvesClientCert>, ignore_tls_errors: bool) -> Result<ClientConfig> {
+pub(crate) fn client_config(resolver: Arc<dyn ResolvesClientCert>, ignore_tls_errors: bool) -> Result<ClientConfig> {
   // ring has no post-quantum key exchange, but keeps aws-lc-sys out of the build
   #[allow(deprecated)]
   let provider = Arc::new(rustls::crypto::ring::default_provider());

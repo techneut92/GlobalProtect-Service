@@ -240,6 +240,8 @@ fn client_cert(spec: &TunnelSpec) -> Result<Option<ClientCert>, String> {
         uid: vetted.uid,
       }
     }
+    #[cfg(windows)]
+    (Some(Credential::Card(card)), None) => ClientCert::Card(card.clone()),
     (Some(Credential::File(cert)), key @ (None | Some(Credential::File(_)))) => {
       let read = |what: &str, file| {
         guard::contents(file).map_err(|err| format!("The client {what} cannot be read from its copy: {err}"))

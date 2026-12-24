@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use gp_protocol::{ClientCertificate, Secret};
 use gpapi::error::{TokenError, TokenErrorKind};
 use gpapi::gp_params::GpParamsBuilder;
+#[cfg(windows)]
+use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::request::ClientCertificateData;
 
 use crate::guard::{Credential, Sealed, sealed};
@@ -20,6 +22,8 @@ pub(crate) enum ClientIdentity {
     uri: String,
     pin: Option<Secret>,
   },
+  #[cfg(windows)]
+  Card(CardIdentity),
   File {
     data: ClientCertificateData,
     certificate: Arc<Sealed>,
@@ -35,6 +39,8 @@ impl fmt::Debug for ClientIdentity {
         .debug_struct("Pkcs11")
         .field("pin", &pin.is_some())
         .finish_non_exhaustive(),
+      #[cfg(windows)]
+      Self::Card(card) => card.fmt(f),
       Self::File { data, key_password, .. } => f
         .debug_struct("File")
         .field("data", data)
@@ -53,6 +59,14 @@ impl ClientIdentity {
         uri: uri.trim().to_string(),
         pin: pin.clone(),
       },
+      #[cfg(windows)]
+      ClientCertificate::SmartCard { container, chain, pin } => Self::Card(CardIdentity::new(
+        container.clone(),
+        chain.iter().map(|certificate| certificate.expose().to_vec()).collect(),
+        pin.as_ref().map_or("", Secret::expose),
+      )),
+      #[cfg(not(windows))]
+      ClientCertificate::SmartCard { .. } => return Err(io::ErrorKind::Unsupported.into()),
       ClientCertificate::File {
         certificate,
         key,
@@ -73,6 +87,8 @@ impl ClientIdentity {
     match self {
       Self::File { key_password, .. } => key_password.as_ref().map(Secret::expose),
       Self::Pkcs11 { .. } => None,
+      #[cfg(windows)]
+      Self::Card(_) => None,
     }
   }
 
@@ -80,6 +96,8 @@ impl ClientIdentity {
   pub(crate) fn credential(&self) -> Credential {
     match self {
       Self::Pkcs11 { uri, pin } => Credential::Pkcs11(uri_with(uri, pin.as_ref())),
+      #[cfg(windows)]
+      Self::Card(card) => Credential::Card(card.clone()),
       Self::File { certificate, .. } => Credential::File(Arc::clone(certificate)),
     }
   }
@@ -98,6 +116,10 @@ impl ClientIdentity {
     match self {
       Self::Pkcs11 { uri, pin } => {
         builder.certificate(uri_with(uri, pin.as_ref()));
+      }
+      #[cfg(windows)]
+      Self::Card(card) => {
+        builder.card(card.clone());
       }
       Self::File { data, key_password, .. } => {
         builder
@@ -240,7 +262,7 @@ mod tests {
     .unwrap();
     let uri = |identity: &ClientIdentity| match identity.credential() {
       Credential::Pkcs11(uri) => uri,
-      Credential::File(_) => panic!("a file"),
+      _ => panic!("no URI"),
     };
     assert_eq!(uri(&identity), "pkcs11:token=PIV;id=%01?pin-value=S3cr3t-PIN-4711%26x");
     assert!(identity.key_credential().is_none());
@@ -251,6 +273,29 @@ mod tests {
     })
     .unwrap();
     assert_eq!(uri(&without), "pkcs11:id=%01");
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn a_smart_card_of_windows_goes_on_as_one_and_shows_no_pin() {
+    let identity = ClientIdentity::new(&ClientCertificate::SmartCard {
+      container: "the-key-of-the-card".to_string(),
+      chain: vec![SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap()],
+      pin: Some(Secret::new("S3cr3t-PIN-4711")),
+    })
+    .unwrap();
+    assert!(matches!(identity.credential(), Credential::Card(_)));
+    assert!(identity.key_credential().is_none() && identity.key_password().is_none());
+    let mut builder = gpapi::gp_params::GpParams::builder();
+    identity.apply(&mut builder);
+    for shown in [
+      format!("{identity:?}"),
+      format!("{:?}", identity.credential()),
+      format!("{:?}", builder.build()),
+    ] {
+      assert!(shown.contains("CardIdentity(1 certificates)"), "{shown}");
+      assert!(!shown.contains("S3cr3t") && !shown.contains("the-key"), "{shown}");
+    }
   }
 
   #[test]

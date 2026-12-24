@@ -6,10 +6,11 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 
-use gp_protocol::{AuthCredential, ConnectedInfo, Failure, Secret, TunnelTransport};
+use gp_protocol::{AuthCredential, ClientCertificate, ConnectedInfo, Failure, Secret, SecretBytes, TunnelTransport};
 use gp_testgw::device::{self, Device};
 use gp_testgw::scenario::DeviceKnobs;
 use gp_testgw::{At, ConfigTemplate, Fault, Gateway, RequestKind, Setup};
+use gpapi::utils::cng::FakeCard;
 use gpst::{Network as Tun, ScriptReason, ScriptStatus, Spec, TestHooks};
 
 use super::*;
@@ -17,6 +18,7 @@ use crate::auth_flow::GatewayAuth;
 use crate::native;
 use crate::network::TunnelNetwork;
 use crate::network::fake::FakeNetwork;
+use crate::vpn_task::engine_tests::demanding;
 use crate::vpn_task::{Resumer, System, VpnTunnel};
 
 struct Computer {
@@ -75,8 +77,12 @@ fn faked(network: &Arc<FakeNetwork>) -> Front<Computer> {
 /// The app has looked at the gateway, which takes one look only, and then any
 /// number of sign-ins.
 async fn app_for<R>(front: &Front<R>, gateway: &Gateway) -> App {
+  app_asking(front, &sign_in(gateway)).await
+}
+
+async fn app_asking<R>(front: &Front<R>, request: &Value) -> App {
   let mut app = front.app(me()).await;
-  let params = json!({ "target": sign_in(gateway)["target"] });
+  let params = json!({ "target": request["target"] });
   let deadline = Instant::now() + WAIT;
   loop {
     let prompt = app.call(Method::Probe, params.clone()).await.unwrap();
@@ -116,7 +122,11 @@ fn info(state: ServiceState) -> ConnectedInfo {
 
 /// Why the attempt that the app starts now fails.
 async fn failure(app: &mut App, gateway: &Gateway) -> Failure {
-  app.call(Method::ConnectAuth, sign_in(gateway)).await.unwrap();
+  failure_of(app, sign_in(gateway)).await
+}
+
+async fn failure_of(app: &mut App, request: Value) -> Failure {
+  app.call(Method::ConnectAuth, request).await.unwrap();
   match reason(&app.until("disconnected").await) {
     DisconnectReason::Failed { failure } => failure.clone(),
     other => panic!("{other:?}"),
@@ -258,6 +268,84 @@ fn a_connection_that_the_gateway_ends_comes_back_with_the_routes_repaired() {
     assert_eq!(network.take(), all);
     traffic(&mut app, received).await;
     app.call(Method::Disconnect, Value::Null).await.unwrap();
+  });
+}
+
+/// [`sign_in`] with the certificate of `card`, whose key has the name `container`.
+fn with_card(gateway: &Gateway, card: &FakeCard, container: &str) -> Value {
+  card.insert(container);
+  let mut request = sign_in(gateway);
+  let certificate = ClientCertificate::SmartCard {
+    container: container.into(),
+    chain: card
+      .chain()
+      .iter()
+      .map(|certificate| SecretBytes::new(certificate.to_vec()).unwrap())
+      .collect(),
+    pin: Some(Secret::new(FakeCard::PIN)),
+  };
+  request["target"]["clientCertificate"] = serde_json::to_value(certificate).unwrap();
+  request
+}
+
+/// Each connection to this gateway needs a signature of the card: the look at it,
+/// the login, the tunnel, its next one after a wake-up and the logout.
+#[test]
+fn a_smart_card_signs_from_the_first_look_to_the_logout() {
+  for (name, card) in [
+    ("the-card-with-ecdsa", FakeCard::new()),
+    ("the-card-with-rsa", FakeCard::with_rsa()),
+  ] {
+    block_on(async {
+      let network = Arc::<FakeNetwork>::default();
+      let front = faked(&network);
+      let gateway = demanding(Setup::tls_only().sign_in());
+      let request = with_card(&gateway, &card, name);
+      let mut app = app_asking(&front, &request).await;
+      app.call(Method::ConnectAuth, request).await.unwrap();
+      app.until("connected").await;
+      let received = traffic(&mut app, 0).await;
+      let signed = card.card().signed_for.len();
+      assert!(signed >= 3, "{name}: {signed}");
+
+      front.rig.resumer.resume().await;
+      app.until("reconnecting").await;
+      app.until("connected").await;
+      traffic(&mut app, received).await;
+      assert!(card.card().signed_for.len() > signed, "{name}");
+
+      app.call(Method::Disconnect, Value::Null).await.unwrap();
+      assert_eq!(reason(&app.until("disconnected").await), &DisconnectReason::User);
+      assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+      let card = card.card();
+      assert_eq!((card.wrong_tries, card.most_at_once), (0, 1), "{name}");
+    });
+  }
+}
+
+#[test]
+fn a_card_that_refuses_the_pin_gets_it_once_and_one_that_is_gone_never() {
+  block_on(async {
+    let front = faked(&Arc::default());
+    let gateway = demanding(Setup::tls_only().sign_in());
+    let card = FakeCard::new();
+    card.card().pin = "another-pin".into();
+    let mut app = front.app(me()).await;
+    let request = with_card(&gateway, &card, "the-card-with-another-pin");
+    let failure = failure_of(&mut app, request).await;
+    assert_eq!(failure.kind, FailureKind::PinIncorrect, "{}", failure.detail);
+    let tries = |card: &FakeCard| {
+      let card = card.card();
+      (card.pins_given, card.wrong_tries)
+    };
+    assert_eq!(tries(&card), (1, 1));
+
+    let card = FakeCard::new();
+    card.pull();
+    let request = with_card(&gateway, &card, "the-card-that-is-gone");
+    let failure = failure_of(&mut app, request).await;
+    assert_eq!(failure.kind, FailureKind::TokenRemoved, "{}", failure.detail);
+    assert_eq!(tries(&card), (0, 0));
   });
 }
 

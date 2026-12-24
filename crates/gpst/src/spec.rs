@@ -11,6 +11,8 @@ use std::{
   path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::{
   pkcs11::{client_cert_resolver, token_present},
   redact::redact_pkcs11_pin,
@@ -97,6 +99,9 @@ pub enum ClientCert {
     /// Whose login the token gets, see gpapi's `client_cert_resolver`.
     uid: u32,
   },
+  /// On a smart card, as Windows lists it.
+  #[cfg(windows)]
+  Card(CardIdentity),
   /// The bytes of a PEM or PKCS#12 file, and of one with the key.
   File {
     cert: Vec<u8>,
@@ -332,6 +337,15 @@ fn source(cert: ClientCert) -> Result<Source, SpecError> {
       });
       Source::Token { open, present }
     }
+    #[cfg(windows)]
+    ClientCert::Card(card) => {
+      let present = {
+        let card = card.clone();
+        Arc::new(move || card.present())
+      };
+      let open = Arc::new(move || Ok(card.client_cert_resolver()?));
+      Source::Token { open, present }
+    }
     ClientCert::File { cert, key, password } => Source::File {
       cert: Zeroizing::new(cert),
       key: key.map(Zeroizing::new),
@@ -508,6 +522,8 @@ impl Settings {
     }
     match &spec.client_cert {
       Some(ClientCert::Pkcs11 { uri, .. }) => settings.push(("CLIENT_CERT", redact_pkcs11_pin(uri))),
+      #[cfg(windows)]
+      Some(ClientCert::Card(_)) => settings.push(("CLIENT_CERT", "on a smart card".to_owned())),
       Some(ClientCert::File { .. }) => settings.push(("CLIENT_CERT", "from a file".to_owned())),
       None => {}
     }
