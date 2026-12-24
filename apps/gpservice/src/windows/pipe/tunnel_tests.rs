@@ -3,6 +3,7 @@
 //! sockets stands for it. The network is a fake, or the one for tests, which
 //! refuses these gateways before it makes a call.
 
+use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 
 use gp_protocol::{AuthCredential, ConnectedInfo, Failure, Secret, TunnelTransport};
@@ -18,16 +19,34 @@ use crate::network::TunnelNetwork;
 use crate::network::fake::FakeNetwork;
 use crate::vpn_task::{Resumer, System, VpnTunnel};
 
+struct Computer {
+  resumer: Resumer,
+  adapters: Arc<Mutex<Vec<Adapter>>>,
+}
+
+/// The other end of what a tunnel has for an adapter.
+struct Adapter {
+  program: Device,
+  own: SocketAddr,
+  tunnel: SocketAddr,
+}
+
 /// The service with `network`. A program pings through each tunnel.
-fn service(network: TunnelNetwork) -> Front<Resumer> {
-  let programs = Mutex::new(Vec::new());
+fn service(network: TunnelNetwork) -> Front<Computer> {
+  let adapters = Arc::<Mutex<Vec<Adapter>>>::default();
+  let made = Arc::clone(&adapters);
   let inject = move |spec: &mut Spec| {
     let (tun, device) = device::pair().unwrap();
+    let (own, tunnel) = (device.local_addr().unwrap(), tun.local_addr().unwrap());
     let knobs = DeviceKnobs {
       interval: Duration::from_millis(20),
       ..DeviceKnobs::default()
     };
-    locked(&programs).push(Device::start(device, Instant::now(), &knobs).unwrap());
+    locked(&made).push(Adapter {
+      program: Device::start(device, Instant::now(), &knobs).unwrap(),
+      own,
+      tunnel,
+    });
     let Tun::Device { script, .. } = &spec.network else {
       unreachable!();
     };
@@ -39,14 +58,17 @@ fn service(network: TunnelNetwork) -> Front<Resumer> {
   };
   let engine = native::Builder::new(network.clone()).injected(Box::new(inject));
   let tunnel = VpnTunnel::with(Arc::new(engine), Arc::new(System { network }));
-  let resumer = tunnel.resumer();
+  let computer = Computer {
+    resumer: tunnel.resumer(),
+    adapters,
+  };
   let auth = GatewayAuth {
     settings: fake::no_settings(),
   };
-  front_of(resumer, Machine::new(auth, tunnel))
+  front_of(computer, Machine::new(auth, tunnel))
 }
 
-fn faked(network: &Arc<FakeNetwork>) -> Front<Resumer> {
+fn faked(network: &Arc<FakeNetwork>) -> Front<Computer> {
   service(TunnelNetwork::fake(Arc::clone(network) as _, || None))
 }
 
@@ -134,7 +156,7 @@ fn each_tunnel_gets_the_network_and_gives_it_back() {
       assert_eq!(up.tunnel.gateway_ip, "127.0.0.1");
       let received = traffic(&mut app, 0).await;
 
-      front.rig.resume().await;
+      front.rig.resumer.resume().await;
       app.until("reconnecting").await;
       app.until("connected").await;
       wait_until("no reconnect", || network.asked().len() >= again.len()).await;
@@ -153,8 +175,56 @@ fn each_tunnel_gets_the_network_and_gives_it_back() {
 
     // What the last one could not take back, a wake-up without a tunnel does.
     network.take();
-    front.rig.resume().await;
+    front.rig.resumer.resume().await;
     assert_eq!(network.take(), ["repair"]);
+  });
+}
+
+/// After a sleep the session with the adapter can be dead. The engine ends then,
+/// with a logout, and the service tries it with another adapter and the same
+/// cookie. gp-testgw takes that one. A gateway that does not ends the attempt, and
+/// the user signs in again.
+#[test]
+fn a_wake_up_without_the_adapter_makes_another_one() {
+  block_on(async {
+    let network = Arc::<FakeNetwork>::default();
+    let front = faked(&network);
+    let gateway = Gateway::start(Setup::default().sign_in());
+    let mut app = app_for(&front, &gateway).await;
+    app.call(Method::ConnectAuth, sign_in(&gateway)).await.unwrap();
+    app.until("connected").await;
+    traffic(&mut app, 0).await;
+    network.take();
+    // The look at the gateway and the sign-in.
+    let before = gateway.records().count(RequestKind::Other);
+
+    let adapters = &front.rig.adapters;
+    let Adapter { program, own, tunnel } = locked(adapters).pop().unwrap();
+    drop(program);
+    front.rig.resumer.resume().await;
+    // The tunnel finds out when an answer to a ping does not arrive any more.
+    let found = async {
+      while locked(adapters).is_empty() {
+        if let Ok(socket) = UdpSocket::bind(own)
+          && socket.connect(tunnel).is_ok()
+        {
+          for number in 0..20 {
+            let _ = socket.send(&device::ping(number).packet());
+          }
+        }
+        sleep(Duration::from_millis(20)).await;
+      }
+    };
+    timeout(WAIT, found).await.expect("no other adapter");
+    let first = |name: &str| network.asked().iter().position(|asked| asked == name);
+    wait_until("no other tunnel", || first("connect").is_some()).await;
+    assert!(first("disconnect").is_some(), "{:?}", network.asked());
+    assert!(first("disconnect") < first("pre-init"), "{:?}", network.asked());
+    let answers = || locked(adapters)[0].program.log().answers.len();
+    wait_until("no traffic", || answers() > 0).await;
+    assert_eq!(gateway.records().count(RequestKind::Other), before);
+    assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+    app.call(Method::Disconnect, Value::Null).await.unwrap();
   });
 }
 
