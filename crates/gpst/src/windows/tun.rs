@@ -47,11 +47,10 @@ impl Tun {
   /// The adapter named `interface`. Windows gives it no name of its own, and
   /// its GUID follows from the name.
   ///
-  /// It blocks the thread of the tunnel, for 1 to 3 s as measured, and nothing is
-  /// lost by that. The transport is up, what the gateway sends waits in the
-  /// sockets, and the first timer is that of dead peer detection: it asks after
-  /// 10 s and gives up after 20, and then the tunnel comes up over HTTPS or on a
-  /// new connection. Only a cancel waits, as it does for a run of the setup.
+  /// It blocks the thread of the tunnel, for 1 to 3 s as measured and for 20 on a
+  /// busy machine, and nothing is lost by that. The transport is up, what the
+  /// gateway sends waits in the sockets, and the core does not count this time as
+  /// silence of the gateway. Only a cancel waits, as it does for a run of the setup.
   /// Another thread would not change that: nothing stops the creation, and an
   /// attempt that ended before it would leave an adapter in the way of the next.
   pub fn device(interface: Option<&str>) -> io::Result<Tun> {

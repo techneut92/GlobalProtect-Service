@@ -165,15 +165,19 @@ impl Core {
   /// The device is up now: it gets what waited for it.
   pub(super) fn release(&mut self) {
     if !self.accepts_data() {
-      // Nobody read what the gateway sent, so its silence says nothing.
-      match &mut self.plane {
-        Plane::Esp(esp) => esp.heard(self.now),
-        Plane::Tls(tunnel) => tunnel.timers.received(self.now),
-        Plane::Off | Plane::Fallback(_) => {}
-      }
+      self.nobody_listened();
     }
     for packet in std::mem::take(&mut self.held).packets {
       self.deliver(packet);
+    }
+  }
+
+  /// Nobody read what the gateway sent until now, so its silence says nothing.
+  pub(super) fn nobody_listened(&mut self) {
+    match &mut self.plane {
+      Plane::Esp(esp) => esp.heard(self.now),
+      Plane::Tls(tunnel) => tunnel.timers.received(self.now),
+      Plane::Off | Plane::Fallback(_) => {}
     }
   }
 

@@ -613,7 +613,7 @@ A socket that does not open logs "Connect UDP socket: {error}" (error), once per
 
 **When a probe is answered,** in this order: the main connection closes, the health check starts (§3.8), and the queued packets go out over ESP. Data that comes in `Probing` is delivered too.
 
-**Dead peer detection in `Esp`.** A probe goes out `dpd` after the last authentic packet, and again every `dpd/2` in whole seconds, at least 1. More than `2 * dpd` after that packet the peer is dead, and the state is `Probing`, whose rules run in the same `handle`. There is no keepalive on ESP. The health follows (§3.8); its lossy verdict brings the fallback at once.
+**Dead peer detection in `Esp`.** A probe goes out `dpd` after the last authentic packet, and again every `dpd/2` in whole seconds, at least 1. More than `2 * dpd` after that packet the peer is dead, and the state is `Probing`, whose rules run in the same `handle`. There is no keepalive on ESP. The health follows (§3.8); its lossy verdict brings the fallback at once. While the driver creates the device it reads nothing, so `TunUp` counts as a sign of the gateway, over TLS too: on Windows a new adapter can take longer than `2 * dpd`.
 
 **A receive error,** such as ECONNREFUSED after an ICMP port unreachable, in `Esp` or `Probing`:
 

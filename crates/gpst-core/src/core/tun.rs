@@ -211,6 +211,9 @@ impl Core {
     if self.scripts.tun != Tun::Creating || matches!(self.phase, Phase::Quitting(_)) {
       return;
     }
+    // The driver waits for the device, which can take Windows longer than a
+    // gateway may be silent.
+    self.nobody_listened();
     self.scripts.env.set_tundev(Some(&name));
     if let Some(configured) = &self.for_tun {
       let configuration = configured.settings.configuration(&name, Some(&configured.gateway));

@@ -1523,6 +1523,9 @@ on openconnect is refused, and nothing goes past the proxy:
 
 ## 2026-12-24: The service on Windows gives each tunnel its network
 
+- **`crates/gpst-core`:** the time that the driver needs to create the device no
+  longer counts for the dead peer detection (`core/tun.rs`, `core/data.rs`). On
+  Windows it can be longer than the 20 s after which a silent gateway is gone.
 - **`crates/gpst-core`, on Windows:** the lines about the device and about what
   sets up the network name no tun device and no vpnc-script, which Windows does
   not have (`core/tun.rs`).
