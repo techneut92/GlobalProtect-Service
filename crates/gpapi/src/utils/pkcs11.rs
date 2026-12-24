@@ -34,8 +34,8 @@ use rustls::{
   version::TLS12,
 };
 
-mod identity;
-mod signer;
+pub(super) mod identity;
+pub(super) mod signer;
 mod token;
 
 use identity::Wanted;
@@ -139,7 +139,7 @@ impl TokenError {
 
   /// A key of the kind `algorithm` names, which the token or this signer
   /// cannot sign with.
-  fn unsupported_key(algorithm: String) -> Self {
+  pub(super) fn unsupported_key(algorithm: String) -> Self {
     Self {
       unsupported_key: Some(algorithm.clone()),
       ..Self::new(
@@ -426,8 +426,8 @@ fn tokens(pkcs11: &Pkcs11) -> cryptoki::error::Result<Vec<(Slot, TokenId)>> {
 }
 
 #[derive(Debug)]
-struct StaticClientCertResolver {
-  certified: Arc<CertifiedKey>,
+pub(super) struct StaticClientCertResolver {
+  pub(super) certified: Arc<CertifiedKey>,
 }
 
 impl ResolvesClientCert for StaticClientCertResolver {
@@ -784,7 +784,7 @@ pub(crate) fn build_client_config_without_certificate(ignore_tls_errors: bool) -
   client_config(Arc::new(NoClientCert), ignore_tls_errors)
 }
 
-fn client_config(resolver: Arc<dyn ResolvesClientCert>, ignore_tls_errors: bool) -> Result<ClientConfig> {
+pub(super) fn client_config(resolver: Arc<dyn ResolvesClientCert>, ignore_tls_errors: bool) -> Result<ClientConfig> {
   // ring has no post-quantum key exchange, but keeps aws-lc-sys out of the build
   #[allow(deprecated)]
   let provider = Arc::new(rustls::crypto::ring::default_provider());

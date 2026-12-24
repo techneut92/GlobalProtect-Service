@@ -16,13 +16,16 @@ use openssl::{
   ec::{EcGroup, EcKey},
   hash::MessageDigest,
   nid::Nid,
-  pkey::{PKey, Private},
+  pkey::{HasPublic, PKey, PKeyRef, Private},
+  rsa::Padding,
+  sign::{RsaPssSaltlen, Verifier},
   ssl::{SslAcceptor, SslMethod, SslStream},
   x509::{
     X509, X509NameBuilder,
     extension::{BasicConstraints, SubjectAlternativeName},
   },
 };
+use rustls::SignatureScheme;
 
 mod proxy;
 
@@ -121,7 +124,26 @@ pub fn issue(name: &str, validity: (i64, i64), issuer: Option<&Issued>, ca: bool
 
 /// [`issue`] for a key of the caller's, which must not sign its own
 /// certificate when it is an Ed25519 key.
-pub fn issue_for(key: PKey<Private>, name: &str, (from, to): (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
+pub fn issue_for(key: PKey<Private>, name: &str, validity: (i64, i64), issuer: Option<&Issued>, ca: bool) -> Issued {
+  let signer = issuer.map_or(&key, |issuer| &issuer.key);
+  let cert = certificate(&key, signer, name, validity, issuer, ca);
+  Issued { key, cert }
+}
+
+/// The certificate that [`issue_for`] gives, when only the public `key` is at
+/// hand.
+pub fn certify<T: HasPublic>(key: &PKeyRef<T>, name: &str, validity: (i64, i64), issuer: &Issued) -> X509 {
+  certificate(key, &issuer.key, name, validity, Some(issuer), false)
+}
+
+fn certificate<T: HasPublic>(
+  key: &PKeyRef<T>,
+  signer: &PKeyRef<Private>,
+  name: &str,
+  (from, to): (i64, i64),
+  issuer: Option<&Issued>,
+  ca: bool,
+) -> X509 {
   let mut subject = X509NameBuilder::new().unwrap();
   subject.append_entry_by_text("CN", name).unwrap();
   let subject = subject.build();
@@ -134,7 +156,7 @@ pub fn issue_for(key: PKey<Private>, name: &str, (from, to): (i64, i64), issuer:
   cert
     .set_issuer_name(issuer.map_or(&subject, |issuer| issuer.cert.subject_name()))
     .unwrap();
-  cert.set_pubkey(&key).unwrap();
+  cert.set_pubkey(key).unwrap();
   cert
     .set_not_before(&Asn1Time::from_unix(now + from * DAY).unwrap())
     .unwrap();
@@ -152,13 +174,26 @@ pub fn issue_for(key: PKey<Private>, name: &str, (from, to): (i64, i64), issuer:
       .unwrap();
     cert.append_extension(san).unwrap();
   }
-  cert
-    .sign(issuer.map_or(&key, |issuer| &issuer.key), MessageDigest::sha256())
-    .unwrap();
-  Issued {
-    key,
-    cert: cert.build(),
+  cert.sign(signer, MessageDigest::sha256()).unwrap();
+  cert.build()
+}
+
+/// Whether `signature` is one of `message` for `scheme` by the key of
+/// `certificate`, in the form that TLS sends.
+pub fn verifies(certificate: &X509, scheme: SignatureScheme, message: &[u8], signature: &[u8]) -> bool {
+  use SignatureScheme as S;
+  let digest = match scheme {
+    S::RSA_PSS_SHA256 | S::RSA_PKCS1_SHA256 | S::ECDSA_NISTP256_SHA256 => MessageDigest::sha256(),
+    S::RSA_PSS_SHA384 | S::RSA_PKCS1_SHA384 | S::ECDSA_NISTP384_SHA384 => MessageDigest::sha384(),
+    _ => MessageDigest::sha512(),
+  };
+  let key = certificate.public_key().unwrap();
+  let mut verifier = Verifier::new(digest, &key).unwrap();
+  if matches!(scheme, S::RSA_PSS_SHA256 | S::RSA_PSS_SHA384 | S::RSA_PSS_SHA512) {
+    verifier.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
+    verifier.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH).unwrap();
   }
+  verifier.verify_oneshot(signature, message).unwrap_or(false)
 }
 
 fn rand_serial() -> u32 {
