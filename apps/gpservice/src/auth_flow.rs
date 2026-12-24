@@ -3161,6 +3161,29 @@ mod tests {
     });
   }
 
+  /// As long as the card is unlocked it looks at no PIN, and any program of the
+  /// user can ask for a probe.
+  #[test]
+  fn a_probe_does_not_tell_whether_a_guessed_pin_is_right() {
+    let card = TestCard::insert();
+    let request = with_card(sign_in(&closed(), GatewayMode::Ask), &card);
+    let probe = |guess: &str| {
+      let mut target = request.target.clone();
+      if let Some(ClientCertificate::Pkcs11 { pin, .. }) = &mut target.client_certificate {
+        *pin = Some(Secret::new(guess));
+      }
+      match current_thread().block_on(prelogin_reply(&target, Caller::fake(CALLER), None)) {
+        ProbeReply::Error { failure } => failure,
+        ProbeReply::Prompt { .. } => panic!("nobody listens there"),
+      }
+    };
+    assert_eq!(probe(TestCard::PIN).kind, FailureKind::Network, "the PIN is right");
+    let answers = ["1", "2", "3", "4", TestCard::PIN, "5"].map(probe);
+    assert_eq!(answers[0].kind, FailureKind::TokenError);
+    assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
+    assert_eq!(card.pins_given(), 1);
+  }
+
   /// What the next extension comes to.
   async fn extended(rig: &Rig) -> Extension {
     let before = rig.machine.history().len();

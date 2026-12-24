@@ -465,6 +465,22 @@ fn a_token_key_signs_and_a_refused_pin_or_a_lost_token_keeps_the_module() {
 
 #[test]
 #[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn guesses_at_a_token_in_use_count_until_its_last_session_ends() {
+  let _softhsm = softhsm();
+  let (label, key) = softhsm_token("1234");
+  let config = sign_in(&label, "1234").unwrap();
+  let refused = |pin| token_error(&sign_in(&label, pin).unwrap_err()).unwrap();
+  for pin in ["0000", "1111", "2222", "1234"] {
+    assert_eq!(refused(pin), TokenErrorKind::TokenError, "{pin}");
+  }
+  assert!(signs(&config, &key, b"handshake"));
+  drop(config);
+  assert_eq!(refused("0000"), TokenErrorKind::PinIncorrect, "the token looks at it");
+  assert!(signs(&sign_in(&label, "1234").unwrap(), &key, b"handshake"));
+}
+
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
 fn a_reset_leaves_another_user_of_the_module_working() {
   let _softhsm = softhsm();
   let (label, key) = softhsm_token("1234");

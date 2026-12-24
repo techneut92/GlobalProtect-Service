@@ -1619,6 +1619,13 @@ asks for openconnect gets it too, with a warning:
   process of the service also when that starts or stops already
   (`windows/service.rs`, `windows/folder.rs`).
 
+## 2026-12-24: An unlocked token does not tell its PIN
+
+- **`crates/gpapi`:** a login that a PKCS#11 token already has counts the other PINs
+  of each user (`utils/pkcs11.rs`, with `utils/guesses.rs` of the signer for
+  Windows). After three of them it serves that user no more, also not with the
+  right PIN, until the token has its next login.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

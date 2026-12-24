@@ -22,7 +22,7 @@ use cryptoki::{
 use log::{debug, info, warn};
 use openssl::x509::X509;
 
-use super::redact::redact_pkcs11_pin;
+use super::{guesses::Guesses, redact::redact_pkcs11_pin};
 use rustls::{
   ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedProtocolVersion,
   client::{
@@ -595,14 +595,20 @@ impl TokenId {
   }
 }
 
-/// The token logins this process made, each as a digest of the user it was
-/// made for and its PIN, under a key of this process. A token keeps one
-/// login for the whole process, which every session shares, those of the
-/// tunnel included, so a login counts again only for the user and PIN that
-/// made it.
+/// The token logins this process made. A token keeps one login for the whole
+/// process, which every session shares, those of the tunnel included, so a login
+/// counts again only for the user and PIN that made it.
 struct Logins {
   key: [u8; 32],
-  made: HashMap<TokenId, [u8; 32]>,
+  made: HashMap<TokenId, Made>,
+}
+
+/// A login, until the token gets its next one.
+struct Made {
+  /// Of the user it was made for and its PIN, under the key of this process.
+  digest: [u8; 32],
+  /// The token looks at no PIN as long as it has the login.
+  guesses: Guesses,
 }
 
 static LOGINS: LazyLock<Mutex<Logins>> = LazyLock::new(|| Mutex::new(Logins::new()));
@@ -637,9 +643,10 @@ impl Logins {
 /// Log in to `token` for `user` with `pin` through `c_login`. A login the
 /// token already has (CKR_USER_ALREADY_LOGGED_IN, e.g. the portal config
 /// fetch after the prelogin) counts only if this process made it for the
-/// same user with the same PIN. Logins are made one at a time, so the one
-/// that made a login records it before another can find it. A refused login
-/// is never tried again here: cards lock after a few wrong PINs.
+/// same user with the same PIN, and after three other PINs of that user for no
+/// PIN any more: this process must not tell which one is right. Logins are made
+/// one at a time, so the one that made a login records it before another can find
+/// it. A refused login is never tried again here: cards lock after a few wrong PINs.
 fn login(
   logins: &Mutex<Logins>,
   token: &TokenId,
@@ -651,19 +658,20 @@ fn login(
   let digest = logins.digest(user, pin);
   match c_login() {
     Ok(()) => {
-      logins.made.insert(token.clone(), digest);
+      let guesses = Guesses::default();
+      logins.made.insert(token.clone(), Made { digest, guesses });
       Ok(())
     }
     Err(Pkcs11Error::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {
-      let ours = logins
-        .made
-        .get(token)
-        .is_some_and(|made| openssl::memcmp::eq(made, &digest));
+      let ours = logins.made.get_mut(token).is_some_and(|made| {
+        let same = openssl::memcmp::eq(&made.digest, &digest);
+        made.guesses.allow(user, same)
+      });
       if !ours {
         return Err(TokenError::new(
           TokenErrorKind::TokenError,
-          "the PKCS#11 token is already unlocked for another user or with another PIN; \
-           try again once that connection or sign-in has ended",
+          "the PKCS#11 token is already unlocked for another user or with another PIN, or too \
+           many others came since; try again once that connection or sign-in has ended",
         ));
       }
       debug!("PKCS#11 token already logged in for this user and PIN; reusing that login");
@@ -882,6 +890,28 @@ mod tests {
       (TokenErrorKind::TokenError, false),
       "the record kept an earlier user"
     );
+  }
+
+  #[test]
+  fn after_three_guesses_a_login_serves_its_own_pin_no_more_and_the_next_login_does() {
+    let logins = Mutex::new(Logins::new());
+    let card = token("01");
+    let reuse = |user, pin: &str| login(&logins, &card, user, pin, already_logged_in);
+    login(&logins, &card, 1000, "123456", || Ok(())).unwrap();
+    for _ in 0..5 {
+      reuse(1001, "000000").unwrap_err();
+    }
+    reuse(1000, "123456").expect("another user made the guesses");
+
+    let answers: Vec<_> = (0..50)
+      .map(|guess| reuse(1000, &guess.to_string()).unwrap_err())
+      .collect();
+    let right = reuse(1000, "123456").unwrap_err();
+    assert!(answers.iter().all(|answer| *answer == right), "{answers:?}");
+    assert_eq!(right.kind, TokenErrorKind::TokenError);
+
+    login(&logins, &card, 1000, "123456", || Ok(())).unwrap();
+    reuse(1000, "123456").expect("the token looked at the PIN again");
   }
 
   #[test]

@@ -365,7 +365,7 @@ A tunnel with hooks panics before it would open `/dev/net/tun`. A run with `clie
 | issuing CAs | added from the system's store, then the token, without the root |
 | `CKA_ALWAYS_AUTHENTICATE` (PIV slot 9c) | a context-specific login with the same PIN before each signature |
 | a token that needs no login | no PIN is needed, and a given one is not used |
-| a token that is already unlocked | used only if this process unlocked it, for the same user with the same PIN |
+| a token that is already unlocked | used only if this process unlocked it, for the same user with the same PIN. The token looks at no PIN then, so after three other PINs of that user the signer refuses the right one with the same words, until the login ends (`utils/guesses.rs`) |
 | several tokens | those that the `token`, `manufacturer`, `model` and `serial` of the URIs fit; of these the first that shows the certificate without a login, else the first that opens. The PIN goes to no other (§3.17, rows 41 and 42) |
 | a session that ended: the card was pulled and put back, or the module finalized | a new session on the same token, with a login and the signature again, once |
 | a refused PIN | never tried again by the same identity, since a card locks after a few |

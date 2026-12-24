@@ -33,6 +33,7 @@ impl Guesses {
 
   /// The card took a PIN of `user`. That does not lift the limit, as it unlocks no
   /// card either.
+  #[cfg(any(windows, test, feature = "test-support"))]
   pub(super) fn proved(&mut self, user: u32) {
     self.0.retain(|of, others| *of != user || *others >= LIMIT);
   }

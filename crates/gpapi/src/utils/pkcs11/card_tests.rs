@@ -841,6 +841,25 @@ fn a_pin_that_was_changed_meanwhile_is_tried_once() {
   assert_eq!(client.reader.card().pins_tried, pins(&[false, false]));
 }
 
+/// The card counts no guess while it is unlocked, so the login does.
+#[test]
+fn a_card_that_is_unlocked_does_not_help_to_guess_its_pin() {
+  let client = client(p256());
+  let certified = client.open(URI).unwrap();
+  let refused = |pin| token_error(&client.open_with(URI, None, Some(pin)).unwrap_err()).clone();
+  let answers = ["1", "2", "3", "4", PIN, "5"].map(refused);
+  assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
+  assert!(!answers[0].kind.is_pin());
+  sign(&*certified.key, &client).unwrap();
+  assert_eq!(client.reader.card().pins_tried, pins(&[false]));
+
+  // The next login goes to the card, which counts by itself.
+  client.reader.pull();
+  client.reader.put_back();
+  assert_eq!(refused("6").kind, TokenErrorKind::PinIncorrect);
+  sign(&*client.open(URI).unwrap().key, &client).unwrap();
+}
+
 #[test]
 fn signatures_are_made_one_at_a_time() {
   let client = client(p256());

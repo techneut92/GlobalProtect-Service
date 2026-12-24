@@ -162,6 +162,15 @@
   counters of that new connection could also be shown to the user who had the
   VPN before.
 
+### Security
+
+- **A program cannot guess the PIN of a smart card that is in use any more.** While
+  a connection had the card unlocked, another program of the same user could ask
+  the service about one PIN after another until it had the right one, and the card
+  did not count them. After three wrong PINs the service now takes none, not even
+  the right one, until that connection or sign-in has ended. The connection itself
+  goes on.
+
 ## [1.8.0] - 2026-12-24
 
 ### Added
