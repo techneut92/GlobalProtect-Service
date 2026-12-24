@@ -77,9 +77,21 @@ fn faked(network: &Arc<FakeNetwork>) -> Front<Computer> {
 async fn app_for<R>(front: &Front<R>, gateway: &Gateway) -> App {
   let mut app = front.app(me()).await;
   let params = json!({ "target": sign_in(gateway)["target"] });
-  let prompt = app.call(Method::Probe, params).await.unwrap();
-  assert_eq!(prompt["prompt"]["kind"], "password", "{prompt}");
-  app
+  let deadline = Instant::now() + WAIT;
+  loop {
+    let prompt = app.call(Method::Probe, params.clone()).await.unwrap();
+    // The tests of this program run side by side, and share what one service has
+    // room for.
+    let full = prompt["failure"]["detail"]
+      .as_str()
+      .is_some_and(|detail| detail.starts_with("Too many probes"));
+    if full && Instant::now() < deadline {
+      sleep(Duration::from_millis(5)).await;
+      continue;
+    }
+    assert_eq!(prompt["prompt"]["kind"], "password", "{prompt}");
+    return app;
+  }
 }
 
 fn sign_in(gateway: &Gateway) -> Value {
