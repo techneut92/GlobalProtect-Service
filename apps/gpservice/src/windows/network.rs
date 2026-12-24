@@ -53,10 +53,12 @@ impl TunnelNetwork {
   /// An adapter of its own with addresses and routes in 198.18.0.0/15, and
   /// nothing else: no default route, no DNS and no route on another adapter. So
   /// nothing is deleted that a file in `folder` names, whoever can write there.
+  /// The driver of the adapter is the one of all programs with Wintun: what the
+  /// module `wintun` says of their adapters holds here too.
   pub(crate) fn for_tests(folder: &Path) -> anyhow::Result<Self> {
     fs::create_dir_all(folder).map_err(|err| anyhow!("the folder {}: {err}", folder.display()))?;
     let reach = TestNetwork { cards: Vec::new() };
-    // It leaves the network of another VPN alone.
+    // It takes no route or name of another VPN, so it can be up beside one.
     Self::start(folder, reach, wintun::TEST, || None)
   }
 

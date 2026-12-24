@@ -49,8 +49,8 @@
   end with 0 only when all of it worked. The program has to be in the folder for
   programs. The service starts with the computer and again after a crash. It logs
   out before the computer shuts down, and connects again after a sleep. With
-  `--test` the commands are about another service, for developers, which leaves the
-  network of the computer alone.
+  `--test` the commands are about another service, for developers, which sets
+  nothing outside 198.18.0.0/15.
 - **What stays after `gpservice uninstall`:** the driver of Wintun, since other
   programs can use it, and a folder that another user made in the place of that of
   the service. While another program looks at the service, such as the window
@@ -65,7 +65,9 @@
   of Windows itself is not recognised.
 - **What the service has to take back on Windows** is in
   `%ProgramData%\GP Client\state`, a folder that only administrators can change.
-  When others can, the service does not start and says so, as with that of its log.
+  When others can, the service does not start and says so in its log. When others
+  can change the folder of the log, or the one above both, there is no log. Then
+  Windows has only the error 2 of the service, and `gpservice install` says why.
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.
