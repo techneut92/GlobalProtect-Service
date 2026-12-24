@@ -23,10 +23,14 @@ pub trait Setup: Send + Sync {
   /// attempt come one after another, each on a thread that may block, and
   /// nothing stops one.
   ///
-  /// `NotStarted` at `PreInit` or `Connect` ends the attempt. No `Disconnect`
-  /// follows the one at `PreInit`, so that leaves nothing behind. It does
-  /// follow the one at `Connect`, and takes back what was done. Any other
-  /// status than `Exited(0)` is only logged.
+  /// `NotStarted` at `PreInit` or `Connect` ends the attempt. Any other status
+  /// than `Exited(0)` is only logged. A `Disconnect` comes once the device was
+  /// made, also after a `Connect` that answered `NotStarted`, and takes back
+  /// what was done. An attempt can end between `PreInit` and the device, so
+  /// `PreInit` leaves nothing that needs a `Disconnect`, whatever it answers.
+  ///
+  /// It must not panic. A release build ends the process there, without a
+  /// `Disconnect`: what stays behind then is for the next start to clean up.
   fn run(&self, reason: ScriptReason, env: &Env) -> ScriptStatus;
 }
 
@@ -46,7 +50,8 @@ pub async fn run(setup: &Arc<dyn Setup>, reason: ScriptReason, env: Env, slow: D
       run.await
     }
   };
-  // It panicked, and nobody knows how far it came.
+  // It panicked, in a build that goes on after that, and nobody knows how far
+  // it came.
   done.unwrap_or_else(|error| ScriptStatus::NotStarted(error.to_string()))
 }
 
@@ -131,6 +136,7 @@ pub mod tests {
     }
   }
 
+  /// In a debug build; a release build ends there.
   #[test]
   fn a_run_that_panics_counts_as_not_started() {
     let setup = setup(|_, _| panic!("a test"));
