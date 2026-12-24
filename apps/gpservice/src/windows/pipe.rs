@@ -305,19 +305,25 @@ impl Open {
       _place: place,
     });
     let events = self.shared.api.machine.events();
-    let (reader, pipe) = tokio::io::split(pipe);
+    let (mut reader, pipe) = tokio::io::split(pipe);
     let (replies, queue) = mpsc::channel(1);
-    let writer = Writer {
+    let mut writer = Writer {
       client: Arc::clone(&client),
       pipe,
       events,
       last: None,
     };
     let ended = select! {
-      ended = client.read(reader, replies) => ended,
+      ended = client.read(&mut reader, replies) => ended,
       ended = writer.run(queue) => ended,
     };
     info!("{} of {caller} ended: {ended}", self.name);
+    // What waits when the service stops is for the client to read. At any other end
+    // a write that it does not read would keep the pipe open, while that counts for
+    // its user no longer.
+    if !self.shared.stopping.is_cancelled() {
+      let _ = reader.unsplit(writer.pipe).disconnect();
+    }
   }
 
   /// Answers the `Hello`, which has to come first and in time. `None`: the pipe
@@ -388,10 +394,10 @@ struct Client {
 
 impl Client {
   /// Reads the calls and runs them beside each other. Returns why the pipe ended.
-  async fn read(self: &Arc<Self>, mut pipe: ReadHalf<NamedPipeServer>, replies: mpsc::Sender<Waiting>) -> io::Error {
+  async fn read(self: &Arc<Self>, pipe: &mut ReadHalf<NamedPipeServer>, replies: mpsc::Sender<Waiting>) -> io::Error {
     let places = Arc::new(Semaphore::new(CALLS));
     loop {
-      let frame = match read_frame(&mut pipe).await {
+      let frame = match read_frame(pipe).await {
         Ok(frame) => frame,
         Err(err) => return err,
       };
@@ -489,7 +495,7 @@ struct Writer {
 
 impl Writer {
   /// Returns why the pipe ended.
-  async fn run(mut self, mut queue: mpsc::Receiver<Waiting>) -> io::Error {
+  async fn run(&mut self, mut queue: mpsc::Receiver<Waiting>) -> io::Error {
     loop {
       let written = select! {
         biased;

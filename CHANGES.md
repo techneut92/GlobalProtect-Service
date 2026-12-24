@@ -1509,7 +1509,8 @@ on openconnect is refused, and nothing goes past the proxy:
   on that pipe, with the frames of `gp_protocol::pipe`. Windows tells who is at
   the other end once the `Hello` was read (`windows/identity.rs`). The access
   list lets no user add a pipe of the same name, and what one user or one pipe
-  may have open is limited. The console refuses the name of the pipe of the
+  may have open is limited. A pipe that the service ends is gone at once, also
+  when its client does not read. The console refuses the name of the pipe of the
   installed service, which does not exist yet. A tunnel ends in a failure after
   the sign-in, since the engine has no device there. `zeroize` is a direct
   dependency now.

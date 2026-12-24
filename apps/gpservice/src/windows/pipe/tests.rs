@@ -9,7 +9,7 @@ use gp_protocol::{DisconnectReason, FailureKind, PROTOCOL_MAX, PROTOCOL_MIN};
 use serde_json::{Value, json};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::task::JoinHandle;
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED};
 use windows_sys::Win32::Security::Authorization::{
   ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
@@ -242,8 +242,9 @@ impl App {
 
   /// Nothing more comes before the end of the pipe.
   async fn assert_ended(&mut self) {
-    let end = within(self.pipe.read_u8()).await;
-    assert_eq!(end.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+    let end = within(self.pipe.read_u8()).await.unwrap_err();
+    let cut_off = end.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED as i32);
+    assert!(cut_off || end.kind() == ErrorKind::UnexpectedEof, "{end}");
   }
 }
 
@@ -812,6 +813,39 @@ fn the_end_of_an_attempt_is_sent_also_when_another_user_connects_at_once() {
     assert_eq!(states.len(), 1, "{states:?}");
     assert_eq!(states[0].attempt, 1);
     assert!(matches!(reason(&states[0]), DisconnectReason::Dropped { .. }));
+  });
+}
+
+/// A write that waits for the client would keep the pipe open for as long as the
+/// client likes, and no limit counts it any more.
+#[test]
+fn a_pipe_that_the_service_ends_is_gone_also_when_its_client_does_not_read() {
+  block_on(async {
+    let front = front();
+    let mut app = front.connected().await;
+    // From here on each reply has the same length. More of them than fit in the
+    // pipe and in a read of the client, by fewer than the calls that may wait: so
+    // the service still reads.
+    app.calls = 100;
+    app.send(Method::State, Value::Null).await;
+    let reply = size_of::<u32>() + within(read_frame(&mut app.pipe)).await.unwrap().len();
+    let calls = (64 + 4) * 1024 / reply + 4;
+    assert!(4 * 1024 / reply + 4 < CALLS && calls < 900, "{reply}");
+    for _ in 0..calls {
+      app.send(Method::State, Value::Null).await;
+    }
+    // Until the pipe is full. Without this nothing waits, and the test shows nothing.
+    sleep(Duration::from_millis(200)).await;
+    app.send_bytes(b"").await;
+    wait_until("the pipe stays counted", || {
+      locked(&front.shared.users)[&UID].available_permits() == PIPES
+    })
+    .await;
+    let end = within(app.pipe.read_to_end(&mut Vec::new())).await;
+    let end = end.expect_err("the client reads on");
+    assert_eq!(end.raw_os_error(), Some(ERROR_PIPE_NOT_CONNECTED as i32), "{end}");
+    wait_until("the attempt goes on", || front.rig.kind() == "disconnected").await;
+    assert_eq!(ends(&front.rig), [DisconnectReason::ControllerLost]);
   });
 }
 
