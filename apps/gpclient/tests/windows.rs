@@ -73,8 +73,9 @@ fn the_command_prints_a_report_with_what_the_tunnel_gives() {
   }
   // The system is that of the machine, and the domain that it is in.
   assert!(!report.contains("Example 1") && !report.contains("EXAMPLE"));
-  // Nobody has looked for them.
+  // Nobody has looked for them, and the log says so.
   assert!(!report.contains("missing-patches"));
+  assert!(log.contains("leaves out the missing updates"));
   for part in ["<md5-sum>", "alice", "host-1", "0123456789abcdef"] {
     assert!(!log.contains(part), "the log has {part}");
   }

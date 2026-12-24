@@ -1456,12 +1456,13 @@ on openconnect is refused, and nothing goes past the proxy:
   a Windows machine from facts of which each is known or left out, and
   `windows.rs` reads them: the Security Center, Defender, the firewall, BitLocker,
   the domain and the adapters. Each source has a thread and 20 s, and a line in
-  the log when it says nothing. Missing updates are looked for ahead
-  (`windows/updates.rs`), and a report without such a search does not speak of
-  them. A volume without a letter has the name that Windows gives it. The host ID
-  is that of the session; `gpclient hip` fills in that of a sign-in on this
-  machine. New dependencies on Windows are `wmi` and
-  `windows`, both MIT or Apache-2.0.
+  the log when it does not answer; a single value that is missing has none. A
+  volume without a letter has the name that Windows gives it. Missing updates
+  are looked for ahead (`windows/updates.rs`). A search counts for two days, or
+  until the last look of Windows itself is a week old. A report without one does
+  not speak of them, and the log says so. The host ID is that of the session;
+  `gpclient hip` fills in that of a sign-in on this machine. New dependencies on
+  Windows are `wmi` and `windows`, both MIT or Apache-2.0.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,

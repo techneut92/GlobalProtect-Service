@@ -11,7 +11,7 @@ use std::{
     mpsc::{Receiver, RecvTimeoutError, channel},
   },
   thread,
-  time::{Duration, Instant},
+  time::{Duration, Instant, SystemTime},
 };
 
 use clap::{Args, Parser};
@@ -92,7 +92,10 @@ fn facts(args: &HipArgs) -> Facts {
     .as_deref()
     .and_then(|cookie| serde_urlencoded::from_str(cookie).ok())
     .unwrap_or_default();
-  let updates = updates::latest();
+  let updates = updates::latest(SystemTime::now());
+  if updates.is_none() {
+    warn!("The HIP report leaves out the missing updates: no search for them is recent enough");
+  }
   let system = system.answer(until);
   let name = system.as_ref().and_then(|system| system.caption.as_deref());
   Facts {

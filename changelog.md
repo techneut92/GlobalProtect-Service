@@ -9,7 +9,8 @@
 - **A HIP report that says what is true on Windows.** `gpclient hip` prints it
   there: the antivirus products and firewalls that Windows knows, whether they
   are on, BitLocker, and the name, the domain and the adapters of the machine.
-  What the program cannot find out is left out, and the log says so. With
+  What the program cannot find out is left out. The log names each part of
+  Windows that gave no answer, but not a single value that is missing. With
   `--updates` it looks for missing updates first. The report for a client that
   only calls itself Windows is made up, and no part of a build for Windows. A
   tunnel can send the true one, which nothing asks it to do yet.

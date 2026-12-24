@@ -3,7 +3,7 @@
 
 use std::{
   sync::Mutex,
-  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use windows::{
@@ -31,27 +31,37 @@ const KNOWN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone)]
 pub(super) struct Updates {
+  /// When [`search`] ran.
+  searched: SystemTime,
+  /// When Windows itself last looked for updates. A search knows none that came
+  /// after it.
+  looked: SystemTime,
   pub agent_version: Option<String>,
   pub automatic: Option<bool>,
   pub missing: Vec<Update>,
 }
 
-static LATEST: Mutex<Option<(Instant, Updates)>> = Mutex::new(None);
-
-/// What the last search found, when it is not too old.
-pub(super) fn latest() -> Option<Updates> {
-  let latest = lock(&LATEST);
-  let (at, updates) = latest.as_ref()?;
-  (at.elapsed() < 2 * DAY).then(|| updates.clone())
+impl Updates {
+  fn is_known(&self, now: SystemTime) -> bool {
+    is_recent(self.searched, now, 2 * DAY) && is_recent(self.looked, now, KNOWN)
+  }
 }
 
-/// Looks for missing updates in what Windows knows, without the network. The
-/// reports of this process have them then for two days, so a service calls this
-/// at its start and once a day. It can take minutes.
+static LATEST: Mutex<Option<Updates>> = Mutex::new(None);
+
+/// What the last search found, when it still counts at `now`.
+pub(super) fn latest(now: SystemTime) -> Option<Updates> {
+  lock(&LATEST).clone().filter(|updates| updates.is_known(now))
+}
+
+/// Looks for missing updates in what Windows knows, without the network, and
+/// whether updates come by themselves. The reports of this process say it for
+/// two days then, or until the last look of Windows itself is a week old. So a
+/// service calls this at its start and once a day. It can take minutes.
 pub fn search() -> anyhow::Result<()> {
   let found = find();
   // What cannot be renewed is not known any more.
-  *lock(&LATEST) = found.as_ref().ok().map(|updates| (Instant::now(), updates.clone()));
+  *lock(&LATEST) = found.as_ref().ok().cloned();
   match found {
     Ok(_) => Ok(()),
     Err(failure) => anyhow::bail!("The search for missing updates failed: {failure}"),
@@ -64,10 +74,11 @@ fn find() -> Result<Updates, Failure> {
   // SAFETY: the classes have these interfaces, and no call takes a pointer.
   unsafe {
     let settings: IAutomaticUpdates2 = CoCreateInstance(&AutomaticUpdates, None, CLSCTX_INPROC_SERVER)?;
-    let looked = settings.Results()?.LastSearchSuccessDate()?;
-    if !is_recent(&looked, SystemTime::now()) {
-      return Err("Windows has not looked for updates in the last week".into());
-    }
+    let looked = time(&settings.Results()?.LastSearchSuccessDate()?);
+    let now = SystemTime::now();
+    let looked = looked
+      .filter(|looked| is_recent(*looked, now, KNOWN))
+      .ok_or("Windows has not looked for updates in the last week")?;
     let session: IUpdateSession = CoCreateInstance(&UpdateSession, None, CLSCTX_INPROC_SERVER)?;
     let searcher = session.CreateUpdateSearcher()?;
     searcher.SetOnline(VARIANT_FALSE)?;
@@ -79,6 +90,8 @@ fn find() -> Result<Updates, Failure> {
     let found = result.Updates()?;
     let missing = (0..found.Count()?).map(|index| update(&found.get_Item(index)?));
     Ok(Updates {
+      searched: now,
+      looked,
       agent_version: agent_version().ok(),
       automatic: automatic(
         settings.ServiceEnabled().ok().map(|enabled| enabled.as_bool()),
@@ -139,22 +152,24 @@ pub(super) fn severity(word: &str) -> Option<u8> {
   }
 }
 
-/// Whether `looked`, a date of OLE in UTC, is less than a week before `now`.
-/// It is no date when Windows never looked.
+/// The time of `date`, a date of OLE in UTC. It is no date when Windows never
+/// looked.
 #[expect(unsafe_code, reason = "reads a union")]
-pub(super) fn is_recent(looked: &VARIANT, now: SystemTime) -> bool {
+fn time(date: &VARIANT) -> Option<SystemTime> {
   /// From the first day of OLE to that of Unix.
   const DAYS: f64 = 25_569.0;
-  if looked.vt() != VT_DATE {
-    return false;
+  if date.vt() != VT_DATE {
+    return None;
   }
   // SAFETY: the type says that it holds a date.
-  let days = unsafe { looked.Anonymous.Anonymous.Anonymous.date };
-  let Ok(now) = now.duration_since(UNIX_EPOCH) else {
-    return false;
-  };
-  let ago = now.as_secs_f64() - (days - DAYS) * DAY.as_secs_f64();
-  (0.0..KNOWN.as_secs_f64()).contains(&ago)
+  let days = unsafe { date.Anonymous.Anonymous.Anonymous.date };
+  let since = Duration::try_from_secs_f64((days - DAYS) * DAY.as_secs_f64()).ok()?;
+  UNIX_EPOCH.checked_add(since)
+}
+
+/// Whether `time` is less than `limit` before `now`, and not after it.
+fn is_recent(time: SystemTime, now: SystemTime, limit: Duration) -> bool {
+  now.duration_since(time).is_ok_and(|ago| ago < limit)
 }
 
 #[cfg(test)]
@@ -204,23 +219,42 @@ mod tests {
   }
 
   #[test]
-  fn what_windows_knew_long_ago_is_not_known() {
+  fn a_date_of_ole_is_a_time_in_utc() {
     // 2026-01-30 12:00 UTC.
-    let now = UNIX_EPOCH + Duration::from_secs(1_769_774_400);
-    let days = 46_052.5;
-    let looked = |ago: f64| is_recent(&ole(days - ago), now);
-    assert!(looked(0.1) && looked(6.9));
-    assert!(!looked(7.1), "too old");
-    assert!(!looked(-1.0), "tomorrow");
-    assert!(!is_recent(&VARIANT::default(), now), "never");
+    let expected = UNIX_EPOCH + Duration::from_secs(1_769_774_400);
+    assert_eq!(time(&ole(46_052.5)), Some(expected));
+    assert_eq!(time(&ole(0.0)), None, "the first day of OLE");
+    assert_eq!(time(&VARIANT::default()), None, "never");
+  }
+
+  #[test]
+  fn what_windows_knew_long_ago_is_not_known() {
+    let now = UNIX_EPOCH + 1000 * DAY;
+    // In tenths of a day before `now`.
+    let known = |searched: u32, looked: u32| {
+      let ago = |tenths| now - DAY * tenths / 10;
+      let updates = Updates {
+        searched: ago(searched),
+        looked: ago(looked),
+        agent_version: None,
+        automatic: None,
+        missing: Vec::new(),
+      };
+      updates.is_known(now)
+    };
+    assert!(known(0, 0) && known(19, 69));
+    assert!(!known(21, 21), "an old search");
+    assert!(!known(0, 71), "an old look");
+    assert!(!known(19, 88), "a look that was recent for the search alone");
+    assert!(!is_recent(now + DAY, now, DAY), "tomorrow");
   }
 
   #[test]
   #[ignore = "starts the Windows Update service"]
   fn the_search_works_on_this_machine() {
-    let start = Instant::now();
+    let start = SystemTime::now();
     search().unwrap();
-    let updates = latest().unwrap();
+    let updates = latest(SystemTime::now()).unwrap();
     let known = updates.missing.iter().filter(|update| update.severity.is_some());
     println!(
       "{} missing, {} with a severity, automatic {:?}, a version {}, after {:?}",
@@ -228,7 +262,7 @@ mod tests {
       known.count(),
       updates.automatic,
       updates.agent_version.is_some(),
-      start.elapsed()
+      start.elapsed().unwrap()
     );
   }
 }
