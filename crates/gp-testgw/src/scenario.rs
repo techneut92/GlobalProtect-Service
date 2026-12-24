@@ -223,6 +223,9 @@ pub enum Fault {
     times: Option<u32>,
     answer: Answer,
   },
+  /// From `from` on the gateway no longer takes the cookie: it refuses each
+  /// configuration and each tunnel. What runs goes on.
+  SessionEnded { from: At },
   /// The HIP check asks for a report.
   HipReportNeeded,
   /// The listener refuses every connection after the first.

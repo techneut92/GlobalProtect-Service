@@ -720,6 +720,28 @@ fn answer_faults_pick_their_request_connection_and_count() {
 }
 
 #[test]
+fn a_session_that_ended_gets_no_configuration_and_no_tunnel() {
+  let end = Fault::SessionEnded { from: At::secs(5) };
+  let mut model = configured(Setup::default().fault(end));
+  let answer = |model: &mut GatewayModel, at, conn, request: &[u8]| {
+    let answers = sent(&bytes(model, at, conn, request));
+    answers.first().map(|answer| status(answer).to_owned())
+  };
+  for (conn, at, config, tunnel) in [(1, SECOND * 4, "200", "START_TUNNEL"), (2, SECOND * 5, "403", "502")] {
+    open(&mut model, at, conn);
+    assert_eq!(answer(&mut model, at, conn, &post(GETCONFIG)).as_deref(), Some(config));
+    let given = sent(&bytes(&mut model, at, conn, TUNNEL));
+    assert!(given[0].contains(tunnel), "{given:?}");
+  }
+  // The tunnel of before goes on, and the client can still log out.
+  assert_eq!(model.records().connections[1].closed_by_gateway, None);
+  assert_eq!(
+    answer(&mut model, SECOND * 6, 0, &post("/ssl-vpn/logout.esp")).as_deref(),
+    Some("200")
+  );
+}
+
+#[test]
 fn error_texts_silence_and_the_hip_report() {
   let mut model = model(
     Setup::default()

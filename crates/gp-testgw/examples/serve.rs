@@ -3,7 +3,7 @@
 //!
 //! `serve [--for <seconds>] [--to <file>] [--suite <name>|none] [--sign-in]`
 //! `[--route <network>] [--rekey <seconds>] [--esp-for <seconds>]`
-//! `[--silent <from>-<until>] [--cut <seconds>]`
+//! `[--silent <from>-<until>] [--cut <seconds>] [--session-for <seconds>]`
 //!
 //! The first lines are `port=`, `udp_port=`, `pin=` and `cookie=`, on standard
 //! output, or alone in the file, which is there only when it is whole. What
@@ -22,8 +22,12 @@
 //! - `--silent` stops all answers and new connections for a time.
 //! - `--cut` closes the HTTPS connection of the tunnel. There is none while ESP
 //!   carries it, and then nothing happens.
+//! - `--session-for` is how long the gateway takes the cookie. The client sees
+//!   the end of its session at the next rekey or connection, so give `--rekey` or
+//!   `--cut` too.
 //!
-//! These two can come more than once, in seconds after the first configuration.
+//! These three count from the first configuration, and the first two can come
+//! more than once.
 
 use std::{
   env, fs, io,
@@ -107,6 +111,12 @@ fn options(mut given: impl Iterator<Item = String>) -> Result<Options, String> {
         let after = seconds(&value()?)?;
         setup = setup.fault(Fault::CloseTunnel {
           at: At::Config(1, after),
+        });
+      }
+      "--session-for" => {
+        let after = seconds(&value()?)?;
+        setup = setup.fault(Fault::SessionEnded {
+          from: At::Config(1, after),
         });
       }
       _ => return Err(format!("{name:?} is no option")),
@@ -336,9 +346,8 @@ mod tests {
 
   #[test]
   fn each_option_does_what_it_says() {
-    let options =
-      read("--for 5 --to file --suite aes128-gcm16 --rekey 300 --esp-for 200 --silent 60-90 --cut 7 --cut 8");
-    let options = options.unwrap();
+    let options = "--for 5 --to file --suite aes128-gcm16 --rekey 300 --esp-for 200 --silent 60-90 --cut 7 --cut 8";
+    let options = read(&format!("{options} --session-for 100")).unwrap();
     assert_eq!(options.time, Duration::from_secs(5));
     assert_eq!(options.to, Some("file".into()));
     assert_eq!(options.setup.esp, Some(Suite::Aes128Gcm16));
@@ -359,6 +368,7 @@ mod tests {
         },
         Fault::CloseTunnel { at: after(7) },
         Fault::CloseTunnel { at: after(8) },
+        Fault::SessionEnded { from: after(100) },
       ]
     );
     assert_eq!(read("--suite none").unwrap().setup.esp, None);

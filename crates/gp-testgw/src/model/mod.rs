@@ -567,7 +567,13 @@ impl GatewayModel {
       kind,
       http: request,
     });
-    match self.answer_fault(kind, conn, opening) {
+    let ended = self.has(|fault| matches!(fault, Fault::SessionEnded { from } if self.reached(*from)));
+    let answer = match kind {
+      RequestKind::Getconfig if ended => Some(Answer::Status(403)),
+      RequestKind::TunnelGet if ended => Some(Answer::Status(502)),
+      _ => self.answer_fault(kind, conn, opening),
+    };
+    match answer {
       Some(answer) => self.answer_with(conn, kind, answer),
       None => self.answer(conn, kind),
     }
@@ -1255,7 +1261,8 @@ fn points(fault: &Fault) -> Vec<At> {
     | Fault::ProbesUnanswered { from, .. }
     | Fault::DataAnsweredOneIn { from, .. }
     | Fault::DataUnanswered { from }
-    | Fault::EspIgnored { from } => vec![*from],
+    | Fault::EspIgnored { from }
+    | Fault::SessionEnded { from } => vec![*from],
     Fault::UdpClosed { at } | Fault::TunnelNotRead { at } | Fault::CloseTunnel { at } => vec![*at],
     _ => Vec::new(),
   }

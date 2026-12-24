@@ -16,7 +16,8 @@
   that are disabled, and replaces an older driver.
 - **A test gateway that runs on its own,** for developers:
   `cargo run -p gp-testgw --example serve`. It listens on this machine only, and
-  a tunnel to it changes no route but that of 198.18.0.0/15.
+  a tunnel to it changes no route but that of 198.18.0.0/15. Rekeys, faults and
+  the end of the session come at the times that its options give.
 
 ## [1.8.0] - 2026-12-24
 
