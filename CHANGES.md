@@ -1450,8 +1450,12 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`crates/hip-report`** (new) holds the report, its template and the readers of
   the products, moved from `apps/gpclient` without a change in what they say:
   `testdata` has the reports of before the move, and a test compares.
-  `gpclient hip` calls the crate and prints. `document.rs` writes the report of a Windows
-  machine from facts of which each is known or left out. Nothing reads them yet.
+  `gpclient hip` calls the crate and prints. `document.rs` writes the report of
+  a Windows machine from facts of which each is known or left out, and
+  `windows.rs` reads them: the Security Center, Defender, the firewall, BitLocker,
+  the domain and the adapters. Each source has a thread and 20 s, and a line in
+  the log when it says nothing. New dependencies on Windows are `wmi` and
+  `windows`, both MIT or Apache-2.0.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,

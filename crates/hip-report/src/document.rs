@@ -128,6 +128,7 @@ impl Volume {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(test), expect(dead_code, reason = "nobody looks for updates yet"))]
 pub(crate) struct Update {
   pub title: String,
   /// The number of its article in the knowledge base of Microsoft, without
