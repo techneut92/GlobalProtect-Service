@@ -44,8 +44,9 @@ pub struct Card {
   pub sign_gives: VecDeque<Code>,
   /// What each signature with PSS gives.
   pub pss_gives: Option<Code>,
-  /// How often the key was opened.
+  /// How often the key was opened, and closed again.
   pub opened: usize,
+  pub closed: usize,
   /// How often the program gave a PIN.
   pub pins_given: usize,
   /// How often a wrong PIN came to the card. It locks after a few.
@@ -92,6 +93,7 @@ impl FakeCard {
         sign_gives: VecDeque::new(),
         pss_gives: None,
         opened: 0,
+        closed: 0,
         pins_given: 0,
         wrong_tries: 0,
         asked: 0,
@@ -143,21 +145,36 @@ impl Card {
   }
 }
 
-impl Calls for FakeCard {
-  type Key = ();
+/// The key while it is open.
+pub struct FakeKey(FakeCard);
 
-  fn open(&self) -> Result<(), Code> {
+impl Drop for FakeKey {
+  fn drop(&mut self) {
+    if let Ok(mut card) = self.0.card.lock() {
+      card.threads.insert(thread::current().id());
+      card.closed += 1;
+    }
+  }
+}
+
+impl Calls for FakeCard {
+  type Key = FakeKey;
+
+  fn open(&self) -> Result<FakeKey, Code> {
     let mut card = self.card();
     card.there()?;
     card.opened += 1;
-    card.open_gives.pop_front().map_or(Ok(()), Err)
+    match card.open_gives.pop_front() {
+      Some(code) => Err(code),
+      None => Ok(FakeKey(self.clone())),
+    }
   }
 
-  fn pin_cache(&self, _: &()) -> Option<PinCache> {
+  fn pin_cache(&self, _: &FakeKey) -> Option<PinCache> {
     self.card().cache
   }
 
-  fn give_pin(&self, _: &(), pin: &str) -> Result<(), Code> {
+  fn give_pin(&self, _: &FakeKey, pin: &str) -> Result<(), Code> {
     let mut card = self.card();
     card.there()?;
     card.pins_given += 1;
@@ -174,7 +191,7 @@ impl Calls for FakeCard {
     if card.late { Ok(()) } else { card.try_pin(pin) }
   }
 
-  fn sign(&self, _: &(), scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
+  fn sign(&self, _: &FakeKey, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
     {
       let mut card = self.card();
       card.there()?;

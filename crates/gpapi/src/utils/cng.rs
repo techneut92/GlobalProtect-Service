@@ -120,11 +120,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Runs `job` on the thread that makes every call to a card, after the ones
-/// before it: drivers keep things for each thread.
-fn on_card_thread<T: Send + 'static>(
-  job: impl FnOnce() -> Result<T, TokenError> + Send + 'static,
-) -> Result<T, TokenError> {
+/// Has `job` done by the thread that makes every call to a card, after the ones
+/// before it: drivers keep things for each thread. It does not wait for it.
+fn queue(job: Job) -> Result<(), TokenError> {
   static JOBS: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
     let (sender, jobs) = mpsc::channel::<Job>();
     let run = move || jobs.into_iter().for_each(|job| job());
@@ -133,12 +131,22 @@ fn on_card_thread<T: Send + 'static>(
     }
     sender
   });
+  JOBS.send(job).map_err(|_| ended())
+}
+
+fn ended() -> TokenError {
+  unusable("the thread for the smart card has ended")
+}
+
+/// [`queue`], and waits for what `job` gives.
+fn on_card_thread<T: Send + 'static>(
+  job: impl FnOnce() -> Result<T, TokenError> + Send + 'static,
+) -> Result<T, TokenError> {
   let (sender, result) = mpsc::sync_channel(1);
   let job = move || {
     let _ = sender.send(job());
   };
-  let ended = || TokenError::new(TokenErrorKind::TokenError, "the thread for the smart card has ended");
-  JOBS.send(Box::new(job)).map_err(|_| ended())?;
+  queue(Box::new(job))?;
   result.recv().map_err(|_| ended())?
 }
 
@@ -267,6 +275,16 @@ impl<C: Calls> CardKey<C> {
     }
     lock(&KNOWN).entry(self.0.certificate).or_default().pss = Some(pss);
     Ok(pss)
+  }
+}
+
+impl<C: Calls> Drop for Inner<C> {
+  /// To close the key is a call to the card as well, and nobody waits for it.
+  fn drop(&mut self) {
+    let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+    if let KeySession::Open(open) = mem::replace(&mut state.session, KeySession::Lost) {
+      let _ = queue(Box::new(move || drop(open)));
+    }
   }
 }
 

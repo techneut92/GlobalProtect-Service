@@ -1388,6 +1388,7 @@ on openconnect is refused, and nothing goes past the proxy:
   `utils/cng.rs` (new) signs with a key on a smart card through CNG of Windows,
   with the failures and the rule for the PIN that `utils/pkcs11` has. They share
   the choice of the scheme, the encoding of a signature and the trial of PSS.
+  Every call to a card, to close its key too, is made by one thread.
   `examples/card_trial` (new) is a trial for the owner of a card. It is never
   part of a package.
 - **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and

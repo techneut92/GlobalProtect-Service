@@ -284,7 +284,7 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
 }
 
 #[test]
-fn signatures_are_made_one_at_a_time_on_one_thread() {
+fn every_call_is_made_one_at_a_time_on_one_thread() {
   let card = FakeCard::new();
   let keys = [ready(&card), ready(&card)];
   thread::scope(|scope| {
@@ -292,11 +292,15 @@ fn signatures_are_made_one_at_a_time_on_one_thread() {
       scope.spawn(|| (0..5).for_each(|_| sign(key).unwrap()));
     }
   });
+  // To close a key is a call too. Nobody waits for it, but the next call does.
+  drop(keys);
+  assert!(card_present(card.clone()));
   let card = card.card();
   assert_eq!(
     (card.signed_for.len(), card.most_at_once, card.threads.len()),
     (40, 1, 1)
   );
+  assert_eq!((card.opened, card.closed), (3, 3));
   assert!(!card.threads.contains(&thread::current().id()));
 }
 

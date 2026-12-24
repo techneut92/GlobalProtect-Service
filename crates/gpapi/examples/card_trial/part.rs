@@ -414,7 +414,8 @@ mod tests {
       log: Log::new(false),
       most_pins: 2,
     };
-    let give = || recorded.give_pin(&(), FakeCard::PIN);
+    let key = recorded.open().unwrap();
+    let give = || recorded.give_pin(&key, FakeCard::PIN);
     give().unwrap();
     assert_eq!(give(), Err(Code::CANCELLED_BY_USER));
     recorded.log.lock().part.signatures = 1;
