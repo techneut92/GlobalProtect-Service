@@ -1,0 +1,123 @@
+<?xml encoding="UTF-8" version="1.0"?>
+<hip-report name="hip-report">
+  <md5-sum>0123456789abcdef0123456789abcdef</md5-sum>
+  <user-name>alice &amp; bob</user-name>
+  <domain>corp.example.test</domain>
+  <host-name>laptop &lt;1&gt;</host-name>
+  <host-id>host-1</host-id>
+  <ip-address>192.0.2.2</ip-address>
+  <ipv6-address>2001:db8::2</ipv6-address>
+  <generate-time>02/01/2026 03:04:05</generate-time>
+  <hip-report-version>4</hip-report-version>
+  <categories>
+    <entry name="host-info">
+      <client-version>6.3.0-33</client-version>
+      <os>Linux Example 1</os>
+      <os-vendor>Linux</os-vendor>
+      <domain>corp.example.test</domain>
+      <host-name>laptop &lt;1&gt;</host-name>
+      <host-id>host-1</host-id>
+      <network-interface>
+        <entry name="eth0">
+          <description>The "first" &amp; best</description>
+          <mac-address>02:00:00:00:00:01</mac-address>
+          <ip-address>
+            <entry name="192.0.2.2" />
+          </ip-address>
+          <ipv6-address>
+            <entry name="2001:db8::2" />
+          </ipv6-address>
+        </entry>
+        <entry name="lo">
+          <description>lo</description>
+        </entry>
+      </network-interface>
+    </entry>
+    <entry name="anti-malware">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod dateday="01" datemon="02" dateyear="2026" engver="" name="Sentinel Agent" osType="1" prodType="3" vendor="SentinelOne" version="25.2.2.14" />
+            <real-time-protection>yes</real-time-protection>
+            <last-full-scan-time>n/a</last-full-scan-time>
+          </ProductInfo>
+        </entry>
+        <entry>
+          <ProductInfo>
+            <Prod dateday="01" datemon="02" dateyear="2026" defver="1.417.333.0" engver="1.1.24080.4" name="Microsoft Defender ATP" osType="1" prodType="3" vendor="Microsoft Corporation" version="101.24082.0004" />
+            <real-time-protection>yes</real-time-protection>
+            <last-full-scan-time>n/a</last-full-scan-time>
+          </ProductInfo>
+        </entry>
+        <entry>
+          <ProductInfo>
+            <Prod dateday="01" datemon="02" dateyear="2026" defver="27480" engver="" name="ClamAV" osType="1" prodType="3" vendor="Cisco Systems, Inc." version="1.0.7" />
+            <real-time-protection>yes</real-time-protection>
+            <last-full-scan-time>n/a</last-full-scan-time>
+          </ProductInfo>
+        </entry>
+        <entry>
+          <ProductInfo>
+            <Prod dateday="01" datemon="02" dateyear="2026" defver="7.101851" engver="7.101851" name="Bitdefender Endpoint Security Tools" osType="1" prodType="3" vendor="Bitdefender" version="7.10.0" />
+            <real-time-protection>no</real-time-protection>
+            <last-full-scan-time>n/a</last-full-scan-time>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    <entry name="disk-backup">
+      <list />
+    </entry>
+    <entry name="disk-encryption">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod name="cryptsetup" vendor="GitLab Inc." version="2.3.3" />
+            <drives>
+              <entry>
+                <drive-name>/</drive-name>
+                <enc-state>encrypted</enc-state>
+              </entry>
+            </drives>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    <entry name="firewall">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod name="UFW" vendor="Canonical Ltd." version="0.36.2" />
+            <is-enabled>yes</is-enabled>
+          </ProductInfo>
+        </entry>
+        <entry>
+          <ProductInfo>
+            <Prod name="IPTables" vendor="IPTables" version="1.8.4" />
+            <is-enabled>no</is-enabled>
+          </ProductInfo>
+        </entry>
+        <entry>
+          <ProductInfo>
+            <Prod name="nftables" vendor="The Netfilter Project" version="0.9.3" />
+            <is-enabled>n/a</is-enabled>
+          </ProductInfo>
+        </entry>
+      </list>
+    </entry>
+    <entry name="patch-management">
+      <list>
+        <entry>
+          <ProductInfo>
+            <Prod name="Dandified Yum" vendor="Red Hat, Inc." version="4.2.23" />
+            <is-enabled>yes</is-enabled>
+          </ProductInfo>
+        </entry>
+      </list>
+      <missing-patches />
+    </entry>
+    <entry name="data-loss-prevention">
+      <list />
+    </entry>
+  </categories>
+</hip-report>

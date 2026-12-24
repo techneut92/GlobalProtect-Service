@@ -434,6 +434,9 @@ fn derive_windows_network_name(iface: &NetworkInterface) -> String {
 }
 
 #[cfg(test)]
+mod pinned;
+
+#[cfg(test)]
 mod tests {
   use super::*;
 
