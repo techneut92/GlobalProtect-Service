@@ -301,7 +301,6 @@ The modules: `lib` (`Tunnel`), `spec`, `clock` (§3.1), `driver` (the loop, and 
 | `rekey` | `RekeyPolicy::OnLoss` (§3.11) |
 | `proxy` | None. With one, the tunnel runs over TLS whatever `no_esp` says |
 | `network` | `Device { interface, script, dns_domains }`; `Script { program }` for gpclient's `--script-tun` (§5.1); in tests `Injected { fd, script }`, one end of a socketpair |
-| `advice` | the end of the line of §4.7; by default gpservice's text |
 
 ```rust
 impl Tunnel {
@@ -1350,7 +1349,6 @@ The paths of the packaged vpnc-script and HIP wrapper are in `crates/gpst/src/pr
 | `reconnect_timeout`, `mtu`, `disable_ipv6`, `no_esp`, `dpd`, `ip_family` | `reconnect_timeout` (300 s by default), `mtu`, `disable_ipv6`, `no_dtls`, `dpd_interval`, `gateway_ip_family` (0, 4 or 6) |
 | `network` | `Network::Device` without a name of its own, with `vpnc_script(vetted.vpnc_script)` and `scoped_dns_domains(dns_domains)` |
 | `rekey`, `proxy` | the choice of §4.6, the proxy of §3.19 |
-| `advice` | what the user can do when the engine cannot serve the gateway (§4.7) |
 
 - `scoped_dns_domains` keeps names of dot-separated labels of letters, digits, `-` and `_` that neither start nor end with `-`. It drops any other with a warning, since a script reads the list.
 - `gpst` checks the spec and fills in its defaults (§2.8).
@@ -1455,9 +1453,9 @@ With `native = off` the steps end in ", which is up to the administrator". When 
 
 ### 4.7 When the engine cannot serve a gateway
 
-The attempt ends at once, and the user reads why and what to do: choose the openconnect engine, for as long as the product has it. The README asks to report such a gateway, without its name.
+The attempt ends at once, and the user reads why, and where to report such a gateway without its name.
 
-**The causes** are few, so a gateway that is down or that refuses the session never gives this advice:
+**The causes** are few, so a gateway that is down or that refuses the session never gives this text:
 
 1. **Before any connection:** a client key that has no signature scheme, "client key: {algorithm} is not supported". That is a token key without a mechanism for its kind, or a file key that is not RSA, RSA-PSS, EC, Ed25519 or Ed448.
 2. **In a handshake,** as long as no handshake of the session has succeeded (`Site::served`). A gateway that completed one can serve the engine, so afterwards the same failure is `OutOfReach`.
@@ -1469,11 +1467,11 @@ A refused certificate, a refused PIN, a token that is gone and a failed signatur
 
 **The way to the user:**
 
-1. **The engine** ends with `Exited(-EOPNOTSUPP)`, without a tun, a script or a logout. `unsupported()` gives the reason. The last error line is "The native tunnel engine cannot serve this gateway: {reason}. {advice}". The advice of gpservice is `TO_USE_OPENCONNECT`: "To connect, choose the openconnect engine in the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one". With a proxy it is "To connect, take the proxy out and change to the openconnect engine, which cannot use one".
-2. **gpservice** gives the failure `TunnelFailed` with that line as `detail` and the reason alone in `Failure.unsupported`. A reconnect that ends this way ends the attempt (§4.1).
-3. **Automatic mode** goes on to the next gateway and keeps the reason in `SkippedGateway.unsupported`. When a later gateway works, `ConnectedInfo.skipped` has it. When none does, `cannot_serve` in `failure.rs` puts "The native tunnel engine cannot serve {address}: {reason}. {advice}" in front of the list of gateways, with address and reason at most 128 characters each, so the limit of 512 for a detail never cuts the advice.
+1. **The engine** ends with `Exited(-EOPNOTSUPP)`, without a tun, a script or a logout. `unsupported()` gives the reason. The last error line is "The tunnel engine cannot serve this gateway: {reason}. Report it at {issues}, without the name of your gateway", of `tunnel_types::cannot_serve`.
+2. **gpservice** gives the failure `TunnelFailed` with that line as `detail` and the reason alone in `Failure.unsupported`. A reconnect that ends this way ends the attempt (§4.1). For an attempt that asked for openconnect, in the request or in the file, the reason ends with "(openconnect is gone, so choosing it does not help)". GP Client 2.1.0 shows the first 120 characters of the reason and then its own advice to choose that engine, so the reason with this end is at most as long.
+3. **Automatic mode** goes on to the next gateway and keeps the reason in `SkippedGateway.unsupported`. When a later gateway works, `ConnectedInfo.skipped` has it. When none does, `cannot_serve` in `failure.rs` puts the same text, with the address of the gateway, in front of the list of gateways. Address and reason have at most 128 characters each there, so the limit of 512 for a detail never cuts it.
 4. **The app** has the reason through D-Bus and words it itself, since it only logs `detail`. A v5 client gets no reason for any failed tunnel; there the journal has it.
-5. **gpclient** prints the line with advice of its own and exits with an error (§4.11).
+5. **gpclient** prints the line and exits with an error (§4.11).
 
 Tests: §8.4 gives each cause its reason and each neighbouring failure its class; §8.9 follows the reason to the D-Bus state.
 
@@ -1522,7 +1520,7 @@ What the product has of it now:
   - an option without a use gives a warning with the reason: `--interface` with `--script-tun`, `--no-xmlpost`, a `winsign:` certificate, a key without a certificate, `--hip-user` without `--hip`, and an `--mtu` from 1 to 575, which becomes 576.
 - **The PIN:** `--key-password` goes before a `pin-value` in the URI, the reverse of §4.3, because gpclient's sign-in opened the card with it. The session extension uses the card beside the tunnel. A PIN that the card refuses to one of the two reaches the other (`Tunnel::refuse_pin`), so neither gives it again.
 - **The ends**, for either engine. An end after the tunnel was up returns success. So does a stop by the user, also one that comes while a failed attempt is still cleaned up; before the first setup has succeeded it lets the session expire. A tunnel that never came up is an error, with the last error line of its engine:
-  - A gateway that the engine cannot serve has advice of its own: "To connect, use --engine openconnect, or leave out --engine and set engine = openconnect in /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one".
+  - A gateway that the engine cannot serve gives the line of §4.7.
   - gpclient logs the session out, as gpservice does (§4.4). It does not when the gateway refused the cookie, or when the native engine did so itself, once the first setup had succeeded. openconnect does not log out at every end and does not tell, so there a second logout can follow, which does no harm.
   - The logout goes without the client certificate when the smart card refused the PIN, or can have: openconnect does not tell. A gateway that demands the certificate then lets the session expire.
   - After a sign-in with the cookie of the cache another sign-in follows. None does after a refused certificate, on a gateway that the engine cannot serve, where the card's PIN is in doubt, or after a failure of this machine: settings that the engine cannot start with, such as a script that is not executable, or an end with `Local` (§3.15). openconnect does not tell a device that it cannot open from a lost connection, so there one follows.
@@ -1677,7 +1675,7 @@ Each `connect` logs its settings at info, one `KEY: value` per line, "(not set)"
 | HTTP status | "Got HTTP response: {status line}"; of several `100 Continue` only the first (§3.17, row 47) | debug for 200 and 407, else info |
 | Gateway answers | the gateway's error text or JavaScript message, and the lines of §3.4 and §3.5 | as there |
 | First setup failed | "Connecting the tunnel failed: {failure}" | warning |
-| Cannot serve (§4.7) | "The native tunnel engine **cannot serve this gateway**: {reason}. {advice}" | error |
+| Cannot serve (§4.7) | "The tunnel engine **cannot serve this gateway**: {reason}. Report it at {issues}, without the name of your gateway" | error |
 | NLB (§3.18) | "**NLB tunnel-control failed**: ..."; "**NLB tunnel control did not complete** after {n} request(s)" | error |
 | Proxy (§3.19) | "**The proxy** {address} ...", with "**refused**", "**asks for**", "**did not connect**" or "**did not answer** ... **within**" | error |
 
@@ -1921,7 +1919,7 @@ The tests are in `crates/gpst/tests/l3/`, one file per subject, and in the modul
 | statistics | `statistics_count_tun_packets_and_bytes`, `statistics_count_a_packet_that_never_leaves` | packets at the tun count; probes, keepalives, dead peer detection and HTTP do not |
 | certificates | `certs.rs`: `each_defect_of_a_certificate_has_its_reason_and_its_exceptions`, `the_background_connection_needs_the_sessions_key`, `a_redirected_session_verifies_the_new_host` | each row of §3.16 with its line, on OpenSSL and on rustls |
 | roots | `the_tunnel_trusts_the_system_store_alone` | a check of the source: the roots come from the system store alone, no CA file, no check turned off |
-| what the TLS library cannot serve (§4.7) | `signer.rs`: `a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason`, `the_advice_of_the_caller_ends_the_line_of_an_unsupported_gateway`, `a_client_key_without_a_scheme_says_so`; the neighbours that are `OutOfReach`: `a_gateway_that_worked_once_is_retried`, `a_refused_client_certificate_is_out_of_reach`; in `tls/tests.rs`, `a_refused_hello_is_told_apart_from_a_refused_certificate` | on both libraries, at the first setup only, without a second address |
+| what the TLS library cannot serve (§4.7) | `signer.rs`: `a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason`, `an_unsupported_gateway_has_the_same_line_before_any_connection`, `a_client_key_without_a_scheme_says_so`; the neighbours that are `OutOfReach`: `a_gateway_that_worked_once_is_retried`, `a_refused_client_certificate_is_out_of_reach`; in `tls/tests.rs`, `a_refused_hello_is_told_apart_from_a_refused_certificate` | on both libraries, at the first setup only, without a second address |
 | the TLS sessions, in memory (`tls/tests.rs`) | `every_file_identity_signs_in_both_versions`, `a_gateway_with_cbc_suites_or_rsa_key_exchange_only_works_without_a_token`, `a_renegotiation_is_answered_on_openssl_and_refused_on_rustls`, `a_renegotiation_with_another_certificate_ends_the_session_whatever_the_policy`, `a_session_is_not_resumed`, `a_pin_never_overrides_a_bad_handshake_signature` | §3.16 and §3.17 |
 | slow work beside the tunnel | `a_handshake_that_blocks_in_the_signer_does_not_stop_the_tunnel`, `a_slow_wrapper_does_not_stop_the_tunnel`, `a_wrapper_whose_start_hangs_does_not_stop_the_tunnel` | every ping is answered meanwhile, over ESP and over TLS; a disconnect ends a start that hangs within 1 s. `a_slow_signer_and_a_slow_wrapper_leave_no_gap` is the same in real time (ignored): 3 s each, no gap of 100 ms |
 | a slow signer at a reconnect | `a_slow_signer_delays_only_the_reconnect`, `a_slow_signer_during_a_dead_peer_delays_only_the_reconnect`, `a_cancel_during_a_blocking_signature_ends_within_1_s` | the first try succeeds as soon as the signer signs |
@@ -2162,7 +2160,7 @@ The other tests of gpservice use a fake link and know no engine. Those below run
 | `the_native_engine_logs_out_only_after_its_main_loop` | no logout for a cancel during the setup, one within 5 s after it |
 | `callbacks_may_call_back_into_the_native_link`, `statistics_of_the_native_engine_answer_at_once` | no deadlock; an answer in under 10 ms |
 | `an_nlb_gateway_connects_on_the_native_engine` | the VIP in `ConnectedInfo` |
-| `the_native_engine_names_what_it_cannot_serve`, `only_an_end_for_something_unsupported_has_a_reason`, `a_reconnect_the_engine_cannot_serve_ends_at_once` | the reason in `unsupported`, the line in `detail`, no other engine built, no loop of 600 s (§4.7) |
+| `the_native_engine_names_what_it_cannot_serve`, `only_an_end_for_something_unsupported_has_a_reason`, `a_reconnect_the_engine_cannot_serve_ends_at_once`, `a_user_who_asked_for_openconnect_reads_that_it_does_not_help` | the reason in `unsupported`, the line in `detail`, no other engine built, no loop of 600 s (§4.7) |
 | in `src/auth_flow.rs`: `a_gateway_the_engine_cannot_serve_ends_with_its_reason`, `automatic_mode_names_the_reason_when_no_gateway_is_left`, `automatic_mode_keeps_the_reason_when_a_later_gateway_works`, `automatic_mode_keeps_the_reason_when_a_later_gateway_fails` | the same end in a whole attempt, and which gateway's reason stays |
 | `a_removed_smart_card_ends_the_native_reconnects_at_once` | `SmartCardRemoved`, without waiting for `reconnect_timeout` |
 | `a_refused_pin_reaches_the_card_once_in_an_attempt`, `a_pin_refused_while_the_tunnel_is_up_is_not_given_again`, `a_pin_refused_beside_the_tunnel_is_not_given_by_its_reconnect`, `a_refused_pin_ends_the_reconnects_of_any_link`, `a_pin_refused_beside_the_link_ends_its_reconnects_too`; in `src/auth_flow.rs` `automatic_mode_gives_a_refused_pin_to_no_other_gateway`, `a_pin_refused_in_the_tunnel_is_given_to_the_card_no_more`, `a_logout_asks_the_card_unless_it_refused_the_pin`, `a_dropped_session_asks_the_card_unless_it_refused_the_pin`, `an_extension_does_not_give_a_refused_pin_again` | a PIN that a card refused reaches no card again: not at a reconnect, at another gateway, at the logout or at a session extension. The logout still goes out |

@@ -13,17 +13,6 @@ use crate::{
 pub const PATH: &str = "/etc/gpservice/tunnel.conf";
 const NAME: &str = "tunnel.conf";
 
-/// What a user can do about a gateway that the native engine cannot serve.
-/// The app's choice goes before the file's `engine`, so it comes first here.
-/// A `gateways` line can keep the file's `engine` from this gateway.
-pub const TO_USE_OPENCONNECT: &str = "To connect, choose the openconnect engine in the app. If the app makes no \
-                                      choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with this \
-                                      gateway in its gateways line if there is one";
-
-/// The same for an attempt with a proxy, which openconnect would refuse.
-pub const TO_USE_OPENCONNECT_WITHOUT_PROXY: &str = "To connect, take the proxy out and change to the openconnect \
-                                                    engine, which cannot use one";
-
 /// What the file says; the default is what a machine without one has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineSettings {

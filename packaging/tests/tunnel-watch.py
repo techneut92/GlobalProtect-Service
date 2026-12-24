@@ -130,9 +130,8 @@ OTHERS = [
     ("The proxy proxy.example.com:3128 refused the connection to the gateway", "PROBLEM"),
     ("The proxy proxy.example.com:3128 did not connect to the gateway", "PROBLEM"),
     (
-        "The native tunnel engine cannot serve this gateway: no cipher suite in common. To connect, choose the "
-        "openconnect engine in the app. If the app makes no choice, set engine = openconnect in "
-        "/etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one",
+        "The tunnel engine cannot serve this gateway: no cipher suite in common. Report it at "
+        "https://example.com/issues, without the name of your gateway",
         "PROBLEM",
     ),
     ("thread 'tunnel-3' panicked at crates/x.rs:1:2:", "PROBLEM"),

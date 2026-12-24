@@ -268,23 +268,6 @@ fn a_certificate_refused_without_a_pin_is_explained() {
   });
 }
 
-/// The other engine would need the proxy gone too.
-#[test]
-fn a_gateway_the_engine_cannot_serve_is_an_error_that_takes_the_proxy_into_account() {
-  let gateway = gateway_without_a_common_suite();
-  let through = proxy(ProxyKind::Http, Access::Open, &gateway);
-  let ended = Client::start(&named(&gateway), &["--proxy", &through.url()], None, None).ended();
-  assert_eq!(ended.status.code(), Some(1), "{}", ended.output);
-  let line = ended
-    .output
-    .split_once("The native tunnel engine cannot serve this gateway: ");
-  let advice = line.unwrap().1.lines().next().unwrap().split_once(". ").unwrap().1;
-  assert_eq!(
-    advice,
-    "To connect, take the proxy out and change to the openconnect engine, which cannot use one"
-  );
-}
-
 async fn failure(args: &[&str], settings: Option<&str>) -> anyhow::Error {
   connect(args, settings, async |handler, _| handler.handle().await.unwrap_err()).await
 }

@@ -9,7 +9,6 @@ use gpapi::utils::pkcs11::{Pkcs11Component, TokenError, TokenErrorKind, pkcs11_a
 use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, Tunnel, csd_wrapper, vpnc_script};
 use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Transport};
 
-use crate::failure::to_use_openconnect;
 use crate::guard::{self, Credential};
 use crate::vpn_task::{Link, LinkBuilder, OnConnected, TunnelSpec, scoped_dns_domains};
 
@@ -130,7 +129,6 @@ pub(crate) fn gpst_spec(spec: &TunnelSpec) -> Result<Spec, String> {
     ip_family: ip_family(spec.gateway_ip_family)?,
     rekey: spec.rekey,
     proxy: spec.proxy.as_ref().map(|chosen| chosen.proxy.clone()),
-    advice: to_use_openconnect(spec.proxy.is_some()),
     ..Spec::new(&spec.gateway, spec.cookie.expose(), network)
   })
 }

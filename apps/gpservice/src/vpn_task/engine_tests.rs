@@ -29,7 +29,7 @@ use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{OtherError, SignatureAlgorithm, SignatureScheme};
-use tunnel_types::settings_file::{TO_USE_OPENCONNECT, TO_USE_OPENCONNECT_WITHOUT_PROXY};
+use tunnel_types::cannot_serve as cannot_serve_line;
 
 use super::fake_engine::*;
 use super::tests::{Rig, rig_with, runtime, spec};
@@ -268,9 +268,7 @@ pub(crate) fn cannot_serve(link: &FakeLink) {
 
 pub(crate) fn cannot_serve_for(link: &FakeLink, reason: &str) {
   *locked(&link.unsupported) = Some(reason.to_string());
-  *locked(&link.error_line) = Some(format!(
-    "The native tunnel engine cannot serve this gateway: {reason}. {TO_USE_OPENCONNECT}"
-  ));
+  *locked(&link.error_line) = Some(cannot_serve_line("this gateway", reason));
   link.act(Act::End(ConnectEnd::Exited(-libc::EOPNOTSUPP)));
 }
 
@@ -743,12 +741,10 @@ fn a_proxy_reaches_the_native_engine_and_is_an_error_for_openconnect() {
   assert_eq!(proxy.to_string(), "socks5://proxy.example.com:1080");
   let given = proxy.login().map(|login| (login.username(), login.password()));
   assert_eq!(given, Some(("alice", "hunter2")));
-  assert_eq!(mapped.advice, TO_USE_OPENCONNECT_WITHOUT_PROXY);
   let refused = Library.build(&through).err();
   assert_eq!(refused.as_deref(), Some("openconnect cannot use a proxy"));
 
-  let mapped = native::gpst_spec(&without).unwrap();
-  assert_eq!((mapped.proxy, mapped.advice), (None, TO_USE_OPENCONNECT));
+  assert_eq!(native::gpst_spec(&without).unwrap().proxy, None);
   assert!(Library.build(&without).is_ok());
 }
 
@@ -1299,6 +1295,31 @@ fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
   });
 }
 
+/// GP Client 2.1.0 tells whoever gets this failure to choose openconnect.
+#[test]
+fn a_user_who_asked_for_openconnect_reads_that_it_does_not_help() {
+  let reason = "no cipher suite in common";
+  let gone = "no cipher suite in common (openconnect is gone, so choosing it does not help)";
+  runtime().block_on(async {
+    for (text, asked, told) in [
+      ("", Some(TunnelEngine::Openconnect), gone),
+      ("native = off\n", Some(TunnelEngine::Native), gone),
+      ("", Some(TunnelEngine::Native), reason),
+      ("", None, reason),
+    ] {
+      let native = Arc::new(FakeEngine::default());
+      let rig = rig_with(Arc::clone(&native) as _);
+      *locked(&rig.host.settings) = settings_in(Some(text), 0o644, false);
+      rig.begin(input_asking(asked));
+      let link = native.link(0).await;
+      cannot_serve(&link);
+      let failure = failure_of(rig.disconnected().await);
+      assert_eq!(failure.unsupported.as_deref(), Some(told), "{text:?} {asked:?}");
+      assert_eq!(failure.detail, cannot_serve_line("this gateway", told));
+    }
+  });
+}
+
 /// From the engine itself: the fakes of the tests around this one say what
 /// they are told to.
 #[test]
@@ -1341,12 +1362,11 @@ fn the_native_engine_names_what_it_cannot_serve() {
         Some(reason) => {
           let told = failure.unsupported.expect(reason);
           assert!(told.contains(reason), "{told}");
-          let line = format!("The native tunnel engine cannot serve this gateway: {told}. {TO_USE_OPENCONNECT}");
-          assert_eq!(failure.detail, line);
+          assert_eq!(failure.detail, cannot_serve_line("this gateway", &told));
         }
         None => {
           assert_eq!(failure.unsupported, None);
-          assert!(!failure.detail.contains(TO_USE_OPENCONNECT), "{}", failure.detail);
+          assert!(!failure.detail.contains("cannot serve"), "{}", failure.detail);
         }
       }
       assert_eq!((native.built(), rig.engine.built()), (1, 0));

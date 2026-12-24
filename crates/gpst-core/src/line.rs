@@ -1,6 +1,6 @@
 //! Log lines, which the core hands to the driver instead of logging them.
 
-use tunnel_types::settings_file::TO_USE_OPENCONNECT;
+use tunnel_types::cannot_serve;
 
 /// The levels of the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,9 +50,7 @@ impl Line {
   /// What an end for something the engine does not serve tells the user
   /// (design §4.7).
   pub fn cannot_serve(reason: &str) -> Line {
-    Line::error(format!(
-      "The native tunnel engine cannot serve this gateway: {reason}. {TO_USE_OPENCONNECT}"
-    ))
+    Line::error(cannot_serve("this gateway", reason))
   }
 
   /// Why a pause ended the first setup (design §6.3): without it the user

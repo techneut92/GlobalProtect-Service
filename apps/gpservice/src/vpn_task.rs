@@ -1085,7 +1085,13 @@ impl Worker {
       // By an extension; the end of the link says nothing of it.
       Some(refused) if link.refused_pin().is_none() => failure::refused_pin(refused, &self.run.server),
       _ => {
-        let failure = ended_failure(end, link, &self.run.server);
+        let mut failure = ended_failure(end, link, &self.run.server);
+        if self.run.advised_engine.is_some()
+          && let Some(reason) = &mut failure.unsupported
+        {
+          *reason = failure::without_openconnect(reason);
+          failure.detail = tunnel_types::cannot_serve("this gateway", reason);
+        }
         let unpinned = self.spec.proxy.is_some() && self.spec.peer_cert_pin.is_none();
         if end != ConnectEnd::PeerCertRejected || !unpinned {
           return failure;

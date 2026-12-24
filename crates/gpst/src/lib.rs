@@ -93,14 +93,13 @@ impl Tunnel {
       *present = Arc::clone(replaced);
     }
     let roots = hooks.roots.take().unwrap_or_else(system_roots);
-    let shared = Shared::new(checked.advice);
     Ok(Tunnel {
       checked,
       identity: identity.map(Arc::new),
       roots: roots.into(),
       hooks,
       refused: Refused::default(),
-      shared,
+      shared: Shared::default(),
     })
   }
 

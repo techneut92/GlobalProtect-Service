@@ -10,15 +10,9 @@ use gpapi::{
 };
 use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec, csd_wrapper, vpnc_script};
 use log::warn;
-use tunnel_types::settings_file::{self, Choice, Requested, TO_USE_OPENCONNECT_WITHOUT_PROXY};
+use tunnel_types::settings_file::{self, Choice, Requested};
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
-
-/// The words for gpclient of what `settings_file::TO_USE_OPENCONNECT` says of
-/// the app.
-const TO_USE_OPENCONNECT: &str = "To connect, use --engine openconnect, or leave out --engine and set engine = \
-                                  openconnect in /etc/gpservice/tunnel.conf, with this gateway in its gateways line \
-                                  if there is one";
 
 impl ConnectHandler<'_> {
   /// The engine and the rekey policy of a tunnel, for which only `tunnel.conf`
@@ -108,7 +102,6 @@ impl ConnectHandler<'_> {
         dns_domains: None,
       }
     };
-    let proxy = self.proxy();
     Ok(Spec {
       user_agent: self.user_agent().into_owned(),
       client_os: match os {
@@ -129,12 +122,7 @@ impl ConnectHandler<'_> {
       no_esp: *no_dtls,
       dpd: dpd_interval.unwrap_or(0),
       rekey,
-      advice: if proxy.is_some() {
-        TO_USE_OPENCONNECT_WITHOUT_PROXY
-      } else {
-        TO_USE_OPENCONNECT
-      },
-      proxy,
+      proxy: self.proxy(),
       ..Spec::new(gateway, cookie, network)
     })
   }
@@ -287,7 +275,7 @@ mod tests {
     assert!(spec.disable_ipv6 && spec.no_esp);
     assert_eq!(spec.ip_family, IpFamily::System);
     assert_eq!(spec.rekey, RekeyPolicy::Off);
-    assert_eq!((spec.proxy, spec.advice), (None, TO_USE_OPENCONNECT));
+    assert_eq!(spec.proxy, None);
     let Network::Device {
       interface,
       script,

@@ -371,16 +371,14 @@ fn a_gateway_the_engine_cannot_serve_is_an_error_with_its_line() {
   let line = ended
     .output
     .lines()
-    .find_map(|line| line.strip_prefix("Error: The native tunnel engine cannot serve this gateway: "))
+    .find_map(|line| line.strip_prefix("Error: The tunnel engine cannot serve this gateway: "))
     .unwrap_or_else(|| panic!("no such line in {}", ended.output));
-  let (reason, advice) = line.split_once(". ").unwrap();
+  let (reason, report) = line.split_once(". ").unwrap();
   assert!(!reason.is_empty());
   assert_eq!(
-    advice,
-    "To connect, use --engine openconnect, or leave out --engine and set engine = openconnect in \
-     /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one"
+    report,
+    "Report it at https://github.com/techneut92/GlobalProtect-Service/issues, without the name of your gateway"
   );
-  assert!(!ended.output.contains("in the app"), "{}", ended.output);
   // The prelogin, the login and the logout: no other sign-in.
   assert_eq!(
     gateway.records().requests_per_connection(),
@@ -640,7 +638,7 @@ async fn a_fresh_sign_in_follows_a_cached_one_only_where_it_can_help() {
   let no_program = directory.path().join("no-program");
   File::create(&no_program).unwrap();
   let no_program = no_program.to_str().unwrap();
-  let cannot_serve = "The native tunnel engine cannot serve this gateway: ";
+  let cannot_serve = "The tunnel engine cannot serve this gateway: ";
   for (gateway, program, error) in [
     (refuses, "true", None),
     (gateway_without_a_common_suite(), "true", Some(cannot_serve)),

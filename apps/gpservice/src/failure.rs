@@ -13,13 +13,14 @@ use gpapi::error::{
 use gpapi::error::{ProxyErrorKind, ServerTlsError};
 use gpapi::utils::GpError;
 use gpapi::utils::redact::redact_secrets;
-use tunnel_types::settings_file::{TO_USE_OPENCONNECT, TO_USE_OPENCONNECT_WITHOUT_PROXY};
 
 /// The longest `detail` sent, in characters.
 const MAX_DETAIL: usize = 512;
-/// The longest gateway address, and the longest reason, in front of an advice
-/// that has to fit in [`MAX_DETAIL`] as well.
+/// The longest gateway address, and the longest reason, in front of where to
+/// report it, which has to fit in [`MAX_DETAIL`] as well.
 const MAX_NAMED: usize = 128;
+/// What GP Client 2.1.0 shows of a reason.
+const MAX_SHOWN: usize = 120;
 
 /// `error` as a [`Failure`] about `server`.
 pub(crate) fn failure(error: &anyhow::Error, server: Option<&str>) -> Failure {
@@ -46,32 +47,24 @@ pub(crate) fn refused_pin(refused: TokenErrorKind, server: &str) -> Failure {
   of(token_kind(refused), "The smart card refused the PIN", Some(server))
 }
 
-/// What the user can do about a gateway that the native engine cannot serve,
-/// in an attempt `through_a_proxy` or not.
-pub(crate) fn to_use_openconnect(through_a_proxy: bool) -> &'static str {
-  if through_a_proxy {
-    TO_USE_OPENCONNECT_WITHOUT_PROXY
-  } else {
-    TO_USE_OPENCONNECT
-  }
+/// `reason` for a user who asked for openconnect. GP Client 2.1.0 puts the
+/// advice to choose it behind the reason, and shows nothing else of the failure.
+pub(crate) fn without_openconnect(reason: &str) -> String {
+  const NOTE: &str = " (openconnect is gone, so choosing it does not help)";
+  cut(shown(reason), MAX_SHOWN - NOTE.len()) + NOTE
 }
 
-/// A failure of `kind` whose detail starts with what to do about the gateway
-/// at `address`, which the engine cannot serve for `reason`: `advice`. The
-/// limit cuts `rest` only.
+/// A failure of `kind` whose detail starts with the gateway at `address`, which
+/// the engine cannot serve for `reason`, and where to report it. The limit cuts
+/// `rest` only.
 pub(crate) fn cannot_serve(
   kind: FailureKind,
   (address, reason): (&str, &str),
-  advice: &str,
   rest: &str,
   server: Option<&str>,
 ) -> Failure {
-  let text = format!(
-    "The native tunnel engine cannot serve {}: {}. {advice}. {}",
-    cut(shown(address), MAX_NAMED),
-    cut(shown(reason), MAX_NAMED),
-    shown(rest),
-  );
+  let (address, named) = (cut(shown(address), MAX_NAMED), cut(shown(reason), MAX_NAMED));
+  let text = format!("{}. {}", tunnel_types::cannot_serve(&address, &named), shown(rest));
   Failure {
     kind,
     detail: cut(text, MAX_DETAIL),
@@ -416,7 +409,6 @@ mod tests {
     let failure = cannot_serve(
       kind(),
       ("gw1.example.com", "no cipher suite in common"),
-      TO_USE_OPENCONNECT,
       "No gateway",
       Some("p"),
     );
@@ -426,12 +418,14 @@ mod tests {
     );
     assert_eq!(
       failure.detail,
-      "The native tunnel engine cannot serve gw1.example.com: no cipher suite in common. To connect, choose the \
-       openconnect engine in the app. If the app makes no choice, set engine = openconnect in \
-       /etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one. No gateway"
+      "The tunnel engine cannot serve gw1.example.com: no cipher suite in common. Report it at \
+       https://github.com/techneut92/GlobalProtect-Service/issues, without the name of your gateway. No gateway"
     );
 
-    let advice = format!(". {TO_USE_OPENCONNECT}. ");
+    let report = format!(
+      ". Report it at {}, without the name of your gateway. ",
+      tunnel_types::ISSUES
+    );
     let canaries = ["cookie-ABCDEF", "hunter2-pw"];
     let long = "é".repeat(4 * MAX_DETAIL);
     for text in [
@@ -447,9 +441,9 @@ mod tests {
         ("gw", "reason", &*text),
         (&*text, &*text, &*text),
       ] {
-        let failure = cannot_serve(kind(), (address, reason), TO_USE_OPENCONNECT, rest, None);
+        let failure = cannot_serve(kind(), (address, reason), rest, None);
         let detail = &failure.detail;
-        assert!(detail.contains(&advice), "{detail}");
+        assert!(detail.contains(&report), "{detail}");
         assert!(detail.chars().count() <= MAX_DETAIL, "{detail}");
         let unsupported = failure.unsupported.unwrap();
         assert_eq!(unsupported, super::detail(reason));
@@ -458,6 +452,25 @@ mod tests {
           assert!(canaries.iter().all(|canary| !shown.contains(canary)), "{shown}");
         }
       }
+    }
+  }
+
+  /// The reason can be cut, but not what follows it.
+  #[test]
+  fn a_user_who_asked_for_openconnect_reads_that_it_is_gone() {
+    let note = " (openconnect is gone, so choosing it does not help)";
+    let reason = "client key: no signature scheme the gateway accepts";
+    assert_eq!(without_openconnect(reason), format!("{reason}{note}"));
+    for long in [
+      "é".repeat(4 * MAX_DETAIL),
+      format!("authcookie=cookie-ABCDEF\n{}", "x".repeat(120)),
+    ] {
+      let reason = without_openconnect(&long);
+      assert!(reason.ends_with(&format!("...{note}")), "{reason}");
+      assert_eq!(reason.chars().count(), 120, "what the app shows");
+      assert!(!reason.contains("cookie-ABCDEF"), "{reason}");
+      let failure = cannot_serve(FailureKind::TunnelFailed, ("gw", &reason), "rest", None);
+      assert!(failure.detail.contains(note), "{}", failure.detail);
     }
   }
 

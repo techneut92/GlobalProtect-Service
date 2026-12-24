@@ -697,7 +697,7 @@ fn can_authenticate_gateway(credential: &Credential) -> bool {
 /// The failure of automatic mode once no gateway is left, naming every
 /// gateway it skipped and why. What the engine cannot serve goes first, since
 /// only that tells the user what to do.
-fn all_failed(server: &str, walk: &Walk, last: Option<Failure>, through_a_proxy: bool) -> Failure {
+fn all_failed(server: &str, walk: &Walk, last: Option<Failure>) -> Failure {
   let skipped = &walk.skipped;
   let gateways = skipped
     .iter()
@@ -721,10 +721,7 @@ fn all_failed(server: &str, walk: &Walk, last: Option<Failure>, through_a_proxy:
     Some((skipped.gateway.address.as_str(), reason))
   });
   match unserved {
-    Some(unserved) => {
-      let advice = failure::to_use_openconnect(through_a_proxy);
-      failure::cannot_serve(kind, unserved, advice, &text, Some(server))
-    }
+    Some(unserved) => failure::cannot_serve(kind, unserved, &text, Some(server)),
     None => failure::of(kind, &text, Some(server)),
   }
 }
@@ -1170,7 +1167,7 @@ impl Flow<'_> {
         }
       }
     }
-    Err(all_failed(self.server(), &walk, last, self.client.proxy.is_some()))
+    Err(all_failed(self.server(), &walk, last))
   }
 
   fn signed(
@@ -2960,13 +2957,10 @@ mod tests {
       let failure = joined.rig.failure().await;
       assert_eq!(failure.kind, FailureKind::TunnelFailed);
       assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
-      for told in [
-        "no cipher suite in common",
-        "choose the openconnect engine in the app",
-        "engine = openconnect in /etc/gpservice/tunnel.conf",
-      ] {
-        assert!(failure.detail.contains(told), "{}", failure.detail);
-      }
+      assert_eq!(
+        failure.detail,
+        tunnel_types::cannot_serve("this gateway", "no cipher suite in common")
+      );
       let logouts = gateway.requested(LOGOUT, 1).await;
       assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
       assert_eq!((native.built(), joined.engine.built()), (1, 0));
@@ -2975,33 +2969,38 @@ mod tests {
 
   #[test]
   fn automatic_mode_names_the_reason_when_no_gateway_is_left() {
-    runtime().block_on(async {
-      let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
-      let portal = portal(&[&first.url, &second.url]);
-      let native = Arc::new(FakeEngine::default());
-      let joined = joined_on(Arc::clone(&native) as _);
-      let request = sign_in(&portal.url, GatewayMode::Auto);
-      joined.rig.machine.begin(input(request, false)).unwrap();
-      for (at, reason) in ["no common TLS version", "no cipher suite in common"]
-        .into_iter()
-        .enumerate()
-      {
-        let link = native.link(at).await;
-        cannot_serve_for(&link, reason);
-      }
-      let failure = joined.rig.failure().await;
-      assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
-      assert_eq!(failure.unsupported.as_deref(), Some("no cipher suite in common"));
-      let (first, second) = (&first.url, &second.url);
-      let told = format!(
-        "The native tunnel engine cannot serve {second}: no cipher suite in common. To connect, choose the openconnect \
-         engine in the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with \
-         this gateway in its gateways line if there is one. No gateway could be used: {first} (tunnel failed), \
-         {second} (tunnel failed)."
-      );
-      assert!(failure.detail.starts_with(&told), "{}", failure.detail);
-      assert_eq!((native.built(), joined.engine.built()), (2, 0));
-    });
+    let gone = "no cipher suite in common (openconnect is gone, so choosing it does not help)";
+    for (asked, told) in [
+      (None, "no cipher suite in common"),
+      (Some(TunnelEngine::Openconnect), gone),
+    ] {
+      runtime().block_on(async {
+        let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
+        let portal = portal(&[&first.url, &second.url]);
+        let native = Arc::new(FakeEngine::default());
+        let joined = joined_on(Arc::clone(&native) as _);
+        let mut request = sign_in(&portal.url, GatewayMode::Auto);
+        request.tunnel.engine = asked;
+        joined.rig.machine.begin(input(request, false)).unwrap();
+        for (at, reason) in ["no common TLS version", "no cipher suite in common"]
+          .into_iter()
+          .enumerate()
+        {
+          let link = native.link(at).await;
+          cannot_serve_for(&link, reason);
+        }
+        let failure = joined.rig.failure().await;
+        assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
+        assert_eq!(failure.unsupported.as_deref(), Some(told));
+        let (first, second) = (&first.url, &second.url);
+        let detail = format!(
+          "{}. No gateway could be used: {first} (tunnel failed), {second} (tunnel failed).",
+          tunnel_types::cannot_serve(second, told)
+        );
+        assert!(failure.detail.starts_with(&detail), "{}", failure.detail);
+        assert_eq!((native.built(), joined.engine.built()), (2, 0));
+      });
+    }
   }
 
   /// The last failure is another one, which says nothing about the engine.
@@ -3035,7 +3034,7 @@ mod tests {
           "{last}"
         );
         let first = &first.url;
-        let served = format!("The native tunnel engine cannot serve {first}: no cipher suite in common. To connect");
+        let served = tunnel_types::cannot_serve(first, "no cipher suite in common");
         assert!(failure.detail.starts_with(&served), "{}", failure.detail);
         let listed = format!("{first} (tunnel failed), {second} ({last})");
         assert!(failure.detail.contains(&listed), "{}", failure.detail);

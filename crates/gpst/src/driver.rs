@@ -534,9 +534,8 @@ pub fn log(shared: &Shared, line: &Line) {
     Level::Debug => log::Level::Debug,
     Level::Trace => log::Level::Trace,
   };
-  let text = shared.advised(&line.text);
-  log::log!(target: "gpst", level, "{text}");
+  log::log!(target: "gpst", level, "{}", line.text);
   if line.cause {
-    shared.set_last_error(&text);
+    shared.set_last_error(&line.text);
   }
 }
