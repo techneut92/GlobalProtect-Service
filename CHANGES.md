@@ -1535,7 +1535,8 @@ on openconnect is refused, and nothing goes past the proxy:
   tunnel it takes back what one left (`vpn_task.rs`). The route that Linux keeps
   for that is not there on Windows (`gateway_pin.rs`). `windows/other_vpn.rs`
   (new) finds the adapter of another VPN that is up, by its type and by the names
-  of two drivers, and then the service does not connect.
+  of two drivers, and then the service does not connect. A test with a
+  real adapter runs only when it is asked for (`tests/console.rs`).
 
 ### Third-party components
 

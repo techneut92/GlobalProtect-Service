@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::net::UdpSocket;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -119,20 +120,26 @@ fn pipe_name() -> String {
 }
 
 /// Signs in to `gateway` as the app does, with `request`. Returns the states
-/// until the end of the attempt.
+/// until the tunnel is up or the attempt has ended.
 async fn attempt(pipe: &mut NamedPipeClient, request: Value) -> Vec<Value> {
   // The gateway answers one prelogin, which this takes.
   let (probe, _) = call(pipe, "Probe", json!({ "target": request["target"] })).await;
   assert_eq!(probe["result"]["prompt"]["kind"], "password", "{probe}");
   let (started, mut states) = call(pipe, "ConnectAuth", request).await;
   assert!(started["result"].is_number(), "{started}");
-  while states
-    .last()
-    .is_none_or(|state| state["state"]["kind"] != "disconnected")
-  {
+  while !ended(&states) && kind(&states) != "connected" {
     states.push(read(pipe).await["data"].take());
   }
   states
+}
+
+fn kind(states: &[Value]) -> &str {
+  let last = states.last();
+  last.map_or("", |state| state["state"]["kind"].as_str().unwrap())
+}
+
+fn ended(states: &[Value]) -> bool {
+  kind(states) == "disconnected"
 }
 
 /// Why it failed, for the log of the app.
@@ -250,6 +257,47 @@ async fn without_the_dll_of_the_adapter_it_says_which_file_is_wrong() {
     assert!(detail.starts_with(&named), "{detail}");
     let version = detail.contains("it is not the DLL of Wintun 0.14.1 for x64");
     assert_eq!(version, other, "{detail}");
+  }
+}
+
+/// The real program with a real adapter, in 198.18.0.0/15 only, once over ESP and
+/// once over HTTPS. It needs an administrator, `wintun.dll` beside gpservice.exe
+/// and no other program that uses the adapter "GP Client Test".
+#[tokio::test]
+#[ignore = "makes an adapter"]
+async fn two_tunnels_come_up_on_a_real_adapter_and_leave_nothing() {
+  let name = pipe_name();
+  let folder = tempfile::tempdir().unwrap();
+  let child = gpservice(&["--console", "--pipe", &name, "--state"])
+    .arg(folder.path())
+    .spawn()
+    .unwrap();
+  let _running = Running(Some(child));
+  let mut pipe = open(&format!(r"\\.\pipe\{name}")).await;
+  call(&mut pipe, "Hello", json!({ "range": RANGE })).await;
+  for (no_dtls, transport) in [(false, "esp"), (true, "tls")] {
+    let gateway = Gateway::start(Setup::default().config(|_| ConfigTemplate::on_an_adapter()).sign_in());
+    let mut request = sign_in(&gateway);
+    request["tunnel"]["noDtls"] = json!(no_dtls);
+    let mut states = attempt(&mut pipe, request).await;
+    assert_eq!(kind(&states), "connected", "{states:#?}");
+
+    let ping = Command::new("ping").args(["-n", "4", "198.18.0.9"]).output().unwrap();
+    // The same in each language of Windows.
+    assert!(said(&ping).contains("TTL="), "{}", said(&ping));
+    let (counters, more) = call(&mut pipe, "Statistics", Value::Null).await;
+    assert!(counters["result"]["rxBytes"].as_u64() > Some(0), "{counters}");
+    states.extend(more);
+    let carrier = |state: &Value| state["state"]["info"]["transport"].clone();
+    assert_eq!(carrier(states.last().unwrap()), transport, "{states:#?}");
+
+    let (stopped, more) = call(&mut pipe, "Disconnect", Value::Null).await;
+    assert!(stopped["error"].is_null(), "{stopped}");
+    states.extend(more);
+    while !ended(&states) {
+      states.push(read(&mut pipe).await["data"].take());
+    }
+    assert!(UdpSocket::bind("198.18.0.2:0").is_err(), "the address is still there");
   }
 }
 
