@@ -31,7 +31,7 @@ use rustls::{OtherError, SignatureAlgorithm, SignatureScheme};
 use tunnel_types::settings_file::{TO_USE_OPENCONNECT, TO_USE_OPENCONNECT_WITHOUT_PROXY};
 use tunnel_types::testing::ways;
 
-use super::openconnect_fake::*;
+use super::fake_engine::*;
 use super::tests::{Rig, rig_with, runtime, spec};
 use super::*;
 use crate::attempt::{Request, fake};
@@ -109,7 +109,7 @@ impl Native {
   }
 }
 
-impl Openconnect for Native {
+impl LinkBuilder for Native {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
     *locked(&self.refused_pin) = spec.refused_pin.clone();
     self.builder.build(spec)
@@ -261,7 +261,7 @@ pub(crate) fn choose(host: &FakeHost, engine: Engine) {
 }
 
 /// The attempt of a user whose file chooses the native engine.
-fn native_rig(native: Arc<dyn Openconnect>) -> Rig {
+fn native_rig(native: Arc<dyn LinkBuilder>) -> Rig {
   let rig = rig_with(native);
   choose(&rig.host, Engine::Native);
   rig
@@ -864,7 +864,7 @@ fn started(settings: EngineSettings) -> (Engine, RekeyPolicy) {
 }
 
 fn started_with(settings: EngineSettings, options: &TunnelOptions) -> (Engine, RekeyPolicy) {
-  let (openconnect, native) = (Arc::<FakeOpenconnect>::default(), Arc::<FakeOpenconnect>::default());
+  let (openconnect, native) = (Arc::<FakeEngine>::default(), Arc::<FakeEngine>::default());
   let engines = Engines {
     openconnect: Arc::clone(&openconnect) as _,
     native: Arc::clone(&native) as _,
@@ -1100,7 +1100,7 @@ fn the_log_names_the_engine_and_where_it_comes_from() {
       "openconnect (from the request)",
     ),
   ] {
-    let engine = Arc::new(FakeOpenconnect::default());
+    let engine = Arc::new(FakeEngine::default());
     let host = FakeHost::new();
     *locked(&host.settings) = settings_in(text, 0o644, false);
     let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
@@ -1123,23 +1123,23 @@ fn the_log_names_the_engine_and_where_it_comes_from() {
 #[test]
 fn a_reconnect_keeps_the_engine_of_its_attempt() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
+    let native = Arc::new(FakeEngine::default());
     let rig = native_rig(Arc::clone(&native) as _);
     rig.begin(fake::input(false));
     let first = native.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     choose(&rig.host, Engine::Openconnect);
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = native.link(1).await;
-    second.act(Act::Up(session_from_openconnect("tun0")));
+    second.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
-    assert_eq!(rig.openconnect.built(), 0);
+    assert_eq!(rig.engine.built(), 0);
     rig.end().await;
 
     // The next attempt asks the file again.
     rig.begin(fake::input(false));
-    let _ = rig.openconnect.link(0).await;
+    let _ = rig.engine.link(0).await;
     assert_eq!(native.built(), 2);
     rig.end().await;
   });
@@ -1167,7 +1167,7 @@ fn engines_shown(rig: &Rig) -> Vec<(String, [Option<TunnelEngine>; 2])> {
 fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
   runtime().block_on(async {
     for way in ways("gw1.example.com") {
-      let native = Arc::new(FakeOpenconnect::default());
+      let native = Arc::new(FakeEngine::default());
       let rig = rig_with(Arc::clone(&native) as _);
       *locked(&rig.host.settings) = settings_in(way.file.as_deref(), 0o644, false);
       let mut input = fake::input(false);
@@ -1177,11 +1177,11 @@ fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
       sign_in.tunnel.engine = way.asked.map(tunnel_engine);
       rig.begin(input);
       let engine = match way.engine {
-        Engine::Openconnect => &rig.openconnect,
+        Engine::Openconnect => &rig.engine,
         Engine::Native => &native,
       };
       let first = engine.link(0).await;
-      first.act(Act::Up(session_from_openconnect("tun0")));
+      first.act(Act::Up(session_from_engine("tun0")));
       rig.reaches("connected").await;
       // An in-place reconnect, another transport, then a rebuild, all with
       // another engine in the file.
@@ -1199,7 +1199,7 @@ fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
       first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
       let second = engine.link(1).await;
       rig.reaches("reconnecting").await;
-      second.act(Act::Up(session_from_openconnect("tun0")));
+      second.act(Act::Up(session_from_engine("tun0")));
       rig.reaches("connected").await;
       rig.end().await;
 
@@ -1231,7 +1231,7 @@ fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
 fn an_attempt_on_openconnect_gets_its_advice_in_the_log() {
   keep_log();
   for (attempt, way) in (990_100..).zip(ways("gw.example.com")) {
-    let engine = Arc::new(FakeOpenconnect::default());
+    let engine = Arc::new(FakeEngine::default());
     let host = FakeHost::new();
     *locked(&host.settings) = settings_in(way.file.as_deref(), 0o644, false);
     let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
@@ -1256,7 +1256,7 @@ fn a_tunnel_through_a_proxy_starts_on_the_native_engine_alone() {
   keep_log();
   let proxy = options("http://proxy.example.com:3128", Some("alice"), Some("hunter2"));
   for (attempt, way) in (990_300..).zip(ways("gw.example.com")) {
-    let engine = Arc::new(FakeOpenconnect::default());
+    let engine = Arc::new(FakeEngine::default());
     let host = FakeHost::new();
     *locked(&host.settings) = settings_in(way.file.as_deref(), 0o644, false);
     let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
@@ -1332,7 +1332,7 @@ fn a_certificate_refused_through_a_proxy_without_a_pin_is_explained() {
 fn the_log_has_the_advice_once_in_an_attempt() {
   keep_log();
   runtime().block_on(async {
-    let engine = Arc::new(FakeOpenconnect::default());
+    let engine = Arc::new(FakeEngine::default());
     let host = Arc::new(FakeHost::new());
     choose(&host, Engine::Openconnect);
     let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::clone(&host) as _);
@@ -1350,11 +1350,11 @@ fn the_log_has_the_advice_once_in_an_attempt() {
     // One gateway, with an in-place reconnect and a rebuild.
     let run = tunnel.launch(990_201, spec(), events.clone()).unwrap();
     let first = engine.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     first.act(Act::Reconnected);
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = engine.link(1).await;
-    second.act(Act::Up(session_from_openconnect("tun0")));
+    second.act(Act::Up(session_from_engine("tun0")));
     until("the second tunnel is not up", || run.up.load(Ordering::SeqCst)).await;
     assert_eq!(advice(990_201), (1, 1));
     ended(run).await;
@@ -1382,11 +1382,11 @@ fn the_log_has_the_advice_once_in_an_attempt() {
 #[test]
 fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
+    let native = Arc::new(FakeEngine::default());
     let rig = native_rig(Arc::clone(&native) as _);
     rig.begin(fake::input(false));
     let first = native.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = native.link(1).await;
@@ -1404,7 +1404,7 @@ fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
       "{}",
       failure.detail
     );
-    assert_eq!((native.built(), rig.openconnect.built()), (2, 0));
+    assert_eq!((native.built(), rig.engine.built()), (2, 0));
   });
 }
 
@@ -1458,7 +1458,7 @@ fn the_native_engine_names_what_it_cannot_serve() {
           assert!(!failure.detail.contains(TO_USE_OPENCONNECT), "{}", failure.detail);
         }
       }
-      assert_eq!((native.built(), rig.openconnect.built()), (1, 0));
+      assert_eq!((native.built(), rig.engine.built()), (1, 0));
       assert_eq!(locked(&rig.sessions).logged_out, [1], "the service ends the session");
     });
   }
@@ -1468,14 +1468,14 @@ fn the_native_engine_names_what_it_cannot_serve() {
 #[test]
 fn the_code_alone_ends_no_reconnect() {
   runtime().block_on(async {
-    let rig = rig_with(Arc::new(FakeOpenconnect::default()));
+    let rig = rig_with(Arc::new(FakeEngine::default()));
     choose(&rig.host, Engine::Openconnect);
     rig.begin(fake::input(false));
-    let first = rig.openconnect.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    let first = rig.engine.link(0).await;
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     first.act(Act::End(ConnectEnd::Exited(-libc::EOPNOTSUPP)));
-    let _ = rig.openconnect.link(1).await;
+    let _ = rig.engine.link(1).await;
     rig.end().await;
   });
 }
@@ -1483,11 +1483,11 @@ fn the_code_alone_ends_no_reconnect() {
 #[test]
 fn a_refused_pin_ends_the_reconnects_of_any_link() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
+    let native = Arc::new(FakeEngine::default());
     let rig = native_rig(Arc::clone(&native) as _);
     rig.begin(fake::input(false));
     let first = native.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = native.link(1).await;
@@ -1507,11 +1507,11 @@ fn a_refused_pin_ends_the_reconnects_of_any_link() {
 #[test]
 fn a_pin_refused_beside_the_link_ends_its_reconnects_too() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
+    let native = Arc::new(FakeEngine::default());
     let rig = native_rig(Arc::clone(&native) as _);
     rig.begin(fake::input(false));
     let link = native.link(0).await;
-    link.act(Act::Up(session_from_openconnect("tun0")));
+    link.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     rig.host.hold.store(true, Ordering::SeqCst);
     link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
@@ -1730,7 +1730,7 @@ fn a_token_signs_for_the_native_engine_and_gets_a_wrong_pin_once() {
   let host = Arc::new(FakeHost::new());
   choose(&host, Engine::Native);
   let engines = Engines {
-    openconnect: Arc::new(FakeOpenconnect::default()),
+    openconnect: Arc::new(FakeEngine::default()),
     native: Arc::clone(&native) as _,
   };
   let tunnel = VpnTunnel::with(Arc::new(engines), host);
@@ -1778,7 +1778,7 @@ fn an_nlb_gateway_connects_on_the_native_engine() {
     let ipv4 = connected(&rig).tunnel.ipv4.unwrap();
     assert_eq!(ipv4.address, nlb::VIP);
     rig.end().await;
-    assert_eq!(rig.openconnect.built(), 0);
+    assert_eq!(rig.engine.built(), 0);
   });
 }
 

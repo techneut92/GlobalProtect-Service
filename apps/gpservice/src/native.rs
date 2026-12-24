@@ -11,7 +11,7 @@ use tunnel_types::{Configuration, ConnectEnd, PeerCertRejection, Statistics, Tra
 
 use crate::failure::to_use_openconnect;
 use crate::guard::{self, Credential};
-use crate::vpn_task::{Link, OnConnected, Openconnect, TunnelSpec, scoped_dns_domains};
+use crate::vpn_task::{Link, LinkBuilder, OnConnected, TunnelSpec, scoped_dns_domains};
 
 impl Link for Tunnel {
   fn connect(&self, on_connected: OnConnected) -> ConnectEnd {
@@ -86,7 +86,7 @@ impl Builder {
   }
 }
 
-impl Openconnect for Builder {
+impl LinkBuilder for Builder {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
     let spec = gpst_spec(spec)?;
     #[cfg(test)]

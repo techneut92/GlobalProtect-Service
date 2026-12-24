@@ -196,7 +196,7 @@ mod tests {
   use gp_protocol::SecretBytes;
 
   use super::*;
-  use crate::vpn_task::openconnect_fake::FakeLink;
+  use crate::vpn_task::fake_engine::FakeLink;
 
   #[test]
   fn certificate_bytes_are_sealed_in_memory_for_openconnect() {

@@ -256,7 +256,7 @@ mod tests {
   use std::os::unix::fs::PermissionsExt;
 
   use gpapi::clap::InfoLevelVerbosity;
-  use gpst::IpFamily;
+  use gpst::{IpFamily, find_csd_wrapper, find_vpnc_script};
 
   use super::*;
   use crate::{
@@ -373,7 +373,6 @@ mod tests {
     assert!(matches!(spec.network, Network::Script { program: given } if given == program));
   }
 
-  /// The scripts that neither engine is given are the installed ones, if any.
   #[test]
   fn both_engines_refuse_the_same_arguments_with_the_same_words() {
     let directory = tempfile::tempdir().unwrap();
@@ -382,23 +381,24 @@ mod tests {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     let file = file.to_str().unwrap();
     let not_executable = format!("{file} is not executable");
+    // What is not given is the installed one, if any.
+    let no_wrapper = find_csd_wrapper().is_none().then_some("Failed to find csd wrapper");
+    let no_script = find_vpnc_script().is_none().then_some("Failed to find vpnc-script");
     for (args, expected) in [
-      (&["--script=/opt/script"][..], Some(None)),
-      (&["--script", file], Some(Some(not_executable.as_str()))),
-      (&["--script-tun", "--script", file], Some(Some(&not_executable))),
-      (&["--script=/opt/script", "--hip", file], Some(Some(&not_executable))),
-      (&["--script=/opt/script", "--hip"], None),
-      (&[], None),
+      (&["--script=/opt/script"][..], None),
+      (&["--script", file], Some(not_executable.as_str())),
+      (&["--script-tun", "--script", file], Some(&not_executable)),
+      (&["--script=/opt/script", "--hip", file], Some(&not_executable)),
+      (&["--script=/opt/script", "--hip"], no_wrapper),
+      (&[], no_script),
     ] {
       let native = spec(args).err().map(|err| err.to_string());
       let openconnect = handle(args, |handler| {
         let tunnel = handler.openconnect_tunnel("vpn.example.com", "authcookie=x", None, "6.3.0");
         tunnel.err().map(|err| err.to_string())
       });
-      assert_eq!(native, openconnect, "{args:?}");
-      if let Some(expected) = expected {
-        assert_eq!(native.as_deref(), expected, "{args:?}");
-      }
+      assert_eq!(native.as_deref(), expected, "{args:?}");
+      assert_eq!(openconnect.as_deref(), expected, "{args:?}");
     }
   }
 

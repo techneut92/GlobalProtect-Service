@@ -1429,8 +1429,8 @@ mod tests {
   use crate::vpn_task::engine_tests::{
     Card, Native, cannot_serve, cannot_serve_for, choose, demanding, keep_log, logged,
   };
-  use crate::vpn_task::openconnect_fake::{Act, FakeHost, FakeLink, FakeOpenconnect, session_from_openconnect};
-  use crate::vpn_task::{Engines, Openconnect, Resumer, VpnTunnel};
+  use crate::vpn_task::fake_engine::{Act, FakeEngine, FakeHost, FakeLink, session_from_engine};
+  use crate::vpn_task::{Engines, LinkBuilder, Resumer, VpnTunnel};
 
   mod through_a_proxy;
 
@@ -2861,31 +2861,32 @@ mod tests {
     assert_eq!(refused.kind, FailureKind::Internal);
   }
 
-  /// The machine with this sign-in and the tunnel on fake openconnect.
+  /// The machine with this sign-in and the tunnel on a fake engine.
   struct Joined {
     rig: Rig,
-    openconnect: Arc<FakeOpenconnect>,
+    /// Of [`joined_on`] the one beside `native`.
+    engine: Arc<FakeEngine>,
     host: Arc<FakeHost>,
     resumer: Resumer,
   }
 
   /// Either engine is the same fake, for what does not depend on the engine.
   fn joined() -> Joined {
-    let either = Arc::new(FakeOpenconnect::default());
+    let either = Arc::new(FakeEngine::default());
     joined_with(unconfigured(), Arc::clone(&either) as _, either)
   }
 
   /// With `tunnel.conf` choosing the native engine, which `native` is.
-  fn joined_on(native: Arc<dyn Openconnect>) -> Joined {
+  fn joined_on(native: Arc<dyn LinkBuilder>) -> Joined {
     let joined = joined_with(unconfigured(), native, Arc::default());
     choose(&joined.host, Engine::Native);
     joined
   }
 
-  fn joined_with(auth: GatewayAuth, native: Arc<dyn Openconnect>, openconnect: Arc<FakeOpenconnect>) -> Joined {
+  fn joined_with(auth: GatewayAuth, native: Arc<dyn LinkBuilder>, engine: Arc<FakeEngine>) -> Joined {
     let host = Arc::new(FakeHost::new());
     let engines = Engines {
-      openconnect: Arc::clone(&openconnect) as _,
+      openconnect: Arc::clone(&engine) as _,
       native,
     };
     let tunnel = VpnTunnel::with(Arc::new(engines), Arc::clone(&host) as _);
@@ -2896,7 +2897,7 @@ mod tests {
         events: Events::default(),
         log: SharedLog::default(),
       },
-      openconnect,
+      engine,
       host,
     }
   }
@@ -2935,7 +2936,7 @@ mod tests {
   }
 
   /// The whole path of a protocol 6 `ConnectAuth`: the sign-in against the
-  /// portal and a TLS gateway, the tunnel on fake openconnect with the pin of
+  /// portal and a TLS gateway, the tunnel on a fake engine with the pin of
   /// the certificate the login saw and the host ID the sign-in sent, and the
   /// gateway session logged out by the service only until the first `Up`.
   #[test]
@@ -2951,8 +2952,8 @@ mod tests {
 
       joined.rig.machine.begin(input(request.clone(), false)).unwrap();
       joined.rig.connecting_to(&gateway.url).await;
-      let first = joined.openconnect.link(0).await;
-      let spec = joined.openconnect.spec(0);
+      let first = joined.engine.link(0).await;
+      let spec = joined.engine.spec(0);
       assert_eq!(spec.gateway, gateway.url);
       assert!(spec.cookie.expose().starts_with("authcookie=E2E-COOKIE&"), "{spec:?}");
       assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
@@ -2977,8 +2978,8 @@ mod tests {
       );
 
       joined.rig.machine.begin(input(request, false)).unwrap();
-      let second = joined.openconnect.link(1).await;
-      second.act(Act::Up(session_from_openconnect("tun0")));
+      let second = joined.engine.link(1).await;
+      second.act(Act::Up(session_from_engine("tun0")));
       let state = joined
         .rig
         .until("connected", |state| matches!(state, VpnState::Connected { .. }))
@@ -2989,7 +2990,7 @@ mod tests {
       assert_eq!(info.gateway.address, gateway.url);
       assert_eq!(info.tunnel.interface, "tun0");
       assert!(info.session.is_some_and(|session| session.can_extend));
-      assert_eq!(joined.openconnect.spec(1).peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
+      assert_eq!(joined.engine.spec(1).peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
 
       joined.disconnect().await;
       assert!(second.cancelled(), "openconnect ends the session with its logout");
@@ -3000,7 +3001,7 @@ mod tests {
         1,
         "openconnect owns the session from its first Up"
       );
-      assert_eq!(joined.openconnect.built(), 2);
+      assert_eq!(joined.engine.built(), 2);
     });
   }
 
@@ -3009,7 +3010,7 @@ mod tests {
     runtime().block_on(async {
       let gateway = tls_gateway("COOKIE-1");
       let portal = portal(&[&gateway.url]);
-      let native = Arc::new(FakeOpenconnect::default());
+      let native = Arc::new(FakeEngine::default());
       let joined = joined_on(Arc::clone(&native) as _);
       let mut request = sign_in(&portal.url, GatewayMode::Ask);
       request.target.ignore_tls_errors = true;
@@ -3028,7 +3029,7 @@ mod tests {
       }
       let logouts = gateway.requested(LOGOUT, 1).await;
       assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
-      assert_eq!((native.built(), joined.openconnect.built()), (1, 0));
+      assert_eq!((native.built(), joined.engine.built()), (1, 0));
     });
   }
 
@@ -3037,7 +3038,7 @@ mod tests {
     runtime().block_on(async {
       let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
       let portal = portal(&[&first.url, &second.url]);
-      let native = Arc::new(FakeOpenconnect::default());
+      let native = Arc::new(FakeEngine::default());
       let joined = joined_on(Arc::clone(&native) as _);
       let request = sign_in(&portal.url, GatewayMode::Auto);
       joined.rig.machine.begin(input(request, false)).unwrap();
@@ -3059,7 +3060,7 @@ mod tests {
          {second} (tunnel failed)."
       );
       assert!(failure.detail.starts_with(&told), "{}", failure.detail);
-      assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
+      assert_eq!((native.built(), joined.engine.built()), (2, 0));
     });
   }
 
@@ -3076,7 +3077,7 @@ mod tests {
           _ => refusing.url.clone(),
         };
         let portal = portal(&[&first.url, &second]);
-        let native = Arc::new(FakeOpenconnect::default());
+        let native = Arc::new(FakeEngine::default());
         let joined = joined_on(Arc::clone(&native) as _);
         let request = sign_in(&portal.url, GatewayMode::Auto);
         joined.rig.machine.begin(input(request, true)).unwrap();
@@ -3098,7 +3099,7 @@ mod tests {
         assert!(failure.detail.starts_with(&served), "{}", failure.detail);
         let listed = format!("{first} (tunnel failed), {second} ({last})");
         assert!(failure.detail.contains(&listed), "{}", failure.detail);
-        assert_eq!(joined.openconnect.built(), 0);
+        assert_eq!(joined.engine.built(), 0);
       }
     });
   }
@@ -3110,14 +3111,14 @@ mod tests {
       let (first, second) = (gateway("COOKIE-1"), gateway("COOKIE-2"));
       let unreachable = closed();
       let portal = portal(&[&first.url, &unreachable, &second.url]);
-      let native = Arc::new(FakeOpenconnect::default());
+      let native = Arc::new(FakeEngine::default());
       let joined = joined_on(Arc::clone(&native) as _);
       let request = sign_in(&portal.url, GatewayMode::Auto);
       joined.rig.machine.begin(input(request, false)).unwrap();
       let link = native.link(0).await;
       cannot_serve(&link);
       let link = native.link(1).await;
-      link.act(Act::Up(session_from_openconnect("tun0")));
+      link.act(Act::Up(session_from_engine("tun0")));
       let state = joined
         .rig
         .until("connected", |state| matches!(state, VpnState::Connected { .. }))
@@ -3151,7 +3152,7 @@ mod tests {
       let told = logged(&format!("Automatic mode: the tunnel to {} failed", first.url));
       assert!(told[0].contains("no cipher suite in common"), "{told:?}");
       joined.disconnect().await;
-      assert_eq!((native.built(), joined.openconnect.built()), (2, 0));
+      assert_eq!((native.built(), joined.engine.built()), (2, 0));
     });
   }
 
@@ -3184,7 +3185,7 @@ mod tests {
         let logouts = first.requested(LOGOUT, 1).await;
         assert!(logouts[0].starts_with("authcookie=COOKIE-1&"), "{}", logouts[0]);
         assert!(second.seen(LOGIN).is_empty(), "no sign-in at the next gateway");
-        assert_eq!(joined.openconnect.built(), 0);
+        assert_eq!(joined.engine.built(), 0);
       });
     }
   }
@@ -3237,9 +3238,9 @@ mod tests {
 
   /// An attempt with its certificate on `card` whose tunnel, a fake one,
   /// starts.
-  async fn started_with(card: &TestCard, gateway: &Server) -> (Joined, Arc<FakeOpenconnect>, Arc<FakeLink>) {
+  async fn started_with(card: &TestCard, gateway: &Server) -> (Joined, Arc<FakeEngine>, Arc<FakeLink>) {
     let portal = portal(&[&gateway.url]);
-    let native = Arc::new(FakeOpenconnect::default());
+    let native = Arc::new(FakeEngine::default());
     let joined = joined_on(Arc::clone(&native) as _);
     let request = with_card(sign_in(&portal.url, GatewayMode::Ask), card);
     joined.rig.machine.begin(input(request, false)).unwrap();
@@ -3329,7 +3330,7 @@ mod tests {
         let card = TestCard::insert();
         let gateway = gateway("COOKIE-1");
         let (joined, native, link) = started_with(&card, &gateway).await;
-        link.act(Act::Up(session_from_openconnect("tun0")));
+        link.act(Act::Up(session_from_engine("tun0")));
         joined
           .rig
           .until("connected", |state| matches!(state, VpnState::Connected { .. }))
@@ -3402,8 +3403,8 @@ mod tests {
 
       joined.rig.machine.begin(attempt).unwrap();
       joined.rig.connecting_to(&gateway.url).await;
-      let link = joined.openconnect.link(0).await;
-      let spec = joined.openconnect.spec(0);
+      let link = joined.engine.link(0).await;
+      let spec = joined.engine.spec(0);
       assert!(spec.cookie.expose().starts_with("authcookie=V5-COOKIE&"), "{spec:?}");
       assert_eq!(spec.peer_cert_pin.as_deref(), Some(GATEWAY_PIN));
       assert_eq!(spec.host_id, Some(host_utils::derive_uuid(&[])));
@@ -3419,7 +3420,7 @@ mod tests {
         "the forwarded password"
       );
 
-      link.act(Act::Up(session_from_openconnect("tun0")));
+      link.act(Act::Up(session_from_engine("tun0")));
       joined
         .rig
         .until("connected", |state| matches!(state, VpnState::Connected { .. }))

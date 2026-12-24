@@ -813,12 +813,12 @@ fn the_tunnel_gets_the_proxy_and_the_pin_that_the_sign_in_could_take() {
       let login = format!("{USER}:{PASSWORD}");
       let proxy = TestProxy::start(kind, Some(&login), address, ProxyDoes::Connects);
       let (_root, settings, option) = given(&proxy.setting(None).to_string(), true, From::Request);
-      let either = Arc::new(FakeOpenconnect::default());
+      let either = Arc::new(FakeEngine::default());
       let joined = joined_with(GatewayAuth { settings }, Arc::clone(&either) as _, either);
       let request = sign_in_through(PORTAL, GatewayMode::Auto, option);
       joined.rig.machine.begin(input(request, false)).unwrap();
-      joined.openconnect.link(0).await;
-      let spec = joined.openconnect.spec(0);
+      joined.engine.link(0).await;
+      let spec = joined.engine.spec(0);
       assert_eq!(spec.proxy.unwrap().proxy, proxy.setting(Some(&login)));
       assert_eq!(spec.peer_cert_pin.as_deref(), pin, "{kind:?}");
       joined.disconnect().await;
@@ -830,11 +830,11 @@ fn the_tunnel_gets_the_proxy_and_the_pin_that_the_sign_in_could_take() {
 fn a_tunnel_with_a_cookie_of_a_v5_client_goes_through_the_proxy_of_the_machine() {
   let (_root, settings) = machine("proxy = socks5://127.0.0.1:9\n", true);
   runtime().block_on(async {
-    let either = Arc::new(FakeOpenconnect::default());
+    let either = Arc::new(FakeEngine::default());
     let joined = joined_with(GatewayAuth { settings }, Arc::clone(&either) as _, either);
     joined.rig.machine.begin(with_a_cookie()).unwrap();
-    joined.openconnect.link(0).await;
-    let spec = joined.openconnect.spec(0);
+    joined.engine.link(0).await;
+    let spec = joined.engine.spec(0);
     assert_eq!(spec.cookie.expose(), "authcookie=GIVEN");
     let proxy = spec.proxy.unwrap().proxy;
     assert_eq!(proxy.to_string(), "socks5://127.0.0.1:9");
