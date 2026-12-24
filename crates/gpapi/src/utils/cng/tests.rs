@@ -32,6 +32,30 @@ fn resolver(card: &FakeCard) -> Result<Arc<dyn ResolvesClientCert>, TokenError> 
   client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN)
 }
 
+/// Windows holds on to a card for a moment only. A PIN from before that is gone
+/// at the handshake, however right it was.
+#[test]
+fn the_card_gets_the_pin_with_the_first_signature_and_not_before() {
+  for cache in [
+    Some(PinCache::Normal),
+    Some(PinCache::Timed(1)),
+    Some(PinCache::None),
+    None,
+  ] {
+    let card = FakeCard::new();
+    card.card().cache = cache;
+    let counted = || {
+      let card = card.card();
+      (card.opened, card.pins_given)
+    };
+    let resolver = resolver(&card).unwrap();
+    assert_eq!(counted(), (1, 0), "{cache:?}");
+    let signer = resolver.resolve(&[], &[SCHEME]).unwrap().key.choose_scheme(&[SCHEME]);
+    signer.unwrap().sign(b"handshake").unwrap();
+    assert_eq!(counted(), (1, 1), "{cache:?}");
+  }
+}
+
 #[test]
 fn a_refused_pin_reaches_the_card_once() {
   for (late, cache) in [
@@ -44,19 +68,13 @@ fn a_refused_pin_reaches_the_card_once() {
     card.card().late = late;
     card.card().cache = cache;
     let what = format!("late: {late}, {cache:?}");
-    let error = match open(&card, "wrong") {
-      Err(error) => error,
-      Ok(key) => {
-        assert!(late, "{what}");
-        let error = sign(&key).unwrap_err();
-        for _ in 0..5 {
-          assert_eq!(sign(&key).unwrap_err(), error, "{what}");
-          assert_eq!(key.clone().signs_pss(), Ok(true), "it asks no card");
-        }
-        error
-      }
-    };
+    let key = open(&card, "wrong").unwrap();
+    let error = sign(&key).unwrap_err();
     assert_eq!(error.kind, TokenErrorKind::PinIncorrect, "{what}");
+    for _ in 0..5 {
+      assert_eq!(sign(&key).unwrap_err(), error, "{what}");
+      assert_eq!(key.clone().signs_pss(), Ok(true), "it asks no card");
+    }
     let card = card.card();
     assert_eq!((card.wrong_tries, card.pins_given), (1, 1), "{what}");
     assert!(card.signed_for.is_empty(), "{what}");
@@ -91,19 +109,16 @@ fn check(at: &str, prepare: impl Fn(&FakeCard, Code), proven: bool, rows: &[Row]
     if !proven {
       prepare(&card, *code);
     }
-    let result = open(&card, FakeCard::PIN).and_then(|key| {
-      if proven {
-        sign(&key).unwrap();
-        prepare(&card, *code);
-      }
-      let result = sign(&key);
-      let asked = card.card().asked;
-      let again = sign(&key);
-      assert_eq!(card.card().asked > asked, *asks_again, "{what}");
-      assert_eq!(again.is_ok(), *asks_again, "{what}");
-      result
-    });
+    let key = ready(&card);
+    if proven {
+      sign(&key).unwrap();
+      prepare(&card, *code);
+    }
+    let result = sign(&key);
     assert_eq!(result.err().map(|error| error.kind), *kind, "{what}");
+    let asked = card.card().asked;
+    assert_eq!(sign(&key).is_ok(), *asks_again, "{what}");
+    assert_eq!(card.card().asked > asked, *asks_again, "{what}");
     assert_eq!(card.card().pins_given, *pins, "{what}");
     assert_eq!(card.card().wrong_tries, 0, "{what}");
   }
@@ -121,9 +136,10 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
       (Code::WRONG_CHV, Some(K::PinIncorrect), 1, false),
       (Code::INVALID_CHV, Some(K::PinIncorrect), 1, false),
       (Code::CHV_BLOCKED, Some(K::PinLocked), 1, false),
-      (Code::NO_SMARTCARD, Some(K::TokenRemoved), 1, false),
-      (Code::NO_READERS, Some(K::TokenRemoved), 1, false),
-      (Code::NO_SERVICE, Some(K::TokenRemoved), 1, false),
+      // The next signature gives it again.
+      (Code::NO_SMARTCARD, Some(K::TokenRemoved), 2, true),
+      (Code::NO_READERS, Some(K::TokenRemoved), 2, true),
+      (Code::NO_SERVICE, Some(K::TokenRemoved), 2, true),
       (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
       (Code::SILENT_CONTEXT, Some(K::PinRejected), 1, false),
       (Code::NOT_AUTHENTICATED, Some(K::PinRejected), 1, false),
@@ -198,14 +214,9 @@ fn a_card_that_keeps_no_pin_gets_it_for_each_signature_until_it_refuses_one() {
   let card = FakeCard::new();
   card.card().cache = Some(PinCache::None);
   let key = ready(&card);
-  assert_eq!(card.card().pins_given, 1);
   for signatures in 1..=3 {
     sign(&key).unwrap();
-    assert_eq!(
-      card.card().pins_given,
-      signatures,
-      "the first one has the PIN of the opening"
-    );
+    assert_eq!(card.card().pins_given, signatures);
   }
   card.card().pin = "another".into();
   for _ in 0..3 {

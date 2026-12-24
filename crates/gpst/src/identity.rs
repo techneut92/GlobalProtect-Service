@@ -577,7 +577,7 @@ mod tests {
   }
 
   /// The rule about a refused PIN on a card in the calls of Windows, whether it
-  /// comes out while the token opens or with the first signature.
+  /// looks at the PIN when it gets it or at the signature.
   #[test]
   fn a_pin_that_a_card_of_windows_refused_is_given_to_it_by_nobody_again() {
     for late in [false, true] {

@@ -163,8 +163,9 @@ pub fn card_present(calls: impl Calls) -> bool {
 }
 
 /// The client certificate `chain`, the leaf first and without the root, whose
-/// key `calls` reaches. It logs in with `pin`, and finds out whether the key
-/// signs with RSA-PSS, once for each process.
+/// key `calls` reaches. It opens the key, and finds out whether an RSA key signs
+/// with PSS, once for each process. The card gets `pin` with the first signature,
+/// so that can be the one of a handshake.
 ///
 /// As with `pkcs11::client_cert_resolver`, a signature blocks its thread for as
 /// long as the card or a touch on it takes, and only one is made at a time. When
@@ -212,14 +213,15 @@ struct State<K> {
 
 struct Open<K> {
   key: K,
-  /// The PIN was given, and holds for the next signature.
+  /// Windows has the PIN for the next signature.
   given: bool,
   /// The card gets the PIN for each signature.
   each_time: bool,
 }
 
 impl<C: Calls> CardKey<C> {
-  /// Opens the key of the certificate `leaf`, in DER, and gives it `pin`.
+  /// Opens the key of the certificate `leaf`, in DER. The card gets `pin` with
+  /// the first signature: Windows holds on to the card for a moment only.
   pub fn open(calls: C, leaf: &[u8], pin: &str) -> Result<Self, TokenError> {
     if pin.is_empty() || pin.contains('\0') {
       return Err(unusable("a PIN is required for the smart card"));
@@ -300,7 +302,7 @@ fn kind(certificate: &X509) -> Result<KeyKind, TokenError> {
 }
 
 impl<C: Calls> Inner<C> {
-  /// Opens the key and gives the PIN, where that has to be, and signs `what`.
+  /// Opens the key, where that has to be, and gives the PIN and signs `what`.
   /// Of one call the card gets the PIN twice at most, and never after a refusal.
   fn run(&self, what: Option<(SignatureScheme, &[u8])>) -> Result<Vec<u8>, TokenError> {
     let state = &mut *lock(&self.state);
@@ -374,17 +376,16 @@ impl<C: Calls> Inner<C> {
   ) -> Result<Vec<u8>, (Call, Code)> {
     let open = slot.take().map_or_else(|| self.open_key(), Ok)?;
     let open = slot.insert(open);
+    let Some((scheme, digest)) = what else {
+      return Ok(Vec::new());
+    };
     if !open.given {
       match self.calls.give_pin(&open.key, self.pin.expose_secret()) {
         Ok(()) => {}
         Err(Code::NO_PIN_CACHE) => open.each_time = true,
         Err(code) => return Err((Call::GivePin, code)),
       }
-      open.given = true;
     }
-    let Some((scheme, digest)) = what else {
-      return Ok(Vec::new());
-    };
     open.given = !open.each_time;
     self
       .calls
