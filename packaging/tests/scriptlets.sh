@@ -147,6 +147,19 @@ esac
 grep -q "^conflicts=(\"\${_pkgname}\"" packaging/aur/globalprotect-openconnect-dw-git/PKGBUILD ||
   fail "globalprotect-openconnect-dw-git does not conflict with globalprotect-openconnect-dw"
 
+# The tunnel runs `ip`, and nothing needs the openconnect package. The packages
+# have openconnect in their own names, so only the whole word counts.
+word() {
+  grep -Eq "(^|[^[:alnum:]_./-])$1([^[:alnum:]_./-]|\$)" "$2"
+}
+for file in packaging/rpm/globalprotect-openconnect.spec.in packaging/deb/control.in packaging/apk/APKBUILD.in \
+  packaging/pkgbuild/PKGBUILD.in packaging/aur/*/PKGBUILD packaging/aur/*/.SRCINFO; do
+  word iproute2 "$file" || fail "$file does not depend on iproute2"
+  if word openconnect "$file"; then
+    fail "$file names the openconnect package"
+  fi
+done
+
 # Every package ships the licence texts of the backend and of the code built
 # into it, and names their SPDX identifiers.
 for text in LICENSE crates/gpapi/LICENSE crates/openconnect/deps/openconnect/COPYING.LGPL \

@@ -17,19 +17,10 @@ const VPNC_SCRIPTS: &[&str] = &[
   "/usr/share/vpnc-scripts/vpnc-script",
   "/usr/sbin/vpnc-script",
   "/etc/vpnc/vpnc-script",
-  "/etc/openconnect/vpnc-script",
   "/usr/libexec/vpnc-scripts/vpnc-script",
 ];
 
-const CSD_WRAPPERS: &[&str] = &[
-  "/usr/libexec/gpclient/hipreport.sh",
-  #[cfg(target_arch = "x86_64")]
-  "/usr/lib/x86_64-linux-gnu/openconnect/hipreport.sh",
-  #[cfg(target_arch = "aarch64")]
-  "/usr/lib/aarch64-linux-gnu/openconnect/hipreport.sh",
-  "/usr/lib/openconnect/hipreport.sh",
-  "/usr/libexec/openconnect/hipreport.sh",
-];
+const CSD_WRAPPERS: &[&str] = &["/usr/libexec/gpclient/hipreport.sh"];
 
 pub fn find_vpnc_script() -> Option<&'static str> {
   find(VPNC_SCRIPTS)

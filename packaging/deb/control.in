@@ -28,7 +28,7 @@ Multi-Arch: foreign
 Depends:
   ${misc:Depends},
   ${shlibs:Depends},
-  openconnect,
+  iproute2,
   opensc,
   pcscd,
   libpcsclite1,
@@ -38,6 +38,6 @@ Depends:
 Conflicts: globalprotect-openconnect
 Description: GlobalProtect VPN backend
  The GlobalProtect VPN backend: the gpservice root daemon, gpauth SAML helper,
- and gpclient CLI, based on OpenConnect. Supports SSO, smart-card / PKCS#11
- (YubiKey PIV), certificate, and password authentication. The graphical client
- (gp-client) ships separately as a Flatpak.
+ and gpclient CLI. Supports SSO, smart-card / PKCS#11 (YubiKey PIV),
+ certificate, and password authentication. The graphical client (gp-client)
+ ships separately as a Flatpak.

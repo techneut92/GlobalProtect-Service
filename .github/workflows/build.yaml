@@ -262,7 +262,7 @@ jobs:
       run: gp/scripts/build-package.sh "$PACKAGE" "build-gp-$PACKAGE"
     # The in-container "install.sh" smoke-test is dropped: it runs `dpkg -i`/`rpm -i`
     # without dependency resolution in a minimal builder image that lacks our
-    # runtime deps (openconnect/opensc/pcsc-lite/...), so it fails even
+    # runtime deps (iproute/opensc/pcsc-lite/...), so it fails even
     # though the packages are correct. Real apt/dnf installs resolve them (verified
     # locally in a clean Fedora container).
     # Don't upload package for ubuntu-rolling because it's duplicate of deb package
@@ -277,7 +277,7 @@ jobs:
           build-gp-${{ matrix.package }}/artifacts/*
 
   # Install the freshly built x86_64 RPM in a clean Fedora image, where dnf
-  # resolves the real runtime deps (openconnect/opensc/pcsc-lite/...), the
+  # resolves the real runtime deps (iproute/opensc/pcsc-lite/...), the
   # dependency resolution the dropped in-builder smoke test couldn't do.
   # Also asserts what keeps it layerable on rpm-ostree: files only under /usr
   # and no install script but the `--stop-idle` call in %posttrans.
@@ -312,6 +312,10 @@ jobs:
         test -f /usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
         test -f /usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
+        command -v ip
+        test -x /usr/libexec/gpclient/vpnc-script
+        test -x /usr/libexec/gpclient/hipreport.sh
+        if rpm -q openconnect; then exit 1; fi
         if rpm -ql globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
         gp/packaging/tests/gpservice.sh /usr/bin/gpservice
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
@@ -363,6 +367,10 @@ jobs:
         test -f /usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
         test -f /usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
+        command -v ip
+        test -x /usr/libexec/gpclient/vpnc-script
+        test -x /usr/libexec/gpclient/hipreport.sh
+        if dpkg -s openconnect; then exit 1; fi
         if dpkg -L globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
         gp/packaging/tests/gpservice.sh /usr/bin/gpservice
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient

@@ -45,17 +45,10 @@ ENV SUDO_UID=1000 \
 
 RUN apk add --no-cache \
     ca-certificates \
-    gmp \
-    gnutls \
     iproute2 \
     iputils \
     libgcc \
-    libxml2 \
-    lz4-libs \
-    nettle \
     openssl \
-    p11-kit \
-    zlib \
     && addgroup -g 1000 gp \
     && adduser -D -u 1000 -G gp gp \
     && update-ca-certificates

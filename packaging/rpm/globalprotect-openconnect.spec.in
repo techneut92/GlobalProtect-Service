@@ -4,7 +4,7 @@
 Name:           globalprotect-openconnect-dw
 Version:        @RPM_VERSION@
 Release:        @REVISION@
-Summary:        GlobalProtect VPN backend powered by OpenConnect
+Summary:        GlobalProtect VPN backend
 Group:          Productivity/Networking/PPP
 
 License:        GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later
@@ -32,8 +32,8 @@ BuildRequires:  wget
 BuildRequires:  file
 BuildRequires:  perl
 
-# Runtime: openconnect tunnel + PKCS#11 / smart-card (YubiKey PIV) + polkit/D-Bus.
-Requires:       openconnect
+# Runtime: ip for the routes + PKCS#11 / smart-card (YubiKey PIV) + polkit/D-Bus.
+Requires:       (iproute or iproute2)
 Requires:       opensc
 Requires:       pcsc-lite
 Requires:       polkit
@@ -48,9 +48,9 @@ Conflicts:      globalprotect-openconnect-snapshot
 
 %description
 The GlobalProtect VPN backend: the gpservice root daemon, gpauth
-SAML helper, and gpclient CLI, based on OpenConnect. Supports SSO, smart-card /
-PKCS#11 (YubiKey PIV), certificate, and password authentication. The graphical
-client is packaged separately (a Flatpak).
+SAML helper, and gpclient CLI. Supports SSO, smart-card / PKCS#11 (YubiKey PIV),
+certificate, and password authentication. The graphical client is packaged
+separately (a Flatpak).
 
 %prep
 %setup -n %{name}-%{srcversion}

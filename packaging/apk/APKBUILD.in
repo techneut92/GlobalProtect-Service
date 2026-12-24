@@ -4,25 +4,18 @@ pkgname=@PKG_NAME@
 pkgver=@APK_VERSION@
 _srcver=@VERSION@
 pkgrel=@REVISION@
-pkgdesc="GlobalProtect VPN backend, based on OpenConnect. Smart-card / SSO / certificate auth."
+pkgdesc="GlobalProtect VPN backend. Smart-card / SSO / certificate auth."
 url="https://github.com/techneut92/GlobalProtect-Service"
 arch="x86_64 aarch64"
 license="GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later"
 depends="
 	dbus
-	gmp
-	gnutls
+	iproute2
 	libsecret
-	libxml2
-	lz4
-	nettle
-	openconnect
 	opensc
 	openssl
-	p11-kit
 	pcsc-lite
 	polkit
-	zlib
 	"
 makedepends="
 	autoconf
