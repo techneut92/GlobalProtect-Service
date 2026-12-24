@@ -215,8 +215,10 @@ fn the_gateway_and_the_exclusions_stay_on_the_card() {
   expected.insert(other);
   assert_eq!(on_the_card(), expected);
 
-  // A process that dies takes nothing back, and the next one does.
+  // A process that dies takes only its adapter along, and the next one takes back
+  // the rest.
   drop(machine);
+  drop(device);
   assert_eq!(over("198.19.7.7"), card);
   let machine = start();
   let theirs = on(card, "198.19.6.0/24", "198.19.255.254");
@@ -225,6 +227,7 @@ fn the_gateway_and_the_exclusions_stay_on_the_card() {
 
   // The adapter of the tunnel goes before the end, and somebody makes a route to
   // the gateway that differs only in its next hop.
+  let device = Device::create(TUNNEL).unwrap();
   run(&machine, Connect, &env);
   drop(device);
   let twin = on(card, "198.19.7.7/32", "198.19.255.200");
