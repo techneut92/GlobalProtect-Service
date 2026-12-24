@@ -508,10 +508,17 @@ impl Device {
         return Err(gone(error));
       }
       warn!(target: "gpst", "The packets of the adapter are damaged, so it gets a new session");
-      self.session = None;
-      self.session = Some(Session::start(&self.adapter)?);
+      self.restart()?;
       self.restarted = Some(Instant::now());
     }
+  }
+
+  /// Gives the adapter a new session. What is in the rings is lost, and Windows
+  /// sees the link go down and up.
+  pub fn restart(&mut self) -> io::Result<()> {
+    self.session = None;
+    self.session = Some(Session::start(&self.adapter)?);
+    Ok(())
   }
 
   /// Whether `packet` needs no further try: the device took it, or never will.

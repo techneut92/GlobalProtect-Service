@@ -1410,7 +1410,9 @@ on openconnect is refused, and nothing goes past the proxy:
   to the gateway outside the tunnel, and `dns.rs` gives the values of the DNS
   settings and of the rules for names. Nothing sets them yet. `wintun.rs` makes a
   tun adapter with the signed `wintun.dll` of version 0.14.1, which lies beside the
-  program and not in the repository, and `examples/adapter.rs` tries it alone.
+  program and not in the repository, and `examples/adapter.rs` tries it alone. It
+  also counts the packets that Wintun leaves waiting, and says whether address
+  and route outlive a new session.
   The file that is loaded is the one whose hash was checked, also when a link in
   its path changes. The top of `wintun.rs` says what that DLL does to adapters
   and drivers of other programs that use Wintun.

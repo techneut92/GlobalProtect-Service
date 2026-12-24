@@ -2,7 +2,8 @@
 //! a host in 198.18.0.0/15 itself. For an administrator, with `wintun.dll` beside
 //! the program:
 //!
-//! `adapter [--for <seconds>] [--flood <packets>] [--delete-driver]`
+//! `adapter [--for <seconds>] [--flood <packets>] [--pairs <pairs>]`
+//! `[--restart <seconds>] [--delete-driver]`
 //!
 //! It makes an adapter of its own with a test name, and an address and a route on
 //! that one. The DLL can also remove adapters and the driver of other programs
@@ -10,6 +11,15 @@
 //! or the time given, it ends by itself and says what it left. Ctrl-C ends it
 //! sooner. The driver that Windows installs for the first adapter stays, unless
 //! `--delete-driver` removes it at the end.
+//!
+//! - `--flood` sends datagrams into the adapter in bursts, to see that none stays
+//!   behind when it is quiet.
+//! - `--pairs` writes pairs of packets to the adapter, the second about when the
+//!   driver goes to sleep. Wintun 0.14.1 can miss one that comes just then until
+//!   the next packet comes, and this counts how often.
+//! - `--restart` gives the adapter a new session after that time, as a damaged ring
+//!   does, and says whether its address and route were away in the 10 s after it.
+//!   So it has to come more than 10 s before the end.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -24,7 +34,7 @@ fn main() {
 #[cfg(windows)]
 mod windows {
   use std::{
-    io,
+    hint, io,
     mem::zeroed,
     net::{Ipv4Addr, UdpSocket},
     process::{ExitCode, exit},
@@ -56,6 +66,12 @@ mod windows {
   const HOST: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 9);
   /// Of the datagrams of the flood.
   const PORT: u16 = 9;
+  /// Of those that come back twice.
+  const PAIRS_PORT: u16 = 7;
+  /// A packet that is not here by then waits for the next one.
+  const LATE: Duration = Duration::from_millis(50);
+  /// How long the address and the route are watched after a new session.
+  const WATCHED: Duration = Duration::from_secs(10);
   const MTU: u32 = 1400;
   /// How many packets are read before the others get a turn, as in the engine.
   const BATCH: usize = 64;
@@ -63,6 +79,8 @@ mod windows {
   struct Options {
     time: Duration,
     flood: u32,
+    pairs: u32,
+    restart: Option<Duration>,
     delete_driver: bool,
   }
 
@@ -70,6 +88,8 @@ mod windows {
     let mut options = Options {
       time: Duration::from_secs(60),
       flood: 0,
+      pairs: 0,
+      restart: None,
       delete_driver: false,
     };
     while let Some(name) = given.next() {
@@ -77,17 +97,20 @@ mod windows {
       match name.as_str() {
         "--for" => options.time = Duration::from_secs(number()?.into()),
         "--flood" => options.flood = number()?,
+        "--pairs" => options.pairs = number()?,
+        "--restart" => options.restart = Some(Duration::from_secs(number()?.into())),
         "--delete-driver" => options.delete_driver = true,
         _ => return None,
       }
     }
-    Some(options)
+    let in_time = options.restart.is_none_or(|at| at + WATCHED < options.time);
+    in_time.then_some(options)
   }
 
   pub fn main() -> ExitCode {
     env_logger::builder().filter_level(log::LevelFilter::Info).init();
     let Some(options) = options(std::env::args().skip(1)) else {
-      eprintln!("adapter [--for <seconds>] [--flood <packets>] [--delete-driver]");
+      eprintln!("The options are described at the top of examples/adapter.rs");
       return ExitCode::from(2);
     };
     match left() {
@@ -137,9 +160,13 @@ mod windows {
 
     let packets = options.flood;
     let flood = (packets > 0).then(|| thread::spawn(move || flood(packets)));
+    let (count, until) = (options.pairs, Instant::now() + options.time);
+    let pairs = (count > 0).then(|| thread::spawn(move || pairs(count, until)));
     let mut seen = Seen::default();
     let end = tokio::time::sleep(options.time);
-    tokio::pin!(end);
+    let mut restart = options.restart;
+    let new_session = tokio::time::sleep(restart.unwrap_or_default());
+    tokio::pin!(end, new_session);
     loop {
       tokio::select! {
         () = device.readable() => {
@@ -148,6 +175,12 @@ mod windows {
             seen.handle(&mut device, packet)?;
           }
           tokio::task::yield_now().await;
+        }
+        () = &mut new_session, if restart.is_some() => {
+          restart = None;
+          let before = left()?;
+          device.restart()?;
+          thread::spawn(move || watch(&before));
         }
         () = &mut end => break,
         _ = interrupt.recv() => break,
@@ -170,6 +203,13 @@ mod windows {
         "The flood: {} of {packets} datagrams were read, the last one {}",
         seen.datagrams,
         last.map_or("not".to_owned(), |after| format!("{after} us after it was sent"))
+      );
+    }
+    if let Some(pairs) = pairs {
+      let Pairs { sent, whole, late } = pairs.join().expect("the pairs panicked")?;
+      println!(
+        "The pairs: {whole} of {sent} came whole, and {late} packets came later than {} ms",
+        LATE.as_millis()
       );
     }
     Ok(())
@@ -196,12 +236,64 @@ mod windows {
   }
 
   #[derive(Default)]
+  struct Pairs {
+    sent: u32,
+    whole: u32,
+    late: u32,
+  }
+
+  /// Sends numbered datagrams that come back twice each, one after another.
+  fn pairs(count: u32, until: Instant) -> io::Result<Pairs> {
+    let socket = UdpSocket::bind((ADDRESS, 0))?;
+    socket.connect((HOST, PAIRS_PORT))?;
+    socket.set_read_timeout(Some(LATE))?;
+    let mut pairs = Pairs::default();
+    while pairs.sent < count && Instant::now() < until {
+      let number = pairs.sent.to_be_bytes();
+      // The adapter can be gone by now.
+      if socket.send(&number).is_err() {
+        break;
+      }
+      pairs.sent += 1;
+      let (mut copies, mut buffer) = (0, [0; 4]);
+      while copies < 2 && socket.recv(&mut buffer).is_ok() {
+        if buffer == number {
+          copies += 1;
+        } else {
+          pairs.late += 1;
+        }
+      }
+      pairs.whole += u32::from(copies == 2);
+    }
+    Ok(pairs)
+  }
+
+  /// Says whether anything of `before` was away after a new session, or the
+  /// address could not be used.
+  fn watch(before: &[String]) {
+    let start = Instant::now();
+    let mut away = None;
+    while start.elapsed() < WATCHED {
+      let there = left().is_ok_and(|now| now == before) && UdpSocket::bind((ADDRESS, 0)).is_ok();
+      if !there {
+        away = Some(start.elapsed().as_millis());
+      }
+      thread::sleep(Duration::from_millis(1));
+    }
+    match away {
+      Some(last) => println!("After the new session the address or the route was away, last seen so after {last} ms"),
+      None => println!("After the new session the address and the route stayed"),
+    }
+  }
+
+  #[derive(Default)]
   struct Seen {
     answered: usize,
     no_room: usize,
     datagrams: usize,
     /// The number of the last datagram, and when it was read.
     last: Option<(u32, Instant)>,
+    pairs: u32,
     other: usize,
   }
 
@@ -213,6 +305,17 @@ mod windows {
         } else {
           self.no_room += 1;
         }
+      } else if doubled(&mut packet) {
+        // The driver looks at an empty ring for 0.1 ms before it goes to sleep,
+        // after the time that it takes to wake up and hand over the first one.
+        let gap = Duration::from_micros(100 + u64::from(self.pairs % 200));
+        self.pairs += 1;
+        device.write(&packet)?;
+        let first = Instant::now();
+        while first.elapsed() < gap {
+          hint::spin_loop();
+        }
+        device.write(&packet)?;
       } else if let Some(number) = flooded(&packet) {
         self.datagrams += 1;
         self.last = Some((number, Instant::now()));
@@ -249,12 +352,30 @@ mod windows {
     true
   }
 
+  /// Sends a datagram of [`pairs`] back. Its sums do not depend on the order of
+  /// the addresses and ports.
+  fn doubled(packet: &mut [u8]) -> bool {
+    if datagram(packet, PAIRS_PORT).is_none() {
+      return false;
+    }
+    let (sources, destinations) = packet[12..20].split_at_mut(4);
+    sources.swap_with_slice(destinations);
+    let (source, destination) = packet[20..24].split_at_mut(2);
+    source.swap_with_slice(destination);
+    true
+  }
+
   /// The number of a datagram of [`flood`].
   fn flooded(packet: &[u8]) -> Option<u32> {
-    let udp = packet.get(..2).is_some_and(|start| start == [0x45, 0]) && packet.get(9) == Some(&17);
-    let port = packet.get(22..24)? == PORT.to_be_bytes();
-    let number = packet.get(28..)?.try_into().ok()?;
-    (udp && port).then_some(u32::from_be_bytes(number))
+    let number = datagram(packet, PORT)?.try_into().ok()?;
+    Some(u32::from_be_bytes(number))
+  }
+
+  /// What a datagram to `port` has in it.
+  fn datagram(packet: &[u8], port: u16) -> Option<&[u8]> {
+    let udp = packet.get(..2)? == [0x45, 0] && packet.get(9) == Some(&17);
+    let to = packet.get(22..24)? == port.to_be_bytes();
+    packet.get(28..).filter(|_| udp && to)
   }
 
   /// The MTU, the address and the route of the adapter.
@@ -470,6 +591,22 @@ mod windows {
     }
 
     #[test]
+    fn a_datagram_of_a_pair_goes_back_with_the_right_sums() {
+      // With the addresses, the protocol and the length, as its sum counts them.
+      let around = [&ADDRESS.octets()[..], &HOST.octets(), &[0, 17, 0, 12]].concat();
+      let udp = [1, 2, 0, 7, 0, 12, 0, 0, 0, 0, 0, 77];
+      let whole = with_sum([&around[..], &udp].concat(), around.len() + 6);
+      let mut answered = packet(17, 0, &whole[around.len()..]);
+      assert!(doubled(&mut answered));
+      assert_eq!(answered[12..20], [HOST.octets(), ADDRESS.octets()].concat());
+      assert_eq!(answered[20..24], [0, 7, 1, 2]);
+      let summed = [&answered[12..20], &around[8..], &answered[20..]].concat();
+      assert_eq!((sum(&answered[..20]), sum(&summed)), (0xffff, 0xffff));
+      assert!(!doubled(&mut answered), "it is an answer");
+      assert_eq!(flooded(&answered), None);
+    }
+
+    #[test]
     fn the_range_is_what_it_says() {
       for (address, inside) in [
         ("198.18.0.0", true),
@@ -488,15 +625,17 @@ mod windows {
       let given = |text: &str| options(text.split_whitespace().map(str::to_owned));
       let usual = given("").unwrap();
       assert_eq!(
-        (usual.time, usual.flood, usual.delete_driver),
-        (Duration::from_secs(60), 0, false)
+        (usual.time, usual.flood, usual.pairs, usual.delete_driver),
+        (Duration::from_secs(60), 0, 0, false)
       );
-      let all = given("--for 5 --flood 1000 --delete-driver").unwrap();
+      assert_eq!(usual.restart, None);
+      let all = given("--for 15 --flood 1000 --pairs 7 --restart 4 --delete-driver").unwrap();
       assert_eq!(
-        (all.time, all.flood, all.delete_driver),
-        (Duration::from_secs(5), 1000, true)
+        (all.time, all.flood, all.pairs, all.delete_driver),
+        (Duration::from_secs(15), 1000, 7, true)
       );
-      for wrong in ["--for", "--for x", "--for -1", "5", "--other"] {
+      assert_eq!(all.restart, Some(Duration::from_secs(4)));
+      for wrong in ["--for", "--for x", "--for -1", "--restart 50", "5", "--other"] {
         assert!(given(wrong).is_none(), "{wrong}");
       }
     }
