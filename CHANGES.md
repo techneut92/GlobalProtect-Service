@@ -1445,9 +1445,6 @@ on openconnect is refused, and nothing goes past the proxy:
   against `serve` on the same machine and against nothing else.
   `apps/gpservice/tests/shipped_features.rs` looks for test features in the
   builds for Linux and for Windows, on either system.
-  of a path. There is no tun adapter, no
-  script and no HIP check there yet. The date in the log line about a client
-  certificate comes from the crate itself, on every system.
 - **`apps/gpservice`:** `caller.rs` (new) is the user behind a call: a uid on
   Linux, and on Windows a SID, with the rights of root for an elevated
   administrator. `api.rs` (new) has the calls of protocol 6 and the rules on

@@ -4,8 +4,6 @@
 
 ### Added
 
-- **The first parts build and pass their tests on Windows.** Nothing can connect
-  there yet.
 - **A HIP report that says what is true on Windows.** `gpclient hip` prints it
   there: the antivirus products and firewalls that Windows knows, whether they
   are on, BitLocker, and the name, the domain and the adapters of the machine.
