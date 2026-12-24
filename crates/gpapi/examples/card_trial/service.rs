@@ -42,6 +42,8 @@ use crate::{
 pub const NAME: &str = "GPClientCardTest";
 /// For the signatures in the service.
 const SIGNS: Duration = Duration::from_secs(80);
+/// The same in a dry run, where nobody touches a key.
+pub const SIGNS_DRY: Duration = Duration::from_secs(15);
 /// The service ends itself after this, so that it can always be removed.
 pub const RUNS: Duration = Duration::from_secs(90);
 /// The trial needs less, also when each of its steps comes to its own limit.
@@ -271,7 +273,7 @@ pub fn serve_dry(name: &str, fault: Option<Fault>) -> Result<(), String> {
     let masked = Masked::new(&request.work.pin);
     let (card, leaf) = DryCard::new(Algorithm::Rsa, fault).map_err(io::Error::other)?;
     let work = Work { leaf, ..request.work };
-    let mut part = sign_all(card, work, Duration::from_secs(3), false);
+    let mut part = sign_all(card, work, SIGNS_DRY, false);
     // A call that hangs still has it.
     part.left = (!part.hung).then(|| masked.found());
     pipe::send_answer(&pipe, &part)

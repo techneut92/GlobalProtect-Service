@@ -3,8 +3,10 @@
 
 use std::{
   collections::{HashSet, VecDeque},
+  mem,
   sync::{Arc, Mutex, MutexGuard},
   thread::{self, ThreadId},
+  time::{Duration, Instant},
 };
 
 use openssl::{
@@ -39,6 +41,8 @@ pub struct Card {
   pub late: bool,
   /// The words for a wrong PIN at a signature.
   pub says: Code,
+  /// How long after its last use Windows loses the PIN, whatever `cache` says.
+  pub loses_after: Option<Duration>,
   pub present: bool,
   /// What the next calls give, in the place of what they would do.
   pub open_gives: VecDeque<Code>,
@@ -61,6 +65,7 @@ pub struct Card {
   at_once: usize,
   /// What Windows keeps for this process.
   kept: Option<String>,
+  used: Instant,
   /// The PIN holds for one signature.
   for_one: bool,
 }
@@ -90,6 +95,7 @@ impl FakeCard {
         cache: Some(PinCache::Normal),
         late: false,
         says: Code::WRONG_CHV,
+        loses_after: None,
         present: true,
         open_gives: VecDeque::new(),
         pin_gives: VecDeque::new(),
@@ -105,6 +111,7 @@ impl FakeCard {
         most_at_once: 0,
         at_once: 0,
         kept: None,
+        used: Instant::now(),
         for_one: false,
       })),
     }
@@ -191,6 +198,7 @@ impl Calls for FakeCard {
     }
     // Windows keeps it also when it is wrong.
     card.kept = Some(pin.into());
+    card.used = Instant::now();
     if card.late { Ok(()) } else { card.try_pin(pin) }
   }
 
@@ -202,9 +210,13 @@ impl Calls for FakeCard {
       if let Some(code) = card.sign_gives.pop_front() {
         return Err(code);
       }
+      let used = mem::replace(&mut card.used, Instant::now());
+      if card.loses_after.is_some_and(|time| used.elapsed() > time) {
+        card.kept = None;
+      }
       match card.kept.clone() {
         Some(pin) => card.try_pin(&pin).map_err(|_| card.says)?,
-        None if std::mem::take(&mut card.for_one) => {}
+        None if mem::take(&mut card.for_one) => {}
         None => return Err(Code::NOT_AUTHENTICATED),
       }
       let pss = !matches!(

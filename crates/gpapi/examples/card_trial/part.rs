@@ -61,9 +61,14 @@ impl Part {
   }
 }
 
+/// Before the last signature. Windows lets go of a card after 1.5 s, and resets
+/// one that a program keeps for itself for 5 s. The next connection of a tunnel
+/// comes long after that.
+pub const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 7 });
+
 /// The signatures of each part. RSA begins with PKCS#1, which every card does:
 /// once that worked the PIN is right, and a card without PSS can say so. The
-/// last one shows whether Windows still has the PIN.
+/// last one comes after [`PAUSE`], and shows whether Windows still has the PIN.
 pub fn schemes(certificate: &X509) -> Vec<SignatureScheme> {
   use SignatureScheme as S;
   let key = certificate.public_key().ok();
@@ -123,7 +128,11 @@ fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenErro
   let other = |error: ErrorStack| TokenError::new(TokenErrorKind::TokenError, error.to_string());
   let certificate = X509::from_der(&work.leaf).map_err(other)?;
   let key = CardKey::open(calls, &work.leaf, &work.pin)?;
-  for scheme in schemes(&certificate) {
+  let schemes = schemes(&certificate);
+  for (index, scheme) in schemes.iter().copied().enumerate() {
+    if index + 1 == schemes.len() {
+      log.pause();
+    }
     let mut random = [0; 32];
     openssl::rand::rand_bytes(&mut random).map_err(other)?;
     let message = [b"GP Client, trial of a smart card: ".as_slice(), &random].concat();
@@ -207,6 +216,18 @@ impl Log {
       println!("  {}", crate::report::line(&step));
     }
     entries.part.steps.push(step);
+  }
+
+  fn pause(&self) {
+    let start = Instant::now();
+    thread::sleep(PAUSE);
+    self.add(
+      &mut self.lock(),
+      "wait".into(),
+      true,
+      "so that Windows lets go of the card",
+      start,
+    );
   }
 
   fn note(&self, what: &str, ok: bool, result: &str) {
@@ -375,9 +396,12 @@ mod tests {
       let part = run(algorithm, None, 2);
       assert!(part.worked(), "{algorithm:?}: {part:?}");
       assert_eq!((part.pins, part.signatures), (1, signatures), "{algorithm:?}");
-      // To open the key, the PIN, and each signature with its check.
-      assert_eq!(part.steps.len() as u32, 2 + 2 * signatures);
+      // To open the key, the PIN, the pause, and each signature with its check.
+      assert_eq!(part.steps.len() as u32, 3 + 2 * signatures);
       assert!(part.steps.iter().all(|step| step.ok));
+      let wait = &part.steps[part.steps.len() - 3];
+      assert_eq!(wait.what, "wait", "before the last signature");
+      assert!(wait.ms >= PAUSE.as_millis() as u64, "{wait:?}");
     }
   }
 
@@ -426,14 +450,31 @@ mod tests {
     // A card that says at the first signature that it had no PIN.
     let card = FakeCard::new();
     card.card().sign_gives.push_back(Code::NOT_AUTHENTICATED);
-    let work = Work {
+    let part = sign_all(card.clone(), work(&card), Duration::from_secs(60), false);
+    assert_eq!((part.pins, part.worked()), (1, false), "{part:?}");
+    assert_eq!(card.card().pins_given, 1);
+  }
+
+  /// `card` with its right PIN.
+  fn work(card: &FakeCard) -> Work {
+    Work {
       leaf: card.chain()[0].to_vec(),
       pin: Zeroizing::new(FakeCard::PIN.into()),
       most_pins: 2,
-    };
-    let part = sign_all(card.clone(), work, Duration::from_secs(60), false);
-    assert_eq!((part.pins, part.worked()), (1, false), "{part:?}");
-    assert_eq!(card.card().pins_given, 1);
+    }
+  }
+
+  /// A tunnel connects again long after the login. What Windows forgot by then
+  /// the trial has to see.
+  #[test]
+  fn a_pin_that_windows_loses_after_a_moment_is_seen() {
+    for (loses_after, pins) in [(Some(Duration::from_millis(500)), 2), (None, 1)] {
+      let card = FakeCard::new();
+      card.card().loses_after = loses_after;
+      let part = sign_all(card.clone(), work(&card), Duration::from_secs(60), false);
+      assert!(part.worked(), "{part:?}");
+      assert_eq!((part.pins, part.signatures), (pins, 2), "{part:?}");
+    }
   }
 
   #[test]

@@ -19,7 +19,7 @@ use secrecy::zeroize::Zeroizing;
 use crate::{
   console::ask,
   memory::Masked,
-  part::{DryCard, Fault, Log, Part, Recorded, Work, most_pins, schemes, sign_all, within},
+  part::{DryCard, Fault, Log, PAUSE, Part, Recorded, Work, most_pins, schemes, sign_all, within},
   pipe::{self, Request},
   report::Report,
   service,
@@ -54,9 +54,9 @@ impl Limits {
   fn dry() -> Self {
     Self {
       answer: Duration::from_secs(60),
-      user: Duration::from_secs(5),
+      user: service::SIGNS_DRY,
       connect: Duration::from_secs(10),
-      service: Duration::from_secs(20),
+      service: service::SIGNS_DRY + Duration::from_secs(10),
     }
   }
 }
@@ -372,7 +372,10 @@ impl Trial {
     };
     let masked = self.report.dry.then(|| Masked::new(&pin));
 
-    println!("\n2. You sign. If the key blinks, touch it.");
+    println!(
+      "\n2. You sign, with a pause of {} s in it. If the key blinks, touch it.",
+      PAUSE.as_secs()
+    );
     let work = Work {
       leaf: self.leaf.clone(),
       pin: pin.clone(),
@@ -412,7 +415,7 @@ impl Trial {
         most_pins: most,
       },
     };
-    println!("   If the key blinks, touch it.");
+    println!("   It has the same pause. If the key blinks, touch it.");
     let (part, removed) = self.second(request);
     self.report.service = Some(part);
     self.look_for_the_pin(masked.as_ref());
