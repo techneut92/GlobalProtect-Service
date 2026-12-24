@@ -284,7 +284,7 @@ impl<R: Reach> Machine<R> {
       addresses: Vec::new(),
       routes: Vec::new(),
     });
-    let mut failed = self.make(journal, &pin);
+    let (pinned, mut failed) = self.make(journal, &pin);
     failed.extend(no_pin);
     if plan.takes_gateway()
       && let Some(why) = failed.first()
@@ -314,7 +314,7 @@ impl<R: Reach> Machine<R> {
     }
 
     failed.extend(no_way);
-    failed.extend(self.make(journal, &exclusions));
+    failed.extend(self.make(journal, &exclusions).1);
 
     let families = plan.addresses.len();
     for to in plan.into_tunnel() {
@@ -346,7 +346,7 @@ impl<R: Reach> Machine<R> {
       );
     }
 
-    log_each(Level::Info, "The gateway stays outside the tunnel", &places(&pin));
+    log_each(Level::Info, "The gateway stays outside the tunnel", &places(&pinned));
     info!(
       target: "gpst",
       "The network of the tunnel is set: MTU {}, {} routes into it, {} exclusions",
@@ -385,18 +385,20 @@ impl<R: Reach> Machine<R> {
         .iter()
         .map(|route| format!("this run is not allowed to make {route}")),
     );
-    failed.extend(self.make(journal, &new));
-    // The old ones go last, so that there is a way at each moment. One without
-    // another way stays: its network can come back.
+    let (made, not_made) = self.make(journal, &new);
+    failed.extend(not_made);
+    // The old ones go last, and only when the way in their place is there, so that
+    // there is a way at each moment. One without another way stays: its network can
+    // come back.
     let old = journal.routes().iter().filter(|old| match table.way(old.to) {
       Way::None => false,
       Way::Here => true,
-      Way::Over { route, .. } => route != **old,
+      Way::Over { route, present } => route != **old && (present || made.contains(&route)),
     });
     let old: BTreeSet<Route> = old.copied().collect();
     failed.extend(self.unmake(journal, &old));
 
-    log_each(Level::Info, "A new way outside the tunnel", &places(&new));
+    log_each(Level::Info, "A new way outside the tunnel", &places(&made));
     log_each(Level::Error, "Failed to repair the way outside the tunnel", &failed);
     failed.is_empty()
   }
@@ -431,27 +433,30 @@ impl<R: Reach> Machine<R> {
     failed.is_empty()
   }
 
-  /// Makes `routes`, which lie on an adapter that is not ours, and returns what
-  /// failed.
-  fn make(&self, journal: &mut Journal, routes: &BTreeSet<Route>) -> Vec<String> {
+  /// Makes `routes`, which lie on an adapter that is not ours. Returns those that
+  /// are there now, and what failed.
+  fn make(&self, journal: &mut Journal, routes: &BTreeSet<Route>) -> (BTreeSet<Route>, Vec<String>) {
     let new = match journal.add(routes) {
       Ok(new) => new,
       // Nothing is made that nobody would find again.
-      Err(error) => return vec![format!("the journal of routes: {error}")],
+      Err(error) => return (BTreeSet::new(), vec![format!("the journal of routes: {error}")]),
     };
-    let (mut failed, mut not_ours) = (Vec::new(), BTreeSet::new());
+    let (mut there, mut failed, mut not_ours) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
     for route in routes {
       let made = self.system.add_route(route);
       // Somebody else was first, or it failed. One that we made before stays ours.
       if !matches!(made, Ok(true)) && new.contains(route) {
         not_ours.insert(*route);
       }
-      if let Err(error) = made {
-        failed.push(format!("a route on interface {}: {error}", route.interface));
+      match made {
+        Ok(_) => {
+          there.insert(*route);
+        }
+        Err(error) => failed.push(format!("a route on interface {}: {error}", route.interface)),
       }
     }
     failed.extend(forget(journal, &not_ours));
-    failed
+    (there, failed)
   }
 
   /// Deletes `routes` of the journal and returns what failed. That stays in it.
@@ -539,6 +544,11 @@ mod tests {
     }
 
     fn flush(&self) {}
+  }
+
+  fn keep_lines() {
+    let _ = log::set_logger(&Lines);
+    log::set_max_level(LevelFilter::Trace);
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1070,6 +1080,40 @@ mod tests {
   }
 
   #[test]
+  fn an_old_way_stays_until_the_new_one_is_there() {
+    keep_lines();
+    // Both networks are there from now on. Three routes are made, and then three
+    // are deleted.
+    for number in 0..6 {
+      let laptop = Laptop::new(away());
+      let machine = laptop.machine();
+      assert_eq!(machine.run(Connect, &split()), DONE);
+      laptop.moves(home(), false);
+      laptop.calls();
+      LINES.take();
+      laptop.trouble(Some((number, Trouble::Fails)));
+      assert_eq!(machine.run(AttemptReconnect, &split()), Exited(1));
+      let calls = laptop.calls();
+      let rows = || laptop.fake.net().rows.clone().unwrap();
+      for to in ["192.0.2.10/32", "10.20.5.0/24", "fd00:20:5::/64"] {
+        let to: IpNet = to.parse().unwrap();
+        assert!(rows().iter().any(|row| row.route.to == to), "{to}, {number}: {calls:?}");
+      }
+      let made = if number < 3 { 2 } else { 3 };
+      let line = format!("A new way outside the tunnel: a route on interface 1 ({made})");
+      let lines = LINES.take();
+      assert!(lines.contains(&line), "{number}: {lines:?}");
+
+      laptop.trouble(None);
+      assert_eq!(machine.run(AttemptReconnect, &split()), DONE, "it is tried again");
+      let old = |row: &Row| row.route.interface == WIFI && row.route.to.prefix_len() > 0;
+      assert!(!rows().iter().any(old), "{number}");
+      assert_eq!(machine.run(Disconnect, &split()), DONE);
+      assert!(laptop.is_clean(), "{number}");
+    }
+  }
+
+  #[test]
   fn the_way_to_the_gateway_is_the_one_that_it_has_now() {
     let specific = row(route("192.0.2.0/24", "10.2.0.9", WIFI), 50);
     let mut both = home();
@@ -1207,8 +1251,7 @@ mod tests {
     laptop.calls();
     laptop.moves(away(), false);
     assert_eq!(machine.run(AttemptReconnect, &inside(&[])), Exited(1));
-    let calls = laptop.calls();
-    assert!(!calls.iter().any(|call| call.contains("interface 2")), "{calls:?}");
+    assert_eq!(laptop.calls(), [""; 0], "the old way stays");
   }
 
   #[test]
@@ -1237,8 +1280,7 @@ mod tests {
 
   #[test]
   fn the_configuration_of_the_gateway_stays_out_of_the_log() {
-    log::set_logger(&Lines).unwrap();
-    log::set_max_level(LevelFilter::Trace);
+    keep_lines();
     let mut refused = env(&[
       ("INTERNAL_IP4_ADDRESS", "10.0.0.x"),
       ("INTERNAL_IP4_DNS", "10.0.0.53 10.0.0.y"),
