@@ -150,8 +150,10 @@ fn main(_arguments: Vec<OsString>) {
 }
 
 fn open_log(installation: &Installation) -> io::Result<()> {
-  let log = LogFile::open(&folder::of_the_service(installation.folder, "logs")?)?;
+  let folders = folder::of_the_service(installation.folder)?;
+  let log = LogFile::open(&folders.logs)?;
   cli::init_logger(Level::Info, Target::Pipe(Box::new(log)));
+  folders.warn();
   Ok(())
 }
 
@@ -289,8 +291,8 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   let program = program()?;
   let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
   // The service makes them too. Here it can be said what is wrong with one.
-  folder::of_the_service(installation.folder, "state")?;
-  let logs = folder::of_the_service(installation.folder, "logs")?;
+  let folders = folder::of_the_service(installation.folder)?;
+  folders.warn();
   let access = ServiceAccess::QUERY_STATUS | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::STOP;
   let info = service_info(installation, program);
   let service = match find(&manager, installation, access)? {
@@ -302,7 +304,7 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   };
   let service = service.map_err(|err| told("the service cannot be installed", err))?;
   configure(&service).map_err(|err| told("the service cannot be configured", err))?;
-  start(&service, &logs).map_err(|err| anyhow!("the service is installed and does not run: {err}"))?;
+  start(&service, &folders.logs).map_err(|err| anyhow!("the service is installed and does not run: {err}"))?;
   info!("The service {} runs", installation.name);
   Ok(())
 }
@@ -362,24 +364,30 @@ fn start(service: &Service, logs: &Path) -> anyhow::Result<()> {
     match (status.current_state, status.exit_code) {
       (ServiceState::Running, _) => return Ok(()),
       (ServiceState::Stopped, exit) => bail!(ended(exit, logs)),
-      _ => ensure!(
-        Instant::now() < limit,
-        "it takes too long to start. Its log is in {}",
-        logs.display()
-      ),
+      _ => ensure!(Instant::now() < limit, "it takes too long to start. {}", see(logs)),
     }
     thread::sleep(POLL);
   }
 }
 
 fn ended(exit: ServiceExitCode, logs: &Path) -> String {
-  let logs = logs.display();
   match exit {
-    NO_LOG => format!("it cannot open its log in {logs}. Perhaps another program holds the file"),
+    NO_LOG => format!(
+      "it cannot open its log in {}. Perhaps another program holds the file",
+      logs.display()
+    ),
     ServiceExitCode::Win32(code) | ServiceExitCode::ServiceSpecific(code) => {
-      format!("it ended with code {code}. Its log is in {logs}")
+      format!("it ended with code {code}. {}", see(logs))
     }
   }
+}
+
+/// Explorer would open the folder for all programs of the user.
+fn see(logs: &Path) -> String {
+  format!(
+    "Its log is in {}: read it with a program that runs as administrator",
+    logs.display()
+  )
 }
 
 /// Removes the service and what it made, but for the driver of Wintun. An error
@@ -739,7 +747,7 @@ mod tests {
     let failed = ended(FAILED, logs);
     assert_eq!(
       failed,
-      r"it ended with code 1. Its log is in C:\ProgramData\GP Client\logs"
+      r"it ended with code 1. Its log is in C:\ProgramData\GP Client\logs: read it with a program that runs as administrator"
     );
     // There is nothing about it in that log.
     let no_log = ended(NO_LOG, logs);

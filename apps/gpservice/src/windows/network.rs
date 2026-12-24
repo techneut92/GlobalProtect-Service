@@ -42,12 +42,13 @@ pub(crate) struct TunnelNetwork {
 impl TunnelNetwork {
   /// That of a service. It takes back what an earlier one left.
   pub(crate) fn of(installation: &Installation) -> anyhow::Result<Self> {
-    let folder = folder::of_the_service(installation.folder, "state")?;
+    let folders = folder::of_the_service(installation.folder)?;
+    folders.warn();
     if installation.for_tests {
-      return Self::for_tests(&folder);
+      return Self::for_tests(&folders.state);
     }
     // All of this computer.
-    Self::start(&folder, WholeMachine, wintun::PRODUCT, why_not_now)
+    Self::start(&folders.state, WholeMachine, wintun::PRODUCT, why_not_now)
   }
 
   /// An adapter of its own with addresses and routes in 198.18.0.0/15, and

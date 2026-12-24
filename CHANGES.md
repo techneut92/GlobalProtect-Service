@@ -1571,8 +1571,9 @@ asks for openconnect gets it too, with a warning:
   tests, on the adapter "GP Client Test" in 198.18.0.0/15, unless
   `--real-network` says otherwise, and `--state` names the folder of its journal
   (`cli.rs`). `windows/folder.rs` (new) makes the folders of the service in
-  `%ProgramData%\GP Client`, and refuses one that is a link, that somebody else
-  owns or that others can change. Before the engine reconnects after a wake-up,
+  `%ProgramData%\GP Client`, and refuses one that is a link or that somebody else
+  owns. When others can change one, as after "Continue" in Explorer, it puts its own
+  access list back on that and on all that is in it. Before the engine reconnects after a wake-up,
   the service gives the gateway its way outside the tunnel again, and without a
   tunnel it takes back what one left (`vpn_task.rs`). It waits for a network only
   as long as the gateway has no way, and not for an exclusion that has none. The
@@ -1597,9 +1598,9 @@ asks for openconnect gets it too, with a warning:
   `windows/folder.rs`).
 - **`apps/gpservice`, on Windows:** `windows/log_file.rs` (new) keeps the log of
   the service. A panic goes to the log, without the secrets in it, in place of the
-  error stream (`cli.rs`). The console reads two words, to do what a wake-up does
-  and to panic. A message of more than one line has a mark before each line after
-  the first, and a long one is cut.
+  error stream (`cli.rs`). It writes in no file that a link leads to. The console
+  reads two words, to do what a wake-up does and to panic. A message of more than
+  one line has a mark before each line after the first, and a long one is cut.
 - **`crates/gpapi`, `crates/gpst` and `apps/gpservice`, on Windows:** a client
   certificate can be one on a smart card, as Windows lists it
   (`utils/cng/card.rs`, new). The request names its key and brings the

@@ -3,7 +3,10 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 /// The most bytes of one file.
 const LIMIT: u64 = 4 * 1024 * 1024;
@@ -54,8 +57,15 @@ fn path(folder: &Path, number: u32) -> PathBuf {
   }
 }
 
+/// Never what a link there leads to: while the service runs, "Continue" in Explorer
+/// can let a user put one there.
 fn append(path: &Path) -> io::Result<File> {
-  OpenOptions::new().append(true).create(true).open(path)
+  let mut options = OpenOptions::new();
+  options
+    .append(true)
+    .create(true)
+    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+  options.open(path)
 }
 
 /// `message` as the file has it. It can hold what a server said that any user of
@@ -101,7 +111,7 @@ impl Write for LogFile {
 
 #[cfg(test)]
 mod tests {
-  use std::os::windows::fs::OpenOptionsExt;
+  use std::os::windows::fs::symlink_file;
 
   use super::*;
 
@@ -138,6 +148,20 @@ mod tests {
         .unwrap();
     }
     assert_eq!(files(folder.path()), ["second\n", "first\n"]);
+  }
+
+  #[test]
+  fn a_link_in_the_place_of_the_log_is_not_followed() {
+    let folder = tempfile::tempdir().unwrap();
+    let theirs = folder.path().join("theirs");
+    if let Err(err) = symlink_file(&theirs, path(folder.path(), 0)) {
+      println!("Nobody may make a link here: {err}");
+      return;
+    }
+    if let Ok(mut log) = LogFile::with(folder.path(), LIMIT) {
+      let _ = log.write_all(b"line\n");
+    }
+    assert!(!theirs.exists());
   }
 
   /// A user chooses the server, and what that answers can be in a message.

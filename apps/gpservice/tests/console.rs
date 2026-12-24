@@ -356,6 +356,8 @@ fn without_a_console_it_says_what_it_is() {
 
 const SERVICE: &str = "io.github.techneut92.GPService.Test";
 const ADDRESS: &str = "198.18.0.2:0";
+/// The users of this machine, a group that every machine has.
+const USERS: &str = "*S-1-5-32-545";
 
 /// What the service for tests has, and nothing else does. All of it goes at the
 /// end of the test, also when it fails.
@@ -402,6 +404,12 @@ impl Installed {
 
   fn log(&self) -> String {
     fs::read_to_string(self.data.join(r"logs\gpservice.log")).unwrap()
+  }
+
+  /// As "Continue" in Explorer does for the user who looks for the log.
+  fn open_up(&self) {
+    let folder = self.data.to_str().unwrap();
+    windows("icacls", &[folder, "/grant", &format!("{USERS}:F"), "/T"]);
   }
 }
 
@@ -526,10 +534,14 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
   }
   assert!(logouts(2) >= 1, "it did not log out when it stopped");
   until_the_address_is_gone().await;
+  let taken_back = "Users could change the folder";
+  assert!(!installed.log().contains(taken_back));
+  installed.open_up();
   windows("net", &["start", SERVICE]);
   let (mut pipe, _) = app().await;
 
   let log = installed.log();
+  assert_eq!(log.matches(taken_back).count(), 1, "{log}");
   for said in ["The controller pipe:", "gpservice stopped", "gpservice started"] {
     assert!(log.contains(said), "no {said:?} in {log}");
   }
@@ -545,8 +557,10 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
   connect(&mut pipe, &gateways[3]).await;
   let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();
   let window = manager.open_service(SERVICE, ServiceAccess::QUERY_STATUS).unwrap();
+  installed.open_up();
   windows("sc", &["stop", SERVICE]);
-  assert!(installed.run("uninstall").contains("goes when no program looks at it"));
+  let said = installed.run("uninstall");
+  assert!(said.contains("goes when no program looks at it") && said.contains(taken_back));
   assert!(logouts(3) >= 1, "it did not log out before it was removed");
   assert!(!installed.data.exists(), "its folder is still there");
   // The same again finds a service that goes already.
@@ -565,8 +579,7 @@ fn a_folder_of_somebody_else_stops_the_installation_and_not_the_removal() {
   let installed = Installed::new();
   fs::create_dir(&installed.data).unwrap();
   let folder = installed.data.to_str().unwrap();
-  // The users of this machine, a group that every machine has.
-  windows("icacls", &[folder, "/setowner", "*S-1-5-32-545"]);
+  windows("icacls", &[folder, "/setowner", USERS]);
   let (code, said) = installed.ask("install");
   let refused = said.contains(folder) && said.contains("somebody else owns it");
   assert!(code == Some(1) && refused, "{code:?}: {said}");

@@ -59,7 +59,10 @@
   the service. While another program looks at the service, such as the window
   Services, Windows keeps it, stopped, until that lets go of it.
 - **The service on Windows writes a log** in `%ProgramData%\GP Client\logs`, five
-  files of at most 4 MB that only administrators can read. Users are numbers in it,
+  files of at most 4 MB that only administrators can read. Open them with a program
+  that runs as administrator, not with "Continue" in Explorer: that lets you, and
+  every program of yours, change the folder. The next start, update or removal of
+  the service takes that back, with a warning in the log. Users are numbers in it,
   and the name in a client certificate is left out.
   What a server said cannot look like a message of the service there: each line
   after the first begins with a mark, and a long message is cut.
@@ -69,9 +72,11 @@
   of Windows itself is not recognised.
 - **What the service has to take back on Windows** is in
   `%ProgramData%\GP Client\state`, a folder that only administrators can change.
-  When others can, the service does not start and says so in its log. When others
-  can change the folder of the log, or the one above both, there is no log. Then
-  Windows has only the error 2 of the service, and `gpservice install` says why.
+  When others could, it only takes back what is surely its own, and warns about
+  the rest. When this folder, that of the log or the one above both belongs to
+  another user, or when there is a link in it, the service does not start. Then there
+  is no log: Windows has only the error 2 of the service, and `gpservice install`
+  says why.
 - **A whole tunnel on Windows to that test gateway,** for developers:
   `cargo run -p gpst --example console`. It connects to this machine only, sets
   nothing outside 198.18.0.0/15, and takes all of it back at the end.
