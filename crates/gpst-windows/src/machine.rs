@@ -269,7 +269,7 @@ impl<R: Reach> Machine<R> {
       .map_err(|error| format!("the routing table: {error}"))?;
     // All ways come from the table as it is before the first change.
     let table = Table::new(rows, interface, state.journal.routes());
-    let [(pin, no_pin), (exclusions, no_way)] = outside(&table, plan.pinned(), &plan.exclusions);
+    let [(pin, no_pin), (exclusions, _)] = outside(&table, plan.pinned(), &plan.exclusions);
     let refused = pin.iter().chain(&exclusions).filter(|route| !self.reach.allows(route));
     if let Some(first) = places(refused).first() {
       return Err(format!("this run is not allowed to make {first}"));
@@ -280,7 +280,7 @@ impl<R: Reach> Machine<R> {
       adapter: adapter.to_owned(),
       interface,
       gateway: plan.pinned(),
-      exclusions: plan.exclusions.clone(),
+      exclusions: Vec::new(),
       addresses: Vec::new(),
       routes: Vec::new(),
     });
@@ -313,6 +313,9 @@ impl<R: Reach> Machine<R> {
       }
     }
 
+    // Again, as IPv6 can be out of the plan by now, with its exclusions.
+    let [_, (exclusions, no_way)] = outside(&table, plan.pinned(), &plan.exclusions);
+    tunnel.exclusions.clone_from(&plan.exclusions);
     failed.extend(no_way);
     failed.extend(self.make(journal, &exclusions).1);
 
@@ -1110,6 +1113,33 @@ mod tests {
       assert!(!rows().iter().any(old), "{number}");
       assert_eq!(machine.run(Disconnect, &split()), DONE);
       assert!(laptop.is_clean(), "{number}");
+    }
+  }
+
+  #[test]
+  fn ipv6_beside_the_tunnel_has_no_exclusions() {
+    // Its MTU, and its address.
+    for number in [3, 4] {
+      let laptop = Laptop::new(home());
+      let machine = laptop.machine();
+      laptop.trouble(Some((number, Trouble::Fails)));
+      assert_eq!(machine.run(Connect, &split()), Exited(1));
+      assert_eq!(
+        laptop.calls()[number + 1..],
+        [
+          "+ 10.20.5.0/24 over 10.1.0.1 on interface 1",
+          "+ 10.20.0.0/16 on interface 9",
+        ]
+      );
+      laptop.trouble(None);
+
+      // A network without IPv6 lacks nothing.
+      let mut v4_only = away();
+      v4_only.retain(|row| row.route.to.addr().is_ipv4());
+      laptop.moves(v4_only, true);
+      assert_eq!(machine.run(AttemptReconnect, &split()), DONE);
+      assert_eq!(machine.run(Disconnect, &split()), DONE);
+      assert!(laptop.is_clean());
     }
   }
 
