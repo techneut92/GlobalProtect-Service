@@ -1,0 +1,32 @@
+# The settings and the tun program's environment openconnect gives for getconfig/05-dns-limits.xml.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+user-mtu none
+
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 1400
+dns 10.0.0.53
+dns 10.0.0.54
+dns fd00::53
+search-domain a.example.com
+search-domain b.example.com
+search-domain c.example.com
+truncated false
+
+env CISCO_CSTP_OPTIONS=search=a.example.com b.example.com c.example.com\nWINS=10.0.0.62\nWINS=10.0.0.61\nWINS=10.0.0.60\nDNS=fd00::53\nDNS=10.0.0.54\nDNS=10.0.0.53\nnetmask=255.255.255.255\nipaddr=10.0.0.2
+env CISCO_DEF_DOMAIN=a.example.com b.example.com c.example.com
+env GP_DNS_DOMAINS=
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_DNS=10.0.0.53 10.0.0.54 fd00::53
+env INTERNAL_IP4_MTU=1400
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNFD={fd}
+env VPNGATEWAY=127.0.0.1
+env VPNPID={pid}

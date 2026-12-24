@@ -1,0 +1,157 @@
+# Requests from openconnect to the gateway: Linux, TLS only, a HIP report on each check, a rekey every 4 s; the run ends with a disconnect. The gateway's address reads {gateway}.
+# Captured by tunnel-compare (tests/capture.rs) with test keys only.
+# build: tree v1.5.0-36-g9f1e554a2160, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+cookie authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+connection 0 request 0 Getconfig
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+connection 0 request 1 HipCheck
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+connection 0 request 2 HipReport
+POST /ssl-vpn/hipreport.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 578\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&report=%3chip-report%20name%3d%22hip-report%22%3e%3cmd5-sum%3e0123456789abcdef0123456789abcdef%3c%2fmd5-sum%3e%3cuser-name%3ejdoe%3c%2fuser-name%3e%3cdomain%3eEXAMPLE%3c%2fdomain%3e%3chost-name%3ehost%3c%2fhost-name%3e%3cip-address%3e10.0.0.2%3c%2fip-address%3e%3ccategories%3e%3c%2fcategories%3e%3c%2fhip-report%3e%0a
+
+connection 0 request 3 TunnelGet
+GET /ssl-tunnel-connect.sslvpn?authcookie=0123456789abcdef0123456789abcdef&user=jdoe HTTP/1.1\r\n
+\r\n
+
+connection 1 request 0 HipCheck
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+connection 1 request 1 HipReport
+POST /ssl-vpn/hipreport.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 578\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&report=%3chip-report%20name%3d%22hip-report%22%3e%3cmd5-sum%3e0123456789abcdef0123456789abcdef%3c%2fmd5-sum%3e%3cuser-name%3ejdoe%3c%2fuser-name%3e%3cdomain%3eEXAMPLE%3c%2fdomain%3e%3chost-name%3ehost%3c%2fhost-name%3e%3cip-address%3e10.0.0.2%3c%2fip-address%3e%3ccategories%3e%3c%2fcategories%3e%3c%2fhip-report%3e%0a
+
+connection 1 request 2 Getconfig
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 0000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 408\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.0.0.2&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+
+connection 1 request 3 HipCheck
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+connection 1 request 4 HipReport
+POST /ssl-vpn/hipreport.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 578\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&report=%3chip-report%20name%3d%22hip-report%22%3e%3cmd5-sum%3e0123456789abcdef0123456789abcdef%3c%2fmd5-sum%3e%3cuser-name%3ejdoe%3c%2fuser-name%3e%3cdomain%3eEXAMPLE%3c%2fdomain%3e%3chost-name%3ehost%3c%2fhost-name%3e%3cip-address%3e10.0.0.2%3c%2fip-address%3e%3ccategories%3e%3c%2fcategories%3e%3c%2fhip-report%3e%0a
+
+connection 1 request 5 TunnelGet
+GET /ssl-tunnel-connect.sslvpn?authcookie=0123456789abcdef0123456789abcdef&user=jdoe HTTP/1.1\r\n
+\r\n
+
+connection 2 request 0 HipCheck
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+connection 2 request 1 HipReport
+POST /ssl-vpn/hipreport.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 578\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&report=%3chip-report%20name%3d%22hip-report%22%3e%3cmd5-sum%3e0123456789abcdef0123456789abcdef%3c%2fmd5-sum%3e%3cuser-name%3ejdoe%3c%2fuser-name%3e%3cdomain%3eEXAMPLE%3c%2fdomain%3e%3chost-name%3ehost%3c%2fhost-name%3e%3cip-address%3e10.0.0.2%3c%2fip-address%3e%3ccategories%3e%3c%2fcategories%3e%3c%2fhip-report%3e%0a
+
+connection 2 request 2 Getconfig
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 0000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 408\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.0.0.2&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+
+connection 2 request 3 HipCheck
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+connection 2 request 4 HipReport
+POST /ssl-vpn/hipreport.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 578\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&report=%3chip-report%20name%3d%22hip-report%22%3e%3cmd5-sum%3e0123456789abcdef0123456789abcdef%3c%2fmd5-sum%3e%3cuser-name%3ejdoe%3c%2fuser-name%3e%3cdomain%3eEXAMPLE%3c%2fdomain%3e%3chost-name%3ehost%3c%2fhost-name%3e%3cip-address%3e10.0.0.2%3c%2fip-address%3e%3ccategories%3e%3c%2fcategories%3e%3c%2fhip-report%3e%0a
+
+connection 2 request 5 TunnelGet
+GET /ssl-tunnel-connect.sslvpn?authcookie=0123456789abcdef0123456789abcdef&user=jdoe HTTP/1.1\r\n
+\r\n
+
+connection 3 request 0 Logout
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: {gateway}\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

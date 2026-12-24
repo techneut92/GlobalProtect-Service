@@ -165,6 +165,10 @@ fn build_openconnect(deps_dir: &Path, out_dir: &Path) -> PathBuf {
 
   // Export include path for downstream use (bindgen / cc)
   println!("cargo:include={}", include_dir.display());
+  // The patched sources and the build directory with config.h, for the C
+  // oracles of crates/tunnel-compare (DEP_OPENCONNECT_SRC, DEP_OPENCONNECT_BUILD).
+  println!("cargo:src={}", build_src.display());
+  println!("cargo:build={}", dst.join("build").display());
 
   dst
 }

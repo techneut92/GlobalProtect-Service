@@ -7,10 +7,15 @@
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/techneut92)
 
 A GlobalProtect-compatible VPN client for Linux with **smart-card / PKCS#11
-(YubiKey PIV) certificate authentication** — alongside SAML single sign-on and
-username/password. Built on [OpenConnect](https://www.infradead.org/openconnect/),
-this repository is the **command-line client** (`gpclient`), the **privileged
-backend service** (`gpservice`, a D-Bus daemon), and the `gpauth` SAML helper.
+(YubiKey PIV) certificate authentication**, alongside SAML single sign-on and
+username/password. This repository is the **command-line client** (`gpclient`),
+the **privileged backend service** (`gpservice`, a D-Bus daemon), and the
+`gpauth` SAML helper.
+
+The VPN tunnel runs on this project's own engine,
+[`native`](#tunnel-engine). It replaces
+[OpenConnect](https://www.infradead.org/openconnect/), which is still included
+but deprecated.
 
 **Fully open source under the GPL-3.0.**
 
@@ -240,6 +245,8 @@ gateway login); pass `--as-gateway` to connect straight to a gateway.
 | `--hip [SCRIPT]` · `--hip-user <USER>` | Host Integrity Protection reporting |
 | `-s, --script <FILE>` · `-i, --interface <IFNAME>` · `-S, --script-tun` | Tunnel routing / device |
 | `-m, --mtu <N>` · `--disable-ipv6` · `--reconnect-timeout <SECS>` | Tunnel tuning |
+| `--engine <openconnect\|native>` | The [tunnel engine](#tunnel-engine), on Linux; without it `/etc/gpservice/tunnel.conf` decides, or else it is `native`. `openconnect` is deprecated |
+| `--proxy <URL>` · `--proxy-credentials <PATH>` | Sign in and tunnel through an HTTP or SOCKS5 [proxy](#proxy), on Linux with the `native` engine |
 | `--os <Linux\|Windows\|Mac>` · `--os-version` · `--client-version` · `--user-agent` | Reported client identity; the client version defaults to the official client of the OS: 6.3.3-619 (Linux), 6.3.3-650 (Windows), 6.3.3-915 (Mac) |
 
 `gpclient disconnect [--wait <SECS>]` tears the tunnel down.
@@ -313,6 +320,110 @@ connection, a connected client or an authorised call.
   left alone, and 1 on another error. A backend with a connection keeps
   running; once the connection ends it exits within a minute. On rpm-ostree,
   the reboot into the new deployment starts the new version.
+
+### Tunnel engine
+
+On Linux, GP Client runs the tunnel on its own engine, `native`. Network load
+balancing (NLB) and a proxy have not been tried on a real gateway yet, only
+against one built for tests.
+
+**The openconnect engine is deprecated** and will be removed soon. If `native`
+does not work with your gateway, you can go back to openconnect for now:
+
+- choose openconnect in the connection settings of an identity,
+- put `engine = openconnect` in `/etc/gpservice/tunnel.conf`, for every
+  identity that makes no choice, and add your gateway to the `gateways` line if
+  the file has one,
+- or use `gpclient connect --engine openconnect` on the command line.
+
+Then connect again, and please
+[report what does not work](https://github.com/techneut92/GlobalProtect-Service/issues),
+without the name of your gateway: once openconnect is gone, only `native` is
+left to connect with. While a connection runs on openconnect, the journal says
+so once, with what to change.
+
+No package ships the file. The app shows the choice of the engine, and the one
+for `rekey`, when the installed backend has it.
+
+```
+# native (default) or openconnect.
+engine = openconnect
+# Optional: only for these gateways, separated by spaces. Without this line
+# the engine is for every gateway.
+gateways = vpn1.example.com vpn2.example.com
+# Optional, native only: a proxy, http://host:port or socks5://host:port.
+# proxy = http://proxy.example.com:3128
+```
+
+| Key | Values |
+| --- | --- |
+| `engine` | `native` (default) or `openconnect` (deprecated) |
+| `gateways` | The hosts that `engine` is for; other gateways use the default engine |
+| `rekey` | When `native` renews the tunnel's keys: `on-loss` (default, only after ESP was lost), `gateway` (a minute before the gateway's interval is over), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
+| `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine`, the app or `--engine` says |
+| `proxy` | The [proxy](#proxy) of every connection that names none itself: `http://host:port` or `socks5://host:port` |
+
+- **Which setting wins:** `native = off`, then what the identity chooses in the
+  app or `--engine` of `gpclient connect`, then the file, then the default. For
+  `rekey` it is the identity, then the file, then the default; `gpclient` has no
+  option for it.
+- **With `rekey = on-loss`** the keys last as long as ESP works. When ESP is lost,
+  the tunnel goes on over HTTPS, and after two minutes new keys usually bring ESP
+  back. If ESP is blocked for good, that try costs a gap of up to 5 seconds, and
+  the tunnel stays on HTTPS. A gateway that drops the keys at its interval costs
+  a gap of up to half a minute and those two minutes each time. If yours ends the
+  session at that interval, set `rekey = gateway`.
+- `gpservice` reads the file at the start of every connection, and so does
+  `gpclient connect` on Linux. On other systems `gpclient` always runs
+  openconnect.
+- **The file must be safe:** a regular file of at most 4 KiB, owned by root and
+  not writable by group or others, in directories for which the same holds, and
+  no symbolic link. Any other file is ignored as a whole, `native = off` and
+  `proxy` included, and the connection uses the engine that the identity or `--engine`
+  chose, or else the default.
+- A line with an unknown key or a bad value is ignored; the others count. A
+  `proxy` line that cannot be used, or a line that may be meant as one, is
+  different: a connection that names no proxy itself is refused until the line is
+  right or gone.
+- The journal has a warning for everything that is ignored, and names the
+  engine of each connection and where the choice comes from:
+  `journalctl _COMM=gpservice | grep tunnel`. `gpclient connect` prints the
+  same lines.
+- There is no automatic switch. If `native` cannot serve a gateway, the
+  connection ends, and the app and the journal say why. `gpclient connect` ends
+  with an error that says why. `native = off` in the file goes back to
+  openconnect for the whole machine, whatever an identity or `--engine` chose.
+
+### Proxy
+
+On Linux the `native` engine can connect through an HTTP proxy (`CONNECT`) or a
+SOCKS5 proxy, which then carries the sign-in and the tunnel. Set it in the app
+if it has the setting, with `gpclient connect --proxy`, or for the whole machine
+with `proxy` in `/etc/gpservice/tunnel.conf`. The first two go before the file.
+
+A user name and password never go into the URL. For the proxy of `tunnel.conf`
+they go into `/etc/gpservice/proxy-credentials`, a file of root with mode 600:
+
+```
+username = alice
+password = correct horse # battery
+```
+
+The password is all that follows the `=`, without the spaces around it, so it
+needs no quotes, and a `#` belongs to it.
+
+For `--proxy`, name such a file with `--proxy-credentials`; it must belong to you
+or to root, with mode 600.
+
+- With the openconnect engine a connection that has a proxy is refused, and
+  nothing ever goes past the proxy.
+- The proxy may ask for a user name and password (Basic for HTTP), and for
+  nothing else such as NTLM or Kerberos. ESP is off, so the tunnel runs over TLS.
+- If the proxy runs on this machine and the VPN takes all traffic, give the server
+  that the proxy itself connects to a route of its own outside the tunnel.
+- A browser that you sign in with follows its own proxy settings.
+- Without a proxy set here, `gpclient` still takes `HTTPS_PROXY` from the
+  environment for its sign-in, but not for the tunnel.
 
 ## Building from source
 
@@ -396,7 +507,9 @@ GlobalProtect-openconnect contributors. See [LICENSE](./LICENSE) and
 | [gpclient](./apps/gpclient) | [GPL-3.0](./apps/gpclient/LICENSE) |
 | [gpauth](./apps/gpauth) | [GPL-3.0](./apps/gpauth/LICENSE) |
 | [gpapi](./crates/gpapi) | [MIT](./crates/gpapi/LICENSE) |
-| [common](./crates/common) · [auth](./crates/auth) · [openconnect](./crates/openconnect) | GPL-3.0 ([common](./crates/common/LICENSE), [auth](./crates/auth/LICENSE), [openconnect](./crates/openconnect/LICENSE)) |
+| [common](./crates/common) · [auth](./crates/auth) · [openconnect](./crates/openconnect) · [tunnel-types](./crates/tunnel-types) · [gp-testgw](./crates/gp-testgw) | GPL-3.0 ([common](./crates/common/LICENSE), [auth](./crates/auth/LICENSE), [openconnect](./crates/openconnect/LICENSE), [tunnel-types](./crates/tunnel-types/LICENSE), [gp-testgw](./crates/gp-testgw/LICENSE)) |
+| [gpst](./crates/gpst) | [GPL-3.0](./crates/gpst/LICENSE) |
+| [gpst-core](./crates/gpst-core) | [GPL-3.0](./crates/gpst-core/LICENSE) |
 | OpenConnect, built into the backend from `crates/openconnect/deps/openconnect` | [LGPL-2.1](./crates/openconnect/deps/openconnect/COPYING.LGPL) |
 | libxml2, built into the release packages from `crates/openconnect/deps/libxml2` | [MIT](./crates/openconnect/deps/libxml2/Copyright) |
 | [vpnc-script](./packaging/files/usr/libexec/gpclient/vpnc-script), from openconnect's vpnc-scripts | GPL-2.0-or-later |

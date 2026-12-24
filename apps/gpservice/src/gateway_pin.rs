@@ -81,13 +81,23 @@ fn physical_route_to(gw_ip: &str) -> Option<(Option<String>, String)> {
   if !out.status.success() {
     return None;
   }
-  let text = String::from_utf8_lossy(&out.stdout);
+  physical_route(gw_ip, &String::from_utf8_lossy(&out.stdout))
+}
+
+/// The next hop and the interface in `text`, what `ip route get` says about
+/// `gw_ip`, when that interface is a physical one.
+fn physical_route(gw_ip: &str, text: &str) -> Option<(Option<String>, String)> {
   // e.g. "103.56.172.6 via 10.0.0.254 dev enp6s0 src 10.0.0.50 uid 0"
   //  or  "103.56.172.6 dev enp6s0 src 10.0.0.50 uid 0" (directly attached)
   let tokens: Vec<&str> = text.split_whitespace().collect();
   let dev = tokens.windows(2).find(|w| w[0] == "dev").map(|w| w[1].to_string())?;
   if dev.starts_with("tun") || dev.starts_with("gpd") || dev.starts_with("vpn") {
     debug!("gateway {gw_ip} routes via tunnel dev {dev}; no physical route captured");
+    return None;
+  }
+  // A proxy under an address of this machine.
+  if dev == "lo" {
+    debug!("{gw_ip} is this machine; there is no route to capture");
     return None;
   }
   let nexthop = tokens.windows(2).find(|w| w[0] == "via").map(|w| w[1].to_string());
@@ -106,6 +116,45 @@ fn ip(args: &[&str]) -> bool {
     Err(err) => {
       warn!("failed to run `ip {:?}`: {err}", args);
       false
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn only_a_route_over_a_physical_interface_is_pinned() {
+    for (text, expected) in [
+      // An address of this machine: a proxy that runs on it.
+      (
+        "local 192.0.2.5 dev lo src 192.0.2.5 uid 0 \n    cache <local> \n",
+        None,
+      ),
+      ("local 2001:db8::5 dev lo src 2001:db8::5 metric 0 pref medium\n", None),
+      ("203.0.113.7 dev tun0 src 10.0.0.2 uid 0 \n    cache \n", None),
+      ("203.0.113.7 dev gpd0 src 10.0.0.2 uid 0 \n    cache \n", None),
+      (
+        "203.0.113.7 via 10.0.0.1 dev vpn0 src 10.0.0.2 uid 0 \n    cache \n",
+        None,
+      ),
+      ("", None),
+      ("203.0.113.7 dev\n", None),
+      // The controls.
+      (
+        "203.0.113.7 via 192.0.2.1 dev enp6s0 src 192.0.2.5 uid 0 \n    cache \n",
+        Some((Some("192.0.2.1"), "enp6s0")),
+      ),
+      (
+        "192.0.2.9 dev wlp5s0 src 192.0.2.5 uid 0 \n    cache \n",
+        Some((None, "wlp5s0")),
+      ),
+      ("192.0.2.9 dev lowpan0 src 192.0.2.5 uid 0 \n", Some((None, "lowpan0"))),
+    ] {
+      let route = physical_route("203.0.113.7", text);
+      let route = route.as_ref().map(|(nexthop, dev)| (nexthop.as_deref(), dev.as_str()));
+      assert_eq!(route, expected, "{text}");
     }
   }
 }

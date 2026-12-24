@@ -1252,6 +1252,126 @@ Two new patches to openconnect, in `crates/openconnect/deps/patches`:
 of this, and `vpn_run_mainloop()` in `vpn.c`, which only tests call, allows
 ESP.
 
+## 2026-12-22 to 2026-12-23 - The native tunnel engine (#86)
+
+On Linux the backend has a second engine for the GlobalProtect tunnel, `native`.
+`docs/native-tunnel.md` describes it:
+
+- **`crates/gpst-core` (new):** the protocol as a state machine without I/O: the
+  requests and their answers, the gateway's XML, the tunnel over TLS, ESP on
+  RustCrypto with a check of its health, network load balancing (NLB), the HIP
+  check, the rekey by a policy, the reconnects, the environment of the
+  vpnc-script and the verdict on a certificate. The HIP check and the
+  preparation of a rekey run beside the tunnel, on a connection of their own.
+  The script also gets the WINS servers, of which openconnect passes only
+  `0.0.0.0`. No real gateway has confirmed the part about NLB.
+- **`crates/gpst` (new):** the driver around it, with the public `Tunnel`: TLS
+  through OpenSSL or, for a smart card, rustls, the UDP socket of ESP, the tun
+  device or a program in its place, the vpnc-script and the HIP wrapper.
+- **`crates/tunnel-types` (new):** the types that an engine gives and gpservice
+  and gpclient take. Those that were in `crates/openconnect` moved here, and
+  that crate re-exports them.
+- **`crates/gpapi/src/utils/pkcs11.rs`** and the new files under `pkcs11/`: one
+  signer for the sign-in and the engine. New are ECDSA with P-256, P-384 and
+  P-521, Ed25519, RSA with SHA-384 and SHA-512, tokens without PSS, without the
+  mechanisms that hash or without a login, keys that always authenticate, the
+  issuing CAs, the key by the ID or the modulus of the certificate, the token by
+  all that the URI says of it and by its certificate, and a session that is
+  opened again. A PIN that the card refused is given to it no more in the same
+  attempt, by gpservice or by gpclient.
+- **`crates/gpapi/src/utils/request.rs`:** `openssl_identity`, the certificate,
+  key and chain of a PEM or PKCS#12 file. The sign-in takes keys in the older
+  PEM forms and certificates in any order.
+- **Workspace:** the release profile builds gpst-core and its ciphers for speed,
+  and the rest for size as before.
+
+## 2026-12-22 to 2026-12-23 - Test equipment for the tunnel (#86)
+
+None of it is in a shipped program:
+
+- **`crates/gp-testgw` (new):** a GlobalProtect gateway for tests, as a model
+  without I/O and on loopback sockets, with faults on a timeline, a gateway
+  behind a load balancer and a proxy in front of it. It holds the matrix of
+  scenarios.
+- **`crates/gpst-core/tests`, `crates/gpst/tests`, `fuzz/` (new):** the core
+  against that model in virtual time, the golden vectors, the driver on
+  loopback, and fuzz targets that also run in `cargo test`.
+- **`crates/tunnel-compare` (new):** the scenarios in real time, and the
+  comparison of `native` with openconnect, for as long as openconnect is here.
+  The golden vectors and the baselines were recorded from it.
+- **`crates/openconnect`:** `src/test_gateway.rs` is removed, and the tests that
+  used it run against gp-testgw. A feature `testing` gives tests its main loop,
+  its normal form of a route and a HIP interval. The build script hands the
+  patched sources and the build directory to dependents (`cargo:src`,
+  `cargo:build`).
+- **`crates/gpapi`:** the feature `test-support` has test certificates, a smart
+  card in memory and a proxy for the tests of other crates, and keeps the proxy
+  of the machine out of them.
+- **Workspace:** `default-members` lists gpclient, gpservice and gpauth, so a
+  build without `-p` has only what ships.
+  `apps/gpservice/tests/shipped_features.rs` (new) checks that no test feature
+  is in it, and `packaging/tests/needed.sh` (new) compares the libraries that
+  the programs link to with committed lists.
+- **`apps/gpclient/tests/container.rs` (new):** both engines on a tunnel
+  interface, in a network namespace of its own that the `test` job of
+  `build.yaml` makes.
+- **`scripts/tunnel-watch.py` (new)** watches a tunnel through the journal and
+  the packet counters, with the secrets masked.
+
+## 2026-12-23 - The choice of the tunnel engine (#86)
+
+On Linux gpservice and `gpclient connect` run the tunnel on `native`, unless the
+app, `--engine` or `/etc/gpservice/tunnel.conf` chooses openconnect. There
+openconnect is deprecated and will be removed soon. gpclient on other systems
+has no other engine and says nothing of it:
+
+- **`crates/tunnel-types`:** `settings_file.rs` reads `tunnel.conf`, which
+  counts only when it and its directories are root's alone (`trusted_file.rs`).
+  It chooses the engine and the rekey policy of an attempt, and says what to
+  change to leave openconnect.
+- **`apps/gpservice`:** `native.rs` (new) runs a `Tunnel` of gpst. `vpn_task.rs`
+  chooses the engine once per attempt, logs it and keeps it through the
+  reconnects. The states name the engine that runs, the one to change to, and
+  why `native` cannot serve a gateway. `dbus/v6.rs` has the property `Features`,
+  with `tunnelEngine`.
+- **`apps/gpclient`:** `--engine`, in `connect/native.rs` (new), and the tunnel
+  of either engine, in `tunnel.rs` (new). A tunnel that never came up is an
+  error with the reason, on either engine, and its session is logged out, also
+  after a refused certificate. A gateway that `native` cannot serve is one of
+  these.
+- **`crates/openconnect`:** `vpnc_script` and `csd_wrapper`, the lookup and the
+  check of both programs, for either engine.
+- **`crates/gpapi/src/clap/mod.rs`:** the suggestion of `--ignore-tls-errors` or
+  `--fix-openssl` does not repeat the command line, which can hold a password or
+  a PIN.
+- **Workspace:** depends on gp-protocol `=1.8.0`, by git rev through
+  `[patch.crates-io]` until it is on crates.io. The wire protocol stays 6.
+  `scripts/release-sources.sh` (new) refuses a release tag with a crate from
+  git.
+
+## 2026-12-23 - Connections through a proxy (#86)
+
+An HTTP or SOCKS5 proxy of the app, of `tunnel.conf` or of
+`gpclient connect --proxy` carries the sign-in, the session extension, the
+logout and the tunnel. Only `native` can use one, so an attempt that would run
+on openconnect is refused, and nothing goes past the proxy:
+
+- **`crates/tunnel-types`:** `proxy.rs`, the one parser of a proxy's URL, and
+  `proxy_credentials.rs`, the reader of the files with a login.
+  `settings_file.rs` chooses the proxy of an attempt. No error and no `Debug`
+  shows a login.
+- **`crates/gpst-core`, `crates/gpst`:** the handshakes of HTTP CONNECT and
+  SOCKS5 on every connection. ESP is off with a proxy.
+- **`crates/gpapi`:** every client of `gp_params.rs` goes through the proxy,
+  which looks the names up, so there is no lookup of the gateway and no internal
+  host detection here. `error/proxy.rs` (new) names what a proxy refused.
+  reqwest has its `socks` feature, with which a SOCKS proxy in the environment
+  works for the sign-in too.
+- **`apps/gpservice`:** the proxy of a request or of the file, in `proxy.rs`
+  (new), also for the reachability probe before a reconnect. No route is pinned
+  for a proxy on this machine. `Features` has `proxy`.
+- **`apps/gpclient`, `apps/gpauth`:** `--proxy` and `--proxy-credentials`.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

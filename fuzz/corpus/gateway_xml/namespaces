@@ -1,0 +1,1 @@
+<response status="success" xmlns:n0="urn:0" xmlns:n1="urn:1" xmlns:n2="urn:2" xmlns:n3="urn:3" xmlns:n4="urn:4" xmlns:n5="urn:5" xmlns:n6="urn:6" xmlns:n7="urn:7" xmlns:n8="urn:8" xmlns:n9="urn:9" xmlns:n10="urn:10" xmlns:n11="urn:11"><n1:ip-address n2:a="1">10.0.0.2</n1:ip-address><access-routes xmlns="urn:d"><member xmlns="">10.0.0.0/8</member></access-routes></response>

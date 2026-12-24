@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use gp_protocol::{
   AuthCredential, AuthPrompt, AuthStep, ConnectAuthRequest, ConnectedInfo, DisconnectReason, Extension, Failure,
   FailureKind, Gateway, GatewayTry, PromptAnswer, SavedSignIn, Secret, ServiceState, SessionInfo, SignInUse,
-  SkipReason, SkippedGateway, TunnelConfiguration, TunnelStatistics, TunnelTransport, VpnState,
+  SkipReason, SkippedGateway, TunnelConfiguration, TunnelEngine, TunnelStatistics, TunnelTransport, VpnState,
 };
 use log::{info, warn};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -117,6 +117,9 @@ pub(crate) enum TunnelEvent {
 pub(crate) struct TunnelUp {
   pub tunnel: TunnelConfiguration,
   pub transport: TunnelTransport,
+  pub engine: TunnelEngine,
+  /// See [`ConnectedInfo::advised_engine`].
+  pub advised_engine: Option<TunnelEngine>,
   pub session: Option<SessionInfo>,
 }
 
@@ -1015,6 +1018,7 @@ where
       Early::Failed(failure) => {
         attempt.clear_run();
         let failed = signed.gateway.clone();
+        let unsupported = failure.unsupported.clone();
         let next = tokio::select! {
           biased;
           () = attempt.token.cancelled() => return attempt.ended_by(),
@@ -1028,6 +1032,7 @@ where
         skipped.push(SkippedGateway {
           gateway: failed,
           reason: SkipReason::TunnelFailed,
+          unsupported,
         });
       }
     }
@@ -1102,6 +1107,8 @@ where
       transport: up.transport,
       skipped,
       sign_in: if issued { SignInUse::Issued } else { sign_in },
+      engine: Some(up.engine),
+      advised_engine: up.advised_engine,
     },
     session: auth.up(&session, up.session),
     extension: Extension::None,
@@ -1129,6 +1136,8 @@ where
           reconnecting = false;
           shown.info.tunnel = up.tunnel;
           shown.info.transport = up.transport;
+          shown.info.engine = Some(up.engine);
+          shown.info.advised_engine = up.advised_engine;
           shown.session = auth.up(&session, up.session).or(shown.session.take());
           attempt.set(shown.connected());
         }
@@ -1208,16 +1217,50 @@ pub(crate) mod fake {
   //! An [`AuthFlow`] and a [`Tunnel`] a test drives step by step.
 
   use std::collections::HashSet;
+  use std::fs::{self, Permissions};
+  use std::os::unix::fs::PermissionsExt;
 
   use gp_protocol::{
     ClientCertificate, ClientOs, ClientProfile, GatewayMode, IpPreference, SsoMode, Target, TunnelOptions,
   };
+  use tempfile::TempDir;
   use tokio::sync::Mutex as AsyncMutex;
+  use tunnel_types::settings_file::Anchor;
 
   use super::*;
 
   pub(crate) const SAML_SENTINEL: &str = "SAMLRequest-SENTINEL-0451";
   pub(crate) const SECRET_SENTINELS: &[&str] = &["cookie-ABCDEF", "hunter2-pw", "S3cr3t-PIN-4711"];
+
+  /// Where a machine without a `tunnel.conf` has none.
+  pub(crate) fn no_settings() -> Anchor {
+    Anchor {
+      root: "/nonexistent".into(),
+      owner: 0,
+    }
+  }
+
+  /// A machine with `text` as its `tunnel.conf`, which has `mode`.
+  pub(crate) fn settings_file(text: &str, mode: u32) -> (TempDir, Anchor) {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("etc/gpservice");
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("tunnel.conf");
+    fs::write(&file, text).unwrap();
+    for (path, mode) in [
+      (root.path().to_path_buf(), 0o755),
+      (root.path().join("etc"), 0o755),
+      (directory, 0o755),
+      (file, mode),
+    ] {
+      fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+    let anchor = Anchor {
+      root: root.path().into(),
+      owner: uzers::get_effective_uid(),
+    };
+    (root, anchor)
+  }
 
   /// What the fake sign-in does next.
   #[derive(Debug, Clone)]
@@ -1544,6 +1587,8 @@ pub(crate) mod fake {
         truncated: false,
       },
       transport: TunnelTransport::Esp,
+      engine: TunnelEngine::Native,
+      advised_engine: None,
       session: Some(SessionInfo {
         expires_at: Some(UP_EXPIRES_AT),
         ..session(0)
@@ -1569,6 +1614,7 @@ pub(crate) mod fake {
           client_version: None,
         },
         sso: SsoMode::Embedded,
+        proxy: None,
       },
       credential: AuthCredential::Password {
         username: "alice".to_string(),
@@ -1589,6 +1635,8 @@ pub(crate) mod fake {
         hip: false,
         gateway_ip: IpPreference::Auto,
         auto_extend_session: false,
+        engine: None,
+        rekey: None,
       },
     }
   }
@@ -2442,7 +2490,20 @@ mod tests {
           }
         }
         10 => {
-          rig.tunnel(up(if random.below(2) == 0 { "tun0" } else { "tun1" }));
+          let event = up(if random.below(2) == 0 { "tun0" } else { "tun1" });
+          let TunnelEvent::Up(mut up) = event else {
+            unreachable!();
+          };
+          if random.below(2) == 0 {
+            up.engine = TunnelEngine::Openconnect;
+            up.advised_engine = Some(TunnelEngine::Native);
+          }
+          let engines = (Some(up.engine), up.advised_engine);
+          rig.tunnel(TunnelEvent::Up(up));
+          settle().await;
+          if let VpnState::Connected { info } = rig.machine.current().state {
+            assert_eq!((info.engine, info.advised_engine), engines, "seed {seed}");
+          }
         }
         11 => {
           rig.tunnel(TunnelEvent::Reconnecting {
@@ -2544,6 +2605,12 @@ mod tests {
       let json = serde_json::to_string(state).unwrap();
       for sentinel in SECRET_SENTINELS.iter().chain([&SAML_SENTINEL]) {
         assert!(!json.contains(sentinel), "seed {seed}: {json}");
+      }
+    }
+    // Every state with a tunnel names its engine.
+    for state in &history {
+      if let VpnState::Connected { info } | VpnState::Reconnecting { info, .. } = &state.state {
+        assert!(info.engine.is_some(), "seed {seed}: {state:?}");
       }
     }
     // 6. Connected is sent again only with a changed info.

@@ -6,13 +6,15 @@
 use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use gp_protocol::{ClientCertificate, Secret};
+use gpapi::error::{TokenError, TokenErrorKind};
 use gpapi::gp_params::GpParamsBuilder;
 use gpapi::utils::request::ClientCertificateData;
 
 use crate::guard::{Credential, sealed};
+use crate::vpn_task::Link;
 
 pub(crate) enum ClientIdentity {
   Pkcs11 {
@@ -117,6 +119,75 @@ impl ClientIdentity {
   }
 }
 
+/// How the smart card refused the PIN of an attempt, once it has. All that
+/// would give the card that PIN again shares it, since a card locks after a
+/// few wrong ones: the tunnel and its rebuilds, the logout and the extension.
+#[derive(Clone, Default)]
+pub(crate) struct RefusedPin(Arc<Mutex<Refusal>>);
+
+#[derive(Default)]
+struct Refusal {
+  known: Option<TokenError>,
+  /// The connection of the tunnel, which can meet it and go on.
+  link: Option<Weak<dyn Link>>,
+}
+
+impl RefusedPin {
+  pub(crate) fn get(&self) -> Option<TokenErrorKind> {
+    let refusal = self.refusal();
+    if let Some(known) = &refusal.known {
+      return Some(known.kind);
+    }
+    let link = refusal.link.as_ref().and_then(Weak::upgrade);
+    drop(refusal);
+    let met = link?.refused_pin()?;
+    let mut refusal = self.refusal();
+    let known = refusal
+      .known
+      .get_or_insert_with(|| TokenError::new(met, "refused before"));
+    Some(known.kind)
+  }
+
+  /// From now on `link` is the tunnel's connection. It hears of a refusal
+  /// that something else met, as its own reconnects use the PIN too.
+  pub(crate) fn follow(&self, link: &Arc<dyn Link>) {
+    let known = {
+      let mut refusal = self.refusal();
+      refusal.link = Some(Arc::downgrade(link));
+      refusal.known.clone()
+    };
+    if let Some(known) = known {
+      link.refuse_pin(&known);
+    }
+  }
+
+  /// Keeps it when `error` is the card's refusal.
+  pub(crate) fn note(&self, error: &anyhow::Error) {
+    let Some(error) = TokenError::from_error(error).filter(|error| error.kind.is_pin()) else {
+      return;
+    };
+    let link = {
+      let mut refusal = self.refusal();
+      refusal.known.get_or_insert_with(|| error.clone());
+      refusal.link.clone()
+    };
+    if let Some(link) = link.and_then(|link| link.upgrade()) {
+      link.refuse_pin(error);
+    }
+  }
+
+  fn refusal(&self) -> MutexGuard<'_, Refusal> {
+    self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+}
+
+impl fmt::Debug for RefusedPin {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let known = self.refusal().known.as_ref().map(|error| error.kind);
+    f.debug_tuple("RefusedPin").field(&known).finish()
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use std::fs::File;
@@ -125,6 +196,7 @@ mod tests {
   use gp_protocol::SecretBytes;
 
   use super::*;
+  use crate::vpn_task::openconnect_fake::FakeLink;
 
   #[test]
   fn certificate_bytes_are_sealed_in_memory_for_openconnect() {
@@ -176,5 +248,46 @@ mod tests {
     })
     .unwrap();
     assert_eq!(without.certificate_arg(), "pkcs11:id=%01");
+  }
+
+  #[test]
+  fn a_refused_pin_is_kept_for_all_that_share_it() {
+    let refused = |kind| anyhow::Error::new(TokenError::new(kind, "C_Login failed")).context("the login failed");
+    let pin = RefusedPin::default();
+    for other in [
+      refused(TokenErrorKind::TokenRemoved),
+      refused(TokenErrorKind::TokenError),
+      anyhow::anyhow!("Gateway login error"),
+    ] {
+      pin.note(&other);
+      assert_eq!(pin.get(), None, "{other:?}");
+    }
+    pin.clone().note(&refused(TokenErrorKind::PinLocked));
+    assert_eq!(pin.get(), Some(TokenErrorKind::PinLocked));
+
+    let pin = RefusedPin::default();
+    let followed = |pin: &RefusedPin| {
+      let link = Arc::new(FakeLink::default());
+      pin.follow(&(Arc::clone(&link) as _));
+      link
+    };
+    let met = followed(&pin);
+    assert_eq!(pin.get(), None);
+    *met.refused_pin.lock().unwrap() = Some(TokenErrorKind::PinIncorrect);
+    assert_eq!(pin.get(), Some(TokenErrorKind::PinIncorrect));
+    let next = followed(&pin);
+    assert_eq!(
+      pin.get(),
+      Some(TokenErrorKind::PinIncorrect),
+      "the next connection forgot it"
+    );
+    assert_eq!(next.refused_pin(), pin.get(), "the next connection does not know");
+
+    let pin = RefusedPin::default();
+    let link = followed(&pin);
+    pin.note(&refused(TokenErrorKind::TokenRemoved));
+    assert_eq!(link.refused_pin(), None);
+    pin.note(&refused(TokenErrorKind::PinLocked));
+    assert_eq!(link.refused_pin(), Some(TokenErrorKind::PinLocked));
   }
 }

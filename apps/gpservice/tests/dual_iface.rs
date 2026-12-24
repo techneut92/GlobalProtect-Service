@@ -14,6 +14,8 @@ use gp_protocol::{
   AuthCredential, ClientOs, ClientProfile, ConnectAuthRequest, DisconnectReason, FailureKind, GatewayMode,
   IpPreference, Secret, ServiceState, SsoMode, Target, TunnelOptions, VpnState,
 };
+use serde_json::Value;
+use zbus::OwnedVariant;
 
 fn closed_port() -> String {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -34,6 +36,7 @@ fn v6_request(server: &str) -> String {
         client_version: None,
       },
       sso: SsoMode::Embedded,
+      proxy: None,
     },
     credential: AuthCredential::Password {
       username: "alice".to_string(),
@@ -54,6 +57,8 @@ fn v6_request(server: &str) -> String {
       hip: false,
       gateway_ip: IpPreference::Auto,
       auto_extend_session: false,
+      engine: None,
+      rekey: None,
     },
   })
   .unwrap()
@@ -125,6 +130,60 @@ fn failed(state: &ServiceState) -> Option<FailureKind> {
     } => Some(failure.kind.clone()),
     _ => None,
   }
+}
+
+async fn property<T: TryFrom<OwnedVariant, Error: std::fmt::Debug>>(conn: &zbus::Connection, name: &str) -> T {
+  let reply = call(conn, "org.freedesktop.DBus.Properties", "Get", &(V6, name))
+    .await
+    .unwrap();
+  let value: OwnedVariant = reply.body().deserialize().unwrap();
+  value.try_into().unwrap()
+}
+
+#[test]
+fn the_features_are_read_without_starting_anything() {
+  runtime().block_on(async {
+    let bus = PrivateBus::start();
+    let service = Service::start(&bus, true).await;
+    let gui = bus.connect().await;
+    let mut stream = signals(&gui, V6, "StateChanged").await;
+    let features: Vec<String> = property(&gui, "Features").await;
+    assert_eq!(features, ["tunnelEngine", "proxy"]);
+    let state = call(&gui, V6, "State", &()).await.unwrap();
+    let state: String = state.body().deserialize().unwrap();
+    let state: ServiceState = serde_json::from_str(&state).unwrap();
+    assert_eq!(state.attempt, 0);
+
+    // The first signal is the one of the first attempt.
+    call(&gui, V6, "ConnectAuth", &(v6_request(&closed_port()),))
+      .await
+      .unwrap();
+    let seen = receive(&mut stream, &service, |_| true).await;
+    assert!(
+      seen[0].contains("\"attempt\":1") && seen[0].contains("authenticating"),
+      "{seen:?}"
+    );
+  });
+}
+
+/// The request that gp-protocol 1.7.0 wrote, without what this machine does
+/// not have. The attempt gets as far as the closed port.
+#[test]
+fn a_request_of_a_1_7_client_starts_an_attempt() {
+  runtime().block_on(async {
+    let bus = PrivateBus::start();
+    let service = Service::start(&bus, true).await;
+    let gui = bus.connect().await;
+    let mut stream = signals(&gui, V6, "StateChanged").await;
+    let mut request = common::request_of_1_7_0();
+    request["target"]["server"] = closed_port().into();
+    request["target"]["clientCertificate"] = Value::Null;
+    request["tunnel"]["vpncScript"] = Value::Null;
+    call(&gui, V6, "ConnectAuth", &(request.to_string(),)).await.unwrap();
+    let seen = receive(&mut stream, &service, |json| json.contains("\"disconnected\"")).await;
+    let last: ServiceState = serde_json::from_str(seen.last().unwrap()).unwrap();
+    assert_eq!(failed(&last), Some(FailureKind::Network), "{seen:?}");
+  });
 }
 
 #[test]

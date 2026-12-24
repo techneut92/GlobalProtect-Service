@@ -10,9 +10,11 @@ pub mod session;
 pub mod utils;
 
 #[cfg(test)]
+mod proxy_tests;
+#[cfg(test)]
 mod test_support;
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 #[cfg(feature = "logger")]

@@ -68,6 +68,10 @@ typedef struct vpn_options {
 	/* The address family tried first for the gateway: 4 or 6, or 0 for
 	 * the system's order. */
 	const int gateway_ip_family;
+
+	/* The HIP check interval in seconds, or 0 for openconnect's own (for
+	 * tests). */
+	const int hip_interval;
 } vpn_options;
 
 /* vpn_connect() result: the server certificate failed verification before

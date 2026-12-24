@@ -16,8 +16,13 @@ mod shutdown_signal;
 use log::warn;
 pub use shutdown_signal::shutdown_signal;
 
-use reqwest::{Response, StatusCode, Url};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use thiserror::Error;
+
+use crate::{
+  error::{ProxyError, request_error},
+  gp_params::GpParams,
+};
 
 /// Normalize the server URL to the format `https://<host>:<port>`
 pub fn normalize_server(server: &str) -> anyhow::Result<String> {
@@ -42,6 +47,22 @@ pub fn normalize_server(server: &str) -> anyhow::Result<String> {
 
 pub fn remove_url_scheme(s: &str) -> String {
   s.replace("http://", "").replace("https://", "")
+}
+
+/// The answer to `request` of the client of `gp_params`, for `server` (host,
+/// and port when not 443).
+pub(crate) async fn send(request: RequestBuilder, server: &str, gp_params: &GpParams) -> anyhow::Result<Response> {
+  let answer = request
+    .send()
+    .await
+    .map_err(|err| request_error(server, err, gp_params))?;
+  match gp_params
+    .proxy()
+    .and_then(|proxy| ProxyError::of_answer(proxy, &answer))
+  {
+    Some(refused) => Err(refused.into()),
+    None => Ok(answer),
+  }
 }
 
 #[derive(Error, Debug)]

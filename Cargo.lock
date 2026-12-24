@@ -13,6 +13,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures 0.3.2",
+ "zeroize",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "ctutils",
+ "ghash",
+ "zeroize",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -158,7 +185,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "common",
@@ -215,6 +242,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -380,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "1.7.1"
+version = "1.8.0"
 
 [[package]]
 name = "compile-time"
@@ -405,6 +433,12 @@ dependencies = [
  "syn 3.0.10",
  "time",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "convert_case"
@@ -436,6 +470,12 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -551,6 +591,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -595,6 +644,19 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.7",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer 0.12.2",
+ "const-oid",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -902,10 +964,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "gp-protocol"
-version = "1.7.0"
+name = "ghash"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd5f095fa65f1825e7a4cf5f43338932037c3cc03164967c975442b8fc019626"
+checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
+dependencies = [
+ "polyval",
+ "zeroize",
+]
+
+[[package]]
+name = "gp-protocol"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31ea8ff25cbe1a0a8e48818fd0f251d541881d20f7947d727a6ee2932cf77aea"
 dependencies = [
  "base64",
  "jiff",
@@ -914,8 +986,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gp-testgw"
+version = "1.8.0"
+dependencies = [
+ "gpapi",
+ "libc",
+ "openssl",
+ "tunnel-types",
+]
+
+[[package]]
 name = "gpapi"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -939,6 +1021,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-native-certs",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -947,6 +1030,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tunnel-types",
  "url",
  "urlencoding",
  "uuid",
@@ -958,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "gpauth"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "auth",
@@ -971,11 +1055,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tunnel-types",
+ "uzers",
 ]
 
 [[package]]
 name = "gpclient"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -983,12 +1069,16 @@ dependencies = [
  "common",
  "compile-time",
  "env_logger",
+ "gp-testgw",
  "gpapi",
+ "gpst",
  "inquire",
  "jiff",
+ "libc",
  "log",
  "netdev",
  "openconnect",
+ "openssl",
  "reqwest",
  "serde",
  "serde_json",
@@ -996,34 +1086,84 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tunnel-types",
+ "uzers",
  "whoami",
  "xmltree",
 ]
 
 [[package]]
 name = "gpservice"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "clap",
  "common",
+ "cryptoki",
  "env_logger",
  "futures",
  "gp-protocol",
+ "gp-testgw",
  "gpapi",
+ "gpst",
  "libc",
  "log",
  "openconnect",
+ "openssl",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tunnel-types",
  "urlencoding",
  "uzers",
  "zbus",
  "zbus_polkit",
+]
+
+[[package]]
+name = "gpst"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.4",
+ "gp-testgw",
+ "gpapi",
+ "gpst",
+ "gpst-core",
+ "libc",
+ "log",
+ "openssl",
+ "rustls",
+ "rustls-native-certs",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tunnel-types",
+ "uzers",
+ "zeroize",
+]
+
+[[package]]
+name = "gpst-core"
+version = "1.8.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "base64",
+ "gp-testgw",
+ "hmac",
+ "httparse",
+ "libc",
+ "md-5",
+ "sha1",
+ "sha2 0.11.3",
+ "tunnel-types",
+ "xml",
+ "zeroize",
 ]
 
 [[package]]
@@ -1062,6 +1202,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "http"
@@ -1612,6 +1761,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "md5"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1996,16 +2155,18 @@ dependencies = [
 
 [[package]]
 name = "openconnect"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "autotools",
  "cc",
  "fs_extra",
+ "gp-testgw",
  "is_executable",
  "libc",
  "log",
  "pkg-config",
  "tempfile",
+ "tunnel-types",
  "uzers",
 ]
 
@@ -2149,6 +2310,18 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.2",
  "universal-hash",
+]
+
+[[package]]
+name = "polyval"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
+dependencies = [
+ "cpubits",
+ "cpufeatures 0.3.2",
+ "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -2599,6 +2772,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2612,7 +2796,18 @@ checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
- "digest",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2624,7 +2819,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "hex",
- "sha2",
+ "sha2 0.10.9",
  "tokio",
 ]
 
@@ -3084,6 +3279,33 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tunnel-compare"
+version = "1.8.0"
+dependencies = [
+ "cc",
+ "gp-testgw",
+ "gpapi",
+ "gpst",
+ "gpst-core",
+ "libc",
+ "log",
+ "openconnect",
+ "openssl",
+ "regex",
+ "tempfile",
+ "tunnel-types",
+]
+
+[[package]]
+name = "tunnel-types"
+version = "1.8.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "zeroize",
+]
 
 [[package]]
 name = "typenum"

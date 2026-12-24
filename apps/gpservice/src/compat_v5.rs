@@ -2,7 +2,7 @@
 //! state as the v5 state GUI 1.6.1 shows, and gpapi's domain types to and
 //! from `gp_protocol::v5`.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use gp_protocol::v5;
 use gp_protocol::{
@@ -13,7 +13,7 @@ use gp_protocol::{
 use gpapi::gp_params::ClientOs;
 
 use crate::attempt::AttemptFlags;
-use crate::guard::{Credential, Vetted};
+use crate::guard::{self, Credential, Vetted};
 use crate::vpn_task::TunnelSpec;
 
 /// What openconnect starts from for a v5 `Connect`: the caller's cookie and
@@ -125,6 +125,7 @@ pub fn request(
         client_version: args.client_version(),
       },
       sso: SsoMode::Embedded,
+      proxy: None,
     },
     credential,
     gateway: GatewayMode::Ask,
@@ -142,6 +143,8 @@ pub fn request(
       hip: args.hip(),
       gateway_ip: IpPreference::Auto,
       auto_extend_session: false,
+      engine: None,
+      rekey: None,
     },
   };
   Ok((converted, AttemptFlags { v5: true }))
@@ -202,28 +205,8 @@ pub(crate) fn split_pin(uri: &str) -> (String, Option<Secret>) {
 }
 
 /// The checked copy of a caller file, if it fits a v6 request.
-fn contents(fd: &OwnedFd) -> Option<SecretBytes> {
-  let mut bytes = vec![0u8; SecretBytes::MAX_LEN + 1];
-  let mut total = 0;
-  while total < bytes.len() {
-    // SAFETY: reads into the unfilled rest of a buffer of the length passed.
-    let read = unsafe {
-      libc::pread(
-        fd.as_raw_fd(),
-        bytes[total..].as_mut_ptr().cast(),
-        bytes.len() - total,
-        total as libc::off_t,
-      )
-    };
-    match usize::try_from(read) {
-      Ok(0) => break,
-      Ok(read) => total += read,
-      Err(_) if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-      Err(_) => return None,
-    }
-  }
-  bytes.truncate(total);
-  SecretBytes::new(bytes).ok()
+fn contents(copy: &OwnedFd) -> Option<SecretBytes> {
+  SecretBytes::new(guard::contents(copy).ok()?).ok()
 }
 
 /// The state as GUI 1.6.1 reads it. Pure: the same state always gives the
@@ -307,7 +290,7 @@ pub(crate) mod tests {
 
   use gp_protocol::{
     AuthStep, Extension, SessionInfo, SessionWarning, SignInUse, SkipReason, SkippedGateway, TunnelAddress,
-    TunnelConfiguration, TunnelTransport,
+    TunnelConfiguration, TunnelEngine, TunnelTransport,
   };
 
   use super::*;
@@ -359,8 +342,11 @@ pub(crate) mod tests {
       skipped: vec![SkippedGateway {
         gateway: wire(1),
         reason: SkipReason::Unreachable,
+        unsupported: Some("no cipher suite in common".to_string()),
       }],
       sign_in: SignInUse::Interactive,
+      engine: Some(TunnelEngine::Openconnect),
+      advised_engine: Some(TunnelEngine::Native),
     }
   }
 
@@ -531,6 +517,7 @@ pub(crate) mod tests {
         assert_eq!(converted.tunnel.reconnect_timeout_secs, 120);
         assert!(converted.tunnel.no_dtls && converted.tunnel.hip);
         assert_eq!(converted.tunnel.dns_domains, ["corp.example.com"]);
+        assert_eq!((converted.tunnel.engine, converted.tunnel.rekey), (None, None));
         assert_eq!(
           converted.tunnel.vpnc_script.as_deref(),
           Some("/usr/libexec/vpnc-script")
@@ -639,6 +626,7 @@ pub(crate) mod tests {
     assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip && !spec.no_xmlpost);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 0);
+    assert_eq!(spec.requested, Default::default(), "protocol 5 has no engine");
     assert_eq!(spec.host_id, None, "the cookie comes from a sign-in elsewhere");
     assert_eq!(spec.peer_cert_pin, None);
     assert_eq!(spec.portal, Default::default(), "the service does not extend it");

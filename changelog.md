@@ -1,14 +1,108 @@
 # Changelog
 
-## [Unreleased]
+## [1.8.0] - 2026-12-24
+
+### Added
+
+- **A tunnel engine of its own, `native`,** beside openconnect. `engine` in
+  `/etc/gpservice/tunnel.conf` chooses between them. The README describes the
+  file under "Tunnel engine". On a real gateway it has carried sessions of up to
+  12 hours, with a smart card. Network load balancing (NLB) and a proxy have
+  been tried only against a gateway built for tests.
+- **`gpclient connect --engine`** chooses the engine for the command line's
+  tunnel, on Linux. Without the option `gpclient connect` follows
+  `/etc/gpservice/tunnel.conf`, as the service does, or else uses the default.
+  If `native` cannot serve a gateway, the command fails and says why.
+- **`native` keeps the tunnel's keys as long as ESP works,** and fetches new ones
+  only once ESP was lost and the tunnel has run over HTTPS for two minutes. The
+  openconnect engine always renews them at the gateway's interval, and at one
+  gateway ESP then stopped about six hours after the login. `rekey` in
+  `/etc/gpservice/tunnel.conf` has other policies: a gateway that ends the
+  session at its interval needs `rekey = gateway`.
+- **An identity can choose the engine and when `native` renews the keys,** in a
+  GP Client that has these settings. They go before the file, but not before
+  its `native = off`. The app can show which engine a connection runs on, and
+  why `native` cannot serve a gateway, also one that automatic mode skipped.
+- **More smart cards can sign in to the portal and gateway:** those with an
+  ECDSA key (P-256, P-384 or P-521) or an Ed25519 key, with a key that asks for
+  the PIN at every signature (PIV slot 9c), without RSA-PSS (over TLS 1.2), and
+  tokens that need no PIN, also when one is given.
+- **The certificates of the issuing CAs are sent along** with that of a smart
+  card, from the card and from the system, for a gateway that knows only the
+  root.
+- **Client certificate files with a key in the older PEM forms**
+  (`BEGIN RSA PRIVATE KEY` and `BEGIN EC PRIVATE KEY`) work, encrypted or not,
+  and the certificates in the file can be in any order.
+- **`gpauth --proxy http://host:port`,** or `socks5://host:port`, asks the portal
+  for the sign-in page through a proxy. A user name and password for it go into
+  a file that `--proxy-credentials` names. The browser follows its own proxy
+  settings.
+- **The VPN can go through an HTTP or SOCKS5 proxy,** the sign-in as well as the
+  tunnel, on Linux with the `native` engine. Set it in a GP Client that has the
+  setting, with `gpclient connect --proxy http://host:port` or
+  `socks5://host:port`, or for the whole machine with `proxy` in
+  `/etc/gpservice/tunnel.conf`. If the proxy asks for a user name and password,
+  they go into the app, into the file that `--proxy-credentials` names, or into
+  `/etc/gpservice/proxy-credentials`. With the openconnect engine such a
+  connection is refused, with what to change. The README has a section about it.
 
 ### Changed
 
+- **The `native` tunnel engine is the default on Linux,** for the service and
+  for `gpclient connect`. To go back to openconnect, choose it in the app, or use
+  `gpclient connect --engine openconnect`. If the app makes no choice, set
+  `engine = openconnect` in `/etc/gpservice/tunnel.conf`, and add the gateway to
+  the `gateways` line if the file has one. There is no automatic switch.
+- **The private key of a smart card is found by its certificate** when the URI
+  gives a label that only the certificate has. With several keys on the card
+  the one of the certificate is used, not the first.
 - **The repository is now `techneut92/GlobalProtect-Service`.** The packages'
   homepage, the download links and the build instructions use the new name.
   GitHub redirects the old one, and the package is still called
   `globalprotect-openconnect-dw`. The README and the package descriptions
   are updated to match.
+
+### Deprecated
+
+- **The openconnect tunnel engine will be removed soon** on Linux. A connection
+  that still runs on it logs a warning that says how to change to `native`, and
+  a newer GP Client can show that advice too. If `native` does not work with a
+  gateway, please
+  [report it](https://github.com/techneut92/GlobalProtect-Service/issues).
+
+### Fixed
+
+- **With several smart cards in the readers, the PIN could go to the wrong
+  one,** which locks after a few tries. The `manufacturer`, `model` and `serial`
+  in a `pkcs11:` URI now choose the card, as `token` did, and of several that
+  fit it is the one that shows the certificate.
+- **A smart card that was taken out and put back** between the requests of a HIP
+  report no longer makes the rest of the report fail.
+- **The sign-in failed in a shell whose `ALL_PROXY` or `HTTPS_PROXY` names a
+  SOCKS proxy.** It now goes through that proxy. The tunnel itself does not, as
+  with an HTTP proxy in these variables: `gpclient connect --proxy` is for both.
+- **`gpclient connect --ignore-tls-errors` could not extend a session** at a
+  gateway whose certificate is not trusted. The second request of the extension
+  did not know the option.
+- **`gpclient connect` ended without an error when the tunnel never came up,**
+  so a script or a systemd unit took it for a connection, and the session stayed
+  open on the gateway. It now fails with the reason, and logs out. With
+  `--cookie-cache` it first signs in anew, as it does when the gateway refuses
+  the saved cookie, but not when the fault is on this machine, such as a script
+  that cannot start. A tunnel that was up and ends, or that you stop with
+  Ctrl-C, is no error, as before.
+- **A lock file that `gpclient connect` could not remove** made it end with an
+  error, and with `--cookie-cache` sign in again after Ctrl-C. Now it only logs
+  a warning, and it leaves the lock file of another `gpclient` alone.
+- **A vpnc-script of your own gets the WINS servers** of the gateway, in
+  `INTERNAL_IP4_NBNS`, on the `native` engine. With openconnect it gets only
+  entries of `0.0.0.0`.
+- **An error about a damaged key file could quote a line of the key.** It no
+  longer does.
+- **After a refused server certificate `gpclient` and `gpauth` printed their
+  whole command line,** with the value of `--key-password` and the PIN in a
+  `pkcs11:` URI, and also when they suggested `--fix-openssl`. They now print
+  only the option to add.
 
 ## [1.7.1] - 2026-12-22
 

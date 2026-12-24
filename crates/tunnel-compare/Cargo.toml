@@ -1,0 +1,27 @@
+[package]
+name = "tunnel-compare"
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gp-testgw = { path = "../gp-testgw" }
+gpst = { path = "../gpst", features = ["testing"] }
+openconnect = { path = "../openconnect", features = ["testing"] }
+tunnel-types = { path = "../tunnel-types" }
+libc = "0.2"
+log.workspace = true
+regex.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+gpapi = { path = "../gpapi", features = ["test-support"] }
+gpst-core = { path = "../gpst-core" }
+openssl.workspace = true
+
+[build-dependencies]
+cc = "1"

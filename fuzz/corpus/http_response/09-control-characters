@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+X-Odd: ab
+Set-Cookie: a=b;
+	Path=/
+Content-Length: 2
+
+ok

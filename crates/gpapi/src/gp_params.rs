@@ -1,11 +1,14 @@
 use std::fmt;
 use std::time::Duration;
 
+use anyhow::anyhow;
 use common::constants::{GP_CLIENT_VERSION_LINUX, GP_CLIENT_VERSION_MACOS, GP_CLIENT_VERSION_WINDOWS, GP_USER_AGENT};
 use log::info;
 use reqwest::{Client, ClientBuilder};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tunnel_types::{Proxy, ProxyKind};
+use urlencoding::encode;
 
 use crate::portal::PreloginBrowserMode;
 use crate::utils::host_utils;
@@ -111,6 +114,9 @@ pub struct GpParams {
   /// process's user when unset.
   #[serde(skip)]
   pkcs11_user: Option<u32>,
+  /// Its password is never written to the wire.
+  #[serde(skip)]
+  proxy: Option<Proxy>,
   // Used for MFA
   input_str: Option<String>,
   otp: Option<String>,
@@ -136,6 +142,7 @@ impl fmt::Debug for GpParams {
       .field("key_password", &self.key_password.is_some())
       .field("certificate_data", &self.certificate_data)
       .field("pkcs11_user", &self.pkcs11_user)
+      .field("proxy", &self.proxy)
       .field("input_str", &self.input_str.is_some())
       .field("otp", &self.otp.is_some())
       .finish()
@@ -174,6 +181,10 @@ impl GpParams {
 
   pub(crate) fn has_client_identity(&self) -> bool {
     self.certificate.is_some() || self.certificate_data.is_some()
+  }
+
+  pub(crate) fn proxy(&self) -> Option<&Proxy> {
+    self.proxy.as_ref()
   }
 
   pub fn client_os(&self) -> &str {
@@ -274,6 +285,7 @@ pub struct GpParamsBuilder {
   key_password: Option<String>,
   certificate_data: Option<ClientCertificateData>,
   pkcs11_user: Option<u32>,
+  proxy: Option<Proxy>,
 }
 
 impl GpParamsBuilder {
@@ -296,6 +308,7 @@ impl GpParamsBuilder {
       key_password: Default::default(),
       certificate_data: Default::default(),
       pkcs11_user: Default::default(),
+      proxy: Default::default(),
     }
   }
 
@@ -379,6 +392,13 @@ impl GpParamsBuilder {
     self
   }
 
+  /// The proxy that every request goes through, in place of the one that the
+  /// environment names. It looks the names up as well.
+  pub fn proxy(&mut self, proxy: Option<Proxy>) -> &mut Self {
+    self.proxy = proxy;
+    self
+  }
+
   pub fn build(&self) -> GpParams {
     GpParams {
       is_gateway: self.is_gateway,
@@ -396,6 +416,7 @@ impl GpParamsBuilder {
       key_password: self.key_password.clone(),
       certificate_data: self.certificate_data.clone(),
       pkcs11_user: self.pkcs11_user,
+      proxy: self.proxy.clone(),
       input_str: Default::default(),
       otp: Default::default(),
     }
@@ -424,17 +445,39 @@ impl TryFrom<&GpParams> for Client {
 
 /// The settings every client shares, whatever TLS backend it gets. TLS info
 /// carries the certificate a gateway login was made over.
-fn client_builder(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> ClientBuilder {
-  Client::builder()
+fn client_builder(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<ClientBuilder> {
+  let builder = Client::builder()
     .connect_timeout(connect_timeout)
     .timeout(timeout)
     .tls_danger_accept_invalid_certs(value.ignore_tls_errors)
     .tls_info(true)
-    .user_agent(&value.user_agent)
+    .user_agent(&value.user_agent);
+  Ok(match &value.proxy {
+    Some(proxy) => builder.proxy(client_proxy(proxy)?),
+    None => builder,
+  })
+}
+
+/// `proxy` for reqwest, whose `Debug` shows the password: never print it.
+fn client_proxy(proxy: &Proxy) -> anyhow::Result<reqwest::Proxy> {
+  // With `socks5` the names would be looked up here.
+  let scheme = match proxy.kind() {
+    ProxyKind::Http => "http",
+    ProxyKind::Socks5 => "socks5h",
+  };
+  let address = proxy.address();
+  let client_proxy = reqwest::Proxy::all(format!("{scheme}://{address}"))
+    .map_err(|_| anyhow!("The proxy {address} has an address that cannot be used"))?;
+  Ok(match proxy.login() {
+    // reqwest puts them in the URL and encodes what does not belong there, but
+    // not a %, so that it would send a password with %41 in it as one with A.
+    Some(login) => client_proxy.basic_auth(&encode(login.username()), &encode(login.password())),
+    None => client_proxy,
+  })
 }
 
 fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) -> anyhow::Result<Client> {
-  let mut builder = client_builder(value, connect_timeout, timeout);
+  let mut builder = client_builder(value, connect_timeout, timeout)?;
 
   if let Some(data) = value.certificate_data.as_ref() {
     info!("Using client certificate authentication...");
@@ -468,9 +511,16 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
 
 #[cfg(test)]
 mod tests {
-  use std::{net::TcpListener, sync::Arc};
+  use std::{
+    iter,
+    net::{SocketAddr, TcpListener},
+    sync::Arc,
+  };
 
-  use reqwest::tls::TlsInfo;
+  use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    tls::TlsInfo,
+  };
   use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     sign::CertifiedKey,
@@ -478,8 +528,10 @@ mod tests {
 
   use super::*;
   use crate::{
-    test_support::{http_response, issue, serve_tls},
-    utils::pkcs11::build_client_config,
+    error::{ProxyError, ProxyErrorKind},
+    test_support::{http_response, serve_http, serve_tls},
+    testing::{ProxyDoes, TestProxy, issue},
+    utils::{pkcs11::build_client_config, send},
   };
 
   #[test]
@@ -505,6 +557,42 @@ mod tests {
     assert_eq!(ClientOs::Mac.default_client_version(), "6.3.3-915");
   }
 
+  /// Knows one name, which is on loopback, and asks nobody for another.
+  struct Knows(String);
+
+  impl Resolve for Knows {
+    fn resolve(&self, name: Name) -> Resolving {
+      let known = name.as_str().eq_ignore_ascii_case(&self.0);
+      let address = SocketAddr::from(([127, 0, 0, 1], 0));
+      Box::pin(async move {
+        match known {
+          true => Ok(Box::new(iter::once(address)) as Addrs),
+          false => Err("another name".into()),
+        }
+      })
+    }
+  }
+
+  /// A setting that reqwest cannot read would be left out without a word.
+  #[tokio::test]
+  async fn a_proxy_of_every_form_is_used() {
+    for host in ["proxy_1-A.gp-proxy.test.", "-", &"A.".repeat(127)] {
+      for (kind, scheme) in [(ProxyKind::Http, "http"), (ProxyKind::Socks5, "socks5")] {
+        let (server, _requests) = serve_http(vec![http_response("200 OK", "ok")]);
+        let address = server.strip_prefix("http://").unwrap().parse().unwrap();
+        let running = TestProxy::start(kind, None, address, ProxyDoes::Connects);
+        let port = running.setting(None).port();
+        let proxy = Proxy::parse(&format!("{scheme}://{host}:{port}")).unwrap();
+        let params = GpParams::builder().proxy(Some(proxy)).build();
+        let client = client_builder(&params, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+          .unwrap()
+          .dns_resolver(Knows(host.to_owned()));
+        client.build().unwrap().get(server).send().await.unwrap();
+        assert_eq!(running.asked().len(), 1, "{scheme} {host}");
+      }
+    }
+  }
+
   /// The smart-card and Windows signers hand reqwest a rustls configuration
   /// of their own; the certificate the server presented must still come back.
   #[tokio::test]
@@ -520,6 +608,7 @@ mod tests {
     let tls = build_client_config(Arc::new(certified), true).unwrap();
 
     let res = client_builder(&GpParams::builder().build(), CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+      .unwrap()
       .tls_backend_preconfigured(tls)
       .build()
       .unwrap()
@@ -559,5 +648,27 @@ mod tests {
     let limit = Duration::from_millis(200);
     let err = silent_server_gives("http://127.0.0.1:{port}/", Duration::from_secs(3600), limit).await;
     assert!(err.as_ref().is_some_and(reqwest::Error::is_timeout), "{err:?}");
+  }
+
+  /// The limit on a connection holds for the proxy's part of it.
+  #[tokio::test]
+  async fn a_proxy_that_gives_no_answer_times_out() {
+    for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+      let proxy = TestProxy::start(kind, None, ([127, 0, 0, 1], 1).into(), ProxyDoes::Waits);
+      let setting = proxy.setting(None);
+      let params = GpParams::builder().proxy(Some(setting.clone())).build();
+      let client = build_client(&params, Duration::from_millis(200), Duration::from_secs(3600)).unwrap();
+      let request = client.get("https://portal.gp-proxy.test/");
+      let answer = tokio::time::timeout(Duration::from_secs(10), send(request, "portal.gp-proxy.test", &params)).await;
+      let error = answer.expect("the limit").unwrap_err();
+      let failed = ProxyError {
+        proxy: setting.address(),
+        kind: ProxyErrorKind::Interrupted,
+      };
+      assert_eq!(ProxyError::from_error(&error), Some(&failed), "{error:#}");
+      let timed_out = error.chain().any(|cause| cause.to_string().contains("timed out"));
+      assert!(timed_out, "{error:#}");
+      assert_eq!(proxy.asked().len(), 1);
+    }
   }
 }

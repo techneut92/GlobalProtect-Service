@@ -1,0 +1,8 @@
+# Where the engine gives the script another variable than env/<document>.txt has. Written by hand, not captured.
+# design §5.3: the script gets the WINS servers, without 0.0.0.0.
+
+document 02-full-ipv4
+env INTERNAL_IP4_NBNS=10.0.0.60
+
+document 05-dns-limits
+env INTERNAL_IP4_NBNS=10.0.0.60 10.0.0.61 10.0.0.62

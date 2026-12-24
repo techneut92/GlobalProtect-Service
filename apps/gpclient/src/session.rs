@@ -1,6 +1,10 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+  sync::Arc,
+  time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use gpapi::{
+  error::TokenError,
   gateway::{SessionContext, SessionExtensionAuth, extend_session},
   gp_params::ClientOs,
   session::{SessionInfo, SessionRequestArgs, SessionWarning},
@@ -8,6 +12,8 @@ use gpapi::{
 use log::{info, warn};
 use openconnect::VpnSessionInfo;
 use tokio::{runtime::Handle, task::JoinHandle};
+
+use crate::tunnel::Tunnel;
 
 #[derive(Debug, PartialEq, Eq)]
 struct SessionWarningSchedule {
@@ -65,11 +71,12 @@ pub(crate) fn spawn_session_runtime_with_info(
   handle: &Handle,
   session_ctx: SessionContext,
   session_info: SessionInfo,
+  tunnel: Arc<Tunnel>,
 ) -> JoinHandle<()> {
-  handle.spawn(run_session_runtime(session_ctx, session_info))
+  handle.spawn(run_session_runtime(session_ctx, session_info, tunnel))
 }
 
-async fn run_session_runtime(session_ctx: SessionContext, mut session_info: SessionInfo) {
+async fn run_session_runtime(session_ctx: SessionContext, mut session_info: SessionInfo, tunnel: Arc<Tunnel>) {
   loop {
     let Some(schedule) = build_session_warning_schedule(&session_info) else {
       info!("No session warning schedule provided by the gateway");
@@ -86,7 +93,7 @@ async fn run_session_runtime(session_ctx: SessionContext, mut session_info: Sess
     }
 
     info!("Attempting to extend the session");
-    match extend_session(&session_ctx).await {
+    match extend(&session_ctx, &tunnel).await {
       Ok(()) => {
         let Some(next_session_info) = session_info.rescheduled_after_extension() else {
           info!("Session extended, but no lifetime is available to schedule another warning");
@@ -103,6 +110,17 @@ async fn run_session_runtime(session_ctx: SessionContext, mut session_info: Sess
       }
     }
   }
+}
+
+/// Extends the session, unless the smart card refused the PIN before: a card
+/// locks after a few wrong ones.
+pub(crate) async fn extend(session_ctx: &SessionContext, tunnel: &Tunnel) -> anyhow::Result<()> {
+  if let Some(kind) = tunnel.refused_pin() {
+    return Err(TokenError::new(kind, "refused before, so it is not tried again").into());
+  }
+  extend_session(session_ctx)
+    .await
+    .inspect_err(|err| tunnel.note_refused_pin(err))
 }
 
 fn build_session_warning_schedule(session_info: &SessionInfo) -> Option<SessionWarningSchedule> {

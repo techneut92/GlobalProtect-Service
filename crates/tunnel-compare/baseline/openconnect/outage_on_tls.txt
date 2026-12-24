@@ -1,0 +1,3 @@
+# Design §8.5, row outage_on_tls: openconnect through Vpn::connect with script_tun.
+# build: tree v1.5.0-32-g551bfb6a1338, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+outage_on_tls seed 7: gap_rtt 26.32 s, gap_up 18.03 s, first_answer 0.12 s, time_to_tls 18.00 s, time_back_to_esp -, lost 124 (0 outside the window), answers 650, rtt_p50 0.00 s, rtt_p99 19.77 s, switches 0, end running, load 3 connections 2 getconfig 2 hip checks 0 hip reports 1 logouts
