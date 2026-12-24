@@ -440,20 +440,24 @@ fn a_stop_before_the_tunnel_is_up_is_no_error() {
 
 /// Saves a sign-in at `gateway`, which `portal` led to, as the cookie cache
 /// below `root`. Gives the option that names it.
-async fn cached(root: &TempDir, portal: &str, gateway: &Gateway) -> String {
+fn saved(root: &TempDir, portal: &str, gateway: &str) -> String {
   let cache = root.path().join("cache/cookie.json");
-  let params = GpParams::builder().ignore_tls_errors(true).build();
   let stored = cookie_store::StoredCookie::new(
     portal.to_owned(),
     "jdoe".to_owned(),
-    params.host_id().to_owned(),
-    gateway.url(),
+    GpParams::builder().build().host_id().to_owned(),
+    gateway.to_owned(),
     AuthCookieCredential::new("jdoe", "user-auth", "prelogon-auth"),
   );
   cookie_store::save(&cache, &stored).unwrap();
-  // The gateway's answer to a prelogin comes first.
-  prelogin(&gateway.url(), &params).await.unwrap();
   format!("--cookie-cache={}", cache.display())
+}
+
+/// As [`saved`], at a gateway that gives its answer to a prelogin first.
+async fn cached(root: &TempDir, portal: &str, gateway: &Gateway) -> String {
+  let params = GpParams::builder().ignore_tls_errors(true).build();
+  prelogin(&gateway.url(), &params).await.unwrap();
+  saved(root, portal, &gateway.url())
 }
 
 /// The cached cookie signs in at a gateway that gives no tunnel for it. Its

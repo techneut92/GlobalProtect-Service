@@ -323,6 +323,36 @@ fn portal_config(gateway: &str) -> String {
   )
 }
 
+/// It asks its gateway before the portal, with the cookie.
+#[tokio::test]
+async fn a_cached_sign_in_goes_through_the_proxy() {
+  use tests::{answer, serve};
+  use tunnel_types::ProxyKind;
+
+  for from in [From::Option, From::File] {
+    let (address, _requests) = serve(vec![answer("512 Custom", "Invalid Credential")]);
+    let address = address.strip_prefix("http://").unwrap().parse().unwrap();
+    let proxy = TestProxy::start(ProxyKind::Http, None, address, ProxyDoes::Connects);
+    let url = proxy.setting(None).to_string();
+    let root = tempfile::tempdir().unwrap();
+    let cache = saved(&root, PORTAL, &format!("http://{GATEWAY}"));
+    let (args, settings) = match from {
+      From::Option => (vec![PORTAL, &cache, "--proxy", &url], None),
+      From::File => (vec![PORTAL, &cache], Some(format!("proxy = {url}\n"))),
+    };
+    connect(&args, settings.as_deref(), async |handler, _| {
+      handler.settle_proxy().unwrap();
+      let result = handler.try_cached_cookie(PORTAL).await;
+      let targets: Vec<_> = proxy.asked().into_iter().map(|asked| asked.target).collect();
+      assert_eq!(targets, [Some(GATEWAY.to_owned())], "{from:?}: {result:?}");
+      assert!(result.is_none(), "{from:?}: {result:?}");
+      let cache = handler.args.cookie_cache_path().unwrap();
+      assert!(!cache.exists(), "{from:?}: the gateway refused the cookie");
+    })
+    .await;
+  }
+}
+
 /// The proxy took the login for the portal, and refuses it for the gateway. The
 /// gateway's own sign-in would send it again. The control: a gateway that the
 /// proxy cannot reach still gets that sign-in.
