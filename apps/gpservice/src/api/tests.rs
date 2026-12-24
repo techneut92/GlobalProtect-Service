@@ -2,9 +2,12 @@
 //! transport: who may do what, and what each call answers.
 
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use futures::poll;
 use gp_protocol::{FailureKind, RejectedField, Secret, TunnelRekey};
 
 use super::*;
@@ -19,13 +22,22 @@ const OTHER_APP: &str = "2";
 /// The connection of `UID + 1`.
 const OTHERS_APP: &str = "3";
 
-/// On this thread alone, so that [`settle`] lets every task run.
+/// On this thread alone, so that [`settle`] lets every task run, with one more
+/// for the work that can block, so that [`hold_up`] stops all of it.
 fn block_on<F: Future>(future: F) -> F::Output {
   tokio::runtime::Builder::new_current_thread()
+    .max_blocking_threads(1)
     .enable_all()
     .build()
     .unwrap()
     .block_on(future)
+}
+
+/// Let no check of a request begin until what it returns drops.
+fn hold_up() -> mpsc::Sender<()> {
+  let (go_on, held) = mpsc::channel();
+  tokio::task::spawn_blocking(move || held.recv());
+  go_on
 }
 
 fn api(remember: bool) -> (Api, Rig) {
@@ -52,7 +64,7 @@ fn probe() -> ProbeRequest {
 }
 
 async fn connect(api: &Api, name: &str, caller: Caller) -> Result<u64> {
-  api.connect_auth(name, caller, fake::request()).await
+  api.connect_auth(&api.connection(name), caller, fake::request()).await
 }
 
 fn mfa() -> PromptAnswer {
@@ -235,6 +247,28 @@ fn an_attempt_ends_when_its_controller_goes_away_and_with_no_other() {
   });
 }
 
+#[test]
+fn a_connection_that_went_while_its_request_was_checked_starts_no_attempt() {
+  block_on(async {
+    let (api, rig) = api(false);
+    let app = api.connection(APP);
+    let checking = hold_up();
+    let mut call = pin!(api.connect_auth(&app, me(), fake::request()));
+    assert!(poll!(&mut call).is_pending());
+    assert!(!api.gone(APP).await);
+    drop(checking);
+    assert!(is_not_controller(call.await));
+    assert!(is_not_controller(api.connect_auth(&app, me(), fake::request()).await));
+    assert_eq!(
+      (rig.machine.current().attempt, api.clients().watched.clone()),
+      (0, None)
+    );
+
+    assert_eq!(connect(&api, OTHER_APP, me()).await, Ok(1));
+    assert!(api.clients().connections.is_empty());
+  });
+}
+
 /// 1.6.1 counted the tunnel until its thread ended.
 #[test]
 fn a_tunnel_still_tearing_down_keeps_other_users_out() {
@@ -264,7 +298,7 @@ fn a_request_is_checked_before_an_attempt_starts() {
     let (api, rig) = api(false);
     let mut script = fake::request();
     script.tunnel.vpnc_script = Some("/tmp/script.sh".into());
-    let refused = api.connect_auth(APP, me(), script).await;
+    let refused = api.connect_auth(&api.connection(APP), me(), script).await;
     let Err(Error::Rejected(failure)) = refused else {
       panic!("{refused:?}");
     };
@@ -282,7 +316,7 @@ fn a_request_is_checked_before_an_attempt_starts() {
       )
       .await;
     assert!(matches!(probed, Err(Error::InvalidRequest(_))), "{probed:?}");
-    let signed_in = api.connect_auth(APP, me(), nul).await;
+    let signed_in = api.connect_auth(&api.connection(APP), me(), nul).await;
     assert!(matches!(signed_in, Err(Error::InvalidRequest(_))), "{signed_in:?}");
     assert_eq!(rig.machine.current().attempt, 0);
     assert!(api.clients().probing.is_empty());

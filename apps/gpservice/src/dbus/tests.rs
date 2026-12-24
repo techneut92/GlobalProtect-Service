@@ -271,6 +271,28 @@ fn an_undecided_check_holds_the_idle_exit_off_for_a_while() {
 }
 
 #[test]
+fn a_caller_that_leaves_before_it_is_admitted_starts_no_attempt() {
+  block_on(async {
+    let answered = Arc::new(Notify::new());
+    let gate = Gate::Prompt(Arc::clone(&answered), Some(UID));
+    let rig = fake::rig(false);
+    let core = Core::new(rig.machine.clone(), gate, false, fake::no_settings());
+    let (v5, v6) = (Service1::new(Arc::clone(&core)), Service2::new(Arc::clone(&core)));
+    let msg = call("ConnectAuth");
+    let leave = || async {
+      tokio::task::yield_now().await;
+      assert!(!core.api.gone(SENDER).await);
+      answered.notify_one();
+    };
+    let (refused, ()) = tokio::join!(v5.connect_auth(msg.header(), v5_sign_in()), leave());
+    assert!(matches!(refused, Err(zbus::fdo::Error::Failed(_))), "{refused:?}");
+    let (refused, ()) = tokio::join!(v6.connect_auth(msg.header(), v6_sign_in()), leave());
+    assert!(matches!(refused, Err(V6Error::NotController(_))), "{refused:?}");
+    assert_eq!(rig.machine.current().attempt, 0);
+  });
+}
+
+#[test]
 fn an_undecided_check_does_not_hold_the_idle_exit_off_for_good() {
   let activity = Activity::new();
   let checking = activity.check();

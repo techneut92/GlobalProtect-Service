@@ -63,12 +63,13 @@ impl Service1 {
   /// cancelled attempt still tears down, starts once that ends, as 1.6.1
   /// served it. While an attempt runs, the caller's connect does nothing and
   /// the caller gets the current state again, as 1.6.1 did.
-  async fn start(&self, header: &Header<'_>, caller: Caller, input: AttemptInput) -> fdo::Result<()> {
+  async fn start(&self, header: &Header<'_>, active: &Active, caller: Caller, input: AttemptInput) -> fdo::Result<()> {
     if self.core.controls(caller) {
       self.core.api.machine.torn_down(TEARDOWN_LIMIT).await;
     }
-    match self.core.api.start(sender(header), caller, input) {
+    match self.core.api.start(&active.connection, caller, input) {
       Ok(_) => Ok(()),
+      Err(NotStarted::Gone) => Err(fdo::Error::Failed("the caller left the bus".into())),
       Err(NotStarted::InUse) => Err(in_use(caller, "a connect")),
       Err(NotStarted::Busy) => {
         warn!("An attempt is running; ignoring the connect request");
@@ -122,7 +123,7 @@ impl Service1 {
   /// Start a connection with a gateway cookie. `request` is the JSON
   /// `ConnectRequest` ({info, args}).
   pub(crate) async fn connect(&self, #[zbus(header)] header: Header<'_>, request: String) -> fdo::Result<()> {
-    let (caller, _active) = self.admit(&header).await?;
+    let (caller, active) = self.admit(&header).await?;
     let request: ConnectRequest = parse(&request, "ConnectRequest")?;
     let (request, vetted) = self.vet(caller, move || Vetted::connect(request, caller)).await?;
     let info = request.info();
@@ -136,7 +137,7 @@ impl Service1 {
       flags: crate::attempt::AttemptFlags { v5: true },
       caller,
     };
-    self.start(&header, caller, input).await
+    self.start(&header, &active, caller, input).await
   }
 
   pub(crate) async fn disconnect(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
@@ -183,7 +184,7 @@ impl Service1 {
   /// Sign in with a captured credential and start the tunnel. Progress
   /// arrives as `VpnStateChanged`.
   pub(crate) async fn connect_auth(&self, #[zbus(header)] header: Header<'_>, request: String) -> fdo::Result<()> {
-    let (caller, _active) = self.admit(&header).await?;
+    let (caller, active) = self.admit(&header).await?;
     let request: ConnectAuthRequest = parse(&request, "ConnectAuthRequest")?;
     let (request, vetted) = self
       .vet(caller, move || {
@@ -199,7 +200,7 @@ impl Service1 {
       flags,
       caller,
     };
-    self.start(&header, caller, input).await
+    self.start(&header, &active, caller, input).await
   }
 
   /// Answer the MFA challenge with the one-time code; without one, nothing

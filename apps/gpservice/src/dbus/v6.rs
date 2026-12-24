@@ -81,9 +81,9 @@ impl Service2 {
 
   /// Start an attempt; the caller becomes its controller.
   pub(crate) async fn connect_auth(&self, #[zbus(header)] header: Header<'_>, request: String) -> Result<u64> {
-    let (caller, _active) = self.admit(&header).await?;
+    let (caller, active) = self.admit(&header).await?;
     let request: ConnectAuthRequest = parse(&request, "ConnectAuthRequest")?;
-    Ok(self.core.api.connect_auth(sender(&header), caller, request).await?)
+    Ok(self.core.api.connect_auth(&active.connection, caller, request).await?)
   }
 
   /// End the attempt: `user` from its controller, `externalRequest` from

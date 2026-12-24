@@ -17,7 +17,7 @@ use gp_protocol::{
   AuthCredential, AuthPrompt, ConnectAuthRequest, DisconnectReason, Failure, ProbeReply, ProbeRequest, PromptAnswer,
   SavedSignIn, ServiceState, TunnelStatistics, VpnState,
 };
-use log::warn;
+use log::{info, warn};
 use serde::de::DeserializeOwned;
 use tunnel_types::settings_file::Anchor;
 
@@ -95,8 +95,8 @@ fn plain_answer(answer: &PromptAnswer) -> std::result::Result<(), Rejection> {
 }
 
 /// The uid that started the attempt the state describes, which changes only
-/// while no other user's attempt runs, the connection that started it, and
-/// the probes running, by uid.
+/// while no other user's attempt runs, the connection that started it, the
+/// probes running, by uid, and the connections that may start an attempt.
 #[derive(Default)]
 pub(crate) struct Clients {
   pub owner: Option<u32>,
@@ -106,6 +106,7 @@ pub(crate) struct Clients {
   /// `Disconnect` stops the watch.
   pub watched: Option<String>,
   pub probing: HashMap<u32, usize>,
+  connections: Vec<Arc<str>>,
 }
 
 impl Clients {
@@ -136,6 +137,22 @@ impl Clients {
   }
 }
 
+/// The connection of a caller, which may start attempts until this drops or
+/// [`Api::gone`] is told its name. The front makes it before a call of the
+/// connection runs, and before it asks the system who calls: a `gone` that came
+/// sooner would be missed. An attempt runs on when this drops.
+pub(crate) struct Connection {
+  clients: Arc<Mutex<Clients>>,
+  name: Arc<str>,
+}
+
+impl Drop for Connection {
+  fn drop(&mut self) {
+    let mut clients = self.clients.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    clients.connections.retain(|other| !Arc::ptr_eq(other, &self.name));
+  }
+}
+
 /// A probe counted in [`Clients::probing`] until it drops, with the probe's
 /// thread: [`auth_flow::probe_target`] takes it, so the call cannot keep it.
 pub(crate) struct Probing {
@@ -162,6 +179,8 @@ pub(crate) enum NotStarted {
   InUse,
   /// An attempt runs.
   Busy,
+  /// The connection went away.
+  Gone,
 }
 
 /// The calls, each from an admitted caller but for `visible`, `statistics` and
@@ -190,6 +209,15 @@ impl Api {
     self.clients.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
   }
 
+  pub(crate) fn connection(&self, name: &str) -> Connection {
+    let name = Arc::<str>::from(name);
+    self.clients().connections.push(Arc::clone(&name));
+    Connection {
+      clients: Arc::clone(&self.clients),
+      name,
+    }
+  }
+
   /// Prelogin only: what the server asks for. Never changes the state.
   pub(crate) async fn probe(&self, caller: Caller, request: ProbeRequest) -> Result<ProbeReply> {
     let probing = self.start_probe(caller).ok_or_else(in_use)?;
@@ -205,7 +233,12 @@ impl Api {
   }
 
   /// Start an attempt; the caller becomes its controller.
-  pub(crate) async fn connect_auth(&self, name: &str, caller: Caller, request: ConnectAuthRequest) -> Result<u64> {
+  pub(crate) async fn connect_auth(
+    &self,
+    from: &Connection,
+    caller: Caller,
+    request: ConnectAuthRequest,
+  ) -> Result<u64> {
     if self.machine.active() {
       return Err(running());
     }
@@ -221,9 +254,10 @@ impl Api {
       flags: AttemptFlags::default(),
       caller,
     };
-    self.start(name, caller, input).map_err(|not| match not {
+    self.start(from, caller, input).map_err(|not| match not {
       NotStarted::InUse => in_use(),
       NotStarted::Busy => running(),
+      NotStarted::Gone => Error::NotController("The connection of the caller is gone".into()),
     })
   }
 
@@ -314,25 +348,38 @@ impl Api {
 
   /// The connection `name` went away without a call to tell: a GUI that
   /// crashed or was killed. When it controls the attempt, that ends; whether
-  /// it did.
+  /// it did. A call of it that still runs starts none any more.
   pub(crate) async fn gone(&self, name: &str) -> bool {
-    let lost = self.clients().watched.take_if(|watched| watched == name).is_some();
+    let lost = {
+      let mut clients = self.clients();
+      clients.connections.retain(|other| **other != *name);
+      clients.watched.take_if(|watched| watched == name).is_some()
+    };
     lost && self.machine.disconnect(DisconnectReason::ControllerLost).await
   }
 
   /// Start an attempt for `caller`: its user becomes the owner, whose
   /// callers receive the state, and its connection the controller.
-  pub(crate) fn start(&self, name: &str, caller: Caller, input: AttemptInput) -> std::result::Result<u64, NotStarted> {
+  pub(crate) fn start(
+    &self,
+    from: &Connection,
+    caller: Caller,
+    input: AttemptInput,
+  ) -> std::result::Result<u64, NotStarted> {
     // Held over the start, so that the first state already has its owner.
     let mut clients = self.clients();
+    if !clients.connections.iter().any(|there| Arc::ptr_eq(there, &from.name)) {
+      info!("The connection {} went away before its attempt started", from.name);
+      return Err(NotStarted::Gone);
+    }
     if clients.used_by_other(caller.uid, self.machine.busy()) {
       warn!("refused a sign-in from {caller} while another user uses the VPN");
       return Err(NotStarted::InUse);
     }
     let attempt = self.machine.begin(input).map_err(|_| NotStarted::Busy)?;
     clients.owner = Some(caller.uid);
-    clients.controller = Some((name.to_string(), attempt));
-    clients.watched = Some(name.to_string());
+    clients.controller = Some((from.name.to_string(), attempt));
+    clients.watched = Some(from.name.to_string());
     Ok(attempt)
   }
 

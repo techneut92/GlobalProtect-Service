@@ -1485,6 +1485,12 @@ on openconnect is refused, and nothing goes past the proxy:
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,
   for a build that names it with `--config`.
 
+## 2026-12-24: Each call stays with its own connection attempt
+
+- **`apps/gpservice`:** no attempt starts for a connection that went away while
+  its request was checked, or before that, while polkit decided. `api.rs` knows
+  the connections that have a call running (`Connection`), until they are gone.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

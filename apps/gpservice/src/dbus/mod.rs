@@ -22,7 +22,7 @@ use tunnel_types::settings_file::Anchor;
 use zbus::message::Header;
 use zbus::names::BusName;
 
-use crate::api::Api;
+use crate::api::{Api, Connection};
 use crate::attempt::Machine;
 use crate::caller::Caller;
 use crate::compat_v5;
@@ -101,14 +101,17 @@ impl Activity {
 
   /// Count an admitted call until the returned guard drops, or `None` once
   /// the service is closing: it must not start what it would then abandon.
-  fn begin(self: &Arc<Self>) -> Option<Active> {
+  fn begin(self: &Arc<Self>, connection: Connection) -> Option<Active> {
     let mut calls = self.calls();
     if calls.closing {
       return None;
     }
     calls.in_flight += 1;
     calls.last = Instant::now();
-    Some(Active(Arc::clone(self)))
+    Some(Active {
+      activity: Arc::clone(self),
+      connection,
+    })
   }
 
   /// Close the service to calls if `ready` agrees, given the calls. Only the
@@ -124,11 +127,14 @@ impl Activity {
   }
 }
 
-pub(crate) struct Active(Arc<Activity>);
+pub(crate) struct Active {
+  activity: Arc<Activity>,
+  connection: Connection,
+}
 
 impl Drop for Active {
   fn drop(&mut self) {
-    let mut calls = self.0.calls();
+    let mut calls = self.activity.calls();
     calls.in_flight -= 1;
     calls.last = Instant::now();
   }
@@ -242,8 +248,10 @@ impl Core {
   /// returned guard drops. A service that is exiting refuses it.
   async fn admit(&self, header: &Header<'_>, interface: Interface) -> Result<(Caller, Active), Refused> {
     let checking = self.activity.check();
+    // Before the gate, which asks the bus who calls: from then on it can leave.
+    let connection = self.api.connection(sender(header));
     let caller = self.gate.admit(header).await.map_err(|_| Refused::Denied)?;
-    let active = self.activity.begin().ok_or(Refused::Closing)?;
+    let active = self.activity.begin(connection).ok_or(Refused::Closing)?;
     drop(checking);
     self.listeners().listen(sender(header), caller.uid, interface);
     Ok((caller, active))
