@@ -482,14 +482,17 @@ impl<R: Reach> Machine<R> {
     }
 
     let names = || dns.rules.iter().flat_map(|rule| &rule.names);
-    let what = match plan.scope {
-      None => "every name".to_owned(),
-      Some(_) => format!(
-        "the names in {} domains",
-        names().filter(|name| name.starts_with('.')).count()
-      ),
-    };
-    info!(target: "gpst", "The DNS servers of the tunnel ({}) get {what}", plan.servers.len());
+    // Without rules the line about the policy says it.
+    if !others.policy {
+      let what = match plan.scope {
+        None => "every name".to_owned(),
+        Some(_) => format!(
+          "the names in {} domains",
+          names().filter(|name| name.starts_with('.')).count()
+        ),
+      };
+      info!(target: "gpst", "The DNS servers of the tunnel ({}) get {what}", plan.servers.len());
+    }
     let shared = names().filter(|name| others.names.iter().any(|other| other.eq_ignore_ascii_case(name)));
     let shared = shared.count();
     let mut limits = Vec::new();
@@ -1302,6 +1305,7 @@ mod tests {
           .any(|line| line.contains("A policy of the organization") && line.contains(what)),
         "{lines:?}"
       );
+      assert!(!lines.iter().any(|line| line.contains(") get ")), "{lines:?}");
     };
     LINES.take();
     assert_eq!(machine.run(Connect, &split_names()), DONE);
