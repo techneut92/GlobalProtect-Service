@@ -1372,7 +1372,7 @@ on openconnect is refused, and nothing goes past the proxy:
   for a proxy on this machine. `Features` has `proxy`.
 - **`apps/gpclient`, `apps/gpauth`:** `--proxy` and `--proxy-credentials`.
 
-## 2026-12-23: The first parts on Windows
+## 2026-12-23 to 2026-12-24: The first parts on Windows
 
 - **`crates/tunnel-types`:** the native engine is the default on Windows, the
   only one there. `windows/trusted_file.rs` (new): there is no settings file for
@@ -1395,10 +1395,10 @@ on openconnect is refused, and nothing goes past the proxy:
 - **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
   sends fragments only once the path is found to be smaller, and what TCP tells
   of a path. In place of the vpnc-script, code of the process sets up the
-  network there: whoever makes the tunnel gives it a `Setup`. There is no such
-  code and no HIP check yet. The tun device is an adapter of `gpst-windows`, and
-  has to have a name. The date in the log line about a client certificate comes
-  from the crate itself, on every system.
+  network there: whoever makes the tunnel gives it a `Setup`, such as the
+  `Machine` of `gpst-windows`. There is no HIP check yet. The tun device is an
+  adapter of `gpst-windows`, and has to have a name. The date in the log line
+  about a client certificate comes from the crate itself, on every system.
   The tests in `tests` run on Windows too, but for those with a HIP report, a
   program in the place of the device, or an interrupt of a group of processes.
   `tests/leaks.rs` counts handles and threads there.
@@ -1406,13 +1406,22 @@ on openconnect is refused, and nothing goes past the proxy:
   every system.
 - **`crates/gpst-windows`** (new) is for the network of Windows. `plan.rs` reads
   from the environment of the vpnc-script what to set for a tunnel: the address,
-  the MTU, the routes, the DNS servers and the domains. `route.rs` chooses the way
-  to the gateway outside the tunnel, and `dns.rs` gives the values of the DNS
-  settings and of the rules for names. Nothing sets them yet. `wintun.rs` makes a
-  tun adapter with the signed `wintun.dll` of version 0.14.1, which lies beside the
-  program and not in the repository, and `examples/adapter.rs` tries it alone. It
-  also counts the packets that Wintun leaves waiting, and says whether address
-  and route outlive a new session.
+  the MTU, the routes, the DNS servers and the domains. A route or an IPv6 address
+  that cannot be used is left out, and the rest stays. `route.rs` chooses the way
+  to the gateway outside the tunnel, and tells whether that route is there. A
+  route that another program made does not count as an address of this machine.
+  `dns.rs` gives the values of the DNS settings and of the rules for names, which
+  nothing sets yet.
+  `machine.rs` sets the address, the MTU and the routes with IP Helper (`net.rs`),
+  and takes them back. `journal.rs` names the routes outside the tunnel in a file
+  before they are made, so that the next start can take back what a process that
+  died left. After a change of network an old one goes only when the one in its
+  place is there. When IPv6 fails on the adapter, its exclusions are not made
+  either. A test can only change 198.18.0.0/15, on an adapter with a fixed name.
+  `wintun.rs` makes a tun adapter with the signed `wintun.dll` of version 0.14.1,
+  which lies beside the program and not in the repository, and
+  `examples/adapter.rs` tries it alone. It also counts the packets that Wintun
+  leaves waiting, and says whether address and route outlive a new session.
   The file that is loaded is the one whose hash was checked, also when a link in
   its path changes. The top of `wintun.rs` says what that DLL does to adapters
   and drivers of other programs that use Wintun.

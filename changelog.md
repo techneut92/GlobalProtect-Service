@@ -6,8 +6,11 @@
 
 - **The first parts build and pass their tests on Windows.** Nothing can connect
   there yet.
-- **The routes and DNS settings of a tunnel on Windows are worked out** from what
-  the gateway sends. Nothing sets them yet.
+- **The address, the MTU and the routes of a tunnel can be set on Windows** from
+  what the gateway sends, and are taken back at the end, or at the next start
+  after a crash. What cannot be used is left out, and the rest stays. After a
+  change of network the old way to the gateway stays until the new one is there.
+  The DNS settings are worked out, but nothing sets them yet.
 - **A tunnel adapter for Windows,** with the signed `wintun.dll` of wintun.net,
   version 0.14.1. The file is not part of this repository and has to lie beside
   the program. No other version of it is loaded. The tunnel ends when somebody

@@ -59,6 +59,8 @@ use windows_sys::{
   core::{BOOL, GUID, PCWSTR},
 };
 
+use crate::machine::TestNetwork;
+
 #[cfg(feature = "testing")]
 #[expect(unsafe_code, reason = "it stands for the functions of a DLL")]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::arithmetic_side_effects)]
@@ -67,7 +69,7 @@ pub mod fake;
 /// The name of the adapter of the product.
 pub const PRODUCT: &str = "GP Client";
 /// The name of the adapter of a test. With another name it has another GUID.
-pub const TEST: &str = "GP Client Test";
+pub const TEST: &str = TestNetwork::TUNNEL;
 
 /// What Windows describes the adapter as, with "Tunnel" behind it.
 const KIND: &str = "GP Client";
