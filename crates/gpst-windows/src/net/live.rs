@@ -28,7 +28,7 @@ use device::Device;
 
 /// The adapter of the tunnel, and one that stands for a network card. The names
 /// are those of the adapters of a test, never of the product.
-const TUNNEL: &str = "GP Client Test";
+const TUNNEL: &str = TestNetwork::TUNNEL;
 const CARD: &str = "GP Client Test Card";
 
 /// They share the names of the adapters. Nobody else may use the range, also not

@@ -75,6 +75,8 @@ pub(crate) trait System: Send + Sync {
 pub trait Reach: Send + Sync {
   /// What `plan` asks for that is not allowed.
   fn refused(&self, plan: &Plan) -> Vec<String>;
+  /// Whether the adapter with this name may become the one of the tunnel.
+  fn allows_tunnel(&self, adapter: &str) -> bool;
   /// Whether `route`, which is not one of the tunnel, may be made or deleted.
   fn allows(&self, route: &Route) -> bool;
 }
@@ -88,13 +90,18 @@ impl Reach for WholeMachine {
     Vec::new()
   }
 
+  fn allows_tunnel(&self, _adapter: &str) -> bool {
+    true
+  }
+
   fn allows(&self, _route: &Route) -> bool {
     true
   }
 }
 
-/// Only 198.18.0.0/15, which is set apart for tests of networks (RFC 2544).
-/// Anything else is refused before the first call.
+/// Only 198.18.0.0/15, which is set apart for tests of networks (RFC 2544), and
+/// only on the adapter named [`TUNNEL`](Self::TUNNEL). Anything else is refused
+/// before the first call.
 pub struct TestNetwork {
   /// The LUIDs of the adapters of the test that stand for a network card. No
   /// route outside the tunnel lies on any other.
@@ -103,11 +110,18 @@ pub struct TestNetwork {
 
 impl TestNetwork {
   pub const RANGE: IpNet = IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15));
+  /// The adapter of the tunnel in a test. Its MTU and more of it changes, which
+  /// nothing puts back, so it is never one that a caller chooses.
+  pub const TUNNEL: &str = "GP Client Test";
 }
 
 impl Reach for TestNetwork {
   fn refused(&self, plan: &Plan) -> Vec<String> {
     plan.outside(Self::RANGE)
+  }
+
+  fn allows_tunnel(&self, adapter: &str) -> bool {
+    adapter == Self::TUNNEL
   }
 
   fn allows(&self, route: &Route) -> bool {
@@ -257,6 +271,9 @@ impl<R: Reach> Machine<R> {
     let adapter = env.iter().find(|(name, _)| name == "TUNDEV");
     let adapter = adapter.and_then(|(_, value)| value.as_deref());
     let adapter = adapter.ok_or("the tunnel has no adapter")?;
+    if !self.reach.allows_tunnel(adapter) {
+      return Err(format!("this run is not allowed to set up the adapter {adapter}"));
+    }
     let mut state = self.state();
     // There is something only when the end of an earlier tunnel failed.
     self.undo(&mut state);
@@ -517,7 +534,7 @@ mod tests {
   const TUNNEL: u64 = 9;
   const CABLE: u64 = 1;
   const WIFI: u64 = 2;
-  const ADAPTER: &str = "test";
+  const ADAPTER: &str = TestNetwork::TUNNEL;
 
   type Env = Vec<(String, Option<String>)>;
 
@@ -1262,6 +1279,17 @@ mod tests {
         );
       }
     }
+    assert_eq!(laptop.calls(), [""; 0]);
+    drop(machine);
+
+    // The adapter is a card of the machine.
+    let machine = laptop.start(TestNetwork { cards: vec![WIFI] });
+    laptop.fake.net().adapters.push(("Wi-Fi", WIFI));
+    let status = machine.run(Connect, &inside(&[("VPNGATEWAY", "127.0.0.1"), ("TUNDEV", "Wi-Fi")]));
+    assert!(
+      matches!(&status, NotStarted(why) if why.contains("not allowed")),
+      "{status:?}"
+    );
     assert_eq!(laptop.calls(), [""; 0]);
     drop(machine);
 
