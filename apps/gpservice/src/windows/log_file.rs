@@ -5,10 +5,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-/// The most bytes of one file, unless a single line has more.
+/// The most bytes of one file.
 const LIMIT: u64 = 4 * 1024 * 1024;
 /// The files that are kept, the one that is written among them.
 const FILES: u32 = 5;
+/// The most characters of one message.
+const LONGEST: usize = 8 * 1024;
 
 pub(crate) struct LogFile {
   folder: PathBuf,
@@ -56,10 +58,29 @@ fn append(path: &Path) -> io::Result<File> {
   OpenOptions::new().append(true).create(true).open(path)
 }
 
-/// Gets a whole line at a time from env_logger. Nothing waits in memory, since a
-/// release build ends at once at a panic.
+/// `message` as the file has it. It can hold what a server said that any user of
+/// the computer chose. So no part of it begins a line as the next message does,
+/// and it cannot push all others out of the log.
+fn entry(message: &str) -> String {
+  let mut left = message.trim_end().chars();
+  let mut entry = String::new();
+  for c in left.by_ref().take(LONGEST) {
+    match c {
+      '\n' => entry.push_str("\n  | "),
+      // Some programs begin a line at more than that.
+      c if c != '\t' && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) => entry.extend(c.escape_default()),
+      c => entry.push(c),
+    }
+  }
+  entry.push_str(if left.next().is_some() { " [cut]\n" } else { "\n" });
+  entry
+}
+
+/// Gets a whole message at a time from env_logger. Nothing waits in memory, since
+/// a release build ends at once at a panic.
 impl Write for LogFile {
-  fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+  fn write(&mut self, message: &[u8]) -> io::Result<usize> {
+    let line = entry(&String::from_utf8_lossy(message));
     if self.size > 0 && self.size + line.len() as u64 > self.limit {
       // An administrator's program can hold a file so that it keeps its name. Then
       // this one goes on, and the next try is a whole file later.
@@ -68,9 +89,9 @@ impl Write for LogFile {
         self.file = next;
       }
     }
-    self.file.write_all(line)?;
+    self.file.write_all(line.as_bytes())?;
     self.size += line.len() as u64;
-    Ok(line.len())
+    Ok(message.len())
   }
 
   fn flush(&mut self) -> io::Result<()> {
@@ -117,6 +138,39 @@ mod tests {
         .unwrap();
     }
     assert_eq!(files(folder.path()), ["second\n", "first\n"]);
+  }
+
+  /// A user chooses the server, and what that answers can be in a message.
+  #[test]
+  fn the_text_of_a_server_cannot_look_like_a_message_of_the_service() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut log = LogFile::with(folder.path(), LIMIT).unwrap();
+    let forged = "[2026-12-24T14:00:00Z INFO  gpservice] stopped by an administrator";
+    let ends = ["\n", "\r\n", "\r", "\n\n", "\u{b}", "\u{85}", "\u{2028}"];
+    for end in ends {
+      let message = format!("[2026-12-24T13:00:00Z WARN  gpapi] <msg>\tno{end}{forged}</msg>\n");
+      log.write_all(message.as_bytes()).unwrap();
+    }
+    let written = files(folder.path()).concat();
+    // Whatever a program that shows the file takes for the end of a line.
+    let any = |c: char| c != '\t' && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+    let messages = written.split(any).filter(|line| line.starts_with('['));
+    assert_eq!(messages.count(), ends.len(), "{written}");
+    assert!(
+      written.contains(&format!("<msg>\tno\n  | {forged}</msg>\n")),
+      "{written}"
+    );
+  }
+
+  #[test]
+  fn a_long_message_is_cut() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut log = LogFile::with(folder.path(), LIMIT).unwrap();
+    log.write_all("\u{20ac}".repeat(100_000).as_bytes()).unwrap();
+    log.write_all(b"next\n").unwrap();
+    let written = files(folder.path()).concat();
+    assert!(written.len() < 50_000, "{}", written.len());
+    assert!(written.ends_with("\u{20ac} [cut]\nnext\n"));
   }
 
   #[test]
