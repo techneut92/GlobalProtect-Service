@@ -36,7 +36,11 @@ use windows_sys::Win32::Storage::FileSystem::{
   FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::SystemServices::{
+  ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY,
+  PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY_0,
+};
+use windows_sys::Win32::System::Threading::{ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath};
 use windows_sys::core::GUID;
 
@@ -77,6 +81,25 @@ impl Folders {
 /// from the service.
 pub(crate) fn of_the_service(product: &str) -> io::Result<Folders> {
   within(&known(&FOLDERID_ProgramData)?, product, |_| ())
+}
+
+/// From now on no path leads this process through a link that somebody without the
+/// rights of an administrator made. An older Windows does not have that, and then
+/// only the open folders keep it from one.
+#[expect(unsafe_code, reason = "the standard library has no call for it")]
+pub(crate) fn follow_no_links_of_users() {
+  let policy = PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY {
+    // EnforceRedirectionTrust
+    Anonymous: PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY_0 { Flags: 1 },
+  };
+  // SAFETY: the policy has the length that it says.
+  unsafe {
+    SetProcessMitigationPolicy(
+      ProcessRedirectionTrustPolicy,
+      (&raw const policy).cast(),
+      size_of_val(&policy),
+    )
+  };
 }
 
 /// The folder `product` of the service, when something with that name is there.

@@ -136,6 +136,7 @@ fn main(_arguments: Vec<OsString>) {
   let manager = MANAGER.get_or_init(|| Manager { status, asked: sender });
   // When Windows takes no state it ends the service, and there is nobody to tell.
   let _ = manager.tell(ServiceState::StartPending, ServiceExitCode::NO_ERROR);
+  folder::follow_no_links_of_users();
   let exit = if open_log(installation).is_err() {
     NO_LOG
   } else if let Err(err) = serve(installation, manager, asked) {
@@ -288,6 +289,7 @@ async fn until_stopped(mut asked: mpsc::UnboundedReceiver<Asked>, resumer: Resum
 /// Makes the service, or updates the one that is there, and starts it. Without
 /// an error it runs.
 pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
+  folder::follow_no_links_of_users();
   let program = program()?;
   let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
   // The service makes them too. Here it can be said what is wrong with one.
@@ -394,6 +396,7 @@ fn see(logs: &Path) -> String {
 /// says what is still there, and the same again can then remove that. Without a
 /// service it is no error.
 pub(crate) fn uninstall(installation: &Installation) -> anyhow::Result<()> {
+  folder::follow_no_links_of_users();
   // Only an administrator may create a service. To others the folder of ours
   // would look like one that somebody else closed.
   let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;

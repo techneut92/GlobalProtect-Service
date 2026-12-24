@@ -1577,7 +1577,9 @@ asks for openconnect gets it too, with a warning:
   access list back on that and on what is in it. It goes by the open folders and
   not by their paths, which a program that had one open can still turn into a link.
   A folder that somebody else made in one of them is closed too, and what is in
-  that stays as it is. Before the engine reconnects
+  that stays as it is. The service, `install` and `uninstall` also tell Windows to
+  lead them through no link that a user made, where Windows can do that
+  (`ProcessRedirectionTrustPolicy`). Before the engine reconnects
   after a wake-up, the service gives the gateway its way outside the tunnel again,
   and without a tunnel it takes back what one left (`vpn_task.rs`). It waits for a
   network only as long as the gateway has no way, and not for an exclusion that has
