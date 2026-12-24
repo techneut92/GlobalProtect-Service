@@ -8,8 +8,6 @@ mod proxy;
 pub mod proxy_credentials;
 mod session;
 pub mod settings_file;
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
 mod trusted_file;
 mod tunnel;
 

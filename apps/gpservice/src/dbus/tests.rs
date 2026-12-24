@@ -931,12 +931,11 @@ fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
 
   keep_log();
   let unusable = IsRefused("Cannot use the proxy in /etc/gpservice/tunnel.conf: ");
-  let on_openconnect = IsRefused("A proxy needs the native tunnel engine");
   for (text, mode, of_v6, of_v5) in [
     ("PROXY", 0o644, GoesThrough, GoesThrough),
-    // The app may ask for the native engine, which a v5 client cannot.
-    ("engine = openconnect\nPROXY", 0o644, GoesThrough, on_openconnect),
-    ("native = off\nPROXY", 0o644, on_openconnect, on_openconnect),
+    // openconnect could use no proxy, but is gone.
+    ("engine = openconnect\nPROXY", 0o644, GoesThrough, GoesThrough),
+    ("native = off\nPROXY", 0o644, GoesThrough, GoesThrough),
     (
       "PROXY\nproxy = http://canary-proxy.example.com",
       0o644,
@@ -945,7 +944,7 @@ fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
     ),
     ("\0PROXY", 0o644, unusable, unusable),
     // The controls: a file that names none, and one that is not trusted.
-    ("engine = native", 0o644, Goes, Goes),
+    ("rekey = off", 0o644, Goes, Goes),
     ("PROXY", 0o666, Goes, Goes),
   ] {
     let portal = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -991,8 +990,7 @@ fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
       check(of_v6, &failure.detail);
       let kind = match of_v6 {
         Goes | GoesThrough => FailureKind::Network,
-        refused if refused == unusable => FailureKind::Internal,
-        _ => FailureKind::TunnelFailed,
+        IsRefused(_) => FailureKind::Internal,
       };
       assert_eq!(failure.kind, kind);
       let reply = front.v5.probe(msg.header(), v5_probe.to_string()).await.unwrap();
@@ -1365,15 +1363,10 @@ impl Drop for PrivateBus {
   }
 }
 
-/// The service on a private bus, over the fakes.
-async fn service_on(bus: &PrivateBus, rig: &Rig) -> Arc<Core> {
+/// The service on a private bus, over `machine`.
+pub(crate) async fn service_on(bus: &PrivateBus, machine: &Machine) -> Arc<Core> {
   let conn = bus.connect().await;
-  let core = Core::new(
-    rig.machine.clone(),
-    Gate::Session(conn.clone()),
-    true,
-    fake::no_settings(),
-  );
+  let core = Core::new(machine.clone(), Gate::Session(conn.clone()), true, fake::no_settings());
   serve(&conn, &core).await.unwrap();
   tokio::spawn(watch_controller(conn.clone(), Arc::clone(&core)));
   let broadcasting = Arc::clone(&core);
@@ -1391,7 +1384,7 @@ async fn signals(conn: &zbus::Connection, interface: &str, member: &str) -> zbus
   zbus::MessageStream::for_match_rule(rule, conn, None).await.unwrap()
 }
 
-async fn invoke<B>(conn: &zbus::Connection, interface: &str, member: &str, body: &B) -> zbus::Result<Message>
+pub(crate) async fn invoke<B>(conn: &zbus::Connection, interface: &str, member: &str, body: &B) -> zbus::Result<Message>
 where
   B: serde::Serialize + zbus::zvariant::DynamicType,
 {
@@ -1442,7 +1435,7 @@ fn r9_v5_and_v6_clients_share_one_attempt() {
   block_on(async {
     let bus = PrivateBus::start();
     let rig = fake::rig(false);
-    let core = service_on(&bus, &rig).await;
+    let core = service_on(&bus, &rig.machine).await;
     let gui5 = bus.connect().await;
     let gui6 = bus.connect().await;
     let mut v5_stream = signals(&gui5, INTERFACE_V5, "VpnStateChanged").await;
@@ -1631,7 +1624,7 @@ fn gp_client_1_6_1_shows_what_it_showed_with_the_1_6_1_backend() {
   block_on(async {
     let bus = PrivateBus::start();
     let rig = fake::rig(false);
-    let _core = service_on(&bus, &rig).await;
+    let _core = service_on(&bus, &rig.machine).await;
     let gui = bus.connect().await;
     let mut stream = signals(&gui, INTERFACE_V5, "VpnStateChanged").await;
     let mut seen = Vec::new();

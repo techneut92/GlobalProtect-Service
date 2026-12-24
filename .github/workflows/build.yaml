@@ -98,7 +98,7 @@ jobs:
 
     # This test makes a tunnel interface, in a network namespace of its own; it
     # refuses to run in the machine's.
-    - name: gpclient over a tunnel interface, on both engines
+    - name: gpclient over a tunnel interface
       working-directory: gp
       run: |
         set -o pipefail

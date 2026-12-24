@@ -106,14 +106,10 @@ SCENARIOS = {
 # gpservice's own lines, for either engine, and the ends of the native one.
 OTHERS = [
     ("Attempt 3 started for vpn.example.com", "event"),
-    ("Attempt 3: tunnel engine openconnect (from the request)", "event"),
+    ("Attempt 3: tunnel engine native, rekey lifetime (from tunnel.conf)", "event"),
     (
-        "Attempt 3: openconnect will be removed soon as a tunnel engine. To change to the native engine, choose it "
-        "in the app. If the native engine does not work, report it at https://example.com/issues",
-        "event",
-    ),
-    (
-        "Attempt 3: tunnel engine native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
+        "Attempt 3: the request asks for openconnect, which is no longer a tunnel engine; using the native engine. "
+        "If that does not work, report it at https://example.com/issues",
         "event",
     ),
     ("Attempt 3: the native tunnel started for vpn.example.com", None),
@@ -122,7 +118,7 @@ OTHERS = [
     ("Attempt 3 ended: SmartCardRemoved", "PROBLEM"),
     (
         "Ignoring /etc/gpservice/tunnel.conf: it is writable by group or others. None of its settings count, "
-        "native = off included",
+        "a proxy included",
         "PROBLEM",
     ),
     ("ESP receive error: Connection refused", "PROBLEM"),

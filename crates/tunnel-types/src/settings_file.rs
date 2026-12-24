@@ -2,11 +2,11 @@
 //! from it (design §4.5, §4.6). It logs nothing: the caller gets the warnings,
 //! which name a line and what it may hold, never what it holds.
 
-use std::{fmt, net::IpAddr};
+use std::fmt;
 
 pub use crate::trusted_file::Anchor;
 use crate::{
-  Engine, ISSUES, InvalidProxy, Proxy, RekeyPolicy, host_port, proxy_credentials,
+  Engine, InvalidProxy, Proxy, RekeyPolicy, proxy_credentials,
   trusted_file::{self, Access},
 };
 
@@ -27,11 +27,10 @@ pub const TO_USE_OPENCONNECT_WITHOUT_PROXY: &str = "To connect, take the proxy o
 /// What the file says; the default is what a machine without one has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineSettings {
-  pub engine: Option<Engine>,
-  /// The hosts that `engine` applies to; None for every gateway.
-  pub gateways: Option<Vec<String>>,
   pub rekey: Option<RekeyPolicy>,
-  /// `native = off`.
+  /// `engine = openconnect` is in the file, which does nothing any more.
+  pub openconnect: bool,
+  /// `native = off` is, which does nothing either.
   pub native_off: bool,
 }
 
@@ -40,18 +39,13 @@ pub struct EngineSettings {
 pub struct Requested {
   pub engine: Option<Engine>,
   pub rekey: Option<RekeyPolicy>,
-  /// It came as arguments of a program, and not from the app.
-  pub command_line: bool,
 }
 
-/// What decided a part of a [`Choice`].
+/// What decided the rekey policy or the proxy of an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
   Default,
-  /// The file has an engine, for other gateways than this one.
-  NotListed,
   File,
-  NativeOff,
   Request,
   CommandLine,
 }
@@ -60,9 +54,7 @@ impl fmt::Display for Source {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(match self {
       Source::Default => "the default",
-      Source::NotListed => "the default, as tunnel.conf does not list this gateway",
       Source::File => "tunnel.conf",
-      Source::NativeOff => "native = off in tunnel.conf",
       Source::Request => "the request",
       Source::CommandLine => "the command line",
     })
@@ -74,201 +66,51 @@ impl fmt::Display for Source {
 pub struct ChosenProxy {
   pub proxy: Proxy,
   pub from: Source,
-  /// The file names one, also when something else goes before it.
-  in_file: bool,
-}
-
-impl ChosenProxy {
-  /// What has to go before an attempt has no proxy any more.
-  fn way_out(&self) -> String {
-    let given = match self.from {
-      Source::File => None,
-      Source::CommandLine => Some("leave out --proxy".to_owned()),
-      _ => Some("take it out in the app".to_owned()),
-    };
-    let line = self.in_file.then(|| format!("remove the proxy line from {PATH}"));
-    Vec::from_iter(given.into_iter().chain(line)).join(" and ")
-  }
 }
 
 /// The engine and the rekey policy of one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Choice {
   pub engine: Engine,
-  pub engine_from: Source,
   pub rekey: RekeyPolicy,
   pub rekey_from: Source,
-  requested: Requested,
-  /// The file gives this gateway openconnect, also when something else decided.
-  file_has_openconnect: bool,
-}
-
-/// What keeps an attempt on openconnect. All of it has to go before the next
-/// one gets the native engine. Its `Display` is the line for the log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Advice {
-  /// The choice in the app.
-  app: bool,
-  /// `--engine openconnect`.
-  option: bool,
-  /// `native = off`, which goes before everything a user can choose.
-  native_off: bool,
-  /// `engine = openconnect` in the file, unless a choice in the app goes
-  /// before it.
-  engine_line: bool,
-}
-
-impl Advice {
-  /// The engine to advise to a client: none when its user cannot get it.
-  pub fn engine(self) -> Option<Engine> {
-    (!self.native_off).then_some(Engine::Native)
-  }
-}
-
-impl Advice {
-  /// What gives the native engine, all of it.
-  fn steps(self) -> String {
-    let lines = match (self.native_off, self.engine_line) {
-      (true, true) => Some("native = off and engine = openconnect"),
-      (true, false) => Some("native = off"),
-      (false, true) => Some("engine = openconnect"),
-      (false, false) => None,
-    };
-    let steps = [
-      self.app.then(|| "choose it in the app".to_owned()),
-      self.option.then(|| "leave out --engine openconnect".to_owned()),
-      lines.map(|lines| format!("remove {lines} from {PATH}")),
-    ];
-    Vec::from_iter(steps.into_iter().flatten()).join(" and ")
-  }
-}
-
-impl fmt::Display for Advice {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(
-      f,
-      "openconnect will be removed soon as a tunnel engine. To change to the native engine, {}. If the native engine \
-       does not work, report it at {ISSUES}",
-      self.steps()
-    )
-  }
-}
-
-impl Choice {
-  /// The advice for an attempt with this choice, the same for every program.
-  /// None on the native engine, and on a system that has only openconnect.
-  pub fn advice(&self) -> Option<Advice> {
-    if self.engine == Engine::Native || Engine::default() == Engine::Openconnect {
-      return None;
-    }
-    let Requested {
-      engine: asked,
-      rekey: _,
-      command_line,
-    } = self.requested;
-    let asked_openconnect = asked == Some(Engine::Openconnect);
-    let option = asked_openconnect && command_line;
-    Some(Advice {
-      app: asked_openconnect && !command_line,
-      option,
-      native_off: self.engine_from == Source::NativeOff,
-      engine_line: self.file_has_openconnect && (option || asked.is_none()),
-    })
-  }
-
-  /// Why an attempt with this choice cannot use `proxy` and what to change,
-  /// the same for every program. None on the native engine: no other connects
-  /// through a proxy, and none connects past one (design §3.19).
-  pub fn refusal(&self, proxy: &ChosenProxy) -> Option<String> {
-    if self.engine == Engine::Native {
-      return None;
-    }
-    let native = match self.advice() {
-      Some(advice) => {
-        let whose = if advice.native_off {
-          ", which is up to the administrator"
-        } else {
-          ""
-        };
-        format!(
-          "and this connection would use openconnect. To change to the native engine, {}{whose}",
-          advice.steps()
-        )
-      }
-      None => "which this system does not have".to_owned(),
-    };
-    Some(format!(
-      "A proxy needs the native tunnel engine, {native}. To connect without a proxy, {}",
-      proxy.way_out()
-    ))
-  }
+  /// The request or the file asks for openconnect, which no attempt gets.
+  pub asked_openconnect: bool,
 }
 
 impl fmt::Display for Choice {
-  /// The rekey policy only where it applies: openconnect has its own.
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "{} (from {})", self.engine, self.engine_from)?;
-    match self.engine {
-      Engine::Native => write!(f, ", rekey {} (from {})", self.rekey, self.rekey_from),
-      Engine::Openconnect => Ok(()),
-    }
+    let Choice {
+      engine,
+      rekey,
+      rekey_from,
+      asked_openconnect: _,
+    } = self;
+    write!(f, "{engine}, rekey {rekey} (from {rekey_from})")
   }
 }
 
 impl EngineSettings {
-  /// The choice for an attempt on `server`, an address as `host_port` reads
-  /// it, whose request asked for `requested`.
-  pub fn choose(&self, server: &str, requested: Requested) -> Choice {
-    let host = host(server);
-    let listed = self.gateways.as_ref().is_none_or(|gateways| gateways.contains(&host));
-    self.choose_if(listed, requested)
-  }
-
-  /// The choice before the gateway is known, or None when it depends on the
-  /// gateway.
-  fn choose_for_any(&self, requested: Requested) -> Option<Choice> {
-    let listed = self.choose_if(true, requested);
-    let same = self.gateways.is_none() || self.choose_if(false, requested).engine == listed.engine;
-    same.then_some(listed)
-  }
-
-  /// The choice for a gateway that the file's `engine` is meant for, or not.
-  fn choose_if(&self, listed: bool, requested: Requested) -> Choice {
-    let from_request = if requested.command_line {
-      Source::CommandLine
-    } else {
-      Source::Request
-    };
-    let (engine, engine_from) = match (self.native_off, requested.engine, self.engine) {
-      (true, ..) => (Engine::Openconnect, Source::NativeOff),
-      (false, Some(engine), _) => (engine, from_request),
-      (false, None, Some(engine)) if listed => (engine, Source::File),
-      (false, None, Some(_)) => (Engine::default(), Source::NotListed),
-      (false, None, None) => (Engine::default(), Source::Default),
-    };
+  /// The choice for an attempt whose request asked for `requested`: the native
+  /// engine, whatever the request and the file say.
+  pub fn choose(&self, requested: Requested) -> Choice {
     let (rekey, rekey_from) = match (requested.rekey, self.rekey) {
-      (Some(rekey), _) => (rekey, from_request),
+      (Some(rekey), _) => (rekey, Source::Request),
       (None, Some(rekey)) => (rekey, Source::File),
       (None, None) => (RekeyPolicy::default(), Source::Default),
     };
+    // The request went before `engine` in the file, and `native = off` before
+    // both.
+    let asked_openconnect = match requested.engine {
+      Some(engine) => engine == Engine::Openconnect,
+      None => self.openconnect,
+    };
     Choice {
-      engine,
-      engine_from,
+      engine: Engine::Native,
       rekey,
       rekey_from,
-      requested,
-      file_has_openconnect: listed && self.engine == Some(Engine::Openconnect),
+      asked_openconnect: asked_openconnect || self.native_off,
     }
-  }
-}
-
-/// The host of an address in one spelling.
-fn host(server: &str) -> String {
-  let (host, _) = host_port(server);
-  let host = host.trim_end_matches('.').to_lowercase();
-  match host.parse::<IpAddr>() {
-    Ok(address) => address.to_string(),
-    Err(_) => host,
   }
 }
 
@@ -293,81 +135,41 @@ fn contents(anchor: &Anchor) -> Result<String, String> {
       text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()
     })),
     Err(why) => Err(format!(
-      "Ignoring {PATH}: {why}. None of its settings count, native = off included"
+      "Ignoring {PATH}: {why}. None of its settings count, a proxy included"
     )),
   }
 }
 
-/// The proxy of an attempt, with what decides whether the engine of a gateway
-/// can use it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttemptProxy {
-  pub chosen: ChosenProxy,
-  settings: EngineSettings,
-  requested: Requested,
-}
-
-impl AttemptProxy {
+impl ChosenProxy {
   /// The proxy that the request or the command line gives, or else that of the
   /// file, and what to warn about. An attempt asks for it before its sign-in,
   /// which goes through the proxy as well, and fails with the text of an `Err`:
   /// without the proxy its traffic would go where nobody wanted it.
-  /// `requested` is what the same request says about the engine.
   pub fn choose(
     anchor: &Anchor,
     given: Option<Proxy>,
-    requested: Requested,
-  ) -> Result<(Option<AttemptProxy>, Vec<String>), String> {
-    let (chosen, warnings) = choose_proxy(anchor, given, requested.command_line)?;
-    let proxy = chosen.map(|chosen| AttemptProxy {
-      chosen,
-      // The attempt reads it again for the engine, with what to warn about.
-      settings: read(anchor).0,
-      requested,
-    });
-    Ok((proxy, warnings))
-  }
-
-  /// The line that refuses the attempt when the engine for `gateway` cannot
-  /// use the proxy, or without a gateway, when none of them can. To ask for
-  /// before the first request that would go through the proxy for nothing.
-  pub fn refusal(&self, gateway: Option<&str>) -> Option<String> {
-    let choice = match gateway {
-      Some(gateway) => self.settings.choose(gateway, self.requested),
-      None => self.settings.choose_for_any(self.requested)?,
+    command_line: bool,
+  ) -> Result<(Option<ChosenProxy>, Vec<String>), String> {
+    let in_file = read_proxy(anchor);
+    let Some(proxy) = given else {
+      let (proxy, warnings) = in_file?;
+      let from = Source::File;
+      return Ok((proxy.map(|proxy| ChosenProxy { proxy, from }), warnings));
     };
-    choice.refusal(&self.chosen)
+    let from = if command_line {
+      Source::CommandLine
+    } else {
+      Source::Request
+    };
+    let (in_file, mut warnings) = match in_file {
+      Ok((proxy, warnings)) => (proxy.is_some(), warnings),
+      Err(why) => (true, vec![why]),
+    };
+    if in_file {
+      warnings.push(format!("The proxy in {PATH} does not count, as {from} names one"));
+    }
+    Ok((Some(ChosenProxy { proxy, from }), warnings))
   }
-}
-
-fn choose_proxy(
-  anchor: &Anchor,
-  given: Option<Proxy>,
-  command_line: bool,
-) -> Result<(Option<ChosenProxy>, Vec<String>), String> {
-  let in_file = read_proxy(anchor);
-  let Some(proxy) = given else {
-    let (proxy, warnings) = in_file?;
-    let proxy = proxy.map(|proxy| ChosenProxy {
-      proxy,
-      from: Source::File,
-      in_file: true,
-    });
-    return Ok((proxy, warnings));
-  };
-  let from = if command_line {
-    Source::CommandLine
-  } else {
-    Source::Request
-  };
-  let (in_file, mut warnings) = match in_file {
-    Ok((proxy, warnings)) => (proxy.is_some(), warnings),
-    Err(why) => (true, vec![why]),
-  };
-  if in_file {
-    warnings.push(format!("The proxy in {PATH} does not count, as {from} names one"));
-  }
-  Ok((Some(ChosenProxy { proxy, from, in_file }), warnings))
 }
 
 /// The proxy of the file, with the login in [`proxy_credentials::PATH`], and
@@ -386,7 +188,7 @@ fn read_proxy(anchor: &Anchor) -> Result<(Option<Proxy>, Vec<String>), String> {
 }
 
 /// A carriage return of its own ends a line too. Otherwise it would hide what
-/// follows it in a comment, a proxy or `native = off` included.
+/// follows it in a comment, a proxy included.
 fn lines(text: &str) -> impl Iterator<Item = &str> {
   text.lines().flat_map(|line| line.split('\r'))
 }
@@ -460,23 +262,22 @@ fn parse(text: &str) -> (EngineSettings, Vec<String>) {
     };
     let (key, value) = (key.trim(), value.trim());
     let taken = match key {
-      "engine" => engine(value).map(|engine| settings.engine = Some(engine)),
-      "gateways" => {
-        let (hosts, all) = gateways(value);
-        if !all {
-          warn("not every entry is a host name or an address; the others count (separate them with spaces)");
+      // Up to 1.8 they could choose openconnect.
+      "engine" | "gateways" | "native" => {
+        match key {
+          "engine" => settings.openconnect = value == "openconnect",
+          "native" => settings.native_off = value == "off",
+          _ => {}
         }
-        if hosts.is_empty() {
-          warn("names no gateway, so the engine setting applies to none");
-        }
-        settings.gateways = Some(hosts);
-        Ok(())
+        warn(&format!(
+          "{key} does nothing any more, as every tunnel runs on the native engine; remove the line"
+        ));
+        continue;
       }
       "rekey" => rekey(value).map(|rekey| settings.rekey = Some(rekey)),
-      "native" => native_off(value).map(|off| settings.native_off = off),
-      // For `AttemptProxy`.
+      // For `ChosenProxy`.
       "proxy" => Ok(()),
-      _ => Err("the settings are engine, gateways, rekey, proxy and native"),
+      _ => Err("the settings are rekey and proxy"),
     };
     match taken {
       Ok(()) if seen.iter().any(|earlier| earlier == key) => warn("this setting was there before; this one counts"),
@@ -485,21 +286,6 @@ fn parse(text: &str) -> (EngineSettings, Vec<String>) {
     }
   }
   (settings, warnings)
-}
-
-fn engine(value: &str) -> Result<Engine, &'static str> {
-  [Engine::Openconnect, Engine::Native]
-    .into_iter()
-    .find(|engine| engine.to_string() == value)
-    .ok_or("engine is openconnect or native")
-}
-
-/// The hosts in `value`, and whether every entry was one.
-fn gateways(value: &str) -> (Vec<String>, bool) {
-  let is_host = |host: &str| !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || "-._:%".contains(c));
-  let entries = value.split_whitespace().map(host);
-  let (hosts, others): (Vec<_>, Vec<_>) = entries.partition(|host| is_host(host));
-  (hosts, others.is_empty())
 }
 
 fn rekey(value: &str) -> Result<RekeyPolicy, &'static str> {
@@ -516,14 +302,6 @@ fn rekey(value: &str) -> Result<RekeyPolicy, &'static str> {
     .ok_or("rekey is on-loss, gateway, lifetime, off or a number of seconds from 60 to 86400")
 }
 
-fn native_off(value: &str) -> Result<bool, &'static str> {
-  match value {
-    "off" => Ok(true),
-    "allowed" => Ok(false),
-    _ => Err("native is allowed or off"),
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use std::{
@@ -537,8 +315,6 @@ mod tests {
 
   use super::*;
   use crate::{ProxyKind, ProxyLogin};
-
-  const GATEWAY: &str = "https://VPN1.example.com:4443/ssl-vpn";
 
   fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -589,7 +365,7 @@ mod tests {
       };
       let why = warning.strip_prefix("Ignoring /etc/gpservice/tunnel.conf: ").unwrap();
       let (why, rest) = why.split_once(". ").unwrap();
-      assert_eq!(rest, "None of its settings count, native = off included");
+      assert_eq!(rest, "None of its settings count, a proxy included");
       why.to_string()
     }
   }
@@ -616,90 +392,19 @@ mod tests {
     settings
   }
 
-  fn native() -> EngineSettings {
+  /// What a file with `rekey = off` alone says.
+  fn rekey_off() -> EngineSettings {
     EngineSettings {
-      engine: Some(Engine::Native),
+      rekey: Some(RekeyPolicy::Off),
       ..EngineSettings::default()
-    }
-  }
-
-  fn requested(engine: Option<Engine>, rekey: Option<RekeyPolicy>) -> Requested {
-    Requested {
-      engine,
-      rekey,
-      command_line: false,
-    }
-  }
-
-  #[test]
-  fn the_advice_names_the_file_and_a_line_it_takes() {
-    let line = "engine = openconnect";
-    for named in [PATH, line, "gateways"] {
-      assert!(TO_USE_OPENCONNECT.contains(named), "{TO_USE_OPENCONNECT}");
-    }
-    let choice = |requested| settings(line).choose(GATEWAY, requested).engine;
-    assert_eq!(choice(Requested::default()), Engine::Openconnect);
-    // Why the app comes first in it.
-    assert_eq!(choice(requested(Some(Engine::Native), None)), Engine::Native);
-  }
-
-  /// The gateway is on the native engine because the file says so, says
-  /// nothing, or speaks of other gateways only.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn who_follows_the_advice_to_connect_gets_openconnect() {
-    for engine in ["", "engine = native\n", "engine = openconnect\n"] {
-      for (gateways, with_this_one, listed) in [
-        ("", "", true),
-        ("gateways = vpn1.example.com\n", "gateways = vpn1.example.com\n", true),
-        (
-          "gateways = vpn2.example.com\n",
-          "gateways = vpn2.example.com vpn1.example.com\n",
-          false,
-        ),
-        ("gateways =\n", "gateways = vpn1.example.com\n", false),
-      ] {
-        let on = |engine: &str, gateways: &str| chosen(Some(&format!("{engine}{gateways}")), None, false).engine;
-        let set = "engine = openconnect\n";
-        if on(engine, gateways) == Engine::Openconnect {
-          assert_eq!((engine, listed), (set, true), "{gateways}");
-          continue;
-        }
-        let shown = format!("{engine}{gateways}");
-        assert_eq!(on(set, with_this_one), Engine::Openconnect, "{shown}");
-        // With such a line the engine alone does nothing.
-        assert_eq!(on(set, gateways) == Engine::Openconnect, listed, "{shown}");
-      }
     }
   }
 
   #[test]
   fn every_setting_is_read() {
-    let text = "# Tunnel engine: native (default) or openconnect.\r\n\
-      engine = native\n\n\
-      \t Gateways=  vpn1.example.com   https://VPN2.example.com:8443/ [2001:db8:0::1]:443 vpn3.example.com. # two\n\
-      rekey = 7200\nnative = allowed";
-    assert_eq!(
-      settings(text),
-      EngineSettings {
-        engine: Some(Engine::Native),
-        gateways: Some(
-          [
-            "vpn1.example.com",
-            "vpn2.example.com",
-            "2001:db8::1",
-            "vpn3.example.com"
-          ]
-          .map(String::from)
-          .to_vec()
-        ),
-        rekey: Some(RekeyPolicy::Interval(Duration::from_secs(7200))),
-        native_off: false,
-      }
-    );
-    assert_eq!(settings("ENGINE = Native"), native());
-    assert_eq!(settings("engine = openconnect").engine, Some(Engine::Openconnect));
-    assert!(settings("native = OFF # for now").native_off);
+    let text = "# When to fetch new keys.\r\n\n\t ReKey=  OFF # for now\r\nproxy = http://proxy.example.com:3128";
+    assert_eq!(settings(text), rekey_off());
+    assert_eq!(settings("REKEY = Off"), rekey_off());
     let seconds = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
     for (value, policy) in [
       ("on-loss", RekeyPolicy::OnLoss),
@@ -715,14 +420,17 @@ mod tests {
 
   #[test]
   fn a_carriage_return_of_its_own_ends_a_line() {
-    let off = settings("# the kill switch\rnative = off\r");
-    assert!(off.native_off);
-    let (settings, warnings) = read(&Tree::with("# old\rengine = native\r\nrekey = soon\rnative = off").anchor);
-    assert_eq!((settings.engine, settings.native_off), (Some(Engine::Native), true));
-    let [warning] = &warnings[..] else {
+    assert_eq!(settings("# the old one\rrekey = off\r"), rekey_off());
+    let (settings, warnings) = read(&Tree::with("# old\rmotor = 1\r\nrekey = soon\rrekey = off").anchor);
+    assert_eq!(settings, rekey_off());
+    let [motor, rekey] = &warnings[..] else {
       panic!("{warnings:?}");
     };
-    assert!(warning.contains(", line 3: ignored; rekey is"), "{warning}");
+    assert!(
+      motor.ends_with(", line 2: ignored; the settings are rekey and proxy"),
+      "{motor}"
+    );
+    assert!(rekey.contains(", line 3: ignored; rekey is"), "{rekey}");
   }
 
   #[test]
@@ -737,17 +445,18 @@ mod tests {
     fs::remove_dir(tree.path("etc/gpservice")).unwrap();
     assert_eq!(read(&tree.anchor), quiet);
     assert_eq!(read(&Tree::with("").anchor), quiet);
-    assert_eq!(read(&Tree::with("# engine = native\n").anchor), quiet);
+    assert_eq!(read(&Tree::with("# rekey = off\n").anchor), quiet);
   }
 
   #[test]
   fn a_bad_line_is_ignored_with_a_warning_that_does_not_repeat_it() {
     for bad in [
-      "engine = hunter2",
-      "engine =",
-      "engine = \"native\"",
-      "engine = native openconnect",
-      "engine: native",
+      "rekey = hunter2",
+      "rekey =",
+      "rekey = \"off\"",
+      "rekey = off gateway",
+      "rekey: off",
+      "motor = hunter2",
       "hunter2",
       "= hunter2",
       "rekey = 59",
@@ -756,11 +465,10 @@ mod tests {
       "rekey = 18446744073709551616",
       "rekey = soon\u{1b}[31m",
       "rekey = openconnect",
-      "native = no",
-      "native\0= off",
+      "rekey\0= off",
     ] {
-      let (settings, warnings) = read(&Tree::with(format!("\n{bad}\nengine = native\n")).anchor);
-      assert_eq!(settings, native(), "{bad:?}");
+      let (settings, warnings) = read(&Tree::with(format!("\n{bad}\nrekey = off\n")).anchor);
+      assert_eq!(settings, rekey_off(), "{bad:?}");
       let [warning] = &warnings[..] else {
         panic!("{bad:?}: {warnings:?}");
       };
@@ -774,9 +482,39 @@ mod tests {
       );
     }
     // A byte that is not UTF-8 spoils its own line only.
-    let (settings, warnings) = read(&Tree::with(b"# caf\xe9\nrekey = \xe9\nnative = off\n").anchor);
-    assert!(settings.native_off && settings.rekey.is_none());
+    let (settings, warnings) = read(&Tree::with(b"# caf\xe9\nrekey = \xe9\nrekey = off\n").anchor);
+    assert_eq!(settings, rekey_off());
     assert_eq!(warnings.len(), 1);
+  }
+
+  #[test]
+  fn an_old_choice_of_an_engine_does_nothing_but_warn_with_its_line() {
+    for (line, key, asks) in [
+      ("engine = openconnect", "engine", true),
+      ("\tENGINE = OpenConnect # for now", "engine", true),
+      ("engine = native", "engine", false),
+      ("engine = hunter2", "engine", false),
+      ("gateways = vpn1.example.com", "gateways", false),
+      ("gateways =", "gateways", false),
+      ("native = off", "native", true),
+      ("native = allowed", "native", false),
+    ] {
+      let (settings, warnings) = read(&Tree::with(format!("# the office\n{line}\nrekey = off\n")).anchor);
+      assert_eq!(settings.rekey, Some(RekeyPolicy::Off), "{line}");
+      let warning = format!(
+        "/etc/gpservice/tunnel.conf, line 2: {key} does nothing any more, as every tunnel runs on the native engine; \
+         remove the line"
+      );
+      assert_eq!(warnings, [warning], "{line}");
+      let choice = settings.choose(Requested::default());
+      assert_eq!(
+        (choice.engine, choice.asked_openconnect),
+        (Engine::Native, asks),
+        "{line}"
+      );
+    }
+    let (_, warnings) = read(&Tree::with("engine = openconnect\ngateways = vpn1.example.com\nnative = off\n").anchor);
+    assert_eq!(warnings.len(), 3, "one for each line: {warnings:?}");
   }
 
   #[test]
@@ -817,8 +555,9 @@ mod tests {
       assert_eq!((proxy.to_string().as_str(), proxy.login()), (url, None), "{text}");
       assert_eq!(warnings, [""; 0]);
       let (settings, warnings) = read(&Tree::with(text).anchor);
-      assert_eq!(settings.engine.is_some(), text.contains("engine"));
-      assert_eq!(warnings.len(), text.matches("\nproxy").count(), "{warnings:?}");
+      assert_eq!(settings.rekey.is_some(), text.contains("rekey"));
+      let expected = text.matches("\nproxy").count() + text.matches("engine").count();
+      assert_eq!(warnings.len(), expected, "{warnings:?}");
     }
     let socks5 = Tree::with("proxy = socks5://p:1").signed_in();
     let (proxy, _) = read_proxy(&socks5.anchor).unwrap();
@@ -1008,7 +747,7 @@ mod tests {
     assert!(read_proxy(&tree.anchor).unwrap().0.is_some(), "the same file, trusted");
     chmod(&tree.file(), 0o664);
     let warning = "Ignoring /etc/gpservice/tunnel.conf: it is writable by group or others. None of its settings \
-                   count, native = off included";
+                   count, a proxy included";
     assert_eq!(read_proxy(&tree.anchor), Ok((None, vec![warning.to_owned()])));
   }
 
@@ -1030,7 +769,7 @@ mod tests {
         false => (Source::Request, REQUEST),
         true => (Source::CommandLine, OPTION),
       };
-      let choose = |tree: &Tree, given| choose_proxy(&tree.anchor, given, command_line).unwrap();
+      let choose = |tree: &Tree, given| ChosenProxy::choose(&tree.anchor, given, command_line).unwrap();
       for (tree, warnings) in [
         (Tree::new(), vec![]),
         (Tree::with("engine = native"), vec![]),
@@ -1056,53 +795,34 @@ mod tests {
       assert_eq!(warned, [""; 0]);
       assert_eq!(choose(&Tree::with("engine = native"), None), (None, Vec::new()));
       let spoiled = Tree::with("proxy = off");
-      assert!(choose_proxy(&spoiled.anchor, None, command_line).is_err());
+      assert!(ChosenProxy::choose(&spoiled.anchor, None, command_line).is_err());
     }
     // One that is not trusted has no proxy to go past.
     let tree = Tree::with(PROXY);
     chmod(&tree.file(), 0o666);
-    let (chosen, warned) = choose_proxy(&tree.anchor, Some(given()), false).unwrap();
+    let (chosen, warned) = ChosenProxy::choose(&tree.anchor, Some(given()), false).unwrap();
     assert_eq!(chosen.unwrap().proxy, given());
     assert!(warned.len() == 1 && warned[0].starts_with("Ignoring"), "{warned:?}");
   }
 
   #[test]
-  fn a_list_of_gateways_keeps_what_it_can_read_and_never_means_all() {
-    for (list, hosts, warnings) in [
-      ("vpn1.example.com, vpn2.example.com", &["vpn2.example.com"][..], 1),
-      ("vpn1.example.com,vpn2.example.com", &[], 2),
-      ("*", &[], 2),
-      ("", &[], 1),
-    ] {
-      let (settings, warned) = read(&Tree::with(format!("engine = openconnect\ngateways = {list}")).anchor);
-      assert_eq!(settings.gateways.as_deref().unwrap(), hosts, "{list}");
-      assert_eq!(warned.len(), warnings, "{warned:?}");
-      let choice = settings.choose("vpn1.example.com", Requested::default());
-      assert_eq!(
-        (choice.engine, choice.engine_from),
-        (Engine::default(), Source::NotListed)
-      );
-    }
-  }
-
-  #[test]
   fn the_last_good_line_of_a_repeated_setting_counts() {
-    let (settings, warnings) = read(&Tree::with("native = allowed\nengine = native\nnative = off\n").anchor);
-    assert!(settings.native_off);
+    let (settings, warnings) = read(&Tree::with("rekey = gateway\n\nrekey = off\n").anchor);
+    assert_eq!(settings, rekey_off());
     assert_eq!(
       warnings,
       ["/etc/gpservice/tunnel.conf, line 3: this setting was there before; this one counts"]
     );
-    let (settings, warnings) = read(&Tree::with("native = off\nnative = maybe").anchor);
-    assert!(settings.native_off, "a bad line undoes nothing");
+    let (settings, warnings) = read(&Tree::with("rekey = off\nrekey = maybe").anchor);
+    assert_eq!(settings, rekey_off(), "a bad line undoes nothing");
     assert_eq!(warnings.len(), 1);
   }
 
   #[test]
   fn a_file_that_is_not_trusted_gives_no_setting() {
-    let text = "engine = native\nnative = off\n";
+    let text = "rekey = off\n";
     let tree = Tree::with(text);
-    assert!(read(&tree.anchor).0.native_off, "the same file, trusted");
+    assert_eq!(read(&tree.anchor).0, rekey_off(), "the same file, trusted");
 
     for mode in [0o664, 0o646, 0o666] {
       chmod(&tree.file(), mode);
@@ -1149,10 +869,10 @@ mod tests {
   #[test]
   fn a_file_is_at_most_4_kib() {
     let filled = |len: usize| {
-      let setting = "\nengine = native\n";
+      let setting = "\nrekey = off\n";
       "#".repeat(len - setting.len()) + setting
     };
-    assert_eq!(settings(&filled(4096)), native());
+    assert_eq!(settings(&filled(4096)), rekey_off());
     assert_eq!(Tree::with(filled(4097)).refused(), "it is larger than 4096 bytes");
   }
 
@@ -1176,7 +896,7 @@ mod tests {
       file.write_all(more.as_bytes()).unwrap();
     };
     let why = Err("it changed while it was read".to_string());
-    assert_eq!(changed(&|path| append(path, "native = off\n")), why);
+    assert_eq!(changed(&|path| append(path, "rekey = off\n")), why);
     assert_eq!(
       changed(&|path| append(path, &"#".repeat(1 << 20))),
       why,
@@ -1184,70 +904,6 @@ mod tests {
     );
     assert_eq!(changed(&|path| fs::write(path, "").unwrap()), why);
     assert_eq!(changed(&|path| chmod(path, 0o666)), why);
-  }
-
-  #[test]
-  fn the_kill_switch_goes_before_a_request_the_file_and_the_default() {
-    let (openconnect, native_engine) = (Engine::Openconnect, Engine::Native);
-    let file = |engine| EngineSettings {
-      engine: Some(engine),
-      ..EngineSettings::default()
-    };
-    let listed = |engine, host: &str| EngineSettings {
-      gateways: Some(vec![host.to_string()]),
-      ..file(engine)
-    };
-    let off = |settings| EngineSettings {
-      native_off: true,
-      ..settings
-    };
-    let nothing = EngineSettings::default;
-    let (here, elsewhere) = ("vpn1.example.com", "vpn2.example.com");
-    for (settings, asked, engine, from) in [
-      (nothing(), None, Engine::default(), Source::Default),
-      (nothing(), Some(native_engine), native_engine, Source::Request),
-      (nothing(), Some(openconnect), openconnect, Source::Request),
-      (file(native_engine), None, native_engine, Source::File),
-      (file(openconnect), None, openconnect, Source::File),
-      (file(native_engine), Some(openconnect), openconnect, Source::Request),
-      (file(openconnect), Some(native_engine), native_engine, Source::Request),
-      (listed(native_engine, here), None, native_engine, Source::File),
-      (listed(openconnect, here), None, openconnect, Source::File),
-      (
-        listed(native_engine, elsewhere),
-        None,
-        Engine::default(),
-        Source::NotListed,
-      ),
-      (
-        listed(openconnect, elsewhere),
-        None,
-        Engine::default(),
-        Source::NotListed,
-      ),
-      (
-        listed(openconnect, elsewhere),
-        Some(native_engine),
-        native_engine,
-        Source::Request,
-      ),
-      (off(nothing()), None, openconnect, Source::NativeOff),
-      (off(native()), None, openconnect, Source::NativeOff),
-      (off(nothing()), Some(native_engine), openconnect, Source::NativeOff),
-      (off(native()), Some(native_engine), openconnect, Source::NativeOff),
-      (off(nothing()), Some(openconnect), openconnect, Source::NativeOff),
-    ] {
-      let choice = settings.choose(GATEWAY, requested(asked, None));
-      assert_eq!(
-        (choice.engine, choice.engine_from),
-        (engine, from),
-        "{settings:?} {asked:?}"
-      );
-      assert_eq!(
-        (choice.rekey, choice.rekey_from),
-        (RekeyPolicy::OnLoss, Source::Default)
-      );
-    }
   }
 
   #[test]
@@ -1265,14 +921,13 @@ mod tests {
         Source::Request,
       ),
     ] {
-      // The engine and its list of gateways say nothing about the policy.
+      // The engine that the request asks for says nothing about the policy.
       for engine in [None, Some(Engine::Openconnect), Some(Engine::Native)] {
         let settings = EngineSettings {
-          gateways: Some(vec!["vpn2.example.com".to_string()]),
           rekey: file,
-          ..native()
+          ..EngineSettings::default()
         };
-        let choice = settings.choose(GATEWAY, requested(engine, asked));
+        let choice = settings.choose(Requested { engine, rekey: asked });
         assert_eq!(
           (choice.rekey, choice.rekey_from),
           (rekey, from),
@@ -1282,377 +937,50 @@ mod tests {
     }
   }
 
-  #[cfg(target_os = "linux")]
   #[test]
   fn a_choice_reads_as_the_log_shows_it() {
-    let rekey = EngineSettings {
-      rekey: Some(RekeyPolicy::Lifetime),
-      ..native()
-    };
-    let off = EngineSettings {
-      native_off: true,
-      ..native()
-    };
-    let (nothing, openconnect) = (EngineSettings::default(), settings("engine = openconnect"));
-    let asked = Some(Engine::Native);
-    for (settings, requested, text) in [
+    let lifetime = settings("rekey = lifetime");
+    let nothing = EngineSettings::default();
+    for (settings, rekey, text) in [
+      (&nothing, None, "native, rekey on-loss (from the default)"),
+      (&lifetime, None, "native, rekey lifetime (from tunnel.conf)"),
       (
-        &rekey,
-        requested(None, None),
-        "native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
-      ),
-      (
-        &native(),
-        requested(None, None),
-        "native (from tunnel.conf), rekey on-loss (from the default)",
-      ),
-      (
-        &nothing,
-        requested(None, None),
-        "native (from the default), rekey on-loss (from the default)",
-      ),
-      (&openconnect, requested(None, None), "openconnect (from tunnel.conf)"),
-      (
-        &rekey,
-        requested(Some(Engine::Openconnect), None),
-        "openconnect (from the request)",
-      ),
-      (
-        &rekey,
-        requested(asked, None),
-        "native (from the request), rekey lifetime (from tunnel.conf)",
-      ),
-      (
-        &nothing,
-        requested(asked, RekeyPolicy::every(3600)),
-        "native (from the request), rekey 3600 (from the request)",
-      ),
-      (
-        &off,
-        requested(asked, Some(RekeyPolicy::Off)),
-        "openconnect (from native = off in tunnel.conf)",
+        &lifetime,
+        RekeyPolicy::every(3600),
+        "native, rekey 3600 (from the request)",
       ),
     ] {
-      assert_eq!(settings.choose(GATEWAY, requested).to_string(), text);
-    }
-    for (rekey, text) in [
-      (None, "native (from the command line), rekey on-loss (from the default)"),
-      (
-        Some(RekeyPolicy::Off),
-        "native (from the command line), rekey off (from the command line)",
-      ),
-    ] {
-      let on_command_line = Requested {
-        command_line: true,
-        ..requested(asked, rekey)
-      };
-      assert_eq!(nothing.choose(GATEWAY, on_command_line).to_string(), text);
-    }
-  }
-
-  /// What an attempt gets on a machine with `text` as its file, when the app or
-  /// the command line asks for `asked`.
-  #[cfg(target_os = "linux")]
-  fn chosen(text: Option<&str>, asked: Option<Engine>, command_line: bool) -> Choice {
-    let settings = text.map_or_else(EngineSettings::default, |text| read(&Tree::with(text).anchor).0);
-    let requested = Requested {
-      command_line,
-      ..requested(asked, None)
-    };
-    settings.choose(GATEWAY, requested)
-  }
-
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn every_way_to_openconnect_has_its_advice() {
-    for way in crate::testing::ways("vpn1.example.com") {
-      for (command_line, warnings) in [(false, &way.in_gpservice), (true, &way.in_gpclient)] {
-        let choice = chosen(way.file.as_deref(), way.asked, command_line);
-        let shown = format!("{:?} {:?} {choice}", way.file, way.asked);
-        assert_eq!(choice.engine, way.engine, "{shown}");
-        let advice = choice.advice();
-        assert_eq!(
-          Vec::from_iter(advice.map(|advice| advice.to_string())),
-          *warnings,
-          "{shown}"
-        );
-        assert_eq!(advice.and_then(Advice::engine), way.advised, "{shown}");
+      for engine in [None, Some(Engine::Openconnect), Some(Engine::Native)] {
+        let choice = settings.choose(Requested { engine, rekey });
+        assert_eq!(choice.to_string(), text, "{engine:?}");
       }
     }
   }
 
-  /// The proxy that the app gives, or else the command line.
-  #[cfg(target_os = "linux")]
-  fn proxy_of(command_line: bool, file: Option<&str>) -> ChosenProxy {
-    let tree = Tree::with(file.unwrap_or_default());
-    choose_proxy(&tree.anchor, Some(given()), command_line)
-      .unwrap()
-      .0
-      .unwrap()
-  }
-
-  #[cfg(target_os = "linux")]
+  /// Whoever ran on openconnect is told that it is gone, and nobody else.
   #[test]
-  fn a_proxy_is_refused_on_every_way_to_openconnect_and_on_no_other() {
-    for way in crate::testing::ways("vpn1.example.com") {
-      for (program, command_line) in [false, true].into_iter().enumerate() {
-        let choice = chosen(way.file.as_deref(), way.asked, command_line);
-        let refused = choice.refusal(&proxy_of(command_line, None));
-        let expected = way.proxy_refused.as_ref().map(|refused| refused[program].clone());
-        assert_eq!(refused, expected, "{:?} {:?}", way.file, way.asked);
-        assert_eq!(refused.is_some(), choice.engine == Engine::Openconnect);
-      }
-    }
-    let off = chosen(Some("native = off"), None, false);
-    let longest = chosen(
-      Some("engine = openconnect\nnative = off"),
-      Some(Engine::Openconnect),
-      true,
-    );
-    let (of_the_file, _) = choose_proxy(&Tree::with(PROXY).anchor, None, false).unwrap();
-    let native = "A proxy needs the native tunnel engine, and this connection would use openconnect. To change to the \
-                  native engine, ";
-    for (choice, proxy, steps) in [
-      (
-        off,
-        of_the_file.unwrap(),
-        "remove native = off from /etc/gpservice/tunnel.conf, which is up to the administrator. To connect without a \
-         proxy, remove the proxy line from /etc/gpservice/tunnel.conf",
-      ),
-      (
-        off,
-        proxy_of(false, Some(PROXY)),
-        "remove native = off from /etc/gpservice/tunnel.conf, which is up to the administrator. To connect without a \
-         proxy, take it out in the app and remove the proxy line from /etc/gpservice/tunnel.conf",
-      ),
-      (
-        longest,
-        proxy_of(true, Some(PROXY)),
-        "leave out --engine openconnect and remove native = off and engine = openconnect from \
-         /etc/gpservice/tunnel.conf, which is up to the administrator. To connect without a proxy, leave out --proxy \
-         and remove the proxy line from /etc/gpservice/tunnel.conf",
-      ),
+  fn an_attempt_that_asks_for_openconnect_is_known_as_one_and_gets_the_native_engine() {
+    let (native, openconnect) = (Some(Engine::Native), Some(Engine::Openconnect));
+    for (text, engine, asks) in [
+      ("", None, false),
+      ("", native, false),
+      ("", openconnect, true),
+      ("engine = native", None, false),
+      ("engine = native", openconnect, true),
+      ("engine = openconnect", None, true),
+      ("engine = openconnect", native, false),
+      ("engine = openconnect", openconnect, true),
+      ("native = off", None, true),
+      ("native = off", native, true),
+      ("native = off", openconnect, true),
     ] {
-      let refusal = choice.refusal(&proxy).unwrap();
-      assert_eq!(refusal, format!("{native}{steps}"));
-      assert!(refusal.len() < 512, "the longest detail that a state shows");
-    }
-  }
-
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn an_attempt_with_a_proxy_is_refused_as_soon_as_its_engine_is_known() {
-    let (here, elsewhere) = (Some("vpn1.example.com"), Some("vpn2.example.com"));
-    let listed = "engine = openconnect\ngateways = vpn1.example.com\n";
-    let asking = |engine, command_line| Requested {
-      command_line,
-      ..requested(engine, None)
-    };
-    for (file, asked, refused) in [
-      ("", None, [false; 3]),
-      ("engine = openconnect", None, [true; 3]),
-      ("engine = openconnect", Some(Engine::Native), [false; 3]),
-      ("", Some(Engine::Openconnect), [true; 3]),
-      (listed, None, [false, true, false]),
-      (listed, Some(Engine::Native), [false; 3]),
-      ("native = off", Some(Engine::Native), [true; 3]),
-    ] {
-      for (given, command_line) in [
-        (Some(given()), false),
-        (Some(given()), true),
-        (None, false),
-        (None, true),
-      ] {
-        let tree = Tree::with(format!("{file}\n{PROXY}\n"));
-        let (proxy, _) = AttemptProxy::choose(&tree.anchor, given, asking(asked, command_line)).unwrap();
-        let proxy = proxy.unwrap();
-        let refusals = [None, here, elsewhere].map(|gateway| proxy.refusal(gateway).is_some());
-        assert_eq!(refusals, refused, "{file:?} {asked:?}");
-      }
-      let tree = Tree::with(file);
-      let none = AttemptProxy::choose(&tree.anchor, None, asking(asked, false));
-      assert_eq!(none, Ok((None, vec![])), "without a proxy nothing is refused");
-    }
-    let spoiled = Tree::with("proxy = off");
-    assert!(AttemptProxy::choose(&spoiled.anchor, None, Requested::default()).is_err());
-  }
-
-  /// Before the gateway is known: all or nothing.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn the_engine_is_known_before_the_gateway_unless_it_depends_on_it() {
-    use Engine::{Native, Openconnect};
-    for (file, asked, engine) in [
-      ("", None, Some(Native)),
-      ("engine = native", None, Some(Native)),
-      ("engine = openconnect", None, Some(Openconnect)),
-      ("engine = openconnect\ngateways = vpn1.example.com", None, None),
-      ("engine = native\ngateways = vpn1.example.com", None, Some(Native)),
-      ("gateways = vpn1.example.com", None, Some(Native)),
-      (
-        "engine = openconnect\ngateways = vpn1.example.com",
-        Some(Native),
-        Some(Native),
-      ),
-      (
-        "engine = openconnect\ngateways = vpn1.example.com",
-        Some(Openconnect),
-        Some(Openconnect),
-      ),
-      (
-        "engine = openconnect\ngateways = vpn1.example.com\nnative = off",
-        Some(Native),
-        Some(Openconnect),
-      ),
-      ("native = off", None, Some(Openconnect)),
-    ] {
-      let (settings, _) = read(&Tree::with(file).anchor);
-      let early = settings.choose_for_any(requested(asked, None));
-      assert_eq!(early.map(|choice| choice.engine), engine, "{file:?} {asked:?}");
-      let engines =
-        ["vpn1.example.com", "vpn2.example.com"].map(|gateway| settings.choose(gateway, requested(asked, None)).engine);
-      match engine {
-        Some(engine) => assert_eq!(engines, [engine; 2], "{file:?} {asked:?}"),
-        None => assert!(engines.contains(&Openconnect), "{file:?} {asked:?}"),
-      }
-    }
-    // Its refusal names every step that some gateway needs.
-    let settings = read(&Tree::with("engine = openconnect\ngateways = vpn1.example.com\nnative = off").anchor).0;
-    let early = settings.choose_for_any(Requested::default()).unwrap();
-    assert_eq!(early, settings.choose("vpn1.example.com", Requested::default()));
-  }
-
-  /// Whatever the file and the request say, whoever does all that the advice
-  /// says gets the native engine, and whoever leaves out a part of it does not.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn who_follows_the_advice_gets_the_native_engine() {
-    use std::collections::BTreeSet;
-
-    type Step = (&'static str, fn(&mut String, &mut Option<Engine>));
-    const APP: Step = ("choose it in the app", |_, asked| *asked = Some(Engine::Native));
-    const OPTION: Step = ("leave out --engine openconnect", |_, asked| *asked = None);
-    const OFF: Step = ("native = off", |text, _| *text = without(text, "native = off\n"));
-    const LINE: Step = ("engine = openconnect", |text, _| {
-      *text = without(text, "engine = openconnect\n");
-    });
-    fn without(text: &str, line: &str) -> String {
-      text.to_lowercase().replace(line, "")
-    }
-
-    let mut given = BTreeSet::new();
-    for engine in [
-      "",
-      "engine = openconnect\n",
-      "engine = native\n",
-      "engine = openconnect\nENGINE = openconnect\n",
-    ] {
-      for gateways in [
-        "",
-        "gateways = vpn1.example.com\n",
-        "gateways = vpn2.example.com\n",
-        "gateways =\n",
-      ] {
-        for native in [
-          "",
-          "native = allowed\n",
-          "native = off\n",
-          "native = off\nNATIVE = off\n",
-          "native = allowed\nnative = off\n",
-        ] {
-          for (asked, command_line) in [None, Some(Engine::Openconnect), Some(Engine::Native)]
-            .into_iter()
-            .flat_map(|asked| [(asked, false), (asked, true)])
-          {
-            let text = format!("{engine}{gateways}{native}");
-            let choice = chosen(Some(&text), asked, command_line);
-            let shown = format!("{text:?} {asked:?} {choice}");
-            let Some(advice) = choice.advice() else {
-              assert_eq!(choice.engine, Engine::Native, "{shown}");
-              continue;
-            };
-            assert_eq!(choice.engine, Engine::Openconnect, "{shown}");
-            let advice = advice.to_string();
-            let mut told = vec![APP, OPTION, OFF, LINE];
-            told.retain(|(words, _)| advice.contains(words));
-            let after = |left_out: Option<&str>| {
-              let (mut text, mut asked) = (text.clone(), asked);
-              for (words, change) in &told {
-                if left_out != Some(words) {
-                  change(&mut text, &mut asked);
-                }
-              }
-              chosen(Some(&text), asked, command_line).engine
-            };
-            assert_eq!(after(None), Engine::Native, "{shown}: {advice}");
-            let refusal = choice.refusal(&proxy_of(command_line, None)).unwrap();
-            let (native, _) = refusal.split_once(". To connect without a proxy, ").unwrap();
-            for (words, _) in [APP, OPTION, OFF, LINE] {
-              assert_eq!(native.contains(words), advice.contains(words), "{shown}: {refusal}");
-            }
-            for (words, _) in &told {
-              assert_eq!(after(Some(words)), Engine::Openconnect, "{shown}: {advice}");
-            }
-            given.insert(Vec::from_iter(told.iter().map(|(words, _)| *words)));
-          }
-        }
-      }
-    }
-    let every = [
-      vec![APP],
-      vec![APP, OFF],
-      vec![OPTION],
-      vec![OPTION, OFF],
-      vec![OPTION, LINE],
-      vec![OPTION, OFF, LINE],
-      vec![OFF],
-      vec![OFF, LINE],
-      vec![LINE],
-    ];
-    let every = every.map(|steps| Vec::from_iter(steps.into_iter().map(|(words, _)| words)));
-    assert_eq!(given, BTreeSet::from(every));
-  }
-
-  /// What the state of a connection says: the choice in the app is enough.
-  #[cfg(target_os = "linux")]
-  #[test]
-  fn a_client_is_advised_only_what_its_choice_changes() {
-    for way in crate::testing::ways("vpn1.example.com") {
-      let choice = chosen(way.file.as_deref(), way.asked, false);
-      let native = chosen(way.file.as_deref(), Some(Engine::Native), false).engine;
-      let helps = choice.engine == Engine::Openconnect && native == Engine::Native;
-      let advised = choice.advice().and_then(Advice::engine);
+      let (settings, _) = read(&Tree::with(text).anchor);
+      let choice = settings.choose(Requested { engine, rekey: None });
       assert_eq!(
-        advised,
-        helps.then_some(Engine::Native),
-        "{:?} {:?}",
-        way.file,
-        way.asked
+        (choice.engine, choice.asked_openconnect),
+        (Engine::Native, asks),
+        "{text:?} {engine:?}"
       );
-    }
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[test]
-  fn a_system_that_has_only_openconnect_gets_no_advice() {
-    for settings in [
-      EngineSettings::default(),
-      settings("engine = openconnect"),
-      settings("native = off"),
-    ] {
-      for asked in [None, Some(Engine::Openconnect)] {
-        let choice = settings.choose(GATEWAY, requested(asked, None));
-        assert_eq!((choice.engine, choice.advice()), (Engine::Openconnect, None));
-        let proxy = choose_proxy(&Tree::new().anchor, Some(given()), true)
-          .unwrap()
-          .0
-          .unwrap();
-        assert_eq!(
-          choice.refusal(&proxy).unwrap(),
-          "A proxy needs the native tunnel engine, which this system does not have. To connect without a proxy, leave \
-           out --proxy"
-        );
-      }
     }
   }
 

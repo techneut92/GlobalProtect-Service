@@ -3,11 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-const TEST_FEATURES: [&str; 3] = [
-  r#"gpapi feature "test-support""#,
-  r#"gpst feature "testing""#,
-  r#"tunnel-types feature "testing""#,
-];
+const TEST_FEATURES: [&str; 2] = [r#"gpapi feature "test-support""#, r#"gpst feature "testing""#];
 
 /// The crates and features of a normal build, from `cargo tree` with `args`.
 fn tree(args: &[&str]) -> String {
@@ -46,8 +42,7 @@ fn the_shipped_crates_have_no_test_features() {
 }
 
 /// The names above are the ones cargo prints: gp-testgw turns gpapi's
-/// test-support on, gpst's own tests its testing, and gpservice's tests that of
-/// tunnel-types.
+/// test-support on, and gpst's own tests its testing.
 #[test]
 fn a_build_of_every_member_shows_every_test_feature() {
   let workspace = edges("all", &["--workspace"]);

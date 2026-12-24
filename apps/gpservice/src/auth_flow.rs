@@ -35,8 +35,8 @@ use gpapi::portal::{
 use gpapi::utils::host_utils;
 use log::{info, warn};
 use tokio::sync::oneshot;
-use tunnel_types::settings_file::{Anchor, AttemptProxy, Requested};
-use tunnel_types::{Engine, Proxy};
+use tunnel_types::Proxy;
+use tunnel_types::settings_file::{Anchor, ChosenProxy};
 
 use crate::attempt::{Attempt, AttemptInput, AuthAnswer, AuthFlow, GatewayChoice, Request, Signed};
 use crate::client_identity::{ClientIdentity, RefusedPin};
@@ -47,7 +47,7 @@ use crate::gateway_sessions::Ticket;
 use crate::guard::{Caller, Vetted};
 use crate::proxy;
 use crate::session_runtime::SessionRuntime;
-use crate::vpn_task::{TunnelSession, TunnelSpec, requested_engine};
+use crate::vpn_task::{TunnelSession, TunnelSpec};
 
 /// How long a v5 probe may take, so neither a server that never answers nor
 /// a token that stops responding keeps the call or another user's connect
@@ -118,37 +118,14 @@ impl ProbeFailed for ProbeReply {
   }
 }
 
-/// The proxy of a v5 probe: `tunnel.conf` alone says it, and the engine too.
-fn v5_proxy(req: &v5::ProbeRequest, settings: &Anchor) -> Result<Option<Proxy>, Failure> {
-  let Some(proxy) = proxy::choose(settings, None, Requested::default())? else {
-    return Ok(None);
-  };
-  proxy::allowed(&proxy, req.as_gateway.then_some(&req.server))?;
-  Ok(Some(proxy.chosen.proxy))
-}
-
-/// The proxy of a v6 probe. The connect after it may ask for the native
-/// engine, so only `native = off` says already that the proxy is of no use.
-fn v6_proxy(target: &Target, settings: &Anchor) -> Result<Option<AttemptProxy>, Failure> {
-  let native = Requested {
-    engine: Some(Engine::Native),
-    ..Requested::default()
-  };
-  let proxy = proxy::choose(settings, target.proxy.as_ref(), native)?;
-  if let Some(proxy) = &proxy {
-    proxy::allowed(proxy, None)?;
-  }
-  Ok(proxy)
-}
-
 /// The v5 `Probe`: the 1.6.1 prelogin, within [`PROBE_TIMEOUT`]. `probing`
 /// goes with the probe's thread, which a blocking token call can keep past
 /// the reply.
 pub(crate) async fn probe(req: v5::ProbeRequest, vetted: Vetted, settings: Anchor, probing: Probing) -> v5::ProbeReply {
   let server = req.server.clone();
   probe_within(&PROBES, PROBE_TIMEOUT, &server, probing, move || async move {
-    match v5_proxy(&req, &settings) {
-      Ok(proxy) => v5_prelogin_reply(&req, &vetted, proxy).await,
+    match proxy::choose(&settings, None) {
+      Ok(proxy) => v5_prelogin_reply(&req, &vetted, proxy.map(|chosen| chosen.proxy)).await,
       Err(failure) => {
         warn!("Refused a probe of {}: {}", req.server, failure.detail);
         v5::ProbeReply::Error {
@@ -165,7 +142,7 @@ pub(crate) async fn probe(req: v5::ProbeRequest, vetted: Vetted, settings: Ancho
 pub(crate) async fn probe_target(target: Target, caller: Caller, settings: Anchor, probing: Probing) -> ProbeReply {
   let server = target.server.clone();
   probe_within(&PROBES, PROBE_LIMIT, &server, probing, move || async move {
-    match v6_proxy(&target, &settings) {
+    match proxy::choose(&settings, target.proxy.as_ref()) {
       Ok(proxy) => prelogin_reply(&target, caller, proxy).await,
       Err(failure) => {
         warn!("Refused a probe of {}: {}", target.server, failure.detail);
@@ -297,7 +274,7 @@ async fn v5_prelogin_reply(req: &v5::ProbeRequest, vetted: &Vetted, proxy: Optio
 
 /// What the server of a v6 target asks for, from a prelogin in the target's
 /// browser mode.
-async fn prelogin_reply(target: &Target, caller: Caller, proxy: Option<AttemptProxy>) -> ProbeReply {
+async fn prelogin_reply(target: &Target, caller: Caller, proxy: Option<ChosenProxy>) -> ProbeReply {
   let client = match Client::new(target, false, caller, proxy) {
     Ok(client) => client,
     Err(failure) => return ProbeReply::Error { failure },
@@ -346,14 +323,14 @@ pub(crate) struct Client {
   /// The user asked for the system browser.
   external: bool,
   /// Every request and the tunnel go through it.
-  proxy: Option<AttemptProxy>,
+  proxy: Option<ChosenProxy>,
 }
 
 impl Client {
   /// The client of a checked target. Without a version, the official client
   /// version of the OS; without an OS version, the per-OS default, except
   /// for v5, which sends what GP Client 1.6.1 sent.
-  fn new(target: &Target, v5: bool, caller: Caller, proxy: Option<AttemptProxy>) -> Result<Self, Failure> {
+  fn new(target: &Target, v5: bool, caller: Caller, proxy: Option<ChosenProxy>) -> Result<Self, Failure> {
     let identity = target
       .client_certificate
       .as_ref()
@@ -433,7 +410,7 @@ impl Client {
       .prelogin_browser_mode(self.mode)
       .ignore_tls_errors(self.ignore_tls_errors)
       .pkcs11_user(self.uid)
-      .proxy(self.proxy.as_ref().map(|proxy| proxy.chosen.proxy.clone()));
+      .proxy(self.proxy.as_ref().map(|chosen| chosen.proxy.clone()));
     if let Some(identity) = identity {
       identity.apply(&mut builder);
     }
@@ -447,14 +424,14 @@ pub(crate) struct GatewaySession {
   ticket: Ticket,
   peer_cert_pin: Option<String>,
   client: Option<Arc<Client>>,
-  proxy: Option<AttemptProxy>,
+  proxy: Option<ChosenProxy>,
   runtime: SessionRuntime,
   next: Option<Box<Walk>>,
 }
 
 impl GatewaySession {
   /// The v5 `Connect`: a cookie the caller signed in for.
-  fn given(gateway: &str, cookie: &str, proxy: Option<AttemptProxy>) -> Self {
+  fn given(gateway: &str, cookie: &str, proxy: Option<ChosenProxy>) -> Self {
     Self {
       ticket: Ticket::given(gateway, cookie),
       peer_cert_pin: None,
@@ -485,7 +462,7 @@ impl TunnelSession for GatewaySession {
   /// request's checked tunnel options, run as the caller. For the v5
   /// `Connect`: what its checked request names. Both with the attempt's proxy.
   fn tunnel_spec(&self, input: &AttemptInput) -> Result<TunnelSpec, Failure> {
-    let proxy = self.proxy.as_ref().map(|proxy| proxy.chosen.clone());
+    let proxy = self.proxy.clone();
     let (request, client) = match (&input.request, &self.client) {
       (Request::GatewayCookie { tunnel, .. }, _) => {
         return Ok(TunnelSpec {
@@ -534,37 +511,13 @@ pub(crate) struct GatewayAuth {
 }
 
 impl GatewayAuth {
-  /// The proxy of the attempt of `input`. Fails when the engine is known
-  /// already and cannot use it: no request goes through a proxy for nothing,
-  /// and none past it.
-  fn proxy(&self, input: &AttemptInput) -> Result<Option<AttemptProxy>, Failure> {
-    let (given, requested, gateway) = match &input.request {
-      Request::GatewayCookie { gateway, tunnel, .. } => (None, tunnel.requested, Some(&gateway.address)),
-      Request::SignIn(request) => {
-        let requested = Requested {
-          engine: requested_engine(&request.tunnel),
-          ..Requested::default()
-        };
-        (request.target.proxy.as_ref(), requested, first_gateway(request))
-      }
+  /// The proxy of the attempt of `input`.
+  fn proxy(&self, input: &AttemptInput) -> Result<Option<ChosenProxy>, Failure> {
+    let given = match &input.request {
+      Request::GatewayCookie { .. } => None,
+      Request::SignIn(request) => request.target.proxy.as_ref(),
     };
-    let proxy = proxy::choose(&self.settings, given, requested)?;
-    if let Some(proxy) = &proxy {
-      proxy::allowed(proxy, gateway.map(String::as_str))?;
-    }
-    Ok(proxy)
-  }
-}
-
-/// The gateway that `request` names itself, before the portal names any.
-fn first_gateway(request: &ConnectAuthRequest) -> Option<&String> {
-  if request.target.as_gateway {
-    return Some(&request.target.server);
-  }
-  match (&request.gateway, &request.credential) {
-    (GatewayMode::Fixed { address }, _) => Some(address),
-    (_, AuthCredential::SavedSignIn { sign_in }) => Some(&sign_in.last_gateway.address),
-    _ => None,
+    proxy::choose(&self.settings, given)
   }
 }
 
@@ -581,7 +534,7 @@ impl AuthFlow for GatewayAuth {
       let proxy = self
         .proxy(input)
         .inspect_err(|failure| warn!("Attempt {id} is refused: {}", failure.detail))?;
-      if let Some(AttemptProxy { chosen, .. }) = &proxy {
+      if let Some(chosen) = &proxy {
         info!(
           "Attempt {id}: the sign-in and the tunnel go through the proxy {} (from {})",
           chosen.proxy, chosen.from
@@ -716,8 +669,6 @@ struct Walk {
   portal: Portal,
   /// Every gateway the attempt skipped so far, in order.
   skipped: Vec<SkippedGateway>,
-  /// Why the engine of one of them cannot use the proxy.
-  refused: Option<String>,
 }
 
 /// Whether a failure ends the walk: a cancelled attempt, the smart card, or a
@@ -744,10 +695,10 @@ fn can_authenticate_gateway(credential: &Credential) -> bool {
 }
 
 /// The failure of automatic mode once no gateway is left, naming every
-/// gateway it skipped and why. What the engine cannot serve goes first, or
-/// else a refused proxy, since only these tell the user what to do.
+/// gateway it skipped and why. What the engine cannot serve goes first, since
+/// only that tells the user what to do.
 fn all_failed(server: &str, walk: &Walk, last: Option<Failure>, through_a_proxy: bool) -> Failure {
-  let Walk { skipped, refused, .. } = walk;
+  let skipped = &walk.skipped;
   let gateways = skipped
     .iter()
     .map(|skipped| {
@@ -764,11 +715,7 @@ fn all_failed(server: &str, walk: &Walk, last: Option<Failure>, through_a_proxy:
   let kind = FailureKind::AllGatewaysFailed {
     count: u32::try_from(skipped.len()).unwrap_or(u32::MAX),
   };
-  let text = match refused {
-    Some(refused) if *refused == last => format!("{refused}. No gateway could be used: {gateways}"),
-    Some(refused) => format!("{refused}. No gateway could be used: {gateways}. The last error: {last}"),
-    None => format!("No gateway could be used: {gateways}. The last error: {last}"),
-  };
+  let text = format!("No gateway could be used: {gateways}. The last error: {last}");
   let unserved = skipped.iter().rev().find_map(|skipped| {
     let reason = skipped.unsupported.as_deref()?;
     Some((skipped.gateway.address.as_str(), reason))
@@ -1103,7 +1050,6 @@ impl Flow<'_> {
         .collect(),
       portal: portal.clone(),
       skipped,
-      refused: None,
     };
     // `manual` only for a fixed gateway; a picked one is `auto`, as upstream
     // sends it (upstream-client 3.10).
@@ -1157,8 +1103,7 @@ impl Flow<'_> {
     Ok(signed)
   }
 
-  /// The sign-in to one gateway of the portal. The first request comes after
-  /// the check that its engine can use the proxy.
+  /// The sign-in to one gateway of the portal.
   async fn try_gateway(
     &self,
     gateway: &Gateway,
@@ -1167,9 +1112,6 @@ impl Flow<'_> {
     trying: Option<GatewayTry>,
   ) -> Result<Signed<GatewaySession>, Failed> {
     let shown = wire(gateway);
-    if let Some(proxy) = &self.client.proxy {
-      proxy::allowed(proxy, Some(gateway.server()))?;
-    }
     info!("Signing in to the gateway {}", gateway.server());
     self
       .attempt
@@ -1217,11 +1159,6 @@ impl Flow<'_> {
           );
           let reason = match failure.kind {
             FailureKind::Network => SkipReason::Unreachable,
-            // For its engine and the proxy: nothing tried a tunnel yet.
-            FailureKind::TunnelFailed => {
-              walk.refused = Some(failure.detail.clone());
-              SkipReason::TunnelFailed
-            }
             _ => SkipReason::Rejected,
           };
           walk.skipped.push(SkippedGateway {
@@ -1428,7 +1365,7 @@ mod tests {
   use crate::attempt::fake::{self, Events, FakeTunnel, SharedLog};
   use crate::attempt::{AttemptFlags, Machine, TunnelEnd, TunnelEvent};
   use crate::vpn_task::engine_tests::{
-    Card, Native, cannot_serve, cannot_serve_for, choose, demanding, keep_log, logged,
+    Card, Native, cannot_serve, cannot_serve_for, demanding, keep_log, logged, run_alone,
   };
   use crate::vpn_task::fake_engine::{Act, FakeEngine, FakeHost, FakeLink, session_from_engine};
   use crate::vpn_task::{Engines, LinkBuilder, Resumer, VpnTunnel};
@@ -2881,11 +2818,9 @@ mod tests {
     joined_with(unconfigured(), Arc::clone(&either) as _, either)
   }
 
-  /// With `tunnel.conf` choosing the native engine, which `native` is.
+  /// With `native` for the native engine.
   fn joined_on(native: Arc<dyn LinkBuilder>) -> Joined {
-    let joined = joined_with(unconfigured(), native, Arc::default());
-    choose(&joined.host, Engine::Native);
-    joined
+    joined_with(unconfigured(), native, Arc::default())
   }
 
   fn joined_with(auth: GatewayAuth, native: Arc<dyn LinkBuilder>, engine: Arc<FakeEngine>) -> Joined {

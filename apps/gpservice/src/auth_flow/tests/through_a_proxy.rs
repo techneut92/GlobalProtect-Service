@@ -1,10 +1,9 @@
 //! Attempts with a proxy, of the request or of `tunnel.conf`: nothing goes past
-//! it, and what cannot use it asks nothing.
+//! it.
 
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 
 use gp_protocol::{ProxyOptions, TunnelTransport};
 use gp_testgw::certs::HOST;
@@ -13,8 +12,7 @@ use gp_testgw::{Answer as TestAnswer, Conns, Fault, Gateway as TestGateway, Requ
 use gpapi::testing::{ProxyDoes, TestProxy};
 use gpst::{HipWrapper, Network};
 use tempfile::TempDir;
-use tunnel_types::ProxyKind;
-use tunnel_types::testing::ways;
+use tunnel_types::{ProxyKind, settings_file};
 
 use super::*;
 use crate::proxy::fake::options;
@@ -322,11 +320,7 @@ fn the_proxy_reaches_the_sign_in_and_the_tunnel() {
 /// The log is the one of the whole process, so this needs one of its own.
 #[test]
 fn without_a_proxy_no_line_names_one() {
-  let test = "auth_flow::tests::through_a_proxy::an_attempt_without_a_proxy";
-  let mut alone = Command::new(std::env::current_exe().unwrap());
-  let output = alone.args(["--ignored", "--exact", test]).output().unwrap();
-  let output = String::from_utf8_lossy(&output.stdout);
-  assert!(output.contains("1 passed; 0 failed"), "{output}");
+  run_alone("auth_flow::tests::through_a_proxy::an_attempt_without_a_proxy");
 }
 
 #[test]
@@ -335,7 +329,7 @@ fn an_attempt_without_a_proxy() {
   keep_log();
   runtime().block_on(async {
     let gateway = signs_in(Setup::tls_only());
-    let (_root, settings) = machine("engine = native\n", false);
+    let (_root, settings) = machine("rekey = off\n", false);
     let joined = joined_with(
       GatewayAuth { settings },
       Native::to(&gateway, |_, _| ()),
@@ -539,7 +533,7 @@ fn a_proxy_line_that_cannot_be_used_ends_an_attempt_before_its_first_request() {
     ),
     ("\0proxy = http://127.0.0.1:9\n", 0o644, Some(not_one)),
     // The controls: a file that names none, and one that is not trusted.
-    ("engine = openconnect\n", 0o644, None),
+    ("rekey = off\n", 0o644, None),
     ("proxy = socks5://127.0.0.1:9\n", 0o666, None),
   ] {
     let (_root, settings) = fake::settings_file(text, mode);
@@ -586,15 +580,12 @@ fn with_a_cookie() -> AttemptInput {
 
 /// The requests at the portal and the failure, if any, of a sign-in of either
 /// protocol that asks for `engine` and one that comes with a cookie.
-fn attempts(settings: &Anchor, engine: Option<Engine>) -> Vec<(usize, Option<Failure>)> {
+fn attempts(settings: &Anchor, engine: Option<TunnelEngine>) -> Vec<(usize, Option<Failure>)> {
   runtime().block_on(async {
     let gateway = gateway("COOKIE");
     let portal = portal(&[&gateway.url]);
     let mut signing_in = sign_in(&portal.url, GatewayMode::Ask);
-    signing_in.tunnel.engine = engine.map(|engine| match engine {
-      Engine::Openconnect => TunnelEngine::Openconnect,
-      Engine::Native => TunnelEngine::Native,
-    });
+    signing_in.tunnel.engine = engine;
     let mut attempts = Vec::new();
     for input in [
       input(signing_in.clone(), false),
@@ -624,160 +615,52 @@ fn attempts(settings: &Anchor, engine: Option<Engine>) -> Vec<(usize, Option<Fai
   })
 }
 
-/// Whatever chose openconnect. The proxy is one that nobody has, so an attempt
-/// that is not refused fails at it.
+/// openconnect could use no proxy, so these had none while it was there.
 #[test]
-fn an_attempt_on_openconnect_with_a_proxy_ends_before_its_first_request() {
-  keep_log();
-  let url = format!("http://{}", closed().strip_prefix("http://").unwrap());
-  for way in ways("vpn.example.com") {
-    let (_root, settings) = machine(way.file.as_deref().unwrap_or_default(), false);
-    runtime().block_on(async {
-      let gateway = gateway("COOKIE");
-      let portal = portal(&[&gateway.url]);
-      let fixed = GatewayMode::Fixed {
-        address: "vpn.example.com".to_string(),
-      };
-      let mut request = sign_in_through(&portal.url, fixed, Some(options(&url, None, None)));
-      request.tunnel.engine = way.asked.map(|engine| match engine {
-        Engine::Openconnect => TunnelEngine::Openconnect,
-        Engine::Native => TunnelEngine::Native,
-      });
-      let rig = rig_with(GatewayAuth { settings });
-      rig.machine.begin(input(request, false)).unwrap();
-      let failure = rig.failure().await;
-      match &way.proxy_refused {
-        Some([refusal, _]) => {
-          assert_eq!((failure.kind, &failure.detail), (FailureKind::TunnelFailed, refusal));
-          assert!(!logged(&format!("WARN Attempt 1 is refused: {refusal}")).is_empty());
-        }
-        None => assert_eq!(failure.kind, FailureKind::Network, "{:?}: {}", way.file, failure.detail),
-      }
-      assert!(portal.seen.lock().unwrap().is_empty(), "nothing went past the proxy");
-      assert!(rig.log.lock().unwrap().starts.is_empty());
-    });
-  }
-
-  // The proxy of the file, for each kind of attempt.
-  for (text, asked, taken) in [
-    ("engine = openconnect\n", None, "remove the proxy line"),
-    ("native = off\n", Some(Engine::Native), "remove the proxy line"),
+fn an_attempt_that_asks_for_openconnect_goes_through_the_proxy() {
+  for (text, engine) in [
+    ("engine = openconnect\n", None),
+    ("engine = openconnect\ngateways = gateway1.gp-proxied.invalid\n", None),
+    ("native = off\n", Some(TunnelEngine::Native)),
+    ("", Some(TunnelEngine::Openconnect)),
   ] {
-    let (_root, settings) = machine(&format!("{text}proxy = {url}\n"), false);
-    for (asked, failure) in attempts(&settings, asked) {
-      let failure = failure.unwrap();
-      assert_eq!((failure.kind, asked), (FailureKind::TunnelFailed, 0));
-      assert!(failure.detail.contains(taken), "{}", failure.detail);
-    }
-  }
-}
-
-/// A gateway of the portal is known only after the portal answered.
-#[test]
-fn a_gateway_whose_engine_cannot_use_the_proxy_gets_no_request() {
-  keep_log();
-  let [first, second] = GATEWAYS;
-  let on_openconnect = |gateways: &[&str]| format!("engine = openconnect\ngateways = {}\n", gateways.join(" "));
-  let hosts = GATEWAYS.map(|gateway| gateway.strip_prefix("https://").unwrap());
-  let refusal = "A proxy needs the native tunnel engine, and this connection would use openconnect. To change to the \
-                 native engine, remove engine = openconnect from /etc/gpservice/tunnel.conf. To connect without a \
-                 proxy, take it out in the app";
-  let fixed = || GatewayMode::Fixed {
-    address: first.to_string(),
-  };
-  for (mode, listed, portal_asked, connects) in [
-    (GatewayMode::Auto, &hosts[..1], true, Some(second)),
-    (GatewayMode::Auto, &hosts[1..], true, Some(first)),
-    (GatewayMode::Auto, &hosts[..], true, None),
-    (GatewayMode::Ask, &hosts[..1], true, None),
-    (fixed(), &hosts[..1], false, None),
-    (fixed(), &hosts[1..], true, Some(first)),
-  ] {
-    runtime().block_on(async {
-      let (server, address) = everything();
-      let proxy = TestProxy::start(ProxyKind::Http, None, address, ProxyDoes::Connects);
-      let url = proxy.setting(None).to_string();
-      let (_root, settings) = machine(&on_openconnect(listed), false);
-      let rig = rig_with(GatewayAuth { settings });
-      let asks = mode == GatewayMode::Ask;
-      let auto = mode == GatewayMode::Auto;
-      let request = sign_in_through(PORTAL, mode, Some(options(&url, None, None)));
-      rig.machine.begin(input(request, false)).unwrap();
-      if asks {
-        let prompt = rig
-          .prompt("asking for a gateway", |state| {
-            matches!(state, VpnState::GatewaySelect { .. })
-          })
-          .await;
-        let address = first.to_string();
-        rig.machine.answer(prompt, PromptAnswer::Gateway { address }).unwrap();
-      }
-      let mut hosts = asked(&proxy);
-      match connects {
-        Some(gateway) => {
-          rig.connecting_to(gateway).await;
-          let info = rig.connected().await;
-          let skipped: Vec<_> = info
-            .skipped
-            .iter()
-            .map(|skipped| (skipped.gateway.address.as_str(), skipped.reason))
-            .collect();
-          let expected = (auto && gateway == second).then_some((first, SkipReason::TunnelFailed));
-          assert_eq!(skipped, Vec::from_iter(expected));
-          hosts = asked(&proxy);
-          assert_eq!(hosts.last().map(String::as_str), Some(gateway));
-        }
-        None => {
-          let failure = rig.failure().await;
-          hosts.clear();
-          hosts.extend(asked(&proxy));
-          if auto {
-            assert_eq!(failure.kind, FailureKind::AllGatewaysFailed { count: 2 });
-            let told = format!("{refusal}. No gateway could be used: {first} (tunnel failed), ");
-            assert!(failure.detail.starts_with(&told), "{}", failure.detail);
-            assert_eq!(failure.detail.matches("A proxy needs").count(), 1);
-          } else {
-            assert_eq!(
-              (failure.kind, failure.detail.as_str()),
-              (FailureKind::TunnelFailed, refusal)
-            );
-          }
-        }
-      }
-      hosts.dedup();
-      let expected = portal_asked.then_some(PORTAL).into_iter().chain(connects);
-      assert_eq!(hosts, expected.collect::<Vec<_>>());
-      drop(server);
-    });
-  }
-}
-
-/// It names its gateway itself, so no request goes out for it either.
-#[test]
-fn a_saved_sign_in_whose_gateway_is_on_openconnect_is_refused_with_a_proxy() {
-  runtime().block_on(async {
-    let gateway = gateway("COOKIE");
-    let (_root, settings) = machine("engine = openconnect\ngateways = 127.0.0.1\n", false);
-    for proxy in [Some(options(&closed(), None, None)), None] {
-      let refused = proxy.is_some();
-      let mut request = with_saved(PORTAL, GatewayMode::Auto, saved(PORTAL, &gateway.url));
-      request.target.proxy = proxy;
-      let rig = rig_with(GatewayAuth {
-        settings: settings.clone(),
+    for from in [From::Request, From::File] {
+      runtime().block_on(async {
+        let (_server, address) = everything();
+        let proxy = TestProxy::start(ProxyKind::Http, None, address, ProxyDoes::Connects);
+        let url = proxy.setting(None).to_string();
+        let (text, option) = match from {
+          From::Request => (text.to_string(), Some(options(&url, None, None))),
+          From::File => (format!("{text}proxy = {url}\n"), None),
+        };
+        let (_root, settings) = machine(&text, false);
+        let (in_file, _) = settings_file::read(&settings);
+        let native = Arc::new(FakeEngine::default());
+        let joined = joined_with(GatewayAuth { settings }, Arc::clone(&native) as _, Arc::default());
+        *joined.host.settings.lock().unwrap() = in_file;
+        let mut request = sign_in_through(PORTAL, GatewayMode::Auto, option);
+        request.tunnel.engine = engine;
+        joined.rig.machine.begin(input(request, false)).unwrap();
+        native.link(0).await;
+        assert_eq!(native.spec(0).proxy.unwrap().proxy, proxy.setting(None), "{text:?}");
+        let mut hosts = asked(&proxy);
+        hosts.dedup();
+        assert_eq!(hosts, [PORTAL, GATEWAYS[0]], "{text:?}");
+        assert_eq!(joined.engine.built(), 0);
+        joined.disconnect().await;
       });
-      rig.machine.begin(input(request, false)).unwrap();
-      if refused {
-        let failure = rig.failure().await;
-        assert_eq!(failure.kind, FailureKind::TunnelFailed, "the sign-in stays saved");
-        assert!(failure.detail.starts_with("A proxy needs the native tunnel engine"));
-        assert!(gateway.seen.lock().unwrap().is_empty());
-      } else {
-        // This gateway knows no saved sign-in.
-        assert_eq!(rig.failed().await, FailureKind::SavedSignInRejected);
-        assert_eq!(gateway.seen(LOGIN).len(), 1);
-      }
     }
-  });
+
+    // Nor does one go past a proxy that is gone. The one with a cookie has no
+    // request before its tunnel.
+    let (_root, settings) = machine(&format!("{text}proxy = {}\n", closed()), false);
+    let kinds: Vec<_> = attempts(&settings, engine)
+      .into_iter()
+      .map(|(asked, failure)| (asked, failure.map(|failure| failure.kind)))
+      .collect();
+    let gone = (0, Some(FailureKind::Network));
+    assert_eq!(kinds, [gone.clone(), gone, (0, None)], "{text:?}");
+  }
 }
 
 /// The administrator's line is not lost without a word.

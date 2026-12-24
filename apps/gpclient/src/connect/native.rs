@@ -1,20 +1,16 @@
-//! The native engine for a connect: which engine it gets, and what its
-//! arguments are for gpst (design 4.11).
+//! The native engine for a connect: what its arguments are for gpst
+//! (design 4.11).
 
 use std::{fs, time::Duration};
 
 use anyhow::{Context, bail};
-use clap::ValueEnum;
 use gpapi::{
   clap::args::Os,
   utils::{pkcs11::is_pkcs11_uri, winsign::is_winsign_uri},
 };
 use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec, csd_wrapper, vpnc_script};
 use log::warn;
-use tunnel_types::{
-  Engine,
-  settings_file::{self, Advice, Choice, Requested, TO_USE_OPENCONNECT_WITHOUT_PROXY},
-};
+use tunnel_types::settings_file::{self, Choice, Requested, TO_USE_OPENCONNECT_WITHOUT_PROXY};
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
 
@@ -24,47 +20,15 @@ const TO_USE_OPENCONNECT: &str = "To connect, use --engine openconnect, or leave
                                   openconnect in /etc/gpservice/tunnel.conf, with this gateway in its gateways line \
                                   if there is one";
 
-/// `--engine`.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum EngineArg {
-  Openconnect,
-  Native,
-}
-
-impl From<EngineArg> for Engine {
-  fn from(engine: EngineArg) -> Self {
-    match engine {
-      EngineArg::Openconnect => Engine::Openconnect,
-      EngineArg::Native => Engine::Native,
-    }
-  }
-}
-
 impl ConnectHandler<'_> {
-  /// What the arguments ask for.
-  pub(super) fn requested(&self) -> Requested {
-    Requested {
-      engine: self.args.engine.map(Engine::from),
-      rekey: None,
-      command_line: true,
-    }
-  }
-
-  /// The engine for `gateway`: of `--engine`, else of `tunnel.conf`, else the
-  /// default, with the file's `native = off` above all.
-  pub(super) fn choose_engine(&self, gateway: &str) -> Choice {
+  /// The engine and the rekey policy of a tunnel, for which only `tunnel.conf`
+  /// has a setting.
+  pub(super) fn choose_engine(&self) -> Choice {
     let (settings, warnings) = settings_file::read(&self.files.settings);
     for warning in warnings {
       warn!("{warning}");
     }
-    settings.choose(gateway, self.requested())
-  }
-
-  /// The advice for `choice`, once: a connect whose cached cookie gives no
-  /// tunnel makes a second one.
-  pub(super) fn new_advice(&self, choice: &Choice) -> Option<Advice> {
-    let advice = choice.advice()?;
-    (!self.advised.replace(true)).then_some(advice)
+    settings.choose(Requested::default())
   }
 
   pub(super) fn native_tunnel(
@@ -105,9 +69,8 @@ impl ConnectHandler<'_> {
       as_gateway: _,
       browser: _,
       local_hostname: _,
-      // These two gave `client_version` and `rekey`.
+      // The argument has it.
       client_version: _,
-      engine: _,
       // These two gave `self.proxy`.
       proxy: _,
       proxy_credentials: _,

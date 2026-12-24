@@ -21,10 +21,10 @@ use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
 use log::{info, warn};
 use openconnect::{Vpn, VpnBuilder};
 use tokio::sync::{mpsc, watch};
-use tunnel_types::settings_file::{self, Advice, Anchor, ChosenProxy, EngineSettings, Requested};
+use tunnel_types::settings_file::{self, Anchor, ChosenProxy, EngineSettings, Requested};
 use tunnel_types::{
-  CertificateProblem, Configuration, ConnectEnd, Engine, InterfaceAddress, PeerCertRejection, RekeyPolicy, Statistics,
-  Transport, VpnSessionInfo, WITHOUT_A_PIN, host_port,
+  CertificateProblem, Configuration, ConnectEnd, Engine, ISSUES, InterfaceAddress, PeerCertRejection, RekeyPolicy,
+  Statistics, Transport, VpnSessionInfo, WITHOUT_A_PIN, host_port,
 };
 
 use crate::attempt::{Attempt, AttemptInput, Signed, Tunnel, TunnelEnd, TunnelEvent, TunnelRun, TunnelUp};
@@ -141,7 +141,6 @@ impl TunnelSpec {
     self.requested = Requested {
       engine: requested_engine(options),
       rekey: options.rekey.map(rekey_policy),
-      command_line: false,
     };
     self.hip = options.hip;
     if options.reconnect_timeout_secs > 0 {
@@ -159,7 +158,7 @@ impl TunnelSpec {
   }
 }
 
-pub(crate) fn requested_engine(options: &TunnelOptions) -> Option<Engine> {
+fn requested_engine(options: &TunnelOptions) -> Option<Engine> {
   options.engine.map(|engine| match engine {
     TunnelEngine::Openconnect => Engine::Openconnect,
     TunnelEngine::Native => Engine::Native,
@@ -340,7 +339,7 @@ struct Library;
 
 impl LinkBuilder for Library {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
-    // `launch` refuses it before; without this it would connect past the proxy.
+    // It would connect past the proxy.
     if spec.proxy.is_some() {
       return Err("openconnect cannot use a proxy".to_string());
     }
@@ -515,9 +514,9 @@ struct Hub {
   /// The latest tunnel, which a resume reconnects.
   current: Mutex<Option<Arc<Run>>>,
   ids: AtomicU64,
-  /// The latest attempt whose log has the advice to change to another engine.
-  /// Automatic mode starts a tunnel for each gateway it tries.
-  advised: AtomicU64,
+  /// The latest attempt whose log says that openconnect is gone. Automatic mode
+  /// starts a tunnel for each gateway it tries.
+  warned: AtomicU64,
 }
 
 impl Hub {
@@ -561,26 +560,23 @@ impl VpnTunnel {
     }
   }
 
-  /// Chooses the engine for attempt `attempt`, which every reconnect keeps,
-  /// and starts it on a thread of its own.
+  /// Chooses the rekey policy for attempt `attempt`, which every reconnect
+  /// keeps, and starts the engine on a thread of its own.
   fn launch(
     &self,
     attempt: u64,
     mut spec: TunnelSpec,
     events: mpsc::UnboundedSender<TunnelEvent>,
   ) -> Result<Arc<Run>, Failure> {
-    let choice = self.host.engine_settings().choose(&spec.gateway, spec.requested);
+    let choice = self.host.engine_settings().choose(spec.requested);
     info!("Attempt {attempt}: tunnel engine {choice}");
-    // The sign-in asked before, but the file can have changed since.
-    if let Some(refusal) = spec.proxy.as_ref().and_then(|proxy| choice.refusal(proxy)) {
-      warn!("Attempt {attempt}: {refusal}");
-      return Err(tunnel_failed(&refusal, &spec.gateway));
-    }
-    let advice = choice.advice();
-    if let Some(advice) = advice
-      && self.hub.advised.swap(attempt, Ordering::SeqCst) != attempt
+    // About the file its reader has warned.
+    if spec.requested.engine == Some(Engine::Openconnect) && self.hub.warned.swap(attempt, Ordering::SeqCst) != attempt
     {
-      warn!("Attempt {attempt}: {advice}");
+      warn!(
+        "Attempt {attempt}: the request asks for openconnect, which is no longer a tunnel engine; using the native \
+         engine. If that does not work, report it at {ISSUES}"
+      );
     }
     (spec.engine, spec.rekey) = (choice.engine, choice.rekey);
     let engine = spec.engine;
@@ -592,7 +588,7 @@ impl VpnTunnel {
       id: self.hub.ids.fetch_add(1, Ordering::SeqCst) + 1,
       attempt,
       engine,
-      advised_engine: advice.and_then(Advice::engine),
+      advised_engine: choice.asked_openconnect.then_some(Engine::Native),
       server: spec.gateway.clone(),
       proxied: spec.proxy.is_some(),
       portal: spec.portal.clone(),
@@ -692,7 +688,8 @@ struct Run {
   id: u64,
   attempt: u64,
   engine: Engine,
-  /// What the user should choose in the place of `engine`.
+  /// The native one when the attempt asked for openconnect, though it has got
+  /// it already: GP Client 2.1.0 shows its notice about openconnect for this.
   advised_engine: Option<Engine>,
   server: String,
   /// The engine connects to a proxy, and the gateway address it reports is

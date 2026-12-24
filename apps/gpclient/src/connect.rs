@@ -33,7 +33,7 @@ use inquire::{Password, PasswordDisplayMode, Select, Text};
 use log::{info, warn};
 use openconnect::Vpn;
 use tokio::{runtime::Handle, task::JoinHandle};
-use tunnel_types::{ConnectEnd, Engine, settings_file::AttemptProxy};
+use tunnel_types::{ConnectEnd, Engine, settings_file::ChosenProxy};
 
 use crate::{
   cli::{Files, SharedArgs},
@@ -110,15 +110,8 @@ pub(crate) struct ConnectArgs {
 
   #[arg(
     long,
-    value_enum,
-    help = "The tunnel engine to use. If not specified, /etc/gpservice/tunnel.conf decides, or else it is native. Deprecated: openconnect, which will be removed soon"
-  )]
-  engine: Option<native::EngineArg>,
-
-  #[arg(
-    long,
     value_name = "URL",
-    help = "Sign in and tunnel through this proxy, on Linux with the native tunnel engine: http://host:port or socks5://host:port, without a user name or password. If not specified, /etc/gpservice/tunnel.conf decides"
+    help = "Sign in and tunnel through this proxy, on Linux: http://host:port or socks5://host:port, without a user name or password. If not specified, /etc/gpservice/tunnel.conf decides"
   )]
   proxy: Option<String>,
 
@@ -256,10 +249,8 @@ pub(crate) struct ConnectHandler<'a> {
   on_signal: Arc<Mutex<Option<OnSignal>>>,
   /// A task waits for these signals.
   listens: Cell<bool>,
-  /// The advice to change to another engine is in the log.
-  advised: Cell<bool>,
   /// What every request and the tunnel go through.
-  proxy: RefCell<Option<AttemptProxy>>,
+  proxy: RefCell<Option<ChosenProxy>>,
 }
 
 impl<'a> ConnectHandler<'a> {
@@ -273,7 +264,6 @@ impl<'a> ConnectHandler<'a> {
       cookie_from_stdin: Default::default(),
       on_signal: Default::default(),
       listens: Default::default(),
-      advised: Default::default(),
       proxy: Default::default(),
     }
   }
@@ -608,7 +598,6 @@ impl<'a> ConnectHandler<'a> {
     allow_extend_session: bool,
     context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<()> {
-    self.proxy_allowed(Some(gateway))?;
     info!("Performing the gateway authentication...");
 
     let mut gp_params = self.build_gp_params();
@@ -659,7 +648,6 @@ impl<'a> ConnectHandler<'a> {
     gp_params: &GpParams,
     context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<GatewayLoginSession> {
-    self.proxy_allowed(Some(gateway))?;
     let mut gp_params = gp_params.clone();
 
     loop {
@@ -847,12 +835,8 @@ impl<'a> ConnectHandler<'a> {
     peer_cert_pin: Option<String>,
     client_version: &str,
   ) -> anyhow::Result<Tunnel> {
-    let choice = self.choose_engine(gateway);
+    let choice = self.choose_engine();
     info!("Tunnel engine {choice}");
-    self.proxy_fits(&choice)?;
-    if let Some(advice) = self.new_advice(&choice) {
-      warn!("{advice}");
-    }
     if choice.engine == Engine::Native {
       let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
       return Ok(Tunnel::Native(tunnel.into()));
@@ -1112,11 +1096,9 @@ fn tunnel_cert_refused(gateway: &str, hint: Option<&'static str>) -> anyhow::Err
 /// after a proxy that refused its login, with which an account does the same,
 /// or that cannot be reached. Not after a protocol error or a failure of this
 /// machine, on a gateway without a tunnel or on one that the engine cannot
-/// serve or connect to through the proxy either: another sign-in ends the same
-/// way.
+/// serve either: another sign-in ends the same way.
 fn may_fall_back(err: &anyhow::Error) -> bool {
-  !err.is::<proxy::ProxyRefused>()
-    && TokenError::from_error(err).is_none()
+  TokenError::from_error(err).is_none()
     && !ProxyError::from_error(err).is_some_and(ProxyError::is_for_every_server)
     && !err.is::<ProtocolError>()
     && !err.is::<NonTunnelGateway>()

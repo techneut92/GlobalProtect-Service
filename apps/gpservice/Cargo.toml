@@ -32,7 +32,6 @@ urlencoding.workspace = true
 gpapi = { path = "../../crates/gpapi", features = ["test-support"] }
 gpst = { path = "../../crates/gpst", features = ["testing"] }
 gp-testgw = { path = "../../crates/gp-testgw" }
-tunnel-types = { path = "../../crates/tunnel-types", features = ["testing"] }
 cryptoki.workspace = true
 openssl.workspace = true
 rustls.workspace = true
