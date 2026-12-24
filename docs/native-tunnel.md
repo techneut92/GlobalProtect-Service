@@ -1474,7 +1474,8 @@ What is left of it:
 - the warnings and notices for whoever still asks for it (§4.5, §4.6, §4.7);
 - the name `Openconnect` in gp-protocol 1.8.0 (§4.8);
 - the recorded runs and vectors in the tests (§8.6, §8.7);
-- `exclude` in the workspace's `Cargo.toml`, for a checkout that had the submodules: git leaves their directory there, and cargo would refuse it as a member without a manifest.
+- `exclude` in the workspace's `Cargo.toml`, for a checkout that had the submodules: git leaves their directory there, and cargo would refuse it as a member without a manifest;
+- `LIBXML2_STATIC` in `scripts/build-package.sh`, for a rebuild of 1.8.0 or older by the release workflow.
 
 There is no way back within this version. A gateway that the engine cannot serve ends with a line that asks to report it (§4.7); until that is solved, its users need the packages of 1.8.0.
 
