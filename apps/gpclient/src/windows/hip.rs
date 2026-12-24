@@ -1,5 +1,5 @@
-//! The HIP report on Windows. That of `../hip.rs` is made up for Windows, so it
-//! is no part of a build for it.
+//! The HIP report on Windows. The one for another system is made up there, so
+//! `hip-report` has none.
 
 use anyhow::bail;
 

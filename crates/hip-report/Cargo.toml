@@ -1,0 +1,30 @@
+[package]
+name = "hip-report"
+rust-version.workspace = true
+version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+gpapi = { path = "../gpapi", features = ["clap"] }
+anyhow.workspace = true
+askama.workspace = true
+clap.workspace = true
+jiff.workspace = true
+log.workspace = true
+netdev.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "time"] }
+whoami.workspace = true
+xmltree.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[lints.rust]
+unsafe_code = "deny"

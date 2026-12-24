@@ -10,7 +10,7 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_gpclient");
 fn the_program_does_not_hold_the_invented_report() {
   let program = fs::read(PROGRAM).unwrap();
   let holds = |text: &str| program.windows(text.len()).any(|part| part == text.as_bytes());
-  let template = include_str!("../templates/hip_report.xml");
+  let template = include_str!("../../../crates/hip-report/templates/hip_report.xml");
   let (_, invented) = template.split_once(r#"host_info.os_vendor == "Microsoft""#).unwrap();
   let (invented, _) = invented.split_once("{% elif").unwrap();
   let products: Vec<_> = invented

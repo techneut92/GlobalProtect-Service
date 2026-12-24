@@ -511,6 +511,7 @@ GlobalProtect-openconnect contributors. See [LICENSE](./LICENSE) and
 | [gpst](./crates/gpst) | [GPL-3.0](./crates/gpst/LICENSE) |
 | [gpst-core](./crates/gpst-core) | [GPL-3.0](./crates/gpst-core/LICENSE) |
 | [gpst-windows](./crates/gpst-windows) | [GPL-3.0](./crates/gpst-windows/LICENSE) |
+| [hip-report](./crates/hip-report) | [GPL-3.0](./crates/hip-report/LICENSE) |
 | OpenConnect, built into the backend from `crates/openconnect/deps/openconnect` | [LGPL-2.1](./crates/openconnect/deps/openconnect/COPYING.LGPL) |
 | libxml2, built into the release packages from `crates/openconnect/deps/libxml2` | [MIT](./crates/openconnect/deps/libxml2/Copyright) |
 | [vpnc-script](./packaging/files/usr/libexec/gpclient/vpnc-script), from openconnect's vpnc-scripts | GPL-2.0-or-later |

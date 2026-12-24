@@ -1,5 +1,5 @@
 //! What a report says about given facts, byte for byte: the files in
-//! `testdata/hip`. Only the order of the attributes in a tag is left open, which
+//! `testdata`. Only the order of the attributes in a tag is left open, which
 //! changes from run to run.
 
 use std::{fs, path::Path};
@@ -100,7 +100,7 @@ fn sorted(report: &str) -> String {
 
 #[test]
 fn the_reports_are_those_of_the_files() {
-  let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/hip");
+  let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
   for (name, host_info) in [
     ("linux-all.xml", linux(true)),
     ("linux-least.xml", linux(false)),

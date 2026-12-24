@@ -1064,7 +1064,6 @@ name = "gpclient"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "askama",
  "clap",
  "common",
  "compile-time",
@@ -1072,24 +1071,20 @@ dependencies = [
  "gp-testgw",
  "gpapi",
  "gpst",
+ "hip-report",
  "inquire",
- "jiff",
  "libc",
  "log",
- "netdev",
  "openconnect",
  "openssl",
  "reqwest",
- "serde",
  "serde_json",
- "serde_urlencoded",
  "sysinfo",
  "tempfile",
  "tokio",
  "tunnel-types",
  "uzers",
  "whoami",
- "xmltree",
 ]
 
 [[package]]
@@ -1221,6 +1216,26 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hip-report"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "askama",
+ "clap",
+ "gpapi",
+ "jiff",
+ "log",
+ "netdev",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "tokio",
+ "whoami",
+ "xmltree",
+]
 
 [[package]]
 name = "hmac"

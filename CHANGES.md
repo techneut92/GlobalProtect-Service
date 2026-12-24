@@ -1447,6 +1447,10 @@ on openconnect is refused, and nothing goes past the proxy:
   report, whose Windows part is made up, is not in a build for Windows, and a
   test looks for it in the program. A test of `crates/gpst` sees that a gateway
   that asks for a report gets none.
+- **`crates/hip-report`** (new) holds the report, its template and the readers of
+  the products, moved from `apps/gpclient` without a change in what they say:
+  `testdata` has the reports of before the move, and a test compares. `gpclient
+  hip` calls the crate and prints. The crate has nothing for Windows yet.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,

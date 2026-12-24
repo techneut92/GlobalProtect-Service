@@ -13,6 +13,7 @@ use gpapi::{
   logger,
   utils::openssl,
 };
+use hip_report::HipArgs;
 use log::info;
 use sysinfo::{Pid, System};
 use tempfile::NamedTempFile;
@@ -21,7 +22,7 @@ use tokio::fs;
 use crate::{
   connect::{ConnectArgs, ConnectHandler, Files},
   disconnect::{DisconnectArgs, DisconnectHandler},
-  hip::{HipArgs, HipHandler},
+  hip::HipHandler,
   launch_gui::{LaunchGuiArgs, LaunchGuiHandler},
 };
 
