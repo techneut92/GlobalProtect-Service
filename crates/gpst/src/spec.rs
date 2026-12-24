@@ -124,6 +124,7 @@ pub type Script = Arc<dyn Setup>;
 pub enum Network {
   /// A tun device, which the vpnc-script sets up, or on Windows a `Setup`.
   Device {
+    /// Its name. Linux gives it one without this, and Windows does not.
     interface: Option<String>,
     script: Script,
     /// `GP_DNS_DOMAINS` for the script.
