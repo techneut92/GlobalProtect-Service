@@ -10,7 +10,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
-use std::{env, fs, thread};
+use std::{env, fs, io, thread};
 
 use anyhow::{anyhow, bail, ensure};
 use env_logger::Target;
@@ -27,6 +27,9 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::{
   ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Services::{
+  QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
@@ -87,7 +90,7 @@ const STARTS_AGAIN: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs
 /// What the event log of Windows has when the service ends by itself. Its own log
 /// says why.
 const FAILED: ServiceExitCode = ServiceExitCode::ServiceSpecific(1);
-/// It has no log, since it cannot use its folder. `install` says why.
+/// It cannot open its log. `install` says so.
 const NO_LOG: ServiceExitCode = ServiceExitCode::ServiceSpecific(2);
 
 /// What Windows asks of the service while it runs.
@@ -146,7 +149,7 @@ fn main(_arguments: Vec<OsString>) {
   let _ = manager.tell(ServiceState::Stopped, exit);
 }
 
-fn open_log(installation: &Installation) -> std::io::Result<()> {
+fn open_log(installation: &Installation) -> io::Result<()> {
   let log = LogFile::open(&folder::of_the_service(installation.folder, "logs")?)?;
   cli::init_logger(Level::Info, Target::Pipe(Box::new(log)));
   Ok(())
@@ -286,9 +289,8 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   let program = program()?;
   let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
   // The service makes them too. Here it can be said what is wrong with one.
-  for name in ["state", "logs"] {
-    folder::of_the_service(installation.folder, name)?;
-  }
+  folder::of_the_service(installation.folder, "state")?;
+  let logs = folder::of_the_service(installation.folder, "logs")?;
   let access = ServiceAccess::QUERY_STATUS | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::STOP;
   let info = service_info(installation, program);
   let service = match find(&manager, installation, access)? {
@@ -300,13 +302,7 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   };
   let service = service.map_err(|err| told("the service cannot be installed", err))?;
   configure(&service).map_err(|err| told("the service cannot be configured", err))?;
-  start(&service).map_err(|err| {
-    let logs = folder::of_the_service(installation.folder, "logs").unwrap_or_default();
-    anyhow!(
-      "the service is installed and does not run: {err}. Its log is in {}",
-      logs.display()
-    )
-  })?;
+  start(&service, &logs).map_err(|err| anyhow!("the service is installed and does not run: {err}"))?;
   info!("The service {} runs", installation.name);
   Ok(())
 }
@@ -352,7 +348,7 @@ fn configure(service: &Service) -> windows_service::Result<()> {
   service.set_preshutdown_timeout(STOPS)
 }
 
-fn start(service: &Service) -> anyhow::Result<()> {
+fn start(service: &Service, logs: &Path) -> anyhow::Result<()> {
   match service.start::<&str>(&[]) {
     // After a crash Windows can be just before us.
     Err(err) if code(&err) != Some(ERROR_SERVICE_ALREADY_RUNNING) => {
@@ -365,27 +361,40 @@ fn start(service: &Service) -> anyhow::Result<()> {
     let status = service.query_status().map_err(|err| told("its state", err))?;
     match (status.current_state, status.exit_code) {
       (ServiceState::Running, _) => return Ok(()),
-      (ServiceState::Stopped, ServiceExitCode::Win32(code) | ServiceExitCode::ServiceSpecific(code)) => {
-        bail!("it ended with code {code}")
-      }
-      _ => ensure!(Instant::now() < limit, "it takes too long to start"),
+      (ServiceState::Stopped, exit) => bail!(ended(exit, logs)),
+      _ => ensure!(
+        Instant::now() < limit,
+        "it takes too long to start. Its log is in {}",
+        logs.display()
+      ),
     }
     thread::sleep(POLL);
   }
 }
 
-/// Removes the service and all that it made. An error says what is still there,
-/// and the same again can then remove that. Without a service it is no error.
+fn ended(exit: ServiceExitCode, logs: &Path) -> String {
+  let logs = logs.display();
+  match exit {
+    NO_LOG => format!("it cannot open its log in {logs}. Perhaps another program holds the file"),
+    ServiceExitCode::Win32(code) | ServiceExitCode::ServiceSpecific(code) => {
+      format!("it ended with code {code}. Its log is in {logs}")
+    }
+  }
+}
+
+/// Removes the service and what it made, but for the driver of Wintun. An error
+/// says what is still there, and the same again can then remove that. Without a
+/// service it is no error.
 pub(crate) fn uninstall(installation: &Installation) -> anyhow::Result<()> {
-  let manager = manager(ServiceManagerAccess::CONNECT)?;
+  // Only an administrator may create a service. To others the folder of ours
+  // would look like one that somebody else closed.
+  let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
   let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
   match find(&manager, installation, access)? {
     None => info!("There is no service {}", installation.name),
     Some(service) => {
       stop(&service)?;
-      service
-        .delete()
-        .map_err(|err| told("the service cannot be removed", err))?;
+      deleted(service.delete())?;
       drop(service);
       if matches!(find(&manager, installation, ServiceAccess::QUERY_STATUS), Ok(None)) {
         info!("The service {} is removed", installation.name);
@@ -397,13 +406,27 @@ pub(crate) fn uninstall(installation: &Installation) -> anyhow::Result<()> {
       }
     }
   }
-  if let Some(folder) = folder::find(installation.folder)? {
-    // The journal of the routes is in that folder. It stays as long as one does.
-    take_back(installation)?;
-    fs::remove_dir_all(&folder).map_err(|err| anyhow!("the folder {} is still there: {err}", folder.display()))?;
-    info!("The folder {} is removed", folder.display());
+  match folder::find(installation.folder)? {
+    Some(folder) if folder::is_ours(&folder)? => {
+      // The journal of the routes is in that folder. It stays as long as one does.
+      take_back(installation)?;
+      fs::remove_dir_all(&folder).map_err(|err| anyhow!("the folder {} is still there: {err}", folder.display()))?;
+      info!("The folder {} is removed", folder.display());
+    }
+    Some(folder) => warn!("{} stays: it is not from the service", folder.display()),
+    None => {}
   }
+  info!("If a tunnel installed the driver of Wintun, that stays: other programs can use it");
   Ok(())
+}
+
+/// Whether the service goes. An earlier `uninstall` that failed further on has
+/// asked for that already.
+fn deleted(answer: windows_service::Result<()>) -> anyhow::Result<()> {
+  match answer {
+    Err(err) if code(&err) != Some(ERROR_SERVICE_MARKED_FOR_DELETE) => Err(told("the service cannot be removed", err)),
+    _ => Ok(()),
+  }
 }
 
 fn take_back(installation: &Installation) -> anyhow::Result<()> {
@@ -465,14 +488,15 @@ fn find(
 /// Stops `service` and waits until its process is gone, which has the program and
 /// the journal for a moment longer.
 fn stop(service: &Service) -> anyhow::Result<()> {
-  let status = || {
-    service
-      .query_status()
-      .map_err(|err| told("the state of the service", err))
-  };
-  let process = status()?.process_id.and_then(process);
+  let mut last = None;
   let limit = Instant::now() + STARTS + STOPS;
-  while status()?.current_state != ServiceState::Stopped {
+  loop {
+    let status = status_of(service).map_err(|err| anyhow!("the state of the service: {err}"))?;
+    // It can be another one by now: Windows starts the service again after a crash.
+    last = process_in(&status).and_then(process).or(last);
+    if status.dwCurrentState == SERVICE_STOPPED {
+      break;
+    }
     ensure!(
       Instant::now() < limit,
       "the service does not stop. Restart the computer and try it again"
@@ -482,10 +506,38 @@ fn stop(service: &Service) -> anyhow::Result<()> {
     thread::sleep(POLL);
   }
   ensure!(
-    process.is_none_or(|process| ends(&process, STOPS)),
+    last.is_none_or(|process| ends(&process, STOPS)),
     "the program of the service does not end. Restart the computer and try it again"
   );
   Ok(())
+}
+
+#[expect(
+  unsafe_code,
+  reason = "windows-service tells the process of a service only while that runs"
+)]
+fn status_of(service: &Service) -> io::Result<SERVICE_STATUS_PROCESS> {
+  let mut status = SERVICE_STATUS_PROCESS::default();
+  let mut needed = 0;
+  // SAFETY: the handle is open, and the call writes at most the size it is told.
+  let read = unsafe {
+    QueryServiceStatusEx(
+      service.raw_handle(),
+      SC_STATUS_PROCESS_INFO,
+      (&raw mut status).cast(),
+      size_of::<SERVICE_STATUS_PROCESS>() as u32,
+      &raw mut needed,
+    )
+  };
+  if read == 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(status)
+}
+
+/// It has one too while it starts, and while it stops.
+fn process_in(status: &SERVICE_STATUS_PROCESS) -> Option<u32> {
+  (status.dwProcessId != 0).then_some(status.dwProcessId)
 }
 
 /// To wait for the process `id`. None when it is gone.
@@ -529,6 +581,7 @@ mod tests {
 
   use tempfile::tempdir;
   use tokio::time::{sleep, timeout};
+  use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOP_PENDING};
 
   use super::*;
   use crate::network::fake::FakeNetwork;
@@ -668,7 +721,7 @@ mod tests {
 
   #[test]
   fn an_error_has_what_windows_says_and_what_helps() {
-    let of = |code: u32| windows_service::Error::Winapi(std::io::Error::from_raw_os_error(code.cast_signed()));
+    let of = |code: u32| windows_service::Error::Winapi(io::Error::from_raw_os_error(code.cast_signed()));
     let marked = told("the service cannot be installed", of(ERROR_SERVICE_MARKED_FOR_DELETE)).to_string();
     assert!(marked.starts_with("the service cannot be installed: "), "{marked}");
     assert!(marked.contains("(os error 1072)"), "{marked}");
@@ -678,6 +731,51 @@ mod tests {
     );
     let denied = told("this needs the rights of an administrator", of(5)).to_string();
     assert!(denied.ends_with("(os error 5)"), "{denied}");
+  }
+
+  #[test]
+  fn the_text_of_a_service_that_ended_says_where_to_look() {
+    let logs = Path::new(r"C:\ProgramData\GP Client\logs");
+    let failed = ended(FAILED, logs);
+    assert_eq!(
+      failed,
+      r"it ended with code 1. Its log is in C:\ProgramData\GP Client\logs"
+    );
+    // There is nothing about it in that log.
+    let no_log = ended(NO_LOG, logs);
+    assert!(
+      no_log.starts_with("it cannot open its log in ") && !no_log.contains("code"),
+      "{no_log}"
+    );
+    // The same number, and an error of Windows itself.
+    assert!(ended(ServiceExitCode::Win32(2), logs).contains("code 2"));
+  }
+
+  #[test]
+  fn a_service_that_goes_already_is_no_error_and_the_rest_can_follow() {
+    let answer = |code: u32| {
+      let err = io::Error::from_raw_os_error(code.cast_signed());
+      deleted(Err(windows_service::Error::Winapi(err)))
+    };
+    deleted(Ok(())).unwrap();
+    answer(ERROR_SERVICE_MARKED_FOR_DELETE).unwrap();
+    let denied = answer(5).unwrap_err().to_string();
+    assert!(denied.starts_with("the service cannot be removed: "), "{denied}");
+  }
+
+  /// It only looks at a service that every Windows runs.
+  #[test]
+  fn the_process_of_a_service_is_known_in_each_state() {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();
+    let service = manager.open_service("RpcSs", ServiceAccess::QUERY_STATUS).unwrap();
+    let mut status = status_of(&service).unwrap();
+    let known = service.query_status().unwrap().process_id;
+    assert!(known.is_some());
+    for state in [SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOP_PENDING] {
+      status.dwCurrentState = state;
+      assert_eq!(process_in(&status), known);
+    }
+    assert_eq!(process_in(&SERVICE_STATUS_PROCESS::default()), None);
   }
 
   /// It needs no service: a process of our own stands for its program.

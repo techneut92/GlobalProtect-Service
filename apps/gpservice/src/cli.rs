@@ -94,10 +94,13 @@ enum Command {
   /// 0 when it runs, 1 on an error, 2 when the options are wrong. Needs an
   /// administrator, and a gpservice in the folder for programs.
   Install(Which),
-  /// Stop and remove the Windows service with everything that it made, and exit: 0
-  /// when nothing of it is left, also when there was none, 1 when something is
-  /// still there, 2 when the options are wrong. Needs an administrator. The same
-  /// again removes the rest.
+  /// Stop and remove the Windows service, its adapter, routes and folder, and exit:
+  /// 0 when that is done, also when there was none, 1 when something is still
+  /// there, 2 when the options are wrong. Needs an administrator. The same again
+  /// removes the rest. A service that another program looks at, such as the window
+  /// Services, goes when that lets go of it. What stays is the driver of Wintun,
+  /// which other programs can use, and a folder that another user made in the place
+  /// of that of the service.
   Uninstall(Which),
   /// What Windows starts.
   #[command(hide = true)]

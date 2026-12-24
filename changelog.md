@@ -45,11 +45,16 @@
   of the computer.
 - **A service of Windows.** `gpservice install` makes it, or updates the one that
   is there, and starts it. `gpservice uninstall` removes it with its adapter,
-  routes and folder. Both need an administrator and end with 0 only when all of
-  it worked. The program has to be in the folder for programs. The service starts
-  with the computer and again after a crash. It logs out before the computer shuts
-  down, and connects again after a sleep. With `--test` the commands are about
-  another service, for developers, which leaves the network of the computer alone.
+  routes and folder, and works a second time too. Both need an administrator and
+  end with 0 only when all of it worked. The program has to be in the folder for
+  programs. The service starts with the computer and again after a crash. It logs
+  out before the computer shuts down, and connects again after a sleep. With
+  `--test` the commands are about another service, for developers, which leaves the
+  network of the computer alone.
+- **What stays after `gpservice uninstall`:** the driver of Wintun, since other
+  programs can use it, and a folder that another user made in the place of that of
+  the service. While another program looks at the service, such as the window
+  Services, Windows keeps it, stopped, until that lets go of it.
 - **The service on Windows writes a log** in `%ProgramData%\GP Client\logs`, five
   files of at most 4 MB that only administrators can read. Users are numbers in it.
   What a server said cannot look like a message of the service there: each line

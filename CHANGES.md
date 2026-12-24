@@ -1558,6 +1558,11 @@ on openconnect is refused, and nothing goes past the proxy:
   the first, and a long one is cut.
 - **`apps/gpservice`, on Windows:** the installed service looks for missing
   updates at its start and once a day, for the HIP report (`windows/service.rs`).
+- **`apps/gpservice`, on Windows:** `gpservice uninstall` goes on when the service
+  is marked for deletion already, and leaves a folder that another user made in
+  the place of its own. Before the files are touched, it and `install` wait for the
+  process of the service also when that starts or stops already
+  (`windows/service.rs`, `windows/folder.rs`).
 
 ### Third-party components
 

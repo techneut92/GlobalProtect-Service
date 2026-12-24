@@ -5,6 +5,8 @@
 //! can be somebody else's. What the service reads in its own decides which routes
 //! it deletes, so it uses none that others can change.
 
+use std::error::Error;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -49,6 +51,19 @@ pub(crate) fn find(product: &str) -> io::Result<Option<PathBuf>> {
   match folder.symlink_metadata() {
     Ok(_) => Ok(Some(folder)),
     Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+    Err(err) => Err(err),
+  }
+}
+
+/// Whether the service, or an administrator, made what [`find`] found. A link, a
+/// file, or a folder of another user is not from the service. This process has
+/// the rights of an administrator.
+pub(crate) fn is_ours(folder: &Path) -> io::Result<bool> {
+  let Err(err) = check(folder) else { return Ok(true) };
+  match err.downcast() {
+    Ok(refusal) => Ok(matches!(refusal, Refusal::OthersChange)),
+    // Ours has all rights for the administrators.
+    Err(err) if err.kind() == ErrorKind::PermissionDenied => Ok(false),
     Err(err) => Err(err),
   }
 }
@@ -147,14 +162,39 @@ fn check(folder: &Path) -> io::Result<()> {
     .open(folder)?;
   let found = open.metadata()?;
   if !found.is_dir() || found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-    return Err(refused("it is a link or a file"));
+    return Err(Refusal::NoFolder.into());
   }
   only_administrators_change(&open)
 }
 
-fn refused(why: &str) -> io::Error {
-  let text = format!("{why}, so it is not used. Remove it as an administrator and start the service again");
-  io::Error::new(ErrorKind::PermissionDenied, text)
+/// Why the service does not use a folder.
+#[derive(Debug)]
+enum Refusal {
+  NoFolder,
+  OtherOwner,
+  OthersChange,
+}
+
+impl fmt::Display for Refusal {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let why = match self {
+      Self::NoFolder => "it is a link or a file",
+      Self::OtherOwner => "somebody else owns it",
+      Self::OthersChange => "others can change it",
+    };
+    write!(
+      f,
+      "{why}, so it is not used. Remove it as an administrator and try it again"
+    )
+  }
+}
+
+impl Error for Refusal {}
+
+impl From<Refusal> for io::Error {
+  fn from(refusal: Refusal) -> Self {
+    Self::new(ErrorKind::PermissionDenied, refusal)
+  }
 }
 
 #[expect(unsafe_code, reason = "Windows has no other way to read an access list")]
@@ -180,11 +220,11 @@ fn only_administrators_change(open: &File) -> io::Result<()> {
   let _descriptor = Descriptor(descriptor);
   // An owner can always change the list.
   if !administers(owner) {
-    return Err(refused("somebody else owns it"));
+    return Err(Refusal::OtherOwner.into());
   }
   // Without a list everybody may do everything.
   if list.is_null() {
-    return Err(refused("others can change it"));
+    return Err(Refusal::OthersChange.into());
   }
   // SAFETY: the list is whole, as Windows gave it, and lives as long as the
   // descriptor. Each entry begins with its type, and one that allows something
@@ -205,7 +245,7 @@ fn only_administrators_change(open: &File) -> io::Result<()> {
         _ => false,
       };
       if !harmless {
-        return Err(refused("others can change it"));
+        return Err(Refusal::OthersChange.into());
       }
     }
   }
@@ -303,6 +343,8 @@ mod tests {
         let path = part.to_str().unwrap();
         run("icacls", &[&[path], args].concat());
         let used = within(root.path(), PRODUCT, "state");
+        // It is still that of the service, so `uninstall` does not pass it by.
+        assert!(is_ours(&root.path().join(PRODUCT)).unwrap(), "{what}: {path}");
         match used {
           Ok(_) => assert!(harmless, "{what}: {path}"),
           Err(err) => {
@@ -326,6 +368,37 @@ mod tests {
     assert!(refusal(&folder).contains("so it is not used"));
     assert!(within(root.path(), PRODUCT, "state").is_err());
     assert!(!folder.join("state").exists());
+  }
+
+  /// Every user can put one of these there before the first installation, and
+  /// that may not keep an administrator from removing the program.
+  #[test]
+  fn what_another_user_made_is_not_of_the_service() {
+    if !elevated() {
+      return;
+    }
+    const USERS: &str = "*S-1-5-32-545";
+    let root = tempfile::tempdir().unwrap();
+    let place = |name: &str| root.path().join(name);
+    let (open, closed, file, link) = (place("open"), place("closed"), place("file"), place("link"));
+    fs::create_dir(&open).unwrap();
+    fs::create_dir(&closed).unwrap();
+    fs::write(&file, "").unwrap();
+    let (open_path, closed_path) = (open.to_str().unwrap(), closed.to_str().unwrap());
+    run("cmd", &["/C", "mklink", "/J", link.to_str().unwrap(), open_path]);
+    run("icacls", &[open_path, "/setowner", USERS]);
+    // A service of Windows is no part of who runs this, and an owner may always look.
+    run("icacls", &[closed_path, "/setowner", "*S-1-5-19"]);
+    run("icacls", &[closed_path, "/inheritance:r"]);
+    let denied = check(&closed).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(5), "{denied}");
+    for path in [&open, &closed, &file, &link] {
+      assert!(!is_ours(path).unwrap(), "{path:?}");
+    }
+    run("takeown", &["/F", closed_path, "/A"]);
+    run("icacls", &[closed_path, "/reset"]);
+    fs::remove_dir(&link).unwrap();
+    assert!(is_ours(&place("none")).is_err());
   }
 
   #[test]

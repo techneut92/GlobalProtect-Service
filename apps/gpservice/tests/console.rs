@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
+use windows_service::service::ServiceAccess;
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
@@ -385,12 +387,17 @@ impl Installed {
 
   /// `install` or `uninstall`, which has to succeed.
   fn run(&self, command: &str) -> String {
+    let (code, said) = self.ask(command);
+    assert_eq!(code, Some(0), "{command}: {said}");
+    said
+  }
+
+  fn ask(&self, command: &str) -> (Option<i32>, String) {
     let started = Instant::now();
     let output = Command::new(&self.program).args([command, "--test"]).output().unwrap();
     let said = said(&output);
     println!("{command} took {:?}: {said}", started.elapsed());
-    assert_eq!(output.status.code(), Some(0), "{command}: {said}");
-    said
+    (output.status.code(), said)
   }
 
   fn log(&self) -> String {
@@ -407,6 +414,8 @@ impl Drop for Installed {
       );
     }
     let _ = Command::new(&self.program).args(["uninstall", "--test"]).output();
+    // Only the empty one that a test made.
+    let _ = fs::remove_dir(&self.data);
     let _ = fs::remove_dir_all(self.program.parent().unwrap());
   }
 }
@@ -453,6 +462,16 @@ fn windows(program: &str, args: &[&str]) -> String {
   said(&output)
 }
 
+/// What the service manager says when it is asked for the service.
+fn query() -> Option<i32> {
+  Command::new("sc")
+    .args(["query", SERVICE])
+    .output()
+    .unwrap()
+    .status
+    .code()
+}
+
 /// The address goes with the adapter of the tunnel.
 async fn until_the_address_is_gone() {
   let gone = async {
@@ -478,7 +497,7 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
   installed.run("install");
   let (mut pipe, second) = app().await;
   assert_ne!(first, second);
-  let gateways = [gateway(), gateway(), gateway()];
+  let gateways = [gateway(), gateway(), gateway(), gateway()];
   let logouts = |of: usize| gateways[of].records().count(RequestKind::Logout);
   connect(&mut pipe, &gateways[0]).await;
 
@@ -508,7 +527,7 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
   assert!(logouts(2) >= 1, "it did not log out when it stopped");
   until_the_address_is_gone().await;
   windows("net", &["start", SERVICE]);
-  app().await;
+  let (mut pipe, _) = app().await;
 
   let log = installed.log();
   for said in ["The controller pipe:", "gpservice stopped", "gpservice started"] {
@@ -522,10 +541,38 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
     assert!(!log.contains(&user), "the name of the user is in the log");
   }
 
-  installed.run("uninstall");
+  // While it stops already, and somebody has the window Services open.
+  connect(&mut pipe, &gateways[3]).await;
+  let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).unwrap();
+  let window = manager.open_service(SERVICE, ServiceAccess::QUERY_STATUS).unwrap();
+  windows("sc", &["stop", SERVICE]);
+  assert!(installed.run("uninstall").contains("goes when no program looks at it"));
+  assert!(logouts(3) >= 1, "it did not log out before it was removed");
   assert!(!installed.data.exists(), "its folder is still there");
-  let query = Command::new("sc").args(["query", SERVICE]).output().unwrap();
-  assert_eq!(query.status.code(), Some(1060), "{}", said(&query));
+  // The same again finds a service that goes already.
+  installed.run("uninstall");
+  drop(window);
+  assert_eq!(query(), Some(1060));
   // There is nothing any more, and that is no error.
   installed.run("uninstall");
+}
+
+/// Every user can make the folder of the service before it is installed. Then
+/// there is no service, and the program can still be removed.
+#[test]
+#[ignore = "makes a folder in the folder for the data of programs"]
+fn a_folder_of_somebody_else_stops_the_installation_and_not_the_removal() {
+  let installed = Installed::new();
+  fs::create_dir(&installed.data).unwrap();
+  let folder = installed.data.to_str().unwrap();
+  // The users of this machine, a group that every machine has.
+  windows("icacls", &[folder, "/setowner", "*S-1-5-32-545"]);
+  let (code, said) = installed.ask("install");
+  let refused = said.contains(folder) && said.contains("somebody else owns it");
+  assert!(code == Some(1) && refused, "{code:?}: {said}");
+  assert_eq!(query(), Some(1060));
+  let said = installed.run("uninstall");
+  assert!(said.contains(&format!("{folder} stays")), "{said}");
+  // It is empty, as it was made.
+  fs::remove_dir(&installed.data).unwrap();
 }
