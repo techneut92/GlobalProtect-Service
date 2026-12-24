@@ -1,3 +1,0 @@
-# Design §8.5, row unauthorized_at_a_reconnect: openconnect through Vpn::connect with script_tun.
-# build: tree v1.5.0-83-g03334e75aeb5, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
-unauthorized_at_a_reconnect seed 7: gap_rtt 10.07 s, gap_up 10.07 s, first_answer 0.14 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 798, rtt_p50 0.00 s, rtt_p99 9.67 s, switches 0, end running, load 3 connections 3 getconfig 2 hip checks 0 hip reports 1 logouts

@@ -1,0 +1,139 @@
+# Row nlb_on_esp of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers nlb_on_esp seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 299, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run nlb_on_esp seed 7
+until 15.000209
+ended none
+ended-after-the-run 15.061745 Cancelled
+connection 0.005143 handshake 0.038409 closed-by-client 0.080043
+request 0.038421 Getconfig text 1
+request 0.079650 HipCheck text 2
+connection 15.006783 handshake 15.010039 closed-by-client 15.061684
+request 15.010056 Logout text 3
+reported 0.080000 event ESP tunnel connected
+transport 0.079817 Negotiating
+transport 0.080038 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.107.0.108
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.107.0.108/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+dns 10.107.0.53
+dns 10.107.0.54
+included-route 10.107.0.1/32
+included-route 10.1.0.0/16
+included-route 10.107.0.0/24
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=split-include=10.107.0.1/32\nDNS=10.107.0.54\nDNS=10.107.0.53\nsplit-include=10.1.0.0/16\nsplit-include=10.107.0.0/24\nnetmask=255.255.255.255\nipaddr=10.107.0.108
+env CISCO_SPLIT_INC=3
+env CISCO_SPLIT_INC_0_ADDR=10.107.0.1
+env CISCO_SPLIT_INC_0_MASK=255.255.255.255
+env CISCO_SPLIT_INC_0_MASKLEN=32
+env CISCO_SPLIT_INC_1_ADDR=10.1.0.0
+env CISCO_SPLIT_INC_1_MASK=255.255.0.0
+env CISCO_SPLIT_INC_1_MASKLEN=16
+env CISCO_SPLIT_INC_2_ADDR=10.107.0.0
+env CISCO_SPLIT_INC_2_MASK=255.255.255.0
+env CISCO_SPLIT_INC_2_MASKLEN=24
+env INTERNAL_IP4_ADDRESS=10.107.0.108
+env INTERNAL_IP4_DNS=10.107.0.53 10.107.0.54
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.107.0.108
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 25116 299 out 25116 299 device 299 299
+last-error No MTU received. Calculated 65454 for ESP tunnel
+nlb control requests 0.08 s for configuration 1 answered; 110 lines -; address 10.107.0.108, IPv6 address -, DNS 10.107.0.53 10.107.0.54, routes 10.107.0.1/32, 10.1.0.0/16, 10.107.0.0/24
+
+numbers nlb_on_esp_as_a_full_tunnel seed 7: gap_rtt 0.07 s, gap_up 0.07 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 298, rtt_p50 0.00 s, rtt_p99 0.01 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run nlb_on_esp_as_a_full_tunnel seed 7
+until 15.000209
+ended none
+ended-after-the-run 15.057178 Cancelled
+connection 0.005103 handshake 0.046768 closed-by-client 0.087529
+request 0.046781 Getconfig text 1
+request 0.087159 HipCheck text 2
+connection 15.002489 handshake 15.005888 closed-by-client 15.057144
+request 15.005899 Logout text 3
+reported 0.088000 event ESP tunnel connected
+transport 0.087322 Negotiating
+transport 0.087527 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.107.0.108
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.107.0.108/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+dns 10.107.0.53
+dns 10.107.0.54
+included-route 10.107.0.1/32
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=split-include=10.107.0.1/32\nDNS=10.107.0.54\nDNS=10.107.0.53\nnetmask=255.255.255.255\nipaddr=10.107.0.108
+env CISCO_SPLIT_INC=1
+env CISCO_SPLIT_INC_0_ADDR=10.107.0.1
+env CISCO_SPLIT_INC_0_MASK=255.255.255.255
+env CISCO_SPLIT_INC_0_MASKLEN=32
+env INTERNAL_IP4_ADDRESS=10.107.0.108
+env INTERNAL_IP4_DNS=10.107.0.53 10.107.0.54
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.107.0.108
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 25032 298 out 25032 298 device 298 298
+last-error No MTU received. Calculated 65454 for ESP tunnel
+nlb control requests 0.09 s for configuration 1 answered; 110 lines -; address 10.107.0.108, IPv6 address -, DNS 10.107.0.53 10.107.0.54, routes 10.107.0.1/32
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

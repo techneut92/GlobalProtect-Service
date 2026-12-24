@@ -1,4 +1,4 @@
-//! What a baseline or a vector was recorded with.
+//! What a reference run or a vector was recorded with.
 
 use std::{
   ffi::{CStr, c_char},
@@ -11,11 +11,11 @@ unsafe extern "C" {
   fn gnutls_check_version(required: *const c_char) -> *const c_char;
 }
 
-/// What the baseline and the capture write. A change there leaves the tree
+/// What the recordings and the capture write. A change there leaves the tree
 /// they were recorded from as it was, so recording one row after another
 /// keeps the same build id.
 const OUTPUTS: [&str; 8] = [
-  "crates/tunnel-compare/baseline",
+  "crates/tunnel-compare/reference",
   "crates/gpst-core/tests/vectors/esp",
   "crates/gpst-core/tests/vectors/frames.txt",
   "crates/gpst-core/tests/vectors/requests",
@@ -60,7 +60,7 @@ pub fn reference_header(what: &str) -> String {
   )
 }
 
-/// Whether the build id in `recording`, a baseline or a vector, names the
+/// Whether the build id in `recording`, a reference run or a vector, names the
 /// openconnect of this tree. Without git only the patches are compared.
 pub fn is_from_this_openconnect(recording: &str) -> bool {
   let current = engine_id();

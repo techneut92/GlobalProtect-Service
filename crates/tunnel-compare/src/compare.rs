@@ -1,17 +1,13 @@
-//! What differs between openconnect's run and the engine's run of the same
-//! scenario and seed, beside the numbers that [`rules`](crate::rules) judges.
+//! What differs between openconnect's run, live or recorded, and the engine's
+//! run of the same scenario and seed, beside the numbers that
+//! [`rules`](crate::rules) judges.
 
-use std::{
-  collections::{BTreeMap, BTreeSet},
-  ffi::OsString,
-  fmt,
-  time::{Duration, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, ffi::OsString, fmt};
 
 use gp_testgw::RequestKind;
-use tunnel_types::{Configuration, Transport, VpnSessionInfo};
+use tunnel_types::Configuration;
 
-use crate::{run::Run, watch};
+use crate::observed::{Counters, Observed};
 
 /// What two runs are compared in, beside the numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +51,7 @@ impl fmt::Display for Difference {
 }
 
 /// Where the runs differ, and how.
-pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
+pub fn differences(theirs: &Observed, ours: &Observed) -> Vec<Difference> {
   let mut found = Vec::new();
   let mut differ = |part, what: &str, theirs: String, ours: String| {
     if theirs != ours {
@@ -78,7 +74,7 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
     format!("{our_requests:?}"),
   );
   for kind in KINDS {
-    let pairs = requests(theirs, kind).into_iter().zip(requests(ours, kind));
+    let pairs = requests(theirs, kind).zip(requests(ours, kind));
     for (index, (theirs, ours)) in pairs.enumerate() {
       differ(
         Part::Requests,
@@ -95,7 +91,7 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
     format!("{their_events:?}"),
     format!("{our_events:?}"),
   );
-  let (their_transports, our_transports) = agreed(theirs, ours, transports);
+  let (their_transports, our_transports) = agreed(theirs, ours, |run| run.transports.clone());
   differ(
     Part::Callbacks,
     "transports",
@@ -125,20 +121,13 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
       );
     }
   }
-  let session = |run: &Run| {
-    let info = run.session.clone();
-    info.map(|info| VpnSessionInfo {
-      user_expires: None,
-      ..info
-    })
-  };
   differ(
     Part::Settings,
     "session",
-    format!("{:?}", session(theirs)),
-    format!("{:?}", session(ours)),
+    format!("{:?}", theirs.session),
+    format!("{:?}", ours.session),
   );
-  let (their_end, our_end) = (login_ends(theirs), login_ends(ours));
+  let (their_end, our_end) = (theirs.login_end, ours.login_end);
   let same = match (their_end, our_end) {
     // One of the gateway's, or one from its lifetime, in whole seconds.
     (Some(theirs), Some(ours)) => theirs.at == ours.at || theirs.after.abs_diff(ours.after) <= 2,
@@ -153,9 +142,9 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
     differ(Part::Settings, &name, theirs, ours);
   }
   // A client that ended by itself has none.
-  let ran_on = theirs.measures.end.is_none() && ours.measures.end.is_none();
+  let ran_on = theirs.end.is_none() && ours.end.is_none();
   if ran_on {
-    let shown = |run: &Run| counted(run).unwrap_or_else(|| "none".to_owned());
+    let shown = |run: &Observed| run.counters.map_or_else(|| "none".to_owned(), Counters::summary);
     differ(Part::Statistics, "counters", shown(theirs), shown(ours));
   }
   differ(
@@ -163,10 +152,10 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
     "last error line",
     // The engine has spaces for the gateway's control characters (design
     // §3.17, row 29).
-    format!("{:?}", last_error_line(theirs).map(on_one_line)),
-    format!("{:?}", last_error_line(ours)),
+    format!("{:?}", theirs.last_error_line.as_deref().map(on_one_line)),
+    format!("{:?}", ours.last_error_line),
   );
-  let end = |run: &Run| format!("{:?}", run.end_after_run.as_ref().map(|(code, _)| code));
+  let end = |run: &Observed| format!("{:?}", run.end_after_run.as_ref().map(|end| &end.code));
   if ran_on {
     differ(Part::End, "end after the run", end(theirs), end(ours));
   }
@@ -178,28 +167,10 @@ pub fn differences(theirs: &Run, ours: &Run) -> Vec<Difference> {
 /// asserts by itself when they are due.
 pub const BY_CHANCE: [(&str, &str); 1] = [("loss_60_percent_after_a_rekey", "event Few ESP packets")];
 
-fn events(run: &Run) -> Vec<(f64, String)> {
-  let mut events = watch::events(run);
+fn events(run: &Observed) -> Vec<(f64, String)> {
+  let mut events = run.events.clone();
   events.retain(|(_, event)| !BY_CHANCE.contains(&(run.scenario.as_str(), event)));
   events
-}
-
-/// When the gateway ends the login.
-#[derive(Debug, Clone, Copy)]
-struct LoginEnd {
-  /// Seconds since the epoch.
-  at: u32,
-  /// Seconds after the run's start.
-  after: i64,
-}
-
-fn login_ends(run: &Run) -> Option<LoginEnd> {
-  let at = run.session.as_ref()?.user_expires?;
-  let started = run.started.duration_since(UNIX_EPOCH).unwrap().as_secs();
-  Some(LoginEnd {
-    at,
-    after: i64::from(at) - started as i64,
-  })
 }
 
 /// Every field of the settings by its name.
@@ -232,35 +203,34 @@ fn fields(configuration: &Configuration) -> [(&'static str, String); 11] {
   ]
 }
 
-/// The requests on each connection, and when it was made, in seconds.
-fn sequences(run: &Run) -> Vec<(f64, Vec<RequestKind>)> {
-  let connections = run.records.connections.iter();
-  let accepted = connections.map(|connection| connection.accepted.as_secs_f64());
-  accepted.zip(run.records.requests_per_connection()).collect()
+/// The requests on each connection, and when it was made.
+fn sequences(run: &Observed) -> Vec<(f64, Vec<RequestKind>)> {
+  let connections = run.connections.iter();
+  connections
+    .map(|connection| {
+      let kinds = connection.requests.iter().map(|request| request.kind);
+      (connection.accepted, kinds.collect())
+    })
+    .collect()
 }
 
 /// Whether the last connection is one that the client closed as it opened it,
 /// for want of time, and ended. openconnect does that after a request that got
 /// no answer, and the gateway sees such a connection only now and then.
-fn gave_up_at_once(run: &Run) -> bool {
-  const AT_ONCE: Duration = Duration::from_millis(50);
-  let (Some(connection), Some((_, end))) = (run.records.connections.last(), &run.measures.end) else {
+fn gave_up_at_once(run: &Observed) -> bool {
+  const AT_ONCE: f64 = 0.05;
+  let (Some(connection), Some(end)) = (run.connections.last(), &run.end) else {
     return false;
   };
-  let closed = connection.closed_by_client;
+  let at_once = connection.accepted + AT_ONCE;
   connection.requests.is_empty()
     && connection.handshake.is_none()
-    && closed.is_some_and(|closed| closed <= connection.accepted + AT_ONCE)
-    && *end <= connection.accepted + AT_ONCE
+    && connection.closed_by_client.is_some_and(|closed| closed <= at_once)
+    && end.at <= at_once
 }
 
-fn transports(run: &Run) -> Vec<(f64, Transport)> {
-  let reported = run.transports.iter();
-  reported.map(|(at, transport)| (at.as_secs_f64(), *transport)).collect()
-}
-
-fn reconnects(run: &Run) -> Vec<(f64, ())> {
-  run.reconnects.iter().map(|at| (at.as_secs_f64(), ())).collect()
+fn reconnects(run: &Observed) -> Vec<(f64, ())> {
+  run.reconnects.iter().map(|at| (*at, ())).collect()
 }
 
 /// What `of` gives of both runs, without the times. A thing that one client
@@ -268,11 +238,11 @@ fn reconnects(run: &Run) -> Vec<(f64, ())> {
 /// is left out: openconnect counts in whole seconds, so its timers are up to a
 /// second early (design §8.6). Where a client ended by itself, its last
 /// second is how it ended, and stays.
-fn agreed<T: PartialEq + Clone>(theirs: &Run, ours: &Run, of: fn(&Run) -> Vec<(f64, T)>) -> (Vec<T>, Vec<T>) {
-  let last = |run: &Run| run.device.until.as_secs_f64() - 1.0..run.device.until.as_secs_f64();
+fn agreed<T: Clone>(theirs: &Observed, ours: &Observed, of: fn(&Observed) -> Vec<(f64, T)>) -> (Vec<T>, Vec<T>) {
+  let last = |run: &Observed| run.until - 1.0..run.until;
   let bare = |items: &[(f64, T)]| items.iter().map(|(_, item)| item.clone()).collect::<Vec<T>>();
   let (mut theirs_all, mut ours_all) = (of(theirs), of(ours));
-  let stopped = [theirs, ours].iter().all(|run| run.measures.end.is_none());
+  let stopped = [theirs, ours].iter().all(|run| run.end.is_none());
   while stopped && theirs_all.len() != ours_all.len() {
     let (longer, run) = if theirs_all.len() > ours_all.len() {
       (&mut theirs_all, theirs)
@@ -287,20 +257,6 @@ fn agreed<T: PartialEq + Clone>(theirs: &Run, ours: &Run, of: fn(&Run) -> Vec<(f
   (bare(&theirs_all), bare(&ours_all))
 }
 
-/// The line for the user. In every run openconnect complains that its tun is
-/// a socket, which no device is; the error before it stands in its place.
-fn last_error_line(run: &Run) -> Option<&str> {
-  const NO_DEVICE: &str = "Failed to set vring #0 RX backend";
-  let last = run.last_error_line.as_deref()?;
-  if !last.starts_with(NO_DEVICE) {
-    return Some(last);
-  }
-  // openconnect's errors are warnings in the log.
-  let errors = run.log.iter().filter_map(|line| line.split_once(" WARN  "));
-  let before = errors.take_while(|(_, error)| !error.starts_with(NO_DEVICE));
-  before.last().map(|(_, error)| error.trim_end())
-}
-
 fn on_one_line(text: &str) -> String {
   text.replace(|letter: char| letter.is_control() && letter != '\t', " ")
 }
@@ -313,47 +269,19 @@ const KINDS: [RequestKind; 5] = [
   RequestKind::Logout,
 ];
 
-/// The requests of a kind in the order of the connections, with a name for the
-/// port of the run's gateway. So the bytes are compared also where the
-/// sequences differ.
-fn requests(run: &Run, kind: RequestKind) -> Vec<String> {
-  let requests = run
-    .records
-    .connections
-    .iter()
-    .flat_map(|connection| &connection.requests);
-  let port = format!(":{}", run.gateway_port);
-  requests
-    .filter(|request| request.kind == kind)
-    .map(|request| String::from_utf8_lossy(&request.http.raw).replace(&port, ":<port>"))
-    .collect()
-}
-
-/// The traffic counters beside what the device sent and got: the bytes of a
-/// packet, and whether they count its packets, but for those on their way.
-/// Nothing of a client whose tunnel did not run at the end.
-pub fn counted(run: &Run) -> Option<String> {
-  let statistics = run.statistics?;
-  let way = |bytes: u64, packets: u64, device: usize| {
-    let size = bytes as f64 / packets.max(1) as f64;
-    let right = packets.abs_diff(device as u64) <= 2;
-    format!("{size:.1} bytes a packet, the device's: {right}")
-  };
-  Some(format!(
-    "in: {}; out: {}",
-    way(statistics.rx_bytes, statistics.rx_packets, run.device.answers.len()),
-    way(statistics.tx_bytes, statistics.tx_packets, run.device.sent.len()),
-  ))
+/// The requests of a kind in the order of the connections. So the bytes are
+/// compared also where the sequences differ.
+fn requests(run: &Observed, kind: RequestKind) -> impl Iterator<Item = &str> {
+  let requests = run.connections.iter().flat_map(|connection| &connection.requests);
+  let of_kind = requests.filter(move |request| request.kind == kind);
+  of_kind.map(|request| request.text.as_str())
 }
 
 /// The variables of the tun programs that differ, with both values.
-fn environments(theirs: &Run, ours: &Run) -> Vec<(String, String, String)> {
-  let (theirs, ours) = match (&theirs.environment, &ours.environment) {
-    (Some(theirs), Some(ours)) => (given(theirs), given(ours)),
-    (theirs, ours) => {
-      let ran = |environment: bool| format!("ran: {environment}");
-      return vec![("tun program".to_owned(), ran(theirs.is_some()), ran(ours.is_some()))];
-    }
+fn environments(theirs: &Observed, ours: &Observed) -> Vec<(String, String, String)> {
+  let (Some(theirs), Some(ours)) = (&theirs.environment, &ours.environment) else {
+    let ran = |run: &Observed| format!("ran: {}", run.environment.is_some());
+    return vec![("tun program".to_owned(), ran(theirs), ran(ours))];
   };
   let names: BTreeSet<&String> = theirs.keys().chain(ours.keys()).collect();
   let shown = |value: Option<&OsString>| format!("{value:?}");
@@ -363,30 +291,22 @@ fn environments(theirs: &Run, ours: &Run) -> Vec<(String, String, String)> {
     .collect()
 }
 
-/// The variables a tun program got from its client. Without `VPNFD`, a number
-/// that each process gives as it likes.
-pub fn given(environment: &[(OsString, OsString)]) -> BTreeMap<String, OsString> {
-  let variables = environment.iter();
-  variables
-    .filter(|(name, value)| std::env::var_os(name).as_ref() != Some(value))
-    .map(|(name, value)| (name.to_string_lossy().into_owned(), value.clone()))
-    .filter(|(name, _)| !matches!(name.as_str(), "VPNFD" | "PWD" | "OLDPWD" | "SHLVL" | "_"))
-    .collect()
-}
-
 #[cfg(test)]
-mod tests {
-  use std::time::Instant;
+pub(crate) mod tests {
+  use std::time::{Duration, Instant};
 
   use gp_testgw::{
     device::Answer,
     http::HttpRequest,
     records::{Connection, Request},
   };
-  use tunnel_types::{ConnectEnd, Statistics};
+  use tunnel_types::{ConnectEnd, Statistics, Transport, VpnSessionInfo};
 
   use super::*;
-  use crate::run::{Client, tests::empty};
+  use crate::{
+    reference,
+    run::{Client, Run, tests::empty},
+  };
 
   fn secs(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds)
@@ -414,7 +334,7 @@ mod tests {
   }
 
   /// Ten seconds of a tunnel, as either client gives it.
-  fn a_run(client: Client) -> Run {
+  pub fn a_run(client: Client) -> Run {
     let port = if client == Client::Engine { 4001 } else { 4002 };
     let mut run = empty("a_run", client);
     run.gateway_port = port;
@@ -457,9 +377,19 @@ mod tests {
     run
   }
 
+  /// The differences, which a recording of `theirs` gives as the live run does.
+  fn differ(theirs: &Run, ours: &Run) -> Vec<Difference> {
+    let (theirs, ours) = (Observed::of(theirs), Observed::of(ours));
+    let found = differences(&theirs, &ours);
+    let text = reference::text("A test.", &[(String::new(), theirs)]);
+    let recorded = reference::parse(&text).remove(0);
+    assert_eq!(differences(&recorded.run, &ours), found);
+    found
+  }
+
   /// The parts in which openconnect's run and `ours` differ.
   fn parts(ours: &Run) -> Vec<Part> {
-    let found = differences(&a_run(Client::Openconnect), ours);
+    let found = differ(&a_run(Client::Openconnect), ours);
     found.into_iter().map(|difference| difference.part).collect()
   }
 
@@ -581,7 +511,7 @@ mod tests {
     let lossy = "    4.000 WARN  ESP loses most packets";
     let found = |scenario, theirs: &[&str], ours: &[&str]| {
       let theirs = run(Client::Openconnect, scenario, theirs);
-      let found = differences(&theirs, &run(Client::Engine, scenario, ours));
+      let found = differ(&theirs, &run(Client::Engine, scenario, ours));
       found
         .into_iter()
         .map(|difference| difference.part)
@@ -612,9 +542,9 @@ mod tests {
     };
     let ours = ended(Client::Engine, None);
     let theirs = |connection: &Connection| ended(Client::Openconnect, Some(connection.clone()));
-    assert_eq!(differences(&theirs(&short), &ours), []);
+    assert_eq!(differ(&theirs(&short), &ours), []);
     let found = |theirs: &Run, ours: &Run| -> Vec<Part> {
-      let found = differences(theirs, ours);
+      let found = differ(theirs, ours);
       found.into_iter().map(|difference| difference.part).collect()
     };
     let openconnect = ended(Client::Openconnect, None);
@@ -654,20 +584,8 @@ mod tests {
     let (mut theirs, mut ours) = (a_run(Client::Openconnect), a_run(Client::Engine));
     theirs.last_error_line = Some("Bad: \"\n x\"".to_owned());
     ours.last_error_line = Some("Bad: \"  x\"".to_owned());
-    assert_eq!(differences(&theirs, &ours), []);
+    assert_eq!(differ(&theirs, &ours), []);
     ours.last_error_line.clone_from(&theirs.last_error_line);
-    assert_eq!(differences(&theirs, &ours).len(), 1);
-  }
-
-  #[test]
-  fn the_error_about_the_tun_gives_way_to_the_one_before_it() {
-    let mut run = a_run(Client::Openconnect);
-    run.log.extend([
-      "    0.400 WARN  Failed to connect ESP tunnel; using HTTPS instead.".to_owned(),
-      "    0.500 WARN  Failed to set vring #0 RX backend: Bad file".to_owned(),
-    ]);
-    run.last_error_line = Some("Failed to set vring #0 RX backend: Bad file".to_owned());
-    let before = "Failed to connect ESP tunnel; using HTTPS instead.";
-    assert_eq!(last_error_line(&run), Some(before));
+    assert_eq!(differ(&theirs, &ours).len(), 1);
   }
 }

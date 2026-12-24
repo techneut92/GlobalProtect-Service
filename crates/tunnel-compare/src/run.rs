@@ -827,7 +827,7 @@ fn secs(duration: Option<Duration>) -> String {
 }
 
 impl Run {
-  /// The run's measures on one line, as the baseline keeps them.
+  /// The run's measures on one line, as the reference keeps them.
   pub fn summary(&self) -> String {
     let m = &self.measures;
     let load = m.gateway_load;
@@ -889,7 +889,7 @@ impl Run {
   }
 
   /// The exchange with a load balancer and what the client set up, on one
-  /// line, as the baseline keeps them.
+  /// line, as the reference keeps them.
   pub fn nlb_summary(&self) -> String {
     let list = |items: Vec<String>| {
       if items.is_empty() {

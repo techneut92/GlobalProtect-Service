@@ -1,0 +1,17 @@
+# Recorded runs of the reference engine
+
+What the engine that 1.8.0 had beside the native one did against gp-testgw, recorded before 1.9.0. The tests of this crate hold the native engine to it. The cookie, the keys and the addresses are those of the tests.
+
+- `matrix/<row>.txt`: every run of a row of the scenario matrix (design §8.5), from `tests/matrix.rs`.
+
+The format is that of the golden vectors in `crates/gpst-core/tests/vectors`: `#` comments, blocks separated by blank lines, and lines of a name, a space and a value, escaped where it needs that. `tunnel_compare::reference` reads and writes it. Each run is a block:
+
+- first the lines of the test that recorded it. `numbers` has the measures of design §8.6;
+- `run`: the scenario and its seed. All times are in seconds from the gateway's start;
+- `until`: the end of the pings. `ended` and `ended-after-the-run`: how the client ended, by itself or at the disconnect after the run;
+- `connection`: each connection to the gateway, and after it a `request` for each request on it. The bytes of a request are in the block `text` of that number at the end of the file, with `<port>` for the gateway's port;
+- `reported`: what the watch script reports (design §6.5). `transport` and `reconnected`: what the client told its caller;
+- `session` and `settings`, each with its fields after it. `session-login-end` has the seconds since the epoch, and those after the run's start;
+- `tun-program`: whether it ran, and an `env` for each variable it got from the client, with `<pid>` for the client's process;
+- `counters`: the bytes and packets the client counted in and out, and the packets the device got and sent;
+- `last-error`: the line for the user. `nlb`: the exchange with a load balancer.

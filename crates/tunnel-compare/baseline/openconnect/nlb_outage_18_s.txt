@@ -1,4 +1,0 @@
-# Design §8.5, row nlb_outage_18_s: openconnect through Vpn::connect with script_tun.
-# build: tree v1.5.0-111-g5ea7e9fc2736, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
-nlb_outage_18_s seed 7: gap_rtt 18.54 s, gap_up 18.54 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp 0.53 s, lost 127 (0 outside the window), answers 672, rtt_p50 0.00 s, rtt_p99 11.84 s, switches 0, end running, load 3 connections 2 getconfig 2 hip checks 0 hip reports 1 logouts
-  control requests 0.08 s for configuration 1 answered, 28.53 s for configuration 2 answered; 110 lines -; address 10.107.0.108, IPv6 address -, DNS 10.107.0.53 10.107.0.54, routes 10.107.0.1/32

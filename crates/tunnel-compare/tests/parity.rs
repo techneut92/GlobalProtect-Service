@@ -16,6 +16,7 @@ use gpst_core::codec::xml;
 use tunnel_compare::{
   build_id::build_id,
   compare::{self, Difference, Part},
+  observed::Observed,
   run::{self, Client, Run, Tools},
   watch,
 };
@@ -384,7 +385,7 @@ fn generated_documents_give_openconnects_settings_environment_and_requests() {
       None => refused += 1,
     }
     let end = |run: &Run| run.measures.end.as_ref().map(|(code, _)| code.clone());
-    let mut found = compare::differences(&theirs, &ours);
+    let mut found = compare::differences(&Observed::of(&theirs), &Observed::of(&ours));
     // How far each came is a matter of time: the runs stop at an answer.
     found.retain(|difference| !matches!(difference.part, Part::Events | Part::Statistics));
     // §3.17, row 46.

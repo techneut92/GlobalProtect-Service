@@ -13,8 +13,8 @@ use gp_testgw::{
   frame,
 };
 use tunnel_compare::{
-  build_id::{self, is_from_this_openconnect, openconnect_id},
-  matrix,
+  build_id::{is_from_this_openconnect, openconnect_id},
+  compare, matrix, reference,
   vectors::{self, ESP_PACKETS, USER_MTU, blocks, corpus, frame_packets, stem, suite_name, unescape, unhex, value},
 };
 
@@ -44,22 +44,59 @@ fn every_vector_is_from_the_openconnect_of_this_tree() {
   );
 }
 
-/// The same for the baselines, which take the whole matrix to record.
+/// The same for the recorded runs, which take the whole matrix to record.
 #[test]
 #[ignore = "fails after a change to openconnect, until the matrix is recorded again"]
-fn every_baseline_is_from_the_openconnect_of_this_tree() {
-  let recordings = vectors::files(
-    &build_id::root().join("crates/tunnel-compare/baseline/openconnect"),
-    "txt",
-  );
-  assert_eq!(recordings.len(), matrix::ROWS.len());
-  let stale = stale(recordings);
+fn every_recorded_run_is_from_the_openconnect_of_this_tree() {
+  let stale = stale(matrix::ROWS.iter().map(|row| reference::row(row)).collect());
   assert!(
     stale.is_empty(),
-    "not from {}: {stale:#?}\nrecord them again: RECORD_BASELINE=1 cargo test -p tunnel-compare --test matrix -- \
+    "not from {}: {stale:#?}\nrecord them again: RECORD_REFERENCE=1 cargo test -p tunnel-compare --test matrix -- \
      --ignored openconnect_",
     openconnect_id()
   );
+}
+
+/// Each row has its recorded runs, one for each scenario and seed in the order
+/// of the matrix, and the numbers of each are of the same run.
+#[test]
+fn every_row_has_its_recorded_runs() {
+  let files = vectors::files(&reference::dir().join("matrix"), "txt");
+  assert_eq!(files.len(), matrix::ROWS.len());
+  for row in matrix::ROWS {
+    let runs = reference::read(&reference::row(row));
+    let recorded: Vec<_> = runs
+      .iter()
+      .map(|run| (run.run.scenario.clone(), run.run.seed))
+      .collect();
+    let scenarios = matrix::scenarios(row).into_iter();
+    let expected = scenarios.flat_map(|scenario| {
+      scenario
+        .seeds
+        .into_iter()
+        .map(move |seed| (scenario.name.clone(), seed))
+    });
+    assert_eq!(recorded, expected.collect::<Vec<_>>(), "{row}");
+    for recorded in &runs {
+      let (numbers, run) = (recorded.numbers(), &recorded.run);
+      assert_eq!((&numbers.scenario, numbers.seed), (&run.scenario, run.seed));
+      let end = |end: &Option<(String, f64)>| end.as_ref().map(|(code, _)| code.clone());
+      assert_eq!(end(&numbers.end), run.end.as_ref().map(|end| end.code.clone()), "{row}");
+      let requests = |kind| {
+        let requests = run.connections.iter().flat_map(|connection| &connection.requests);
+        requests.filter(|request| request.kind == kind).count() as u64
+      };
+      let kinds = [
+        RequestKind::Getconfig,
+        RequestKind::HipCheck,
+        RequestKind::HipReport,
+        RequestKind::Logout,
+      ];
+      assert_eq!(kinds.map(requests), numbers.load[1..], "{row}");
+      // Whatever a run is compared in, it equals itself.
+      assert_eq!(compare::differences(run, run), [], "{row}");
+    }
+  }
 }
 
 /// Every committed ESP vector opens, with gp-testgw's independent ESP, to

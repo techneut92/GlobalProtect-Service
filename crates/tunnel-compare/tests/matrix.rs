@@ -3,12 +3,12 @@
 //! `target/tmp/tunnel-compare/`.
 //!
 //! - `openconnect_alone::<row>` asserts what is known of openconnect in the
-//!   row. With `RECORD_BASELINE=1`, a row whose assertions held writes its
-//!   baseline to `crates/tunnel-compare/baseline/openconnect/<row>.txt`.
+//!   row. With `RECORD_REFERENCE=1`, a row whose assertions held writes its runs
+//!   to `crates/tunnel-compare/reference/matrix/<row>.txt`.
 //! - `engine::<row>` runs each seed with openconnect and then with the engine.
-//!   It asserts what §8.5 expects of the row, the rules of §8.6 beside that run
-//!   and the baseline, and that nothing else differs but what [`INTENDED`]
-//!   lists.
+//!   It asserts what §8.5 expects of the row, and beside that run and the
+//!   recorded one the rules of §8.6, and that nothing else differs but what
+//!   [`INTENDED`] lists.
 //! - `engine_alone::<row>` is for what the engine alone has: the other rekey
 //!   policies and a proxy. No other run stands beside it, so the rows with a
 //!   proxy assert all that the engine sends, reports and sets up.
@@ -26,9 +26,8 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   ffi::OsString,
-  fs,
   net::{Ipv4Addr, TcpStream},
-  path::{Path, PathBuf},
+  path::Path,
   slice,
   sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::Duration,
@@ -45,9 +44,11 @@ use gp_testgw::{
 };
 use gpst::{Spec, TestHooks};
 use tunnel_compare::{
-  build_id::{self, build_id},
+  build_id::build_id,
   compare::{self, Difference},
   matrix,
+  observed::{self, Counters, Observed},
+  reference::{self, Recorded},
   rules::{self, Broken, Numbers, Terms},
   run::{self, Client, ProxyRun, Run, Tools},
   vectors, watch,
@@ -77,10 +78,6 @@ fn tools_in(dir: &str) -> Tools {
   )
 }
 
-fn baselines() -> PathBuf {
-  build_id::root().join("crates/tunnel-compare/baseline/openconnect")
-}
-
 /// Runs `scenario` with `client` and writes the report.
 fn run(scenario: &Scenario, seed: u64, client: Client, tools: &Tools, build: &str) -> Run {
   reported(run::run(scenario, seed, client, tools), tools, build)
@@ -98,7 +95,7 @@ fn reported(run: Run, tools: &Tools, build: &str) -> Run {
 }
 
 /// Runs the scenarios of a row with openconnect and checks them. With
-/// `RECORD_BASELINE=1` the row then writes its baseline.
+/// `RECORD_REFERENCE=1` the row then writes its runs.
 fn openconnect_row(name: &'static str, check: fn(&[Run])) {
   let _alone = alone();
   let (tools, build) = (tools(), build_id());
@@ -112,26 +109,17 @@ fn openconnect_row(name: &'static str, check: fn(&[Run])) {
     assert_eq!(run.measures.lost_outside_window, 0, "{}", run.summary());
   }
   check(&runs);
-  if std::env::var_os("RECORD_BASELINE").is_some_and(|value| value == "1") {
-    record(name, &build, &runs);
+  if reference::is_recorded() {
+    record(name, &runs);
   }
 }
 
-fn record(name: &str, build: &str, runs: &[Run]) {
-  let dir = baselines();
-  fs::create_dir_all(&dir).unwrap();
-  let mut text = format!("# Design §8.5, row {name}: openconnect through Vpn::connect with script_tun.\n");
-  text.push_str(&format!("# build: {build}\n"));
-  for run in runs {
-    text.push_str(&run.summary());
-    text.push('\n');
-    if run.nlb {
-      text.push_str(&format!("  {}\n", run.nlb_summary()));
-    }
-  }
-  let path = dir.join(format!("{name}.txt"));
-  fs::write(&path, text).unwrap();
-  println!("recorded {}", path.display());
+fn record(name: &str, runs: &[Run]) {
+  let runs = runs
+    .iter()
+    .map(|run| (format!("numbers {}\n", run.summary()), Observed::of(run)));
+  let what = format!("Row {name} of the scenario matrix (design §8.5), as the reference engine ran it.");
+  reference::write(&reference::row(name), &what, &runs.collect::<Vec<_>>());
 }
 
 /// One thing in which the engine's run is not openconnect's, or a rule of §8.6
@@ -146,9 +134,9 @@ struct Finding {
 }
 
 impl Finding {
-  fn difference(seed: u64, difference: Difference) -> Finding {
+  fn difference(beside: &str, seed: u64, difference: Difference) -> Finding {
     Finding {
-      text: format!("seed {seed}: {difference}"),
+      text: format!("beside {beside}, seed {seed}: {difference}"),
       what: difference.what,
       theirs: difference.theirs,
       ours: difference.ours,
@@ -689,40 +677,71 @@ fn the_design_lists_each_difference_of_a_scenario_once() {
   }
 }
 
-/// What §8.6 has to say about the engine's runs of `scenario`, one for each
-/// seed: how they differ from openconnect's, and the rules they break beside
-/// those and beside `recorded`, the baseline of the row.
-fn judged(scenario: &Scenario, recorded: &[Numbers], theirs: &[Run], ours: &[Run]) -> Vec<Finding> {
-  let mut found = Vec::new();
-  for (theirs, ours) in theirs.iter().zip(ours) {
-    found.extend(bad_esp(ours));
-    let differences = compare::differences(theirs, ours).into_iter();
-    found.extend(differences.map(|difference| Finding::difference(ours.seed, difference)));
+/// openconnect's runs of a scenario, one for each seed.
+struct Theirs {
+  /// Which runs these are.
+  beside: &'static str,
+  numbers: Vec<Numbers>,
+  runs: Vec<Observed>,
+}
+
+impl Theirs {
+  /// Those just made.
+  fn live(runs: &[Run]) -> Theirs {
+    Theirs {
+      beside: "the run before it",
+      numbers: numbers(runs),
+      runs: runs.iter().map(Observed::of).collect(),
+    }
   }
+
+  /// Those of `scenario` in the recording of its row.
+  fn recorded(row: &[Recorded], scenario: &Scenario) -> Theirs {
+    let recorded = row.iter().filter(|recorded| recorded.run.scenario == scenario.name);
+    let (numbers, runs) = recorded
+      .map(|recorded| (recorded.numbers(), recorded.run.clone()))
+      .unzip();
+    Theirs {
+      beside: "the recorded run",
+      numbers,
+      runs,
+    }
+  }
+}
+
+fn numbers(runs: &[Run]) -> Vec<Numbers> {
+  let lines = runs.iter().map(Run::summary);
+  lines.map(|line| Numbers::parse(&line).unwrap()).collect()
+}
+
+/// What §8.6 has to say about the engine's runs of `scenario`, one for each
+/// seed: how they differ from each of `theirs`, and the rules they break beside
+/// those.
+fn judged(scenario: &Scenario, theirs: &[Theirs], ours: &[Run]) -> Vec<Finding> {
+  let mut found: Vec<Finding> = ours.iter().filter_map(bad_esp).collect();
   let terms = Terms {
     duration: scenario.duration.as_secs_f64(),
     paused_early: matches!(scenario.actions[..], [(at, ClientAction::Pause)] if at < secs(5.0)),
   };
-  let numbers = |runs: &[Run]| -> Vec<Numbers> {
-    let lines = runs.iter().map(Run::summary);
-    lines.map(|line| Numbers::parse(&line).unwrap()).collect()
-  };
-  let baseline = recorded.iter().filter(|run| run.scenario == scenario.name);
-  let baseline: Vec<Numbers> = baseline.cloned().collect();
-  let ours = numbers(ours);
-  for (beside, theirs) in [("the baseline", baseline), ("the run before it", numbers(theirs))] {
-    let rules = rules::broken_by_seeds(&theirs, &ours, terms).into_iter();
-    found.extend(rules.map(|rule| Finding::rule(beside, rule)));
+  let (our_numbers, ours) = (numbers(ours), ours.iter().map(Observed::of).collect::<Vec<_>>());
+  for Theirs { beside, numbers, runs } in theirs {
+    let rules = rules::broken_by_seeds(numbers, &our_numbers, terms).into_iter();
+    let mut findings: Vec<Finding> = rules.map(|rule| Finding::rule(beside, rule)).collect();
+    for (theirs, ours) in runs.iter().zip(&ours) {
+      let differences = compare::differences(theirs, ours).into_iter();
+      findings.extend(differences.map(|difference| Finding::difference(beside, ours.seed, difference)));
+    }
+    found.extend(unintended(&scenario.name, findings));
   }
-  unintended(&scenario.name, found)
+  found
 }
 
 /// Runs the scenarios of a row with the engine, each seed right after a run
-/// of openconnect, and holds it to that run and to the recorded baseline.
+/// of openconnect, and holds it to that run and to the recorded one.
 fn engine_row(name: &'static str, check: fn(&[Run])) {
   let _alone = alone();
   let (tools, build) = (tools(), build_id());
-  let recorded = Numbers::baseline(&baselines(), name);
+  let recorded = reference::read(&reference::row(name));
   let mut runs = Vec::new();
   let mut findings = 0;
   for scenario in matrix::scenarios(name) {
@@ -731,7 +750,8 @@ fn engine_row(name: &'static str, check: fn(&[Run])) {
       (openconnect, run(&scenario, *seed, Client::Engine, &tools, &build))
     });
     let (theirs, ours): (Vec<Run>, Vec<Run>) = both.unzip();
-    for finding in judged(&scenario, &recorded, &theirs, &ours) {
+    let theirs = [Theirs::recorded(&recorded, &scenario), Theirs::live(&theirs)];
+    for finding in judged(&scenario, &theirs, &ours) {
       println!("{}: {}", scenario.name, finding.text);
       findings += 1;
     }
@@ -811,8 +831,12 @@ mod broken_engine {
     let gateway = Gateway::with_codec(setup, Arc::new(Certificates::issue()), Box::new(codec));
     let engine = run::run_engine_on(gateway, &scenario, seed, &tools, prepare);
     let engine = [reported(engine, &tools, &build)];
-    let recorded = Numbers::baseline(&baselines(), row);
-    let findings = judged(&scenario, &recorded, &[openconnect], &engine);
+    let recorded = reference::read(&reference::row(row));
+    let theirs = [
+      Theirs::recorded(&recorded, &scenario),
+      Theirs::live(slice::from_ref(&openconnect)),
+    ];
+    let findings = judged(&scenario, &theirs, &engine);
     for finding in &findings {
       println!("{}: {}", scenario.name, finding.text);
     }
@@ -828,7 +852,7 @@ mod broken_engine {
     let to_tls = engine.measures.time_to_tls.expect("no TLS");
     assert!(within(to_tls, 15.0, 25.0), "{}", engine.summary());
     let found = names(&findings);
-    // Beside the baseline and beside the run before it.
+    // Beside the recorded run and beside the one before it.
     for rule in ["time_to_tls", "gap_rtt", "gap_up"] {
       let times = found.iter().filter(|what| **what == rule).count();
       assert_eq!(times, 2, "{rule}: {found:?}");
@@ -842,9 +866,12 @@ mod broken_engine {
     let (findings, _) = judged_with_a_fault("getconfig_redirected_to_another_host", OpensslEsp, |spec, _| {
       spec.os_version = Some(another.to_owned());
     });
-    assert_eq!(names(&findings), ["Getconfig number 0"]);
-    let given = [&findings[0].theirs, &findings[0].ours].map(|request| request.contains(another));
-    assert_eq!(given, [false, true], "{}", findings[0].text);
+    // Beside the recorded run and beside the one before it.
+    assert_eq!(names(&findings), ["Getconfig number 0"; 2]);
+    for finding in &findings {
+      let given = [&finding.theirs, &finding.ours].map(|request| request.contains(another));
+      assert_eq!(given, [false, true], "{}", finding.text);
+    }
   }
 
   /// The rows of the engine alone have the golden vectors beside them.
@@ -1139,9 +1166,18 @@ fn total_silence(runs: &[Run]) {
   }
 }
 
+/// The outage took one reconnect, with one getconfig.
+fn assert_one_reconnect(runs: &[Run]) {
+  for run in runs {
+    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
+    assert_eq!(run.measures.gateway_load.getconfigs, 2, "{}", run.summary());
+  }
+}
+
 fn outage_18_s(runs: &[Run]) {
   assert_running(runs);
   assert_gap_within(runs, 18.0, 25.0);
+  assert_one_reconnect(runs);
   for run in runs {
     let back = run.measures.time_back_to_esp.expect("ESP not back");
     assert!(back < secs(1.5), "{}", run.summary());
@@ -1162,6 +1198,13 @@ fn outage_right_after_a_rekey(runs: &[Run]) {
       "{dead:?}: {}",
       run.summary()
     );
+    let to_tls = run.measures.time_to_tls.expect("no TLS");
+    assert!(within(to_tls, 12.5, 15.0), "{}", run.summary());
+    // With the rekey 18 s after the second configuration, which openconnect
+    // makes up to a second earlier.
+    let back = run.measures.time_back_to_esp.expect("ESP not back");
+    assert!(within(back, 2.5, 5.0), "{}", run.summary());
+    assert_eq!(run.measures.switches, 2, "{}", run.summary());
   }
 }
 
@@ -1325,9 +1368,16 @@ fn probes_answered_only_while_esp_comes_up(runs: &[Run]) {
   }
 }
 
+/// The tunnel carried the pings until the session ended; the last gap has the
+/// logout in it.
+fn assert_no_gap_before_the_end(runs: &[Run]) {
+  assert_gap_below(runs, 0.3);
+}
+
 /// The background HIP check failed, its retry 60 s later failed too, and the
 /// session ended with a logout and -EINVAL at about 74.5 s.
 fn assert_hip_check_retried_then_given_up(runs: &[Run]) {
+  assert_no_gap_before_the_end(runs);
   for run in runs {
     assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
     assert_eq!(requests(run, 2), [HIP_CHECK], "{}", run.summary());
@@ -1353,6 +1403,7 @@ fn hip_check_redirected(runs: &[Run]) {
 }
 
 fn hip_check_refused(runs: &[Run]) {
+  assert_no_gap_before_the_end(runs);
   for run in runs {
     assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
     assert_eq!(requests(run, 2), [LOGOUT], "no retry: {}", run.summary());
@@ -1384,6 +1435,7 @@ fn gateway_gone_after_the_first_connection(runs: &[Run]) {
 fn assert_given_up_after_30_s(runs: &[Run]) {
   for run in runs {
     assert_end(run, &exited(libc::EIO), 30.0, 33.0);
+    assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
   }
 }
 
@@ -1497,13 +1549,13 @@ fn getconfig_redirected_to_another_host(runs: &[Run]) {
 fn outage_on_tls(runs: &[Run]) {
   assert_running(runs);
   assert_gap_within(runs, 25.0, 28.0);
+  assert_one_reconnect(runs);
   for run in runs {
     let dead_peer = logged_at(run, "GPST Dead Peer Detection detected dead peer!");
     assert_eq!(dead_peer.len(), 1, "{dead_peer:?}: {}", run.summary());
     assert!((15.0..17.5).contains(&dead_peer[0]), "{dead_peer:?}");
     let timed_out = logged_at(run, "Connection timed out");
     assert_times(run, &timed_out, &[dead_peer[0] + 10.0], 0.5);
-    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
     assert!(within(run.reconnects[0], 35.5, 37.5), "{}", run.summary());
   }
 }
@@ -2090,7 +2142,7 @@ fn assert_set_up(run: &Run, host: &str) {
     ..VpnSessionInfo::default()
   };
   assert_eq!(run.session, Some(session), "{}", run.summary());
-  let given = compare::given(run.environment.as_ref().expect("the tun program did not run"));
+  let given = observed::given(run.environment.as_ref().expect("the tun program did not run"));
   let (mtu, process) = (mtu.to_string(), std::process::id().to_string());
   let expected = [
     ("CISCO_CSTP_OPTIONS", "netmask=255.255.255.255\nipaddr=10.0.0.2"),
@@ -2122,7 +2174,8 @@ fn assert_works(run: &Run, host: &str, requests: &[&[RequestKind]]) {
     run.summary()
   );
   let counted = "in: 84.0 bytes a packet, the device's: true; out: 84.0 bytes a packet, the device's: true";
-  assert_eq!(compare::counted(run).as_deref(), Some(counted), "{}", run.summary());
+  let ours = Observed::of(run).counters.map(Counters::summary);
+  assert_eq!(ours.as_deref(), Some(counted), "{}", run.summary());
   let ended = run.end_after_run.as_ref().map(|(end, _)| *end);
   assert_eq!(ended, Some(ConnectEnd::Cancelled), "{}", run.summary());
 }

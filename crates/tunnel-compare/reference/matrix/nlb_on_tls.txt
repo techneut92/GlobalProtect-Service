@@ -1,0 +1,145 @@
+# Row nlb_on_tls of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers nlb_on_tls seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.15 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 198, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 3 connections 2 getconfig 2 hip checks 0 hip reports 1 logouts
+run nlb_on_tls seed 7
+until 10.000215
+ended none
+ended-after-the-run 10.062142 Cancelled
+connection 0.005134 handshake 0.041911 closed-by-client 0.083135
+request 0.041921 Getconfig text 1
+request 0.083037 HipCheck text 2
+connection 0.086033 handshake 0.090304 closed-by-client 10.003016
+request 0.090313 Getconfig text 3
+request 0.131057 HipCheck text 2
+request 0.131143 TunnelGet text 4
+connection 10.007304 handshake 10.011320 closed-by-client 10.062104
+request 10.011338 Logout text 5
+reported 0.083000 PROBLEM dead peer
+transport 0.083111 Tls
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.107.0.108
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.107.0.108/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+included-route 10.107.0.1/32
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=split-include=10.107.0.1/32\nnetmask=255.255.255.255\nipaddr=10.107.0.108
+env CISCO_SPLIT_INC=1
+env CISCO_SPLIT_INC_0_ADDR=10.107.0.1
+env CISCO_SPLIT_INC_0_MASK=255.255.255.255
+env CISCO_SPLIT_INC_0_MASKLEN=32
+env INTERNAL_IP4_ADDRESS=10.107.0.108
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.107.0.108
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 16632 198 out 16632 198 device 198 198
+last-error Accepting the server certificate though signer not found (TLS errors are ignored for this connection)
+nlb control requests -; 110 lines 0.13 s; address 10.107.0.108, IPv6 address -, DNS -, routes 10.107.0.1/32
+
+numbers nlb_on_tls_with_a_longer_line seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.14 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 198, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 3 connections 2 getconfig 2 hip checks 0 hip reports 1 logouts
+run nlb_on_tls_with_a_longer_line seed 7
+until 10.000323
+ended none
+ended-after-the-run 10.061782 Cancelled
+connection 0.005143 handshake 0.037924 closed-by-client 0.079757
+request 0.037935 Getconfig text 1
+request 0.079654 HipCheck text 2
+connection 0.080978 handshake 0.084069 closed-by-client 10.002628
+request 0.084084 Getconfig text 3
+request 0.125586 HipCheck text 2
+request 0.125654 TunnelGet text 4
+connection 10.006710 handshake 10.010341 closed-by-client 10.061727
+request 10.010358 Logout text 5
+reported 0.080000 PROBLEM dead peer
+transport 0.079731 Tls
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.107.0.108
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.107.0.108/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+included-route 10.107.0.1/32
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=split-include=10.107.0.1/32\nnetmask=255.255.255.255\nipaddr=10.107.0.108
+env CISCO_SPLIT_INC=1
+env CISCO_SPLIT_INC_0_ADDR=10.107.0.1
+env CISCO_SPLIT_INC_0_MASK=255.255.255.255
+env CISCO_SPLIT_INC_0_MASKLEN=32
+env INTERNAL_IP4_ADDRESS=10.107.0.108
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.107.0.108
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 16632 198 out 16632 198 device 198 198
+last-error Accepting the server certificate though signer not found (TLS errors are ignored for this connection)
+nlb control requests -; 110 lines 0.13 s; address 10.107.0.108, IPv6 address -, DNS -, routes 10.107.0.1/32
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 0000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 408\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.0.0.2&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+
+text 4
+GET /ssl-tunnel-connect.sslvpn?authcookie=0123456789abcdef0123456789abcdef&user=jdoe&install=yes&preferred-ip=10.0.0.2 HTTP/1.1\r\n
+\r\n
+
+text 5
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

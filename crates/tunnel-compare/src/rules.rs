@@ -3,7 +3,7 @@
 //!
 //! [`Run::summary`]: crate::run::Run::summary
 
-use std::{fmt, fs, path::Path};
+use std::fmt;
 
 /// How much longer than openconnect's a gap may be: a share of it, and
 /// seconds.
@@ -50,7 +50,9 @@ fn seconds(text: &str) -> Option<Option<f64>> {
 }
 
 impl Numbers {
-  /// Reads a line of a baseline; `None` for another line.
+  /// Reads the line of [`Run::summary`]; `None` for another line.
+  ///
+  /// [`Run::summary`]: crate::run::Run::summary
   pub fn parse(line: &str) -> Option<Numbers> {
     let (scenario, rest) = line.split_once(" seed ")?;
     let (seed, rest) = rest.split_once(": ")?;
@@ -100,13 +102,6 @@ impl Numbers {
       end,
       load: counts.try_into().ok()?,
     })
-  }
-
-  /// The runs of the baseline of `row`, in `dir`.
-  pub fn baseline(dir: &Path, row: &str) -> Vec<Numbers> {
-    let path = dir.join(format!("{row}.txt"));
-    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    text.lines().filter_map(Numbers::parse).collect()
   }
 }
 
@@ -349,7 +344,7 @@ mod tests {
   }
 
   #[test]
-  fn a_line_of_a_baseline_gives_its_numbers() {
+  fn a_summary_gives_its_numbers() {
     let numbers = numbers();
     assert_eq!((numbers.scenario.as_str(), numbers.seed), ("outage_18_s", 7));
     assert_eq!((numbers.gap_rtt, numbers.gap_up), (Some(18.33), Some(18.3)));

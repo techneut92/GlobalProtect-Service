@@ -1941,7 +1941,7 @@ The tests are in `crates/gpst/tests/l3/`, one file per subject, and in the modul
 
 The rows are in `gp_testgw::matrix`: `ROWS`, the four of `ENGINE_ROWS`, and `PROXY_ROWS`. L2 runs `ROWS` and `ENGINE_ROWS` at 100 seeds with exact expectations. L4 runs all of them in real time, the loss rows with three seeds. L2 has no `proxy_*` rows, as the handshake with a proxy is the driver's work.
 
-The last column is what the native engine must do. It runs `ENGINE_ROWS` and `PROXY_ROWS` alone. What the deprecated one does in a row of `ROWS` is in its baseline (end of §8.6).
+The last column is what the native engine must do. It runs `ENGINE_ROWS` and `PROXY_ROWS` alone. What the deprecated one does in a row of `ROWS` is recorded in `crates/tunnel-compare/reference/matrix/` (end of §8.6).
 
 Unless a row says otherwise: the tunnel runs over ESP, dead peer detection is 3 s, `reconnect_timeout` is 300 s, and times count from the start. "Gap" is the longest time without an answer at the device. In L4 each row also asserts that its fault took effect, and that no ping was lost outside the fault window (§8.6). `dpd` is the interval of dead peer detection, so a peer is dead at the last packet + `2*dpd`.
 
@@ -2074,12 +2074,12 @@ The rows measure time, so they run one at a time, also with `cargo test -p tunne
 
 #### The comparison with openconnect, until #115
 
-For as long as openconnect is in the product (#115), tunnel-compare compares the native engine with it. It also recorded the golden vectors of §8.7 and the baselines. When it goes, the vectors stay as files, and everything else in this part goes with it.
+For as long as openconnect is in the product (#115), tunnel-compare compares the native engine with it. It also recorded the golden vectors of §8.7 and its own runs. When it goes, both stay as files, and the native engine is still held to them; everything else in this part goes with it.
 
 **Row by row** (`tests/matrix.rs`), for `ROWS`:
 
-- **`openconnect_alone::<row>`** holds openconnect to what is known of it. With `RECORD_BASELINE=1` a row whose checks held writes its runs to `crates/tunnel-compare/baseline/openconnect/<row>.txt`, with the build they came from.
-- **`engine::<row>`** runs each seed on openconnect and then on the native engine, never at the same time. It checks the last column of §8.5 and the rules below, against the run just before and against the baseline.
+- **`openconnect_alone::<row>`** holds openconnect to what is known of it. With `RECORD_REFERENCE=1` a row whose checks held writes its runs to `crates/tunnel-compare/reference/matrix/<row>.txt`, with the build they came from: the numbers, and everything of "Beside the numbers" below. There openconnect is called the reference engine. The README there gives the format.
+- **`engine::<row>`** runs each seed on openconnect and then on the native engine, never at the same time. It checks the last column of §8.5, and all that follows here against the run just before and against the recorded one.
 - **`broken_engine::<fault>`** is the control: a native engine with other dead peer detection, with another request, or whose datagrams are damaged goes through the same judges, which have to find the fault.
 
 The rules (`tunnel_compare::rules`), for the native engine against openconnect:
@@ -2101,7 +2101,7 @@ The rules (`tunnel_compare::rules`), for the native engine against openconnect:
 
 **Byte by byte:**
 
-- **Recording.** `CAPTURE_VECTORS=1` with `capture_vectors`, `capture_nlb_vectors` and `capture_mtus_and_routes` (`tests/capture.rs`) writes the vectors again. Each file names the commit and the patches of its build. The default test `every_vector_is_from_the_openconnect_of_this_tree` fails when those are no longer the tree's; the ignored `every_baseline_is_from_the_openconnect_of_this_tree` does the same for the baselines, which take the whole matrix to record.
+- **Recording.** `CAPTURE_VECTORS=1` with `capture_vectors`, `capture_nlb_vectors` and `capture_mtus_and_routes` (`tests/capture.rs`) writes the vectors again. Each file names the commit and the patches of its build. The default test `every_vector_is_from_the_openconnect_of_this_tree` fails when those are no longer the tree's; the ignored `every_recorded_run_is_from_the_openconnect_of_this_tree` does the same for the recorded runs, which take the whole matrix to record. The default test `every_row_has_its_recorded_runs` holds that each scenario and seed of `ROWS` has one.
 - **Both ways** (`tests/interop.rs`, ignored): `openconnect_accepts_esp_built_by_the_engine`, `the_engine_decodes_esp_built_by_openconnect` and `openconnect_and_the_engines_frames_work_both_ways`, with `openconnect_names_the_damage_to_esp` as the control.
 - **Generated documents** (`tests/parity.rs`, ignored): `generated_documents_give_openconnects_settings_environment_and_requests` gives both engines 150 seeded getconfig documents, with every element in any order, some twice, and with values that a gateway should not send. The one difference that is meant is the WINS servers in the environment of the script (§5.3). `the_watch_script_reports_the_same_of_both_engines` holds the lines of §6.5.
 - **Its C functions as oracles** (`tests/oracles/`, in default `cargo test`), over generated inputs: `the_esp_mtu_equals_openconnects`, `the_tls_mtu_equals_openconnects`, `the_replay_window_equals_openconnects`, `split_routes_equal_openconnects`, `the_nlb_request_equals_openconnects`, `the_nlb_response_reads_as_openconnect_reads_it`, `the_110_line_reads_as_openconnect_reads_it`. The last three leave out, by name, the inputs that fall under a rule of §3.18 with another result.

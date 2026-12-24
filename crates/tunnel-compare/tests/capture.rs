@@ -25,12 +25,13 @@ use gp_testgw::{
 use openconnect::VpnBuilder;
 use tunnel_compare::{
   build_id::{build_id, reference_header},
+  observed::configuration_lines,
   run::{self, Client, Run, Tools},
   vectors::{
     self, ESP_PACKETS, USER_MTU, corpus, escape, escape_line, frame_packets, hex, mtu_and_routes, stem, suite_name,
   },
 };
-use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, LOGOUT_TIMEOUT};
+use tunnel_types::{ConnectEnd, LOGOUT_TIMEOUT};
 
 /// What `/bin/sh`, which starts the tun program, sets itself.
 const SHELL_VARIABLES: [&str; 3] = ["PWD", "SHLVL", "_"];
@@ -531,41 +532,4 @@ fn environment_run(tools: &Tools, scenario: &Scenario, document: &str, user_mtu:
   );
   drop(probes);
   run
-}
-
-fn configuration_lines(configuration: &Configuration) -> String {
-  let mut text = String::new();
-  let address = |address: &Option<InterfaceAddress>| {
-    address
-      .as_ref()
-      .map_or_else(|| "none".to_owned(), |a| format!("{}/{}", a.address, a.prefix_length))
-  };
-  let _ = writeln!(text, "interface {}", configuration.interface);
-  let _ = writeln!(text, "ipv4 {}", address(&configuration.ipv4));
-  let _ = writeln!(text, "ipv6 {}", address(&configuration.ipv6));
-  let _ = writeln!(
-    text,
-    "gateway-ip {}",
-    configuration.gateway_ip.as_deref().unwrap_or("none")
-  );
-  let _ = writeln!(
-    text,
-    "mtu {}",
-    configuration
-      .mtu
-      .map_or_else(|| "none".to_owned(), |mtu| mtu.to_string())
-  );
-  for (name, list) in [
-    ("dns", &configuration.dns),
-    ("search-domain", &configuration.search_domains),
-    ("split-dns", &configuration.split_dns),
-    ("included-route", &configuration.included_routes),
-    ("excluded-route", &configuration.excluded_routes),
-  ] {
-    for item in list {
-      let _ = writeln!(text, "{name} {item}");
-    }
-  }
-  let _ = writeln!(text, "truncated {}", configuration.truncated);
-  text
 }
