@@ -272,7 +272,7 @@ fn a_keepalive_lost_after_a_pause_gives_a_new_exchange() {
 fn a_keepalive_refused_after_a_pause_goes_out_again() {
   let pause = secs(20);
   let plan = Plan {
-    udp_closed_again: Some((pause, pause + millis(500))),
+    udp_closed_again: Some((At::Start(pause), Some(At::Start(pause + millis(500))))),
     ..Plan::new(only("nlb_pause"))
   };
   at_every_seed(&plan, |run| {

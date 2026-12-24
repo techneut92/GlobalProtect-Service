@@ -183,7 +183,7 @@ pub fn rekey_after(
       }
       return Some(every.max(floor));
     }
-    RekeyPolicy::Off => return None,
+    RekeyPolicy::OnLoss | RekeyPolicy::Off => return None,
   };
   let Some(seconds) = u32::try_from(given).ok().filter(|seconds| *seconds > 0) else {
     lines.push(Line::warning(format!(
@@ -445,7 +445,9 @@ mod tests {
         let policy = RekeyPolicy::Interval(secs(interval));
         assert_eq!(rekey(policy, given, given), (Some(every), warnings), "{interval} s");
       }
-      assert_eq!(rekey(RekeyPolicy::Off, given, given), (None, 0));
+      for policy in [RekeyPolicy::OnLoss, RekeyPolicy::Off] {
+        assert_eq!(rekey(policy, given, given), (None, 0));
+      }
     }
   }
 

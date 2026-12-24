@@ -41,6 +41,7 @@ SCENARIOS = {
             ("Since few packets came in: 1 of 2 probes answered, 2 other packets", "event"),
             (ESP_KEYS, "own"),
             ("Failed to connect ESP tunnel; using HTTPS instead.", "PROBLEM"),
+            ("ESP was lost; fetching new keys in 120 seconds", "own"),
         ],
     ),
     "a rekey": (
@@ -125,6 +126,7 @@ OTHERS = [
         "PROBLEM",
     ),
     ("ESP receive error: Connection refused", "PROBLEM"),
+    ("ESP was lost, and two tries to bring it back were in vain; using HTTPS until the next reconnect", "event"),
     ("Rejecting the server certificate of vpn.example.com: certificate expired", "PROBLEM"),
     ("NLB tunnel-control failed: no valid response after 5 requests", "PROBLEM"),
     ("NLB tunnel control did not complete after 5 request(s)", "PROBLEM"),
@@ -205,7 +207,8 @@ class Lines(unittest.TestCase):
         service = text("apps/gpservice/src/*.rs", "crates/tunnel-types/src/*.rs")
         for word in ("tunnel engine {choice}", 'Attempt {} started for', "Ignoring {PATH}: "):
             self.assertIn(word, service)
-        for word in ("retired after", "rekey policy", "Resuming after a pause", "did not answer {what} within"):
+        own = ("retired after", "rekey policy", "fetching new keys", "until the next reconnect")
+        for word in (*own, "Resuming after a pause", "did not answer {what} within"):
             self.assertIn(word, engine)
 
     def test_the_journal_is_read_as_gpservice_writes_it(self):

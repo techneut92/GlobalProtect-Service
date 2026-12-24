@@ -28,7 +28,7 @@ All protocol logic is in a state machine without IO, so every rule can be tested
    - every wait for the gateway, a proxy or the HIP wrapper has a limit (§2.5); one for a vpnc-script has none (§5.3);
    - ESP that loses packets is left for TLS, and TLS stays after early failures that follow a rekey (§3.8);
    - the replay check runs only after authentication, and no packet under the old SPI is accepted after a rekey (§3.7).
-2. **The rekey policy is a setting,** so that issue #85 (ESP stops about 6 hours after the login) can be examined without a new build (§3.11, §8.11).
+2. **The keys stay as long as ESP works.** By default the engine fetches new ones only when ESP was lost (§3.11): at one gateway ESP stopped minutes after the second timed rekey, about 6 hours after the login (#85, §8.11). The policy is a setting, so another gateway needs no new build.
 3. **Tests need no privileges:** no root and no real gateway, only loopback addresses and socketpairs.
 4. **Builds stay light.** They run one at a time in a memory-capped container, so dependencies are few, and there is no C library beyond what the sign-in needs.
 5. **Parsing is safe.** Every parser of gateway input can be fuzzed, no gateway input can cause a panic, and MAC and ICV checks are constant time (§7.1, §7.2).
@@ -175,6 +175,7 @@ impl Core {
 | ESP health (§3.8) | `health` | window 2 s, at least 5 sent, ratio 2; probe every 1 s, 5 answers enough, 6 lost; pause 10 s; silence 5 s; rekey trial 600 s; starting 5 s; healthy log 600 s |
 | NLB control exchange (§3.18) | `nlb` | 3 requests, 1 s apart, of at most 2048 bytes; 2 s for the answer to a restoration keepalive |
 | shortest timed rekey the engine sets itself | `rekey_floor` | 60 s, against a storm of rekeys. The gateway's own `<timeout>` minus 60 s is used below it (§3.11) |
+| time over TLS before the rekey for a lost ESP | `rekey_after_loss` | 120 s (§3.11) |
 
 The TLS handshake has no limit of its own. Every connection is opened by an exchange (getconfig, HIP check, tunnel GET, logout), and the exchange's deadline, set once, covers it.
 
@@ -270,6 +271,7 @@ The driver waits for its sources in random order, and takes at most 64 packets o
 - While ESP has keys there is no request on the main connection, and while ESP carries the tunnel there is no main connection. A tunnel over TLS has an open connection with no exchange on it.
 - A setup runs only in the first connect or a reconnect, waits for one thing at a time, and never runs while the device comes up. So the device never comes up with a configuration that is no longer the last one (§3.10).
 - A run beside the tunnel needs a tunnel that carries packets and waits for one thing at a time. The step that ends it takes its result.
+- Under `on-loss` no rekey is scheduled while there is an SA (§3.11).
 - The queue is empty while something carries packets, and within its limit otherwise. Packets wait for the device only while it comes up.
 - A logout goes only while the attempt ends. `End` is the last action, and leaves nothing open.
 
@@ -296,7 +298,7 @@ The modules: `lib` (`Tunnel`), `spec`, `clock` (§3.1), `driver` (the loop, and 
 | `disable_ipv6`, `no_esp` | off |
 | `dpd` | seconds between checks for a dead peer; zero is the default interval; raised to at least 2 |
 | `ip_family` | the family tried first: `System`, `V4` or `V6` |
-| `rekey` | `RekeyPolicy::Gateway` (§3.11) |
+| `rekey` | `RekeyPolicy::OnLoss` (§3.11) |
 | `proxy` | None. With one, the tunnel runs over TLS whatever `no_esp` says |
 | `network` | `Device { interface, script, dns_domains }`; `Script { program }` for gpclient's `--script-tun` (§5.1); in tests `Injected { fd, script }`, one end of a socketpair |
 | `advice` | the end of the line of §4.7; by default gpservice's text |
@@ -372,7 +374,7 @@ The schemes on offer come from what the token says of each mechanism the signer 
 |---|---|
 | `tunnel` | `Transport` (`Negotiating`, while packets wait, `Esp` or `Tls`; §3.2), `InterfaceAddress`, `Configuration`, `Statistics`, `CertificateProblem`, `PeerCertRejection` |
 | `session` | `ConnectEnd` (`PeerCertRejected`, `Cancelled` or `Exited(i32)`; §3.15), `VpnSessionInfo`, `VpnSessionWarning`, `LOGOUT_TIMEOUT` (5 s) |
-| `engine` | `Engine`, by default this one on Linux and the other one elsewhere; `RekeyPolicy`: `Gateway`, `Lifetime`, `Interval` of 60 to 86400 s, or `Off` (§3.11) |
+| `engine` | `Engine`, by default this one on Linux and the other one elsewhere; `RekeyPolicy`: `OnLoss`, `Gateway`, `Lifetime`, `Interval` of 60 to 86400 s, or `Off` (§3.11) |
 | `configuration` | `build`: settings to a `Configuration`, within 1024 bytes per text, 256 entries per list and 16 KiB in total; what does not fit is left out, routes first, and `truncated` is set. `split_route` normalises a gateway's route |
 | `cparse` | parsers of numbers and addresses with the rules of C's `strtol`, `strtoul`, `atoi`, `atol`, `inet_aton` and `inet_pton` on 64-bit Linux (§3.5) |
 | `address` | `host_port`: a server's text to host and port |
@@ -623,7 +625,7 @@ A socket that does not open logs "Connect UDP socket: {error}" (error), once per
 
 1. The SA is retired and the socket closes.
 2. The tunnel GET goes out on the main connection if that is still open, as in the first 5 s after a setup, else on a new one.
-3. At `START_TUNNEL` the state is `Tls`, and the health hears of it (`replaced`, §3.8). `OutOfReach` starts a reconnect. Any other failure quits with "GPST connect failed".
+3. At `START_TUNNEL` the state is `Tls`, and the health hears of it (`replaced`, §3.8). Under the policy `on-loss` a rekey may be due later (§3.11). `OutOfReach` starts a reconnect. Any other failure quits with "GPST connect failed".
 
 **The tunnel GET** (`codec::tunnel_get`) is the one line `GET <path>?<user and authcookie> HTTP/1.1` and an empty line, without headers, in one record. The two cookie fields are raw and in the cookie's order. With NLB `&install=yes`, `&preferred-ip=` and `&preferred-ipv6=` follow, the last two only when set. The answer is:
 
@@ -749,10 +751,13 @@ A gateway can take seconds over its first answer on a new connection. So the sch
 |---|---|---|
 | rekey | success | the attempt-reconnect script, if the device is up or on its way, while the tunnel still carries (§3.17, row 36); then the reconnect on this connection, or on a new one if it closed |
 | rekey | failure | the connection closes, and the reconnect uses a new one |
+| rekey for a lost ESP | failure, or the connection closed before the tunnel moved to it | the tunnel stays on TLS: the run ends as the HIP check that it is (below), and the rekey is due again after `rekey_after_loss` (§3.17, row 50) |
 | HIP | success | "failed once" clears |
 | HIP | `Refused`, `BadCredentials` | quit |
 | HIP | `OutOfReach`, `TokenGone`, `PinRefused` | "failed once" clears; again in 60 s, without a limit |
 | HIP | any other | the first time "failed once" is set, and again in 60 s; the second time quit |
+
+After a HIP check that failed, a rekey for a lost ESP that falls due before the next try waits for that try and takes it over. A check of its own could meet the same trouble at once and count as the second failure.
 
 **Stop.** A return to `Probing`, a fallback, a reconnect (except for the connection that it takes over), a pause and the end stop the work. Its connection closes, its wrapper is abandoned, a script that has not started is taken back, and the work is due again at once. A new configuration clears a stopped rekey.
 
@@ -765,11 +770,14 @@ A gateway can take seconds over its first answer on a new connection. So the sch
 
 ### 3.11 Rekey policy
 
-`RekeyPolicy` (in tunnel-types) is chosen per attempt (§4.6). `T` is the `<timeout>` and `L` the `<lifetime>` of the latest configuration, in seconds, `L` with its low 32 bits. The schedule counts from that configuration. The floor is 60 s (`Limits::rekey_floor`).
+`RekeyPolicy` (in tunnel-types) is chosen per attempt (§4.6). The default has no timed rekey: new keys come when ESP was lost.
+
+`T` is the `<timeout>` and `L` the `<lifetime>` of the latest configuration, in seconds, `L` with its low 32 bits. The schedule counts from that configuration. The floor is 60 s (`Limits::rekey_floor`).
 
 | Policy | Value | Rekey |
 |---|---|---|
-| `Gateway`, `rekey = gateway`, the default | `T > 60` | after `T - 60` s, without a floor |
+| `OnLoss`, `rekey = on-loss`, the default | | none on a timer; one when ESP was lost and the tunnel has run over TLS for 120 s (below) |
+| `Gateway`, `rekey = gateway` | `T > 60` | after `T - 60` s, without a floor |
 | | `0 < T <= 60` | at the floor, with a warning |
 | | `T <= 0` | none, with a warning |
 | `Lifetime`, `rekey = lifetime` | `L > 0` | after `L - 60` s, at least the floor; `<timeout>` is not used |
@@ -779,10 +787,28 @@ A gateway can take seconds over its first answer on a new connection. So the sch
 
 A missing element means no timed rekey and no warning.
 
+**New keys for a lost ESP,** under `on-loss` alone:
+
+1. **What asks for them.** ESP carried the tunnel with the present keys, and a fallback succeeded: after a dead peer, a lossy verdict, a receive error, or a pause after which the old keys got no answer. ESP that never came up with its keys asks for nothing, as with a blocked UDP port. Neither does one that is off until the next login (§3.8). There it stays on TLS until the next reconnect.
+2. **The wait,** `Limits::rekey_after_loss`, counts from the start of the tunnel over TLS. A session that ended lost ESP 48 s before TLS (§8.11), and it has to end without a rekey in between. Short trouble of the network is over by then too.
+3. **The rekey** is that of §3.10. If it cannot be prepared, the tunnel stays on TLS, and the rekey is due again after another wait. Only the rules for a failed HIP check can end the session.
+4. **One loss gives one rekey.** Its keys are on trial like those of a timed one (§3.8), and if ESP does not come up with them, nothing more is asked for. A new configuration takes back a rekey that was asked for.
+5. **After two tries in a row that were in vain** nothing is asked for until the next reconnect. In vain is a rekey after which ESP is lost again within the 10 minutes of the trial, whatever the cause: §3.8 counts no receive error. So is a preparation that succeeded, but whose connection the gateway closed before the tunnel moved to it. A path that refuses ESP a while after each configuration, or a gateway that closes each connection after its answer, would else cost a try every two minutes. A loss that comes later, or with the keys of a reconnect, starts the count again.
+
+**What the default costs** depends on what the gateway does at its `<timeout>` without a rekey:
+
+- It keeps the keys: nothing. One set of keys lasts for the session.
+- It drops the keys: each time a gap until dead peer detection finds out (`2*dpd`) and the new probes got no answer (5 s), with the default of 10 s some 25 s in all; then about two minutes over TLS (`a_gateway_that_drops_the_keys_at_its_timeout`, §8.3).
+- It ends the session: the login is over at `<timeout>`. Such a gateway needs `rekey = gateway`.
+
+If ESP stays blocked after a loss, as on a network that lets no UDP through, the rekey costs the tunnel over TLS a gap of up to 5 s and gives nothing for it. That is why ESP that does not come up asks for no other one.
+
+**Under every policy:**
+
 - **The floor** keeps a value from causing a storm of rekeys. Only the gateway's own `T - 60` is used below it (§3.17, row 7).
 - **`<lifetime>`** may be the total of the session or what is left of it; no real gateway has confirmed either. Both stay bounded. A total gives a rekey every `L - 60` s. A remainder gives the first rekey 60 s before the end, and at most one more at the floor, not a shrinking series. Each configuration logs `L`, which shows which it is (§8.11).
 - **Used-up sequence numbers** (§3.7) bring a rekey under every policy.
-- **Without timed rekeys,** as under `Off`, an ESP that fell back to TLS returns only at the next reconnect, and the rule "until the next login" (§3.8) does not come into play.
+- **Under `Off`** an ESP that fell back to TLS returns only at the next reconnect, and the rule "until the next login" (§3.8) comes into play only after a rekey for used-up numbers. Timed rekeys bring ESP back at the next one that is due.
 - **The HIP schedule** does not depend on the policy.
 - **The log** has a line with the lifetime, the policy and the next rekey at each configuration, and one with the reason at each rekey (§6.4).
 
@@ -998,6 +1024,7 @@ Where the protocol leaves room, or where a gateway, a token or this machine can 
 | 47 | Of the `100 Continue` answers before an answer only the first logs its status line (§6.3) | a gateway can send them until the deadline of the request |
 | 48 | An ESP packet with next header 5 (compressed), or any other than 4 and 41, is of an unknown type: dropped, counted as `malformed` with the line of row 11, and not heard by the probes, the health check and dead peer detection (§3.7) | the engine asks for no compression, so no gateway has a reason to send one |
 | 49 | `0.0.0.0` and an empty entry are left out of the WINS servers for the script (§5.3) | a badly configured gateway sends them, and neither is a server |
+| 50 | A rekey for a lost ESP moves the tunnel only to a connection that is prepared and open. A timed one, and one for used-up sequence numbers, goes on on a new connection when its preparation failed (§3.10) | the first gives up a tunnel that works, for one that may be faster. The others have a time after which the keys may no longer work |
 
 ### 3.18 NLB
 
@@ -1286,7 +1313,7 @@ The log lines of an attempt:
 
 | Line | Level |
 |---|---|
-| "Attempt {n}: tunnel engine {choice}", such as "native (from the default), rekey gateway (from the default)" (§4.6) | info |
+| "Attempt {n}: tunnel engine {choice}", such as "native (from the default), rekey on-loss (from the default)" (§4.6) | info |
 | "Attempt {n}: the {engine} tunnel started for {server}" | info |
 | "Attempt {n}: the {engine} tunnel cannot take the request: {why}"; the user reads "The tunnel cannot start: {why}" | warning |
 | "The session on {gateway} now belongs to the tunnel" | info |
@@ -1369,8 +1396,9 @@ engine = openconnect
 # Optional: the gateways that engine is for, separated by spaces.
 # Absent: every gateway. The others use the default engine.
 gateways = vpn1.example.com vpn2.example.com
-# native only: gateway (default), lifetime, off, or 60 to 86400 seconds.
-rekey = gateway
+# native only: on-loss (default), gateway, lifetime, off, or 60 to 86400
+# seconds.
+rekey = on-loss
 # Optional, native only: http://host:port or socks5://host:port.
 # A user name and password go into /etc/gpservice/proxy-credentials.
 proxy = http://proxy.example.com:3128
@@ -1381,7 +1409,7 @@ native = allowed
 
 - **Trust.** The file counts only when it is a regular file owned by root, not writable by group or others, of at most 4096 bytes, in directories for which the same ownership holds, up to `/`. A symbolic link in the place of the file or of one of its directories is refused, and so is a file that changes while it is read. Otherwise: "Ignoring /etc/gpservice/tunnel.conf: {why}. None of its settings count, native = off included" (warning), and the defaults hold. No file gives the defaults without a warning.
 - **Format.** `key = value` lines, `#` comments, blanks around both ignored, upper and lower case alike. A carriage return without a line feed ends a line too: a `native = off` behind one would else be part of a comment, and nothing would say so. A byte order mark at the start is skipped.
-- **Bad lines.** An unknown key or a bad value is ignored with "/etc/gpservice/tunnel.conf, line {n}: {what}" (warning), which never repeats the value. So a bad `engine` gives the default engine and a bad `rekey` the `gateway` policy. Of a repeated key the last good line counts, with a warning.
+- **Bad lines.** An unknown key or a bad value is ignored with "/etc/gpservice/tunnel.conf, line {n}: {what}" (warning), which never repeats the value. So a bad `engine` gives the default engine and a bad `rekey` the default policy. Of a repeated key the last good line counts, with a warning.
 - **`gateways`** limits `engine` alone, not `rekey`, `proxy` or `native`. It takes names, addresses and URLs, compares without case, port or trailing dot, and warns about an entry it cannot read. A `gateways` line without a usable entry means no gateway, not all.
 - **`proxy` fails closed,** since a connection past the proxy sends traffic where the administrator did not want it. One bad `proxy` line, also beside a good one, ends every attempt that brings no proxy of its own, with "Cannot use the proxy in /etc/gpservice/tunnel.conf: {why}". Beside a proxy of the request or of `--proxy` that text is a warning (§3.19). As bad counts also a line that may be meant as one and cannot be read: `proxy` within its name (`https_proxy = ...`), a character in its name that belongs in none (a NUL, a file in UTF-16), or `proxy` behind a control character that an editor may show as a new line. A file that is not trusted names no proxy, so there the warning is all.
 - **When it is read.** The proxy, and the engine settings to check it against, before the first request of an attempt (`AttemptProxy::choose`); the engine again in `launch`. A change takes effect at the next connection, without a restart.
@@ -1397,7 +1425,7 @@ native = allowed
 | | the request of the app, or `--engine` | that one ("the request", "the command line") |
 | | `engine` in the file, if `gateways` is absent or lists the gateway | that one ("tunnel.conf") |
 | | nothing else | `Engine::default()`: native on Linux ("the default", or "the default, as tunnel.conf does not list this gateway") |
-| rekey policy (§3.11) | the request; else `rekey` in the file; else nothing | that one; else `gateway` |
+| rekey policy (§3.11) | the request; else `rekey` in the file; else nothing | that one; else `on-loss` |
 
 The log line leaves the rekey policy out for openconnect, which has a policy of its own. No failure of one engine starts the other.
 
@@ -1454,14 +1482,14 @@ The workspace pins `gp-protocol = "=1.8.0"`. Until that version is on crates.io,
 | Type | Field | Meaning |
 |---|---|---|
 | `TunnelOptions` | `engine: Option<TunnelEngine>` | `Openconnect` or `Native`; `None`: the backend decides (§4.6) |
-| `TunnelOptions` | `rekey: Option<TunnelRekey>` | `Gateway`, `Lifetime`, `Off` or `Seconds(u32)`; `None`: the file's, if any |
+| `TunnelOptions` | `rekey: Option<TunnelRekey>` | `Gateway`, `Lifetime`, `Off` or `Seconds(u32)`; `None`: the file's, or else the default. It has no value for `on-loss` |
 | `Target` | `proxy: Option<ProxyOptions>` | URL, user name and password; `None`: the file's, if any (§3.19) |
 | `ConnectedInfo` | `engine`, `advised_engine` | the engine that runs; the one to change to (§4.6) |
 | `Failure`, `SkippedGateway` | `unsupported: Option<String>` | the reason of §4.7 |
 
 - **Features.** The D-Bus property `Features` lists what a backend can do within a protocol version: `tunnelEngine` for the engine and the rekey policy, `proxy` for the proxy. A backend without the property has neither.
 - **Compatibility.** `PROTOCOL_MIN` and `PROTOCOL_MAX` are 6. Each of these fields has a default and unknown fields are ignored, so 1.7 and 1.8 work together, either way round. A new `FailureKind` would not decode in 1.7, so the kind of §4.7 is `TunnelFailed`. A v5 state has none of the fields.
-- **What gpservice refuses.** An engine or a policy it does not know is `InvalidRequest`, never replaced by the default. `Seconds` outside 60 to 86400 gives a warning and the `gateway` policy, also when the file has another one. `guard.rs` checks the proxy by §3.19 and refuses a bad one with `Rejected` and "Cannot use the proxy of the request: {why}", which repeats nothing of it; the app shows the detail of that error and not the one of `InvalidRequest`. Who may name any server may also name any proxy, so no further trust is checked.
+- **What gpservice refuses.** An engine or a policy it does not know is `InvalidRequest`, never replaced by the default. `Seconds` outside 60 to 86400 gives a warning and the `gateway` policy, the nearest to a request for timed rekeys, also when the file has another one. `guard.rs` checks the proxy by §3.19 and refuses a bad one with `Rejected` and "Cannot use the proxy of the request: {why}", which repeats nothing of it; the app shows the detail of that error and not the one of `InvalidRequest`. Who may name any server may also name any proxy, so no further trust is checked.
 - **The app** is in another repository. It offers the engine and the policy only to a backend that lists `tunnelEngine`, and does not connect an identity with a proxy through a backend that does not list `proxy`, which would connect past it.
 
 ### 4.9 The openconnect engine and its removal
@@ -1633,6 +1661,7 @@ Each `connect` logs its settings at info, one `KEY: value` per line, "(not set)"
 | HIP (§3.9) | "GlobalProtect **HIP check due**; doing it beside the tunnel"; "GlobalProtect **HIP check done**"; "GlobalProtect **HIP check failed**; **trying again in** 60 seconds"; "**HIP report submitted** successfully." | info |
 | | "**HIP check or report failed**"; "Gateway requested a HIP report, but HIP reporting is not configured. VPN connectivity may be disabled or limited without HIP report submission.", at the first setup only | error |
 | Rekey (§3.11) | "GlobalProtect **rekey due**; preparing it beside the tunnel"; "GlobalProtect **rekey due**"; "Tunnel timeout (rekey interval) is {n} minutes." | info |
+| | "ESP was lost; **fetching new keys** in {n} seconds"; "ESP was lost, and two tries to bring it back were in vain; using HTTPS **until the next reconnect**" | info |
 | Reconnect (§3.12) | "sleep {n}s, **remaining timeout** {n}s"; "**Tunnel re-established**", after the reconnect script | info |
 | | "**Reconnect failed**"; "Cookie is **no longer valid**, ending session" | error |
 | Pause (§3.13) | "Caller paused the connection"; "**Resuming after a pause**; reconnecting" | info |
@@ -1666,8 +1695,9 @@ Each `connect` logs its settings at info, one `KEY: value` per line, "(not set)"
 
   It gives the drops of every SA, not only of failed ones, so a long log shows silent drops before a failure. SPIs are public header values. `{why}` names what stopped ESP first: "dead peer", "most packets lost", "receive error", "pause", "sequence numbers used up", "no probe answered", "a new configuration", "a reconnect", "a rekey" or "the end of the session". A datagram that did not leave counts as a send error and not as sent, the last ones of an SA included: the core writes the line when the driver takes it, behind those datagrams.
 - **Rekey** (info, §3.11):
-  - after each configuration "Session lifetime is {n} minutes; rekey policy {policy}: next rekey in {n} s", with "not given" and "no timed rekey" where that holds;
-  - at each rekey "Rekey {n} by policy {policy} ({reason}): {n} s after the start, {n} s after the one before", the last part from the second on. The reason is "timer" or "ESP sequence numbers used up".
+  - after each configuration "Session lifetime is {n} minutes; rekey policy {policy}: next rekey in {n} s", with "not given" and "no timed rekey" where that holds, and under `on-loss` "no timed rekey, but new keys when ESP is lost";
+  - when a lost ESP asks for new keys, and again after a rekey for it that could not be prepared, "ESP was lost; fetching new keys in {n} seconds", or after two tries in vain the line of §6.3 that says so;
+  - at each rekey "Rekey {n} by policy {policy} ({reason}): {n} s after the start, {n} s after the one before", the last part from the second on. The reason is "timer", "ESP sequence numbers used up" or "ESP was lost".
 - **The choice of the engine,** its advice and its refusals: §4.1, §4.6.
 - **A proxy:** §3.19. **A script that takes long:** §5.3.
 
@@ -1821,7 +1851,7 @@ The tests of the core are in `crates/gpst-core/src/core/tests/`, one file per su
 | `esp.rs` | the probes, the moves between ESP and TLS, receive errors, a pause with keys (§3.6, §3.13; §3.17, rows 35 and 48); the line of retired keys (§6.4) |
 | `reconnect.rs` | the waits and the budget, each source of `Refused`, a 401 or a 512, a pause in the loop, a token that is gone, a refused PIN (§3.12, §3.13) |
 | `hip.rs` | the arguments, the failures and the time limit of the wrapper (§3.9) |
-| `background.rs` | after each step of the work beside the tunnel a packet goes out and one comes in at once, over ESP, over TLS and with NLB; what stops is due again (§3.10); the policies (§3.11); "until the next login" (§3.8); §3.17, rows 6 and 36 |
+| `background.rs` | after each step of the work beside the tunnel a packet goes out and one comes in at once, over ESP, over TLS and with NLB; what stops is due again (§3.10); the policies (§3.11); each cause that brings new keys under `on-loss`, the wait, a rekey for it that cannot be prepared, and the end of the tries; "until the next login" (§3.8); §3.17, rows 6, 36 and 50 |
 | `nlb.rs` | the state table of §3.18 call by call, each of its lines at its level, and N1 to N15 as far as the codecs or `settings` do not hold them |
 | `proxy.rs` | every connection goes through the proxy, ESP is off, only the proxy is looked up, and what a refusal ends (§3.19) |
 | `tun.rs`, `end.rs` | the order of scripts and device (§5.1, §5.3); the logout, and that nothing comes after the end (§3.14) |
@@ -1852,7 +1882,13 @@ The harness, `crates/gpst-core/tests/sim/`, runs a `Core` against the `GatewayMo
 |---|---|
 | `a_rekey_with_a_report` | a gateway that asks for a report after every configuration: only the wrapper's second run holds the tunnel up |
 | `a_rekey_waits_for_the_device` | a connect script of 6 s: no configuration comes before the device is up (§3.10) |
-| `a_session_of_seven_hours_stays_on_esp` | `<timeout>` 10800: a rekey about every three hours, and the HIP check of each hour (#85) |
+| `a_session_of_twelve_hours_keeps_its_keys` | the default policy with `<timeout>` 10800: one set of keys, no rekey, and the HIP check of each hour (#85) |
+| `a_session_of_seven_hours_stays_on_esp` | `rekey = gateway` with `<timeout>` 10800: a rekey about every three hours, and the HIP check of each hour (#85) |
+| `a_gateway_that_drops_the_keys_at_its_timeout` | 12 hours under the default policy: ESP is back after each loss, with a gap of 25 to 27 s and about two minutes over TLS |
+| `the_end_of_a_session_brings_no_rekey` | ESP stops, the gateway closes the tunnel 48 s later and refuses the cookie: the same requests, lines and end as under `off`, but for the policy's own lines |
+| `a_rekey_for_a_lost_esp_that_fails_is_tried_again` | the preparation meets a gateway out of reach, one that closes the connection, or one that does not answer: the tunnel over TLS loses nothing, and the next try brings ESP back |
+| `esp_that_never_comes_up_brings_no_rekey` | 8 hours without ESP from the start, or from a loss on: no rekey, or that one alone |
+| `esp_that_is_refused_soon_after_each_rekey_is_left_to_the_next_reconnect` | 8 hours with a receive error 20 s after each configuration: two rekeys and no third, until the gateway closes the tunnel after 4 hours and it starts again |
 | `esp_is_back_at_the_rekey_after_a_closed_port` | the rekey that `udp_port_unreachable` lacks |
 | `a_udp_port_that_opens_late_still_gives_esp` | the port closed for the first 0.5, 2.5 or 6 s of a first setup; the last one gives TLS after four more probes (§3.6) |
 | `packets_from_before_the_device_is_up_reach_it`, `packets_from_before_a_tunnel_closed_reach_the_device` | up to 200 KB behind `START_TUNNEL` or right after ESP came up; in the second one the gateway also closes the tunnel around then |
@@ -1902,7 +1938,7 @@ The tests are in `crates/gpst/tests/l3/`, one file per subject, and in the modul
 
 ### 8.5 The scenario matrix
 
-The rows are in `gp_testgw::matrix`: `ROWS`, the three of `ENGINE_ROWS`, and `PROXY_ROWS`. L2 runs `ROWS` and `ENGINE_ROWS` at 100 seeds with exact expectations. L4 runs all of them in real time, the loss rows with three seeds. L2 has no `proxy_*` rows, as the handshake with a proxy is the driver's work.
+The rows are in `gp_testgw::matrix`: `ROWS`, the four of `ENGINE_ROWS`, and `PROXY_ROWS`. L2 runs `ROWS` and `ENGINE_ROWS` at 100 seeds with exact expectations. L4 runs all of them in real time, the loss rows with three seeds. L2 has no `proxy_*` rows, as the handshake with a proxy is the driver's work.
 
 The last column is what the native engine must do. It runs `ENGINE_ROWS` and `PROXY_ROWS` alone. What the deprecated one does in a row of `ROWS` is in its baseline (end of §8.6).
 
@@ -1920,6 +1956,7 @@ Unless a row says otherwise: the tunnel runs over ESP, dead peer detection is 3 
 | `hip_report_needed` | the gateway asks for a report | one report, tunnel up, nothing lost |
 | `gateway_gone_after_the_first_connection` | HIP check every 15 s; the listener refuses every connection after the first | the tunnel stays; the check is tried again every 60 s, without an end |
 | `rekey_policy_gateway`, `rekey_policy_lifetime`, `rekey_policy_interval`, `rekey_policy_off` | 55 s; `<timeout>` 75, `<lifetime>` 85, HIP check every 20 s, the floor shrunk to 10 s, `Interval` 12 s | rekeys, in seconds after the first configuration: `gateway` 15, 30, 45; `lifetime` 25, 50; `interval` 12, 24, 36, 48; `off` none. HIP checks beside the tunnel: `off` 20, 40; `lifetime` 20, 45; else none, as the setup of each rekey restarts the HIP clock (§3.9) |
+| `rekey_policy_on_loss` | the same gateway, which also drops the keys 20 s after each configuration; the wait after a loss shrunk to 10 s | TLS as in `total_silence`; one rekey 10 s later, and ESP is back on the new keys within its round of requests (L4 1.5 s) |
 
 **Loss and outages on ESP**
 
@@ -2232,14 +2269,14 @@ The driver runs on one thread. From the client over ESP it was busy for 75 to 82
 1. **Gate.** L1 to L5 are green, every row of L4 passes, and so do the ignored tests of §8.7 and of the end of §8.6.
 2. **TLS.** The engine uses the library of the sign-in (§3.16), so a gateway whose sign-in works has settled that question.
 3. **Install** a test build. The native engine is its default (§4.6).
-4. **Day runs.** One working day on the deprecated engine as the baseline, for as long as there is one (§4.6), then three on the native engine with `rekey = gateway`. Each runs with `scripts/tunnel-watch.py` and a ping every 50 ms to an internal host. The three days pass with:
+4. **Day runs.** One working day on the deprecated engine as the baseline, for as long as there is one (§4.6), then three on the native engine with the default policy. Each runs with `scripts/tunnel-watch.py` and a ping every 50 ms to an internal host. The three days pass with:
    - no problem line (§6.5) that the baseline day does not have;
    - no gap above the longest of the baseline day;
-   - at least one rekey and the HIP check of each hour, on each day;
+   - the HIP check of each hour, on each day, and no rekey but after a loss of ESP;
    - five or more cycles of sleep and resume in total, and at least one move between Wi-Fi and Ethernet, without a lost session;
    - the routes and the DNS servers of the baseline day. This is also the check of how the engine reads the gateway's real getconfig, which no test sees. Such a document never enters the repository (§7.5).
 
-**#85** is the question why ESP can die about six hours into a login. The rekey policy (§3.11) is the instrument. Before the runs, note the `<timeout>` and `<lifetime>` of the gateway, which the journal has at each configuration. Each run then takes one policy for a working day of 12 hours or more, with a login at a known time, and the watch log is read around the sixth hour:
+**#85** is the question why ESP can die about six hours into a login. The rekey policy (§3.11) is the instrument. Before a run, note the `<timeout>` and `<lifetime>` of the gateway, which the journal has at each configuration. Each run then takes one policy for a working day of 12 hours or more, with a login at a known time, and the watch log is read around the sixth hour:
 
 | Run | Setting | What it tells |
 |---|---|---|
@@ -2247,6 +2284,13 @@ The driver runs on one thread. From the client over ESP it was busy for 75 to 82
 | B | `rekey = lifetime` | whether rekeys matter at all. Skip it when `<lifetime>` is at least as long as the session, since it then equals C |
 | C | `rekey = off` | whether ESP dies at a fixed age of the login without any rekey, which is a limit of the gateway, or only after rekeys |
 | D | `rekey = 1800` | whether failures follow the number of rekeys or the age of the login |
+
+**What A and C gave** at a gateway with a `<timeout>` of three hours:
+
+- **A:** in every long session ESP stopped 3.5 to 5.5 minutes after the second timed rekey, about 6 h 2 min after the login.
+- **C:** ESP carried the whole session of 12 hours (43210 s) on its first keys, well past the `<timeout>`, with the HIP check of each hour beside it. It stopped at the very end. 48 s later the gateway closed the TLS connection and refused the cookie, which is the normal end of a session.
+
+So the default has no timed rekey. C is one session at one gateway: a second long one has to show the same, under `off` or under the default, which does the same as long as ESP carries. Why ESP stops after the second timed rekey is not known.
 
 What to read in each run:
 
@@ -2257,14 +2301,14 @@ What to read in each run:
 
 Known limits of B to D:
 
-- Without timed rekeys, ESP that gave way to TLS comes back only with the next reconnect (§3.11).
+- In C, ESP that gave way to TLS comes back only with the next reconnect (§3.11).
 - The rule "until the next login" of §3.8 needs a recent rekey, so in C it never applies. A lossy ESP still goes to TLS.
-- If the gateway ends the keys at `<timeout>`, the tunnel recovers through dead peer detection and a reconnect, with a gap of up to `2*dpd` and the reconnect.
+- If the gateway ends the keys at `<timeout>`, the tunnel goes to TLS after a gap of `2*dpd` and 5 s (§3.11). In C it stays there until the next reconnect.
 
 ## 9. What is left
 
 - **The real-gateway stage of §8.11.** There is no release with the engine before it has passed. The release notes then say that NLB is confirmed by no real gateway; the entries under `[Unreleased]` of `changelog.md` have no word of it yet.
-- **The runs for #85 of §8.11.** They decide whether `gateway` stays the default rekey policy.
+- **A second long session without timed rekeys** (#85, §8.11). It has to show what run C showed, before `on-loss` counts as settled.
 - **gp-protocol 1.8.0 from crates.io.** The workspace takes it by a git revision until then, and `scripts/release-sources.sh` refuses a release tag with that, but not a release candidate.
 - **#115: the other engine goes,** under the conditions of §4.9 and with what is named there. The last part of §8.6 and the tests of §8.9 about the choice of the engine go with it. Before that, the checks of the rows that only `engine::<row>` makes move to `engine_alone::<row>`, so that L4 stays.
 
@@ -2289,7 +2333,9 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | The engine ends no session at the `<lifetime>` or the idle timeout; it passes the first on (§3.5) | end it | ending it is left to the gateway. Whether and when one does so is not confirmed; the engine then meets a refused session or a dead peer (§3.12) |
 | No TLS session resumption (§3.16) | resume | handshakes are few: one per HIP check, rekey, fallback, reconnect and logout |
 | The pin helps only a certificate that the system store does not trust (§3.16) | enforce it always | a publicly trusted certificate may be renewed within a session |
-| `rekey = gateway` is the default (§3.11) | another policy | the runs for #85 decide (§8.11) |
+| `rekey = on-loss` is the default (§3.11) | `gateway` | at one gateway ESP stopped after the second timed rekey in every long session, and lasted for the whole of one without any (§8.11). A gateway that needs the rekey at its `<timeout>` would reopen it |
+| The rekey for a lost ESP waits for 120 s over TLS (§3.11) | at once, or with a growing wait | a session that ends loses ESP some 48 s before TLS |
+| Two rekeys in vain leave a lost ESP to the next reconnect (§3.11) | go on every two minutes | each costs handshakes, which a smart card signs, two HIP checks and a gap, and what refuses ESP twice in a row will mostly go on to |
 
 **Program**
 
@@ -2316,7 +2362,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | Timers stop while the machine sleeps | a late wake after the resume | the core judges by the boot clock at every wake; gpservice pauses the tunnel at the resume (§3.13) |
 | Two tokio runtimes in one process, both with children | a child that is not reaped | tokio reaps for the whole process; `the_service_runs_the_native_engine_on_a_thread_of_its_own` runs a script and a wrapper beside gpservice's runtime |
 | The token signs for one handshake at a time | a reconnect waits behind a handshake beside the tunnel | one signature long; `a_slow_signer_delays_only_the_reconnect` |
-| Under `lifetime` or `off` the gateway may end the keys or the session at `<timeout>` | a gap, or the end of the session | the default is `gateway`; §8.11 names what to expect |
+| Under any policy but `gateway`, the default included, the gateway may end the keys or the session at `<timeout>` | a gap and some minutes over TLS each time, or the end of the session | `on-loss` fetches new keys; the README names `rekey = gateway` for the other case (§3.11) |
 | A redirect moves the session to a host that gpservice pinned no route for | after a reconnect, the traffic to the new gateway may go into the tunnel | the new host is logged |
 | Two TLS libraries behind one interface | a rule holds on one and not on the other | one function gives the verdict for both (§3.16), and the tests of §8.4 run on both |
 | The engine is the default for everyone, and there is no automatic switch | a fault reaches every user at once | no release before §8.11 has passed; until #115 the way back of §4.6 |

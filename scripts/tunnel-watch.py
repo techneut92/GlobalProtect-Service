@@ -16,8 +16,8 @@ import threading
 import time
 
 EVENT = re.compile(
-    r"HIP check (due|done)|HIP report submitted|rekey due|rekey policy|ESP tunnel connected"
-    r"|ESP keys .* retired|ESP carried the tunnel|Since few packets|Few ESP packets|until the next login"
+    r"HIP check (due|done)|HIP report submitted|rekey due|rekey policy|fetching new keys|ESP tunnel connected"
+    r"|ESP keys .* retired|ESP carried the tunnel|Since few packets|Few ESP packets|until the next (login|reconnect)"
     r"|Tunnel re-established|mainloop returned 0|Resuming after a pause|remaining timeout|trying again in"
     r"|tunnel engine|Attempt \d+ (started|ended)"
 )

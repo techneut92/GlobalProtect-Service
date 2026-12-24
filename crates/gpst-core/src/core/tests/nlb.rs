@@ -11,6 +11,7 @@ use super::{
   *,
 };
 use crate::{codec::nlb::REQUEST, esp::probe::PAYLOAD, fuzzing::CountingRng};
+use tunnel_types::RekeyPolicy;
 
 const GETCONFIG: &str = "/ssl-vpn/getconfig.esp";
 const HIP_CHECK: &str = "/ssl-vpn/hipreportcheck.esp";
@@ -878,6 +879,7 @@ fn nlb_may_come_and_go_between_configurations() {
   for names in [OWN, VIP] {
     let config = CoreConfig {
       dpd: Some(100_000),
+      rekey: RekeyPolicy::Gateway,
       ..config()
     };
     let mut esp = Esp::up_with(config, &with_nlb(&every_100_s(OWN, 1), 1));

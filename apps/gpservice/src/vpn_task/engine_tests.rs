@@ -888,21 +888,21 @@ fn started_with(settings: EngineSettings, options: &TunnelOptions) -> (Engine, R
 #[test]
 fn the_engine_follows_the_file() {
   let every_hour = RekeyPolicy::Interval(Duration::from_secs(3600));
-  let default = (Engine::default(), RekeyPolicy::Gateway);
+  let default = (Engine::default(), RekeyPolicy::default());
   for (text, expected) in [
     (None, default),
     (Some(""), default),
     (Some("# engine = openconnect\n"), default),
-    (Some("engine = native\n"), (Engine::Native, RekeyPolicy::Gateway)),
+    (Some("engine = native\n"), (Engine::Native, RekeyPolicy::default())),
     (
       Some("engine = openconnect\n"),
-      (Engine::Openconnect, RekeyPolicy::Gateway),
+      (Engine::Openconnect, RekeyPolicy::default()),
     ),
     (Some("engine = openconect\n"), default),
     (Some("motor = openconnect\n"), default),
     (
       Some("engine = openconnect\ngateways = gw.example.com other.example.com\n"),
-      (Engine::Openconnect, RekeyPolicy::Gateway),
+      (Engine::Openconnect, RekeyPolicy::default()),
     ),
     (
       Some("engine = native\ngateways = GW.Example.COM\nrekey = 3600\n"),
@@ -912,7 +912,7 @@ fn the_engine_follows_the_file() {
     (Some("engine = openconnect\ngateways =\n"), default),
     (
       Some("engine = native\nrekey = soon\n"),
-      (Engine::Native, RekeyPolicy::Gateway),
+      (Engine::Native, RekeyPolicy::default()),
     ),
     (
       Some("engine = native\nrekey = off\nunknown = 1\n"),
@@ -920,7 +920,7 @@ fn the_engine_follows_the_file() {
     ),
     (
       Some("engine = native\nnative = off\n"),
-      (Engine::Openconnect, RekeyPolicy::Gateway),
+      (Engine::Openconnect, RekeyPolicy::default()),
     ),
   ] {
     assert_eq!(started(settings_in(text, 0o644, false)), expected, "{text:?}");
@@ -936,14 +936,14 @@ fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
   let seconds = |seconds| Some(TunnelRekey::Seconds(seconds));
   let every = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
   for (text, engine, rekey, expected) in [
-    (None, None, None, (Engine::Native, RekeyPolicy::Gateway)),
+    (None, None, None, (Engine::Native, RekeyPolicy::default())),
     (
       None,
       openconnect_engine,
       None,
-      (Engine::Openconnect, RekeyPolicy::Gateway),
+      (Engine::Openconnect, RekeyPolicy::default()),
     ),
-    (None, native_engine, None, (Engine::Native, RekeyPolicy::Gateway)),
+    (None, native_engine, None, (Engine::Native, RekeyPolicy::default())),
     (
       None,
       native_engine,
@@ -1000,10 +1000,10 @@ fn a_request_of_a_1_7_client_leaves_the_engine_to_the_file() {
   let request = sections.find_map(|section| section.strip_prefix("ConnectAuthRequest\n"));
   let request: ConnectAuthRequest = serde_json::from_str(request.unwrap()).unwrap();
   for (text, expected) in [
-    (None, (Engine::default(), RekeyPolicy::Gateway)),
+    (None, (Engine::default(), RekeyPolicy::default())),
     (
       Some("engine = openconnect\n"),
-      (Engine::Openconnect, RekeyPolicy::Gateway),
+      (Engine::Openconnect, RekeyPolicy::default()),
     ),
     (
       Some("engine = native\nrekey = lifetime\n"),
@@ -1011,7 +1011,7 @@ fn a_request_of_a_1_7_client_leaves_the_engine_to_the_file() {
     ),
     (
       Some("engine = native\nnative = off\n"),
-      (Engine::Openconnect, RekeyPolicy::Gateway),
+      (Engine::Openconnect, RekeyPolicy::default()),
     ),
   ] {
     let started = started_with(settings_in(text, 0o644, false), &request.tunnel);
@@ -1067,7 +1067,7 @@ fn the_log_names_the_engine_and_where_it_comes_from() {
       990_001,
       None,
       asking(None, None),
-      "native (from the default), rekey gateway (from the default)",
+      "native (from the default), rekey on-loss (from the default)",
     ),
     (
       990_002,

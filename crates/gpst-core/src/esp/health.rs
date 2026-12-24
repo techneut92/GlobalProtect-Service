@@ -290,14 +290,18 @@ impl EspHealth {
     self.lossy = false;
   }
 
+  /// A rekey brought these keys, and not long ago.
+  pub fn on_trial(&self, now: Time) -> bool {
+    self
+      .rekeyed
+      .is_some_and(|rekeyed| now.since(rekeyed) < self.limits.rekey_trial)
+  }
+
   /// TLS carries the tunnel now, because ESP failed or did not come up. True
   /// when ESP must stay off until the next login.
   pub fn replaced(&mut self, now: Time, lines: &mut Vec<Line>) -> bool {
-    let soon = self
-      .rekeyed
-      .is_some_and(|rekeyed| now.since(rekeyed) < self.limits.rekey_trial);
     let mut disable = false;
-    if self.stopped && soon {
+    if self.stopped && self.on_trial(now) {
       self.failed_rekeys = self.failed_rekeys.saturating_add(1);
       if self.failed_rekeys > 1 || self.lossy {
         lines.push(Line::info(

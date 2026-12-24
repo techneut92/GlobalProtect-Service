@@ -220,11 +220,15 @@ impl Tools {
       proxy,
       ..Spec::new(server(gateway, scenario), cookie, Network::Script { program })
     };
+    let mut limits = Limits::DEFAULT;
+    if let Some(floor) = knobs.rekey_floor {
+      limits.rekey_floor = Duration::from_secs(floor.into());
+    }
+    if let Some(wait) = knobs.rekey_after_loss {
+      limits.rekey_after_loss = Duration::from_secs(wait.into());
+    }
     let hooks = TestHooks {
-      limits: knobs.rekey_floor.map(|floor| Limits {
-        rekey_floor: Duration::from_secs(floor.into()),
-        ..Limits::DEFAULT
-      }),
+      limits: Some(limits),
       ..TestHooks::default()
     };
     (spec, hooks)

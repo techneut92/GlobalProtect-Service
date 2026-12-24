@@ -357,7 +357,7 @@ gateways = vpn1.example.com vpn2.example.com
 | --- | --- |
 | `engine` | `native` (default) or `openconnect` (deprecated) |
 | `gateways` | The hosts that `engine` is for; other gateways use the default engine |
-| `rekey` | When `native` renews the tunnel's keys: `gateway` (default, a minute before the gateway's interval is over), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
+| `rekey` | When `native` renews the tunnel's keys: `on-loss` (default, only after ESP was lost), `gateway` (a minute before the gateway's interval is over), `lifetime` (shortly before the session ends), `off`, or a number of seconds from 60 to 86400 |
 | `native` | `allowed` (default) or `off`, which gives openconnect whatever `engine`, the app or `--engine` says |
 | `proxy` | The [proxy](#proxy) of every connection that names none itself: `http://host:port` or `socks5://host:port` |
 
@@ -365,6 +365,12 @@ gateways = vpn1.example.com vpn2.example.com
   app or `--engine` of `gpclient connect`, then the file, then the default. For
   `rekey` it is the identity, then the file, then the default; `gpclient` has no
   option for it.
+- **With `rekey = on-loss`** the keys last as long as ESP works. When ESP is lost,
+  the tunnel goes on over HTTPS, and after two minutes new keys usually bring ESP
+  back. If ESP is blocked for good, that try costs a gap of up to 5 seconds, and
+  the tunnel stays on HTTPS. A gateway that drops the keys at its interval costs
+  a gap of up to half a minute and those two minutes each time. If yours ends the
+  session at that interval, set `rekey = gateway`.
 - `gpservice` reads the file at the start of every connection, and so does
   `gpclient connect` on Linux. On other systems `gpclient` always runs
   openconnect.

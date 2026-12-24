@@ -13,8 +13,11 @@ pub enum Engine {
 /// When the native engine fetches new keys while the tunnel runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RekeyPolicy {
-  /// At the interval the gateway gives: its `<timeout>` minus 60 s.
+  /// Once ESP, which carried the tunnel, was lost and the tunnel has run over
+  /// TLS for a while.
   #[default]
+  OnLoss,
+  /// At the interval the gateway gives: its `<timeout>` minus 60 s.
   Gateway,
   /// The gateway's `<lifetime>` minus 60 s.
   Lifetime,
@@ -50,6 +53,7 @@ impl fmt::Display for Engine {
 impl fmt::Display for RekeyPolicy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      RekeyPolicy::OnLoss => f.write_str("on-loss"),
       RekeyPolicy::Gateway => f.write_str("gateway"),
       RekeyPolicy::Lifetime => f.write_str("lifetime"),
       RekeyPolicy::Interval(every) => write!(f, "{}", every.as_secs()),
@@ -72,7 +76,8 @@ mod tests {
   #[test]
   fn a_policy_reads_as_in_tunnel_conf() {
     let policies = [
-      (RekeyPolicy::default(), "gateway"),
+      (RekeyPolicy::default(), "on-loss"),
+      (RekeyPolicy::Gateway, "gateway"),
       (RekeyPolicy::Lifetime, "lifetime"),
       (RekeyPolicy::Interval(Duration::from_secs(7200)), "7200"),
       (RekeyPolicy::Off, "off"),

@@ -15,7 +15,7 @@ use gp_testgw::{
     Access, After407, Credentials, Exchange, Proxy as TestProxy, ProxyFault, ProxyKind, ProxyRecords, ProxySetup,
   },
 };
-use gpst::{ConnectEnd, Proxy, ProxyLogin, Spec, TestHooks, Transport};
+use gpst::{ConnectEnd, Proxy, ProxyLogin, RekeyPolicy, Spec, TestHooks, Transport};
 use log::Level;
 
 use crate::{
@@ -127,6 +127,7 @@ fn everything_goes_through_the_proxy() {
       hooks.limits = limits(quick);
       hooks.client_cert = on_a_token.then(Token::working);
       spec.hip = Some(wrapper.hip());
+      spec.rekey = RekeyPolicy::Gateway;
       script.beside(&mut spec.network);
     });
     run.carries(Transport::Tls);

@@ -462,6 +462,9 @@ pub struct ClientKnobs {
   /// The shortest timed rekey of the other policies, in seconds; `None` for
   /// the client's own.
   pub rekey_floor: Option<u32>,
+  /// How long the client stays on TLS before the rekey for a lost ESP, in
+  /// seconds; `None` for the client's own.
+  pub rekey_after_loss: Option<u32>,
   /// The cookie the client starts from; `None` for the runner's own.
   pub cookie: Option<String>,
   /// The host in the gateway's URL; `None` for its address. The proxy of the
@@ -480,6 +483,7 @@ impl Default for ClientKnobs {
       no_esp: false,
       rekey: RekeyPolicy::Gateway,
       rekey_floor: None,
+      rekey_after_loss: None,
       cookie: None,
       host: None,
       proxy_login: None,

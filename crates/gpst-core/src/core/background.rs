@@ -6,6 +6,8 @@
 
 use std::{fmt, time::Duration};
 
+use tunnel_types::RekeyPolicy;
+
 use super::{
   Core, Violation,
   conn::{Cx, Link, Outcome, Site},
@@ -25,6 +27,8 @@ use crate::{
 pub(super) enum Reason {
   Timer,
   SequenceNumbers,
+  /// The tunnel runs over TLS since then.
+  EspLost,
 }
 
 impl fmt::Display for Reason {
@@ -32,9 +36,14 @@ impl fmt::Display for Reason {
     f.write_str(match self {
       Reason::Timer => "timer",
       Reason::SequenceNumbers => "ESP sequence numbers used up",
+      Reason::EspLost => "ESP was lost",
     })
   }
 }
+
+/// After so many rekeys in a row that were in vain, a lost ESP is left to the
+/// next reconnect.
+const MOST_IN_VAIN: u32 = 2;
 
 enum Step {
   Hip(HipStep),
@@ -71,6 +80,8 @@ pub(super) struct Beside {
   stopped: Option<Reason>,
   rekeys: u64,
   last_rekey: Option<Time>,
+  /// How many rekeys in a row did not help a lost ESP.
+  in_vain: u32,
 }
 
 impl Beside {
@@ -98,15 +109,53 @@ impl Core {
     let lifetime = settings.lifetime_secs().map_or("not given".to_owned(), |lifetime| {
       format!("{} minutes", lifetime.wrapping_div(60))
     });
-    let next = every.map_or("no timed rekey".to_owned(), |every| {
-      format!("next rekey in {} s", every.as_secs())
-    });
+    let next = match every {
+      Some(every) => format!("next rekey in {} s", every.as_secs()),
+      None if policy == RekeyPolicy::OnLoss => "no timed rekey, but new keys when ESP is lost".to_owned(),
+      None => "no timed rekey".to_owned(),
+    };
     lines.push(Line::info(format!(
       "Session lifetime is {lifetime}; rekey policy {policy}: {next}"
     )));
     self.out.lines(lines);
     self.beside.rekey = Schedule::start(every, self.now);
     self.beside.stopped = None;
+  }
+
+  /// TLS carries the tunnel in the place of ESP. If ESP came up with these
+  /// keys, new ones can bring it back.
+  pub(super) fn esp_replaced(&mut self) {
+    let lost = self.health.up_for(self.now).is_some() && !self.attempt.esp_off;
+    if !lost || self.config.rekey != RekeyPolicy::OnLoss || self.beside.stopped.is_some() {
+      return;
+    }
+    if self.health.on_trial(self.now) {
+      self.rekey_in_vain();
+    } else {
+      self.beside.in_vain = 0;
+      self.rekey_after_loss();
+    }
+  }
+
+  /// ESP was lost soon after a rekey, whatever the cause, or the gateway closed
+  /// the connection that the tunnel was to move to.
+  fn rekey_in_vain(&mut self) {
+    self.beside.in_vain = self.beside.in_vain.saturating_add(1);
+    if self.beside.in_vain < MOST_IN_VAIN {
+      return self.rekey_after_loss();
+    }
+    self.out.line(Line::info(
+      "ESP was lost, and two tries to bring it back were in vain; using HTTPS until the next reconnect",
+    ));
+  }
+
+  fn rekey_after_loss(&mut self) {
+    let wait = self.config.limits.rekey_after_loss;
+    self.out.line(Line::info(format!(
+      "ESP was lost; fetching new keys in {} seconds",
+      wait.as_secs()
+    )));
+    self.beside.rekey.again(self.now, wait);
   }
 
   /// A setup has checked HIP, from which the next check counts. Without a
@@ -220,7 +269,12 @@ impl Core {
     if !self.carries() {
       return None;
     }
-    let timer = self.beside.rekey.poll(self.now).then_some(Reason::Timer);
+    // Under that policy only a loss sets the schedule.
+    let scheduled = match self.config.rekey {
+      RekeyPolicy::OnLoss => Reason::EspLost,
+      _ => Reason::Timer,
+    };
+    let timer = self.beside.rekey.poll(self.now).then_some(scheduled);
     let used_up = matches!(&self.plane, Plane::Esp(esp) if esp.wants_rekey());
     let used_up = used_up.then_some(Reason::SequenceNumbers);
     self.beside.stopped.take().or(used_up).or(timer)
@@ -242,20 +296,17 @@ impl Core {
     let Step::Ended(result) = &run.step else {
       return;
     };
-    match (run.rekey, result.clone()) {
-      (Some(_), Ok(())) if self.scripts.brought_up() => {
+    let (result, open) = (result.clone(), run.link.is_open());
+    match run.rekey {
+      None => self.hip_check_ended(result),
+      Some(Reason::EspLost) if result.is_err() || !open => self.put_off_rekey(result),
+      Some(_) if result.is_ok() && self.scripts.brought_up() => {
         let task = self.run_script(ScriptReason::AttemptReconnect);
         if let Some(run) = &mut self.beside.run {
           run.step = Step::Script(task);
         }
       }
-      (Some(reason), _) => self.start_rekey(reason, None),
-      (None, Ok(())) => {
-        self.out.line(Line::info("GlobalProtect HIP check done"));
-        self.beside.hip_failed = false;
-        self.end_background();
-      }
-      (None, Err(failure)) => self.hip_check_failed(failure),
+      Some(reason) => self.start_rekey(reason, None),
     }
   }
 
@@ -287,6 +338,31 @@ impl Core {
     }
   }
 
+  fn hip_check_ended(&mut self, result: Result<(), Failure>) {
+    if let Err(failure) = result {
+      return self.hip_check_failed(failure);
+    }
+    self.out.line(Line::info("GlobalProtect HIP check done"));
+    self.beside.hip_failed = false;
+    self.end_background();
+  }
+
+  /// A rekey for a lost ESP moves the tunnel only to a connection that is open.
+  /// Without one the tunnel stays on TLS, which works, and the run was a HIP
+  /// check that ended with `check`.
+  fn put_off_rekey(&mut self, check: Result<(), Failure>) {
+    let closed = check.is_ok();
+    self.hip_check_ended(check);
+    if !self.carries() {
+      return;
+    }
+    if closed {
+      self.rekey_in_vain();
+    } else {
+      self.rekey_after_loss();
+    }
+  }
+
   /// The tunnel works, so the check is tried again: as long as the gateway is
   /// out of reach, and once after any other failure.
   fn hip_check_failed(&mut self, failure: Failure) {
@@ -312,6 +388,11 @@ impl Core {
       wait.as_secs()
     )));
     self.beside.hip.again(self.now, wait);
+    // A rekey for a lost ESP begins with such a check too, so it joins that one.
+    let sooner = self.beside.rekey.due().is_some_and(|due| due < self.now.after(wait));
+    if sooner && self.config.rekey == RekeyPolicy::OnLoss {
+      self.beside.rekey.again(self.now, wait);
+    }
   }
 
   /// The prepared rekey that waits for its attempt-reconnect script.
@@ -325,9 +406,13 @@ impl Core {
 
   /// The attempt-reconnect script of a prepared rekey is done.
   pub(super) fn rekey_script_done(&mut self, task: TaskId) {
-    if let Some((reason, waits)) = self.prepared()
-      && waits == task
-    {
+    let Some((reason, _)) = self.prepared().filter(|(_, waits)| *waits == task) else {
+      return;
+    };
+    let open = self.beside.run.as_ref().is_some_and(|run| run.link.is_open());
+    if reason == Reason::EspLost && !open {
+      self.put_off_rekey(Ok(()));
+    } else {
       self.start_rekey(reason, Some(reconnect::Step::Setup));
     }
   }
@@ -396,10 +481,14 @@ impl Core {
 
   /// A run is beside a tunnel that carries packets, and waits for one thing.
   pub(super) fn check_background(&self) -> Result<(), Violation> {
+    let broken = |what: &str| Err(Violation(what.into()));
+    let after_loss = self.config.rekey == RekeyPolicy::OnLoss && self.beside.rekey.due().is_some();
+    if after_loss && matches!(self.plane, Plane::Esp(_)) {
+      return broken("a rekey for a lost ESP while ESP has new keys");
+    }
     let Some(run) = &self.beside.run else {
       return Ok(());
     };
-    let broken = |what: &str| Err(Violation(what.into()));
     if !self.carries() {
       return broken("work beside a tunnel that carries nothing");
     }

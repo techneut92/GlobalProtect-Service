@@ -734,6 +734,7 @@ impl Core {
         let mut lines = Vec::new();
         self.attempt.esp_off |= self.health.replaced(self.now, &mut lines);
         self.out.lines(lines);
+        self.esp_replaced();
         return self.tunnel_data(&first);
       }
       Outcome::Failed(failure) => failure,

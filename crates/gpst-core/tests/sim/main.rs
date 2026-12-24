@@ -13,7 +13,7 @@ use gp_testgw::{
 };
 use gpst_core::{Failure, core::ScriptReason};
 use tunnel_types::{
-  ConnectEnd,
+  ConnectEnd, RekeyPolicy,
   Transport::{self, Esp, Negotiating, Tls},
 };
 use world::{Greeting, Plan, REKEY, Run, SECOND_PORT, Sabotage, millis, run, secs};
@@ -193,6 +193,9 @@ const HIP_DUE: &str = "GlobalProtect HIP check due; doing it beside the tunnel";
 const HIP_DONE: &str = "GlobalProtect HIP check done";
 const HIP_AGAIN: &str = "GlobalProtect HIP check failed; trying again in 60 seconds";
 const PREPARING: &str = "GlobalProtect rekey due; preparing it beside the tunnel";
+/// How the line starts with which a lost ESP asks for new keys.
+const LOST: &str = "ESP was lost; fetching new keys in ";
+const IN_VAIN: &str = "ESP was lost, and two tries to bring it back were in vain; using HTTPS until the next reconnect";
 const UNTIL_LOGIN: &str = "ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login";
 const ACTIVATED: &str = "Sent NLB ESP activation burst (3 keepalives)";
 const RESTORING: &str = "Sent NLB restoration keepalive; waiting 2 seconds for ESP response";
@@ -892,16 +895,254 @@ fn rekey_policy_off() {
   rekey_policy("rekey_policy_off", &[], &[20, 40], None);
 }
 
-/// Not a row: a session of seven hours, on a gateway that asks for new keys
-/// every three. ESP carries it to the end, through each hour's HIP check and
-/// each rekey (#85).
+/// The gateway drops the keys 20 s after each configuration, and the client
+/// has new ones 10 s after TLS took over.
 #[test]
-fn a_session_of_seven_hours_stays_on_esp() {
+fn rekey_policy_on_loss() {
+  row("rekey_policy_on_loss", |run| {
+    running(run, &[Negotiating, Esp, Tls, Negotiating, Esp], 1);
+    let dead = run.once(ESP_DEAD);
+    assert_eq!(dead, run.last_heard(dead) + secs(6) + NANO, "{run}");
+    falls_back(run, dead);
+    let lost = times(run, LOST);
+    assert_eq!(lost.len(), 1, "{run}");
+    between(lost[0], dead, SETUP, run);
+    assert_eq!(run.logged(PREPARING), [lost[0] + secs(10)], "{run}");
+    assert!(
+      run
+        .first("Rekey 1 by policy on-loss (ESP was lost): ")
+        .eq(&run.once(REKEY)),
+      "{run}"
+    );
+    let (back, _) = run.transports[4];
+    between(back, run.once(REKEY), ROUND * 2, run);
+  });
+}
+
+/// Not a row: a session of `hours`, on a gateway that gives a `<timeout>` of
+/// three.
+fn long_session(hours: u64, rekey: RekeyPolicy) -> Scenario {
   let mut scenario = only("rekey_beside_esp_with_a_slow_gateway");
-  scenario.duration = secs(7 * 3600);
+  scenario.duration = secs(hours * 3600);
   scenario.device.interval = secs(1);
+  scenario.client.rekey = rekey;
   scenario.gateway.config.timeout = Some("10800".to_owned());
   scenario.gateway.config.lifetime = Some("43200".to_owned());
+  scenario
+}
+
+/// ESP carries it to the end on its first keys, through each hour's HIP check
+/// (#85).
+#[test]
+fn a_session_of_twelve_hours_keeps_its_keys() {
+  let scenario = long_session(12, RekeyPolicy::default());
+  for seed in 1..=3 {
+    let run = run(&Plan::new(scenario.clone()), seed);
+    running(&run, &[Negotiating, Esp], 0);
+    beside_the_tunnel(&run);
+    assert_eq!(run.measures.gateway_load.getconfigs, 1, "{run}");
+    assert_eq!((times(&run, LOST).len(), run.logged(PREPARING).len()), (0, 0), "{run}");
+    assert_eq!(run.logged(HIP_DUE), hip_checks_due(&run, secs(3600)), "{run}");
+    assert_eq!(run.logged(HIP_DONE).len(), 11, "{run}");
+    assert_eq!(run.measures.lost, 0, "{run}");
+    assert_eq!(run.records.violations, [] as [String; 0], "{run}");
+  }
+}
+
+/// A gateway that drops the keys at its `<timeout>` costs a gap and some two
+/// minutes over TLS each time, here with the dead peer detection of a client
+/// that nobody told another.
+#[test]
+fn a_gateway_that_drops_the_keys_at_its_timeout() {
+  let mut scenario = long_session(12, RekeyPolicy::default());
+  scenario.client.dpd = 10;
+  scenario.gateway.faults = vec![Fault::EspIgnored {
+    from: At::EachConfig {
+      from: 1,
+      after: secs(10_800),
+    },
+  }];
+  for seed in 1..=3 {
+    let run = run(&Plan::new(scenario.clone()), seed);
+    let transports = [&[Negotiating, Esp, Negotiating, Tls].repeat(3)[..], &[Negotiating, Esp]].concat();
+    running(&run, &transports, 3);
+    beside_the_tunnel(&run);
+    let lost = times(&run, LOST);
+    assert_eq!(lost.len(), 3, "{run}");
+    each_after(&run.logged(PREPARING), &lost, secs(120), &run);
+    let back: Vec<Duration> = run.transports.iter().skip(5).step_by(4).map(|(at, _)| *at).collect();
+    let answers: Vec<Duration> = run.device.answers.iter().map(|answer| answer.received).collect();
+    let gaps = answers.windows(2).filter(|pair| pair[1] - pair[0] > millis(1_100));
+    let gaps: Vec<(Duration, Duration)> = gaps.map(|pair| (pair[0], pair[1])).collect();
+    assert_eq!((back.len(), gaps.len()), (3, 3), "{run}");
+    for ((lost, back), (from, to)) in lost.iter().zip(&back).zip(gaps) {
+      // Two intervals without a packet, and 5 s for an answer to new probes.
+      between(to - from, secs(25), secs(2), &run);
+      between(*lost, to - secs(1), secs(1), &run);
+      between(*back, *lost + secs(120), SETUP + SCRIPT, &run);
+    }
+    assert_eq!(run.logged(UNTIL_LOGIN), [], "{run}");
+    assert_eq!(run.records.violations, [] as [String; 0], "{run}");
+  }
+}
+
+/// The end of a session: ESP stops, the gateway closes the tunnel 48 s later
+/// and refuses the cookie. The client ends as it does without any rekey.
+#[test]
+fn the_end_of_a_session_brings_no_rekey() {
+  let end = |rekey| {
+    let mut scenario = long_session(1, rekey);
+    scenario.gateway.faults = vec![
+      Fault::EspIgnored { from: At::secs(600) },
+      Fault::CloseTunnel { at: At::secs(659) },
+      Fault::on_later_connections(
+        RequestKind::Getconfig,
+        Answer::Error("Invalid authentication cookie".to_owned()),
+        None,
+      ),
+    ];
+    let run = run(&Plan::new(scenario), 1);
+    assert_eq!(run.connect_end(), Some(ConnectEnd::Exited(-1)), "{run}");
+    assert_eq!(run.last_error(), Some("Reconnect failed"), "{run}");
+    run
+  };
+  let (off, on_loss) = (end(RekeyPolicy::Off), end(RekeyPolicy::default()));
+  let lost = times(&on_loss, LOST);
+  assert_eq!(lost.len(), 1, "{on_loss}");
+  between(lost[0], secs(610), secs(2), &on_loss);
+  assert_eq!(on_loss.ended(), off.ended(), "{on_loss}");
+  assert_eq!(
+    on_loss.records.requests_per_connection(),
+    off.records.requests_per_connection()
+  );
+  // The policy's line and that one are all that differs.
+  let lines = |run: &Run| {
+    let lines = run.lines.iter().map(|(at, line)| (*at, line.text.clone()));
+    let own = |text: &str| text.starts_with(LOST) || text.starts_with("Session lifetime is ");
+    lines.filter(|(_, text)| !own(text)).collect::<Vec<_>>()
+  };
+  assert_eq!(lines(&on_loss), lines(&off));
+}
+
+/// ESP is gone at 20 s, and the rekey that is to bring it back is due 120 s
+/// after TLS took over; `fault` meets its preparation.
+fn lost_with(fault: Fault, duration: u64) -> Plan {
+  let mut scenario = only("rekey_policy_on_loss");
+  scenario.duration = secs(duration);
+  scenario.device.interval = secs(1);
+  scenario.client.rekey_after_loss = None;
+  scenario.client.hip_interval = None;
+  scenario.window = Some((At::Config(1, secs(20)), Some(At::Config(1, secs(28)))));
+  scenario.gateway.faults = vec![
+    Fault::EspIgnored {
+      from: At::EachConfig {
+        from: 1,
+        after: secs(20),
+      },
+    },
+    fault,
+  ];
+  Plan::new(scenario)
+}
+
+/// The tunnel stays on TLS through a rekey that cannot be prepared, and loses
+/// nothing.
+#[test]
+fn a_rekey_for_a_lost_esp_that_fails_is_tried_again() {
+  let once = |answer| Fault::Answer {
+    request: RequestKind::HipCheck,
+    connections: Conns::LATER,
+    opening_only: true,
+    times: Some(1),
+    answer,
+  };
+  let out_of_reach = Fault::ListenerRefuses {
+    from: At::secs(60),
+    until: Some(At::secs(200)),
+  };
+  for (fault, ends_within) in [(out_of_reach, 1), (once(Answer::Drop), 1), (once(Answer::Silent), 31)] {
+    // The new keys last to the end of the run.
+    at_every_seed(&lost_with(fault, 280 + ends_within), |run| {
+      let lost = times(run, LOST);
+      let preparing = run.logged(PREPARING);
+      assert_eq!((lost.len(), preparing.len()), (2, 2), "{run}");
+      let failed = run.once(HIP_AGAIN);
+      between(failed, preparing[0], secs(ends_within), run);
+      assert_eq!(lost[1], failed, "{run}");
+      assert_eq!(preparing, [lost[0] + secs(120), lost[1] + secs(120)], "{run}");
+      assert_eq!(run.logged(HIP_DUE), [failed + secs(60)], "{run}");
+      assert_eq!(run.logged(HIP_DONE).len(), 1, "{run}");
+      running(run, &[Negotiating, Esp, Tls, Negotiating, Esp], 1);
+      let answers = run.device.answers.iter().map(|answer| answer.received);
+      let over_tls: Vec<Duration> = answers.filter(|at| (lost[0]..run.once(REKEY)).contains(at)).collect();
+      assert!(over_tls.len() > 230, "{run}");
+      assert!(
+        over_tls.windows(2).all(|pair| pair[1] - pair[0] < millis(1_010)),
+        "{run}"
+      );
+    });
+  }
+}
+
+/// ESP that does not come up asks for no keys, be it the first ones or those
+/// of the rekey for a loss: there is no storm of rekeys.
+#[test]
+fn esp_that_never_comes_up_brings_no_rekey() {
+  for (from, transports, rekeys) in [
+    (At::START, &[Negotiating, Tls][..], 0),
+    (
+      At::Config(1, secs(100)),
+      &[Negotiating, Esp, Negotiating, Tls, Negotiating, Tls],
+      1,
+    ),
+  ] {
+    let mut scenario = long_session(8, RekeyPolicy::default());
+    scenario.gateway = scenario.gateway.fault(Fault::EspIgnored { from });
+    for scenario in both(scenario) {
+      let run = run(&Plan::new(scenario), 1);
+      assert_eq!(
+        (run.end.as_ref(), run.carriers().as_slice()),
+        (None, transports),
+        "{run}"
+      );
+      assert_eq!(run.logged(PREPARING).len(), rekeys, "{run}");
+      assert_eq!(
+        (times(&run, LOST).len(), run.reconnects.len()),
+        (rekeys, rekeys),
+        "{run}"
+      );
+      assert_eq!(run.logged(HIP_DONE).len(), 7, "{run}");
+    }
+  }
+}
+
+/// A path that refuses ESP 20 s after each configuration. Two rekeys do not
+/// help, and there is no third one before the gateway closes the tunnel after
+/// four hours. The reconnect brings ESP back, and it goes the same way.
+#[test]
+fn esp_that_is_refused_soon_after_each_rekey_is_left_to_the_next_reconnect() {
+  let mut scenario = long_session(8, RekeyPolicy::default());
+  scenario.gateway = scenario.gateway.fault(Fault::CloseTunnel { at: At::secs(4 * 3600) });
+  for scenario in both(scenario) {
+    let after = secs(20);
+    let plan = Plan {
+      udp_closed_again: Some((At::EachConfig { from: 1, after }, None)),
+      ..Plan::new(scenario)
+    };
+    let run = run(&plan, 1);
+    running(&run, &[Negotiating, Esp, Tls].repeat(6), 5);
+    assert_eq!((times(&run, LOST).len(), run.logged(REKEY).len()), (4, 4), "{run}");
+    let over_tls = [8, 17].map(|third: usize| run.transports[third].0);
+    assert_eq!(run.logged(IN_VAIN), over_tls, "{run}");
+    assert_eq!(run.logged(UNTIL_LOGIN), [], "{run}");
+  }
+}
+
+/// ESP carries it to the end, through each hour's HIP check and each rekey
+/// (#85).
+#[test]
+fn a_session_of_seven_hours_stays_on_esp() {
+  let scenario = long_session(7, RekeyPolicy::Gateway);
   for seed in 1..=3 {
     let run = run(&Plan::new(scenario.clone()), seed);
     running(&run, &[Negotiating, Esp].repeat(3), 2);
@@ -1062,7 +1303,7 @@ fn esp_is_back_at_the_rekey_after_a_closed_port() {
   scenario.window = Some((At::secs(10), Some(At::secs(12))));
   scenario.gateway.faults.clear();
   let plan = Plan {
-    udp_closed_again: Some((secs(10), secs(12))),
+    udp_closed_again: Some((At::secs(10), Some(At::secs(12)))),
     ..Plan::new(scenario)
   };
   at_every_seed(&plan, |run| {

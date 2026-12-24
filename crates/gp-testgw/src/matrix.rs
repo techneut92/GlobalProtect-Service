@@ -69,7 +69,12 @@ pub const ROWS: &[&str] = &[
 ];
 
 /// The rows that the native engine runs alone.
-pub const ENGINE_ROWS: &[&str] = &["rekey_policy_lifetime", "rekey_policy_interval", "rekey_policy_off"];
+pub const ENGINE_ROWS: &[&str] = &[
+  "rekey_policy_lifetime",
+  "rekey_policy_interval",
+  "rekey_policy_off",
+  "rekey_policy_on_loss",
+];
 
 /// The rows through a proxy, which the native engine runs alone. They run on
 /// loopback only: a proxy is no part of the core.
@@ -465,6 +470,23 @@ pub fn scenarios(row: &str) -> Vec<Scenario> {
     "rekey_policy_lifetime" => vec![with_rekey_policy(row, RekeyPolicy::Lifetime)],
     "rekey_policy_interval" => vec![with_rekey_policy(row, RekeyPolicy::Interval(secs(12)))],
     "rekey_policy_off" => vec![with_rekey_policy(row, RekeyPolicy::Off)],
+    // The gateway drops the keys 20 s after each configuration.
+    "rekey_policy_on_loss" => {
+      let dropped = Fault::EspIgnored {
+        from: At::EachConfig {
+          from: 1,
+          after: secs(20),
+        },
+      };
+      let mut scenario = with_rekey_policy(row, RekeyPolicy::OnLoss);
+      scenario.gateway = scenario.gateway.fault(dropped);
+      scenario.client.rekey_after_loss = Some(10);
+      vec![with_window(
+        scenario,
+        At::Config(1, secs(20)),
+        Some(At::Config(2, Duration::ZERO)),
+      )]
+    }
     "nlb_on_esp" => vec![
       scenario(row, 15, esp().config(split).nlb(Nlb::default())),
       scenario("nlb_on_esp_as_a_full_tunnel", 15, esp().nlb(Nlb::default())),

@@ -18,6 +18,8 @@ const HIP_DUE: &str = "GlobalProtect HIP check due; doing it beside the tunnel";
 const HIP_DONE: &str = "GlobalProtect HIP check done";
 const HIP_AGAIN: &str = "GlobalProtect HIP check failed; trying again in 60 seconds";
 const HIP_FAILED: &str = "HIP check or report failed";
+const IN_VAIN: &str = "ESP was lost, and two tries to bring it back were in vain; using HTTPS until the next reconnect";
+const LOST: &str = "ESP was lost; fetching new keys in 120 seconds";
 const PREPARING: &str = "GlobalProtect rekey due; preparing it beside the tunnel";
 const REKEY: &str = "GlobalProtect rekey due";
 const TLS_DEAD: &str = "GPST Dead Peer Detection detected dead peer!";
@@ -53,21 +55,29 @@ impl Over {
   }
 }
 
-/// A HIP check every 100 s, with a wrapper, and no dead peer detection.
+/// Timed rekeys, and a HIP check every 100 s, with a wrapper, and no dead peer
+/// detection.
 fn hip_every_100_s() -> CoreConfig {
   CoreConfig {
-    dpd: Some(100_000),
     hip: Some(HipConfig {
       interval: Duration::from_secs(100),
     }),
-    ..config()
+    ..no_hip()
   }
 }
 
-/// No HIP check within the hour, and no dead peer detection.
+/// Timed rekeys, and no HIP check within the hour, and no dead peer detection.
 fn no_hip() -> CoreConfig {
   CoreConfig {
     dpd: Some(100_000),
+    ..timed()
+  }
+}
+
+/// A rekey a minute before the `<timeout>`.
+fn timed() -> CoreConfig {
+  CoreConfig {
+    rekey: RekeyPolicy::Gateway,
     ..config()
   }
 }
@@ -708,7 +718,7 @@ fn on_trial(tunnel: &mut Tunnel) -> bool {
 fn moving(over: Over) -> (Tunnel, ConnId, TaskId) {
   let config = CoreConfig {
     dpd: Some(10),
-    ..config()
+    ..timed()
   };
   let mut tunnel = Tunnel::up(over, config, 5);
   tunnel.secs(5);
@@ -1061,7 +1071,7 @@ fn ends_with_a_dead_peer(over: Over, hip: u64, rekey: u32) -> (Tunnel, ConnId) {
     hip: Some(HipConfig {
       interval: Duration::from_secs(hip),
     }),
-    ..config()
+    ..timed()
   };
   let mut tunnel = Tunnel::up(over, config, rekey);
   tunnel.secs(19);
@@ -1146,7 +1156,13 @@ fn a_check_and_a_rekey_that_are_due_together_run_once() {
 fn the_policies_give_the_time_of_the_rekey_and_say_so() {
   let every = |secs| RekeyPolicy::Interval(Duration::from_secs(secs));
   // `<timeout>` 160 and `<lifetime>` 86400, unless said otherwise.
-  let rows: [(RekeyPolicy, &str, Option<u64>, &str); 6] = [
+  let rows: [(RekeyPolicy, &str, Option<u64>, &str); 7] = [
+    (
+      RekeyPolicy::OnLoss,
+      "",
+      None,
+      "on-loss: no timed rekey, but new keys when ESP is lost",
+    ),
     (RekeyPolicy::Gateway, "", Some(100), "gateway: next rekey in 100 s"),
     (
       RekeyPolicy::Lifetime,
@@ -1232,6 +1248,7 @@ fn sequence_number(tunnel: &mut Tunnel, next: u64) {
 #[test]
 fn the_sequence_numbers_never_wrap() {
   let policies = [
+    RekeyPolicy::OnLoss,
     RekeyPolicy::Gateway,
     RekeyPolicy::Lifetime,
     RekeyPolicy::Interval(Duration::from_secs(5000)),
@@ -1300,12 +1317,13 @@ fn the_sequence_numbers_never_wrap() {
     tunnel.leaves_the_tunnel();
     tunnel.sets_up(conn);
     assert!(tunnel.is_up(), "back on ESP");
+    assert_eq!(tunnel.count(LOST), 0);
   }
 }
 
 #[test]
 fn a_loss_soon_after_a_rekey_keeps_esp_off_until_the_next_login() {
-  let mut tunnel = Tunnel::up(Esp, config(), 100);
+  let mut tunnel = Tunnel::up(Esp, timed(), 100);
   tunnel.stays_up(9);
   tunnel.secs(10);
   tunnel.probes();
@@ -1337,6 +1355,272 @@ fn a_loss_soon_after_a_rekey_keeps_esp_off_until_the_next_login() {
   tunnel.data(conn, "START_TUNNEL");
   assert!(tunnel.is_running());
   assert_eq!(tunnel.count(FALLBACK), 1);
+}
+
+/// The default policy, and no HIP check within the hour.
+fn on_loss(dpd: u32) -> CoreConfig {
+  CoreConfig {
+    dpd: Some(dpd),
+    ..config()
+  }
+}
+
+/// ESP carried the tunnel until `fault`, and TLS does from here on.
+fn lost(over: Over, config: CoreConfig, fault: Fault) -> Tunnel {
+  let mut tunnel = Tunnel::up(over, config, 10_740);
+  fault(&mut tunnel);
+  while tunnel.count(FALLBACK) == 0 {
+    tunnel.secs(1);
+  }
+  tunnel.actions.retain(|action| {
+    !matches!(
+      action,
+      Action::OpenUdp { .. } | Action::SendUdp { .. } | Action::CloseUdp { .. }
+    )
+  });
+  let conn = tunnel.falls_back();
+  assert_eq!(tunnel.count(LOST), 0);
+  tunnel.data(conn, "START_TUNNEL");
+  tunnel.main = Some(conn);
+  assert_eq!(tunnel.count(LOST), 1);
+  tunnel.carries();
+  tunnel
+}
+
+/// The rekey that is due brings ESP back.
+#[track_caller]
+fn new_keys_come(tunnel: &mut Tunnel) {
+  let (conn, script) = tunnel.prepares();
+  assert_eq!(tunnel.count(REKEY), 0);
+  tunnel.script_done(script);
+  assert!(
+    tunnel
+      .last("Rekey ")
+      .starts_with("Rekey 1 by policy on-loss (ESP was lost): ")
+  );
+  tunnel.leaves_the_tunnel();
+  tunnel.sets_up(conn);
+  assert!(tunnel.is_up());
+  assert_eq!(tunnel.count(REKEY), 1);
+}
+
+#[test]
+fn new_keys_come_once_tls_has_carried_the_tunnel_for_a_while() {
+  let pause: Fault = |tunnel| tunnel.input(Input::Pause);
+  for over in [Esp, Nlb] {
+    for fault in [receive_error as Fault, dead_peer, most_packets_lost, pause] {
+      let mut tunnel = lost(over, on_loss(10), fault);
+      for _ in 0..119 {
+        tunnel.secs(1);
+        tunnel.carries();
+      }
+      tunnel.pass(Duration::from_millis(999));
+      assert_eq!(tunnel.count(PREPARING), 0);
+      tunnel.pass(Duration::from_millis(1));
+      assert_eq!(tunnel.count(PREPARING), 1);
+      new_keys_come(&mut tunnel);
+      assert_eq!(tunnel.count(LOST), 1);
+      assert!(on_trial(&mut tunnel));
+    }
+  }
+}
+
+#[test]
+fn a_lost_esp_that_stays_off_until_the_next_login_asks_for_no_keys() {
+  let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+  tunnel.secs(120);
+  new_keys_come(&mut tunnel);
+  most_packets_lost(&mut tunnel);
+  only_what_closes(&mut tunnel);
+  tunnel.closes_udp();
+  let conn = tunnel.falls_back();
+  tunnel.data(conn, "START_TUNNEL");
+  tunnel.main = Some(conn);
+  assert!(tunnel.logged("ESP failed soon after a rekey, while HTTPS works; using HTTPS until the next login"));
+  tunnel.secs(3500);
+  tunnel.carries();
+  assert_eq!((tunnel.count(LOST), tunnel.count(PREPARING)), (1, 1));
+}
+
+#[test]
+fn under_another_policy_a_lost_esp_asks_for_no_keys() {
+  for rekey in [
+    RekeyPolicy::Gateway,
+    RekeyPolicy::Lifetime,
+    RekeyPolicy::Interval(Duration::from_secs(5000)),
+    RekeyPolicy::Off,
+  ] {
+    let mut tunnel = Tunnel::up(Esp, CoreConfig { rekey, ..no_hip() }, 10_000);
+    tunnel.secs(6);
+    receive_error(&mut tunnel);
+    tunnel.closes_udp();
+    let conn = tunnel.falls_back();
+    tunnel.data(conn, "START_TUNNEL");
+    tunnel.main = Some(conn);
+    tunnel.secs(3500);
+    tunnel.carries();
+    assert_eq!((tunnel.count(LOST), tunnel.count(PREPARING)), (0, 0), "{rekey}");
+  }
+}
+
+#[test]
+fn a_rekey_for_a_lost_esp_joins_the_hip_check() {
+  let config = CoreConfig {
+    rekey: RekeyPolicy::OnLoss,
+    ..hip_every_100_s()
+  };
+  let mut tunnel = lost(Esp, config, receive_error);
+  tunnel.secs(100);
+  let conn = tunnel.checks_beside();
+  tunnel.secs(20);
+  tunnel.quiet();
+  assert_eq!((tunnel.count(HIP_DUE), tunnel.count(PREPARING)), (1, 0));
+  tunnel.answer(conn, NO_HIP);
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  assert_eq!((tunnel.count(HIP_DONE), tunnel.count(REKEY)), (0, 1));
+  tunnel.leaves_the_tunnel();
+  tunnel.sets_up(conn);
+  assert!(tunnel.is_up());
+}
+
+#[test]
+fn a_new_configuration_takes_back_the_rekey_for_a_lost_esp() {
+  let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+  tunnel.secs(60);
+  closed(&mut tunnel);
+  tunnel.leaves_the_tunnel();
+  tunnel.runs(ScriptReason::AttemptReconnect);
+  let conn = tunnel.open(FIRST);
+  tunnel.sets_up(conn);
+  tunnel.secs(3599);
+  tunnel.quiet();
+  assert_eq!((tunnel.count(LOST), tunnel.count(PREPARING)), (1, 0));
+}
+
+/// The tunnel stays on TLS, and new keys come later.
+#[test]
+fn a_rekey_for_a_lost_esp_that_cannot_be_prepared_leaves_the_tunnel_alone() {
+  // A HIP check that failed is tried again after 60 s.
+  for breaks in [silent as Breaks, dropped, redirected] {
+    let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+    tunnel.secs(120);
+    fails(&mut tunnel, breaks);
+    tunnel.carries();
+    assert_eq!((tunnel.count(HIP_AGAIN), tunnel.count(LOST)), (1, 2));
+    tunnel.secs(60);
+    let conn = tunnel.checks_beside();
+    tunnel.answer(conn, NO_HIP);
+    tunnel.closes(conn);
+    assert_eq!((tunnel.count(HIP_DUE), tunnel.count(HIP_DONE)), (1, 1));
+    tunnel.pass(Duration::from_millis(59_999));
+    tunnel.quiet();
+    tunnel.pass(Duration::from_millis(1));
+    new_keys_come(&mut tunnel);
+  }
+
+  for closes in [closes_with_its_answer as Breaks, closes_during_the_script] {
+    let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+    tunnel.secs(120);
+    let conn = tunnel.checks_beside();
+    closes(&mut tunnel, conn);
+    tunnel.carries();
+    assert_eq!((tunnel.count(HIP_DONE), tunnel.count(LOST)), (1, 2));
+    tunnel.pass(Duration::from_millis(119_999));
+    tunnel.quiet();
+    tunnel.pass(Duration::from_millis(1));
+    new_keys_come(&mut tunnel);
+  }
+}
+
+/// The check is done, but its connection is no longer there for the rekey.
+fn closes_with_its_answer(tunnel: &mut Tunnel, conn: ConnId) {
+  tunnel.data(conn, response("200 OK", "Connection: close\r\n", NO_HIP));
+  tunnel.closes(conn);
+}
+
+fn closes_during_the_script(tunnel: &mut Tunnel, conn: ConnId) {
+  tunnel.answer(conn, NO_HIP);
+  let script = tunnel.script(ScriptReason::AttemptReconnect);
+  tunnel.closed_by_gateway(conn);
+  tunnel.closes(conn);
+  tunnel.script_done(script);
+}
+
+#[test]
+fn a_gateway_that_keeps_no_connection_open_is_asked_for_new_keys_twice() {
+  for closes in [closes_with_its_answer as Breaks, closes_during_the_script] {
+    let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+    for tries in 1..=2 {
+      assert_eq!((tunnel.count(PREPARING), tunnel.count(IN_VAIN)), (tries - 1, 0));
+      tunnel.secs(120);
+      let conn = tunnel.checks_beside();
+      closes(&mut tunnel, conn);
+    }
+    assert_eq!((tunnel.count(LOST), tunnel.count(IN_VAIN)), (2, 1));
+    tunnel.secs(3000);
+    tunnel.carries();
+    assert_eq!((tunnel.count(PREPARING), tunnel.count(REKEY)), (2, 0));
+  }
+}
+
+/// A check that failed is tried again after 60 s, and the rekey has one of its
+/// own: before that it would meet the same trouble and end the session.
+#[test]
+fn a_rekey_for_a_lost_esp_waits_for_the_next_try_of_a_hip_check_that_failed() {
+  for breaks in [dropped as Breaks, silent] {
+    let hip = Some(HipConfig {
+      interval: Duration::from_secs(80),
+    });
+    let mut tunnel = lost(
+      Esp,
+      CoreConfig {
+        hip,
+        ..on_loss(100_000)
+      },
+      receive_error,
+    );
+    while tunnel.count(HIP_DUE) == 0 {
+      tunnel.secs(1);
+    }
+    fails(&mut tunnel, breaks);
+    tunnel.pass(Duration::from_millis(59_999));
+    tunnel.quiet();
+    assert_eq!((tunnel.count(HIP_AGAIN), tunnel.count(PREPARING)), (1, 0));
+    tunnel.pass(Duration::from_millis(1));
+    assert_eq!(tunnel.count(HIP_DUE), 2);
+    new_keys_come(&mut tunnel);
+  }
+}
+
+#[test]
+fn a_rekey_for_a_lost_esp_ends_the_session_as_its_hip_check_does() {
+  let refusals: [(Breaks, Failure); 2] = [(refused, Failure::Refused), (bad_credentials, Failure::BadCredentials)];
+  for (breaks, failure) in refusals {
+    let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+    tunnel.secs(120);
+    let conn = tunnel.checks_beside();
+    breaks(&mut tunnel, conn);
+    ends(&mut tunnel, conn, failure);
+    assert_eq!((tunnel.count(HIP_AGAIN), tunnel.count(LOST)), (0, 1));
+  }
+
+  // Two other failures in a row do so too.
+  let mut tunnel = lost(Esp, on_loss(100_000), receive_error);
+  tunnel.secs(120);
+  fails(&mut tunnel, dropped);
+  tunnel.secs(60);
+  let conn = tunnel.checks_beside();
+  dropped(&mut tunnel, conn);
+  ends(&mut tunnel, conn, Failure::Invalid);
+}
+
+/// The rule that says so is one that can fail.
+#[test]
+fn a_rekey_for_a_lost_esp_while_esp_is_up_breaks_a_rule() {
+  let mut tunnel = Tunnel::up(Esp, on_loss(10), 100);
+  tunnel.core.esp_replaced();
+  let broken = tunnel.core.check_invariants().unwrap_err();
+  assert_eq!(broken.0, "a rekey for a lost ESP while ESP has new keys");
 }
 
 /// `rekeyed` holds for every try of a rekey, and a pause ends it.

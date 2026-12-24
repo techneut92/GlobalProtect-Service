@@ -503,12 +503,17 @@ fn gateways(value: &str) -> (Vec<String>, bool) {
 }
 
 fn rekey(value: &str) -> Result<RekeyPolicy, &'static str> {
-  let named = [RekeyPolicy::Gateway, RekeyPolicy::Lifetime, RekeyPolicy::Off]
-    .into_iter()
-    .find(|policy| policy.to_string() == value);
+  let named = [
+    RekeyPolicy::OnLoss,
+    RekeyPolicy::Gateway,
+    RekeyPolicy::Lifetime,
+    RekeyPolicy::Off,
+  ]
+  .into_iter()
+  .find(|policy| policy.to_string() == value);
   named
     .or_else(|| RekeyPolicy::every(value.parse().ok()?))
-    .ok_or("rekey is gateway, lifetime, off or a number of seconds from 60 to 86400")
+    .ok_or("rekey is on-loss, gateway, lifetime, off or a number of seconds from 60 to 86400")
 }
 
 fn native_off(value: &str) -> Result<bool, &'static str> {
@@ -697,6 +702,7 @@ mod tests {
     assert!(settings("native = OFF # for now").native_off);
     let seconds = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
     for (value, policy) in [
+      ("on-loss", RekeyPolicy::OnLoss),
       ("gateway", RekeyPolicy::Gateway),
       ("lifetime", RekeyPolicy::Lifetime),
       ("off", RekeyPolicy::Off),
@@ -1239,7 +1245,7 @@ mod tests {
       );
       assert_eq!(
         (choice.rekey, choice.rekey_from),
-        (RekeyPolicy::Gateway, Source::Default)
+        (RekeyPolicy::OnLoss, Source::Default)
       );
     }
   }
@@ -1248,7 +1254,7 @@ mod tests {
   fn the_rekey_policy_of_the_request_goes_before_the_file_and_the_default() {
     let (lifetime, off) = (RekeyPolicy::Lifetime, RekeyPolicy::Off);
     for (file, asked, rekey, from) in [
-      (None, None, RekeyPolicy::Gateway, Source::Default),
+      (None, None, RekeyPolicy::OnLoss, Source::Default),
       (Some(lifetime), None, lifetime, Source::File),
       (None, Some(off), off, Source::Request),
       (Some(lifetime), Some(off), off, Source::Request),
@@ -1298,12 +1304,12 @@ mod tests {
       (
         &native(),
         requested(None, None),
-        "native (from tunnel.conf), rekey gateway (from the default)",
+        "native (from tunnel.conf), rekey on-loss (from the default)",
       ),
       (
         &nothing,
         requested(None, None),
-        "native (from the default), rekey gateway (from the default)",
+        "native (from the default), rekey on-loss (from the default)",
       ),
       (&openconnect, requested(None, None), "openconnect (from tunnel.conf)"),
       (
@@ -1330,7 +1336,7 @@ mod tests {
       assert_eq!(settings.choose(GATEWAY, requested).to_string(), text);
     }
     for (rekey, text) in [
-      (None, "native (from the command line), rekey gateway (from the default)"),
+      (None, "native (from the command line), rekey on-loss (from the default)"),
       (
         Some(RekeyPolicy::Off),
         "native (from the command line), rekey off (from the command line)",

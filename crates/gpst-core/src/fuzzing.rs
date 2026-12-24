@@ -1073,7 +1073,7 @@ mod tests {
   #[test]
   fn through_a_proxy_the_core_corpus_reaches_every_phase_without_esp() {
     let (with, without) = (reached(true), reached(false));
-    let of_esp = |at: usize| [7, 8, 9, 10, 14, 15, 16].contains(&at);
+    let of_esp = |at: usize| [7, 8, 9, 10, 14, 15, 16, 18].contains(&at);
     for (at, count) in with.into_iter().enumerate() {
       assert_eq!(
         count == 0,
@@ -1084,8 +1084,8 @@ mod tests {
   }
 
   /// How many inputs of the corpus reach each phase.
-  fn reached(proxied: bool) -> [usize; 18] {
-    let mut reached = [0; 18];
+  fn reached(proxied: bool) -> [usize; 19] {
+    let mut reached = [0; 19];
     for input in corpus("core_inputs") {
       let run = core_inputs::run(&input, proxied);
       let flags = [
@@ -1107,6 +1107,7 @@ mod tests {
         run.nlb_restored,
         run.nlb_failed,
         run.nlb_line,
+        run.rekeyed_after_loss,
       ];
       for (count, flag) in reached.iter_mut().zip(flags) {
         *count += usize::from(flag);

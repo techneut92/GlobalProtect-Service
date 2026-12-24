@@ -115,6 +115,8 @@ pub struct Limits {
   pub health: HealthLimits,
   pub nlb: NlbLimits,
   pub rekey_floor: Duration,
+  /// How long the tunnel runs over TLS before a rekey is to bring ESP back.
+  pub rekey_after_loss: Duration,
 }
 
 impl Limits {
@@ -153,6 +155,7 @@ impl Limits {
       restore: Duration::from_secs(2),
     },
     rekey_floor: Duration::from_secs(60),
+    rekey_after_loss: Duration::from_secs(120),
   };
 }
 
@@ -242,6 +245,7 @@ mod tests {
     assert_eq!(limits.nlb.request_every, Duration::from_secs(1));
     assert_eq!(limits.nlb.restore, Duration::from_secs(2));
     assert_eq!(limits.rekey_floor, Duration::from_secs(60));
+    assert_eq!(limits.rekey_after_loss, Duration::from_secs(120));
   }
 
   #[test]

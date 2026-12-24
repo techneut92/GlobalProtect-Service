@@ -11,6 +11,12 @@
   tunnel, on Linux. Without the option `gpclient connect` follows
   `/etc/gpservice/tunnel.conf`, as the service does, or else uses the default.
   If `native` cannot serve a gateway, the command fails and says why.
+- **`native` keeps the tunnel's keys as long as ESP works,** and fetches new ones
+  only once ESP was lost and the tunnel has run over HTTPS for two minutes. The
+  openconnect engine always renews them at the gateway's interval, and at one
+  gateway ESP then stopped about six hours after the login. `rekey` in
+  `/etc/gpservice/tunnel.conf` has other policies: a gateway that ends the
+  session at its interval needs `rekey = gateway`.
 - **An identity can choose the engine and when `native` renews the keys,** in a
   GP Client that has these settings. They go before the file, but not before
   its `native = off`. The app can show which engine a connection runs on, and

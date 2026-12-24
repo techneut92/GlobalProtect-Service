@@ -8,7 +8,7 @@ use std::{
 use gp_testgw::{
   Answer, At, ConfigTemplate, Conns, Fault, Gateway, RequestKind, Setup, Suite, certs::HOST, device::ping, icmp::Echo,
 };
-use gpst::{ConnectEnd, Transport, Tunnel};
+use gpst::{ConnectEnd, RekeyPolicy, Transport, Tunnel};
 use log::Level;
 
 use crate::support::{LONG, Run, Script, Seen, client, limits};
@@ -323,7 +323,10 @@ fn a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel() {
     at: At::Config(1, Duration::from_millis(50)),
   }));
   let wrapper = Script::new("echo report");
-  let run = Run::start(&gateway, |spec, _| spec.hip = Some(wrapper.hip()));
+  let run = Run::start(&gateway, |spec, _| {
+    spec.hip = Some(wrapper.hip());
+    spec.rekey = RekeyPolicy::Gateway;
+  });
   run.up();
   run.device.set_nonblocking(true).unwrap();
   let packet = gp_testgw::icmp::Echo {

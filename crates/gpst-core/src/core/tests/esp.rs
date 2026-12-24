@@ -594,7 +594,8 @@ fn transport_events_come_in_the_order_of_what_carries_the_tunnel() {
   assert!(!dead.iter().any(|told| told.starts_with("Transport(")), "{dead:?}");
   let told = esp.order.len();
   esp.data(conn, "START_TUNNEL");
-  assert_eq!(esp.order[told..], ["Transport(Tls)"]);
+  let lost = "ESP was lost; fetching new keys in 120 seconds";
+  assert_eq!(esp.order[told..], [lost, "Transport(Tls)"]);
 
   // New keys: the transport, the script, and the probes.
   esp.closed_by_gateway(conn);

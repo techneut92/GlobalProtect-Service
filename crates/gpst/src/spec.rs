@@ -676,7 +676,7 @@ mod tests {
       "USER_AGENT: PAN GlobalProtect",
       "HOST_ID: (not set)",
       "SCRIPT_TUN: 0",
-      "REKEY: gateway",
+      "REKEY: on-loss",
       "CLIENT_CERT: pkcs11:id=%01?pin-value=[**********]",
       "PROXY: http://proxy.example.com:3128, with a password",
     ] {

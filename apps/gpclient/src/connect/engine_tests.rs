@@ -277,7 +277,7 @@ fn either_engine_carries_the_tunnel_until_a_signal_and_logs_out() {
     (
       &[],
       None,
-      "native (from the default), rekey gateway (from the default)",
+      "native (from the default), rekey on-loss (from the default)",
       libc::SIGINT,
     ),
     (
@@ -295,7 +295,7 @@ fn either_engine_carries_the_tunnel_until_a_signal_and_logs_out() {
     (
       &["--engine", "native"],
       None,
-      "native (from the command line), rekey gateway (from the default)",
+      "native (from the command line), rekey on-loss (from the default)",
       libc::SIGINT,
     ),
     (

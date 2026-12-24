@@ -83,6 +83,7 @@ pub(super) struct Reached {
   pub checked: bool,
   pub check_failed: bool,
   pub rekeyed: bool,
+  pub rekeyed_after_loss: bool,
   /// Behind a load balancer.
   pub nlb_up: bool,
   pub nlb_restored: bool,
@@ -320,6 +321,7 @@ impl Run<'_> {
         self.reached.checked |= line.text == "GlobalProtect HIP check done";
         self.reached.check_failed |= line.text.starts_with("GlobalProtect HIP check failed");
         self.reached.rekeyed |= line.text == "GlobalProtect rekey due";
+        self.reached.rekeyed_after_loss |= line.text.contains("(ESP was lost)");
         self.reached.nlb_up |= line.text.starts_with("NLB tunnel-control established");
         self.reached.nlb_restored |= line.text.starts_with("NLB tunnel restored");
         self.reached.nlb_failed |= line.text.starts_with("NLB tunnel-control failed");
@@ -589,7 +591,7 @@ pub(super) fn run(data: &[u8], proxied: bool) -> Reached {
       interval: Duration::from_secs(if flags & 64 == 0 { 3600 } else { 30 }),
     }),
     rekey: if flags & 32 == 0 {
-      RekeyPolicy::Gateway
+      RekeyPolicy::OnLoss
     } else {
       RekeyPolicy::Interval(Duration::from_secs(60))
     },

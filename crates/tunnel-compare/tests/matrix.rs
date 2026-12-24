@@ -1634,6 +1634,24 @@ fn rekey_policy_off(runs: &[Run]) {
   assert_rekeys_and_checks(runs, &[], &[20.0, 40.0]);
 }
 
+/// The gateway drops the keys at 20 s. TLS takes over as in `total_silence`,
+/// and 10 s later one rekey brings ESP back.
+fn rekey_policy_on_loss(runs: &[Run]) {
+  assert_running(runs);
+  assert_gap_within(runs, 5.0, 9.5);
+  for run in runs {
+    let to_tls = run.measures.time_to_tls.expect("no TLS");
+    assert!(within(to_tls, 5.0, 7.0), "{}", run.summary());
+    let asked = logged_at(run, "ESP was lost; fetching new keys in 10 seconds");
+    let rekeys = logged_at(run, "GlobalProtect rekey due; preparing it beside the tunnel");
+    assert!(asked.len() == 1 && rekeys.len() == 1, "{}", run.summary());
+    assert_times(run, &rekeys, &[asked[0] + 10.0], 0.5);
+    assert_eq!(run.configs().len(), 2, "{}", run.summary());
+    let back = run.measures.time_back_to_esp.expect("ESP not back");
+    assert!(back < secs(1.5), "{}", run.summary());
+  }
+}
+
 /// The addresses, the DNS servers and the access routes the client set up.
 fn assert_set_up_with(run: &Run, ip: &str, ipv6: Option<&str>, dns: Option<&str>, routes: &[&str]) {
   assert_eq!(run.variable("INTERNAL_IP4_ADDRESS"), Some(ip), "{}", run.summary());
@@ -2631,6 +2649,7 @@ engine_rows! {
   rekey_policy_lifetime: "L4, 55 s",
   rekey_policy_interval: "L4, 55 s",
   rekey_policy_off: "L4, 55 s",
+  rekey_policy_on_loss: "L4, 55 s",
   proxy_http: "L4, 2 x 17 s",
   proxy_socks5: "L4, 2 x 17 s",
   proxy_addresses: "L4, 6 x 3 s",

@@ -14,7 +14,7 @@ use std::{
 };
 
 use gp_testgw::{
-  ClientEspDrops, ClientReport, DeviceLog, GatewayModel, Measures, Records, Scenario,
+  At, ClientEspDrops, ClientReport, DeviceLog, GatewayModel, Measures, Records, Scenario,
   device::{Answer, DEVICE, ECHO_ID, HOST, ping},
   esp::{EspCodec, OpenError, Opened, OpensslEsp, Sa},
   frame,
@@ -108,8 +108,8 @@ pub struct Plan {
   pub addresses: u8,
   /// How long the gateway's UDP port is closed, from the first datagram on.
   pub udp_closed: Duration,
-  /// From when to when it is closed once more.
-  pub udp_closed_again: Option<(Duration, Duration)>,
+  /// From when to when it is closed once more, or to the end.
+  pub udp_closed_again: Option<(At, Option<At>)>,
   pub greeting: Greeting,
   /// How much longer the connect script takes than the others.
   pub connect_script: Duration,
@@ -494,6 +494,9 @@ fn config(scenario: &Scenario) -> CoreConfig {
       rekey_floor: knobs
         .rekey_floor
         .map_or(Limits::DEFAULT.rekey_floor, |floor| secs(floor.into())),
+      rekey_after_loss: knobs
+        .rekey_after_loss
+        .map_or(Limits::DEFAULT.rekey_after_loss, |wait| secs(wait.into())),
       ..Limits::DEFAULT
     },
     hip: Some(HipConfig {
@@ -856,8 +859,9 @@ impl World {
   /// hears of it.
   fn datagram(&mut self, socket: UdpGen, data: &[u8]) {
     let opens = *self.udp_opens.get_or_insert(self.now + self.plan.udp_closed);
+    let reached = |at: At| at.time(self.gateway.records()).is_some_and(|time| self.now >= time);
     let again = self.plan.udp_closed_again;
-    let closed = again.is_some_and(|(from, until)| (from..until).contains(&self.now));
+    let closed = again.is_some_and(|(from, until)| reached(from) && !until.is_some_and(reached));
     if !self.udp_open || self.now < opens || closed {
       let trip = self.trip();
       let error = NetError("Connection refused".into());
