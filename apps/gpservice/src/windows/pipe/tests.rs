@@ -1156,3 +1156,21 @@ fn at_the_end_of_the_service_each_client_gets_what_waits_for_it() {
     .await;
   });
 }
+
+#[test]
+fn a_pipe_that_says_nothing_does_not_hold_up_the_end_of_the_service() {
+  block_on(async {
+    let front = front();
+    let mut silent = front.open().await;
+    // The service has the first pipe by the time that it serves this one.
+    let mut app = front.app(me()).await;
+    app.state().await;
+    let stopped = Instant::now();
+    front.stop.send(()).unwrap();
+    within(front.running).await.unwrap();
+    let took = stopped.elapsed();
+    assert!(took < LAST_WORDS, "{took:?}");
+    silent.assert_ended().await;
+    app.assert_ended().await;
+  });
+}

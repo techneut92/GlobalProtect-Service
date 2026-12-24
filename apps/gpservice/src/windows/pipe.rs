@@ -223,7 +223,8 @@ impl Shared {
   }
 
   /// The pipe of the next client. `free` is another one by then, so that the
-  /// name is ours all the time and every client finds a pipe.
+  /// name is ours all the time. A client that comes before that finds none that
+  /// is free (`ERROR_PIPE_BUSY`) and has to try again.
   async fn accept(&self, free: &mut NamedPipeServer) -> io::Result<NamedPipeServer> {
     let connected = free.connect().await;
     let next = loop {
@@ -335,6 +336,7 @@ impl Open {
   ) -> Option<(Caller, OwnedSemaphorePermit)> {
     let hello = select! {
       _ = pushed_out => return None,
+      () = self.shared.stopping.cancelled() => return None,
       hello = timeout(HELLO_LIMIT, read_frame(pipe)) => hello.ok()?.ok()?,
     };
     let hello: Request<&RawValue> = serde_json::from_slice(&hello).ok()?;
