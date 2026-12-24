@@ -283,6 +283,10 @@ impl System for IpHelper {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod live;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {
   use std::collections::BTreeSet;
@@ -293,7 +297,7 @@ mod tests {
   use crate::route::{Table, Way};
 
   /// The route that Windows takes to `to`, if any.
-  fn best_route(to: IpAddr) -> Option<Route> {
+  pub fn best_route(to: IpAddr) -> Option<Route> {
     let (mut row, mut source) = (MIB_IPFORWARD_ROW2::default(), SOCKADDR_INET::default());
     let to = socket_address(to);
     #[expect(unsafe_code, reason = "a call of Windows")]
