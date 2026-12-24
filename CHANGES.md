@@ -1416,7 +1416,8 @@ on openconnect is refused, and nothing goes past the proxy:
   `machine.rs` sets the address, the MTU and the routes with IP Helper (`net.rs`),
   then the DNS settings (`net/dns.rs`), and takes them back. The rules for names
   lie in volatile keys of the registry with fixed names, so that a restart, the
-  next start or an uninstaller removes them. There are none where a policy makes
+  next start or an uninstaller removes them, also when the journal does not open.
+  There are none where a policy makes
   Windows ignore them. The tests that change the DNS wait for the owner of a
   machine. `journal.rs` names the routes outside the tunnel in a file before they
   are made, so that the next start can take back what a process that

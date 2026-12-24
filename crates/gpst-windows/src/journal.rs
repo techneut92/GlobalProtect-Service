@@ -53,7 +53,8 @@ struct Left {
 impl Journal {
   /// Opens the journal in `folder`. One that another version wrote, or that is
   /// damaged, is laid aside: to guess at it could take away a route that is not
-  /// ours.
+  /// ours. The DNS settings count as there then, as it costs nothing to take back
+  /// what is gone already.
   pub fn open(folder: &Path) -> io::Result<Journal> {
     let mut file = File::options()
       .read(true)
@@ -81,12 +82,16 @@ impl Journal {
       journal.left = left;
     } else {
       let aside = folder.join(UNREADABLE);
-      fs::write(&aside, &text)?;
+      // The copy is only for somebody who looks for the cause.
+      let kept = match fs::write(&aside, &text) {
+        Ok(()) => format!("It is now {}", aside.display()),
+        Err(error) => format!("It is lost, as {} cannot be written: {error}", aside.display()),
+      };
       journal.clear()?;
+      journal.set_dns(true)?;
       warn!(
         target: "gpst",
-        "The journal of routes cannot be read, so routes of an earlier run can still be there. It is now {}",
-        aside.display()
+        "The journal of routes cannot be read, so routes of an earlier run can still be there. {kept}"
       );
     }
     Ok(journal)
@@ -355,10 +360,15 @@ mod tests {
     ] {
       let folder = TempDir::new().unwrap();
       fs::write(folder.path().join(NAME), &damaged).unwrap();
-      let mut journal = opened(&folder);
+      let journal = opened(&folder);
       assert_eq!(*journal.routes(), routes(&[]), "{damaged:?}");
+      assert!(journal.dns(), "nobody knows what the DNS client was told");
       let aside = fs::read_to_string(folder.path().join(UNREADABLE)).unwrap();
       assert_eq!(aside, damaged);
+      drop(journal);
+      let mut journal = opened(&folder);
+      assert!(journal.dns(), "also when that failed");
+      journal.set_dns(false).unwrap();
       journal.add(&routes(&[EXCLUDED])).unwrap();
       drop(journal);
       assert_eq!(text(&folder), format!("{HEADER}+ {EXCLUDED}\n"), "it works again");

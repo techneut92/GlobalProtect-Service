@@ -21,19 +21,25 @@
 //! start again helps nobody:
 //!
 //! - They lie in keys of the registry that Windows does not keep over a restart of
-//!   the machine. A shutdown with fast startup is none, and there the process goes
-//!   on where it was.
+//!   the machine. With fast startup, its default, Windows keeps its kernel over a
+//!   shutdown, and probably these keys too. So who has no names has to choose
+//!   Restart.
 //! - Their keys have fixed names. [`Machine::start`] and each `Disconnect` delete
-//!   all of those, whatever the journal says. An uninstaller that starts a
-//!   [`Machine`] and drops it takes back the routes and the rules; without the
-//!   program it can delete the [keys](crate::dns::rule_keys) by name.
+//!   all of those, whatever the journal says, and the start does so too when it
+//!   cannot open that. Only a journal that another process uses keeps them. An
+//!   uninstaller that starts a [`Machine`] and drops it takes back the routes and
+//!   the rules. Without the program it can delete the [keys](crate::dns::rule_keys)
+//!   by name. Then it also has to tell the DNS client, which can go on with rules
+//!   that are gone: `sc.exe control dnscache paramchange`, and
+//!   `ipconfig.exe /flushdns` for the answers that it keeps.
 //!
 //! The servers and the search list of the adapter go with that.
 //!
 //! The rules of an organization and of other programs are read and never changed.
-//! Where a policy has any place for rules, also an empty one, Windows ignores the
-//! rules of the machine, so there are none of ours then: see
-//! [`Dns::without_rules`].
+//! Where a policy has rules, Windows ignores those of the machine, so there are
+//! none of ours then: see [`Dns::without_rules`]. OpenVPN and Tailscale say that an
+//! empty place for the rules of a policy does the same, so it counts as one here
+//! (not tested).
 //!
 //! A route that is there already is not made, and does not come into the journal.
 //! But a line of the journal only says that we made such a route once, and the
@@ -264,19 +270,49 @@ fn outside(table: &Table, gateway: Option<IpNet>, exclusions: &[IpNet]) -> [(BTr
   [(pin, no_pin), (others, no_way)]
 }
 
+/// Deletes each rule for names that there can be: they are ours, whatever the
+/// journal says. Returns whether there was one, and what failed.
+fn delete_rules(system: &dyn System) -> (bool, Vec<String>) {
+  let (mut there, mut failed) = (false, Vec::new());
+  for key in rule_keys() {
+    match system.delete_rule(&key) {
+      Ok(deleted) => there |= deleted,
+      Err(error) => failed.push(format!(
+        "a rule for names, which only a restart of Windows takes away then (Restart, not Shut down): {error}"
+      )),
+    }
+  }
+  (there, failed)
+}
+
+/// Lets the DNS client of Windows read its settings, and returns what failed.
+fn tell_client(system: &dyn System) -> Option<String> {
+  let error = system.refresh_dns().err()?;
+  Some(format!("the DNS client of Windows: {error}"))
+}
+
 impl<R: Reach> Machine<R> {
   /// Takes the network of Windows in hand, and takes back what an earlier process
   /// left. `folder` holds the journal: always the same one, that exists and that
   /// only administrators can write, as the routes in it are deleted. Only one
   /// process at a time can use it, which also keeps the rules for names of a
-  /// tunnel that is up.
+  /// tunnel that is up. A journal that cannot be opened ends the start, but the
+  /// names come back first.
   #[cfg(windows)]
   pub fn start(folder: &Path, reach: R) -> io::Result<Machine<R>> {
     Machine::with(Box::new(crate::net::IpHelper), folder, reach)
   }
 
   fn with(system: Box<dyn System>, folder: &Path, reach: R) -> io::Result<Machine<R>> {
-    let journal = Journal::open(folder)?;
+    let journal = Journal::open(folder).inspect_err(|error| {
+      // The names do not wait for a journal that works. But another process that has
+      // it can have a tunnel up.
+      if error.kind() != io::ErrorKind::ResourceBusy && reach.allows_dns() {
+        let (_, mut failed) = delete_rules(system.as_ref());
+        failed.extend(tell_client(system.as_ref()));
+        log_each(Level::Error, "Failed to take back a part of the network", &failed);
+      }
+    })?;
     let left = journal.routes().len();
     if left > 0 || journal.dns() {
       let dns = if journal.dns() { " and the DNS settings" } else { "" };
@@ -477,9 +513,7 @@ impl<R: Reach> Machine<R> {
         failed.push(format!("a rule for names: {error}"));
       }
     }
-    if let Err(error) = self.system.refresh_dns() {
-      failed.push(format!("the DNS client of Windows: {error}"));
-    }
+    failed.extend(tell_client(self.system.as_ref()));
 
     let names = || dns.rules.iter().flat_map(|rule| &rule.names);
     // Without rules the line about the policy says it.
@@ -599,14 +633,8 @@ impl<R: Reach> Machine<R> {
       let left = changed.then(|| "this run is not allowed to take back the DNS".to_owned());
       return left.into_iter().collect();
     }
-    let mut failed = Vec::new();
-    // Each that there can be. They are ours, whatever the journal says.
-    for key in rule_keys() {
-      match self.system.delete_rule(&key) {
-        Ok(there) => changed |= there,
-        Err(error) => failed.push(format!("a rule for names: {error}")),
-      }
-    }
+    let (there, mut failed) = delete_rules(self.system.as_ref());
+    changed |= there;
     if let Some(tunnel) = tunnel.as_mut().filter(|tunnel| tunnel.dns) {
       if self.is_there(tunnel) {
         failed.extend(self.set_adapter_dns(tunnel, &Dns::default()));
@@ -616,9 +644,7 @@ impl<R: Reach> Machine<R> {
     if !changed {
       return failed;
     }
-    if let Err(error) = self.system.refresh_dns() {
-      failed.push(format!("the DNS client of Windows: {error}"));
-    }
+    failed.extend(tell_client(self.system.as_ref()));
     // What failed is tried again the next time, also by the next process.
     if let Err(error) = journal.set_dns(!failed.is_empty()) {
       failed.push(format!("the journal of the DNS settings: {error}"));
@@ -1404,30 +1430,73 @@ mod tests {
   /// Rules are kept over a crash, and not over a restart of the machine.
   #[test]
   fn names_come_back_without_the_journal_and_after_a_restart() {
-    for (journal_is_there, restart) in [(true, true), (false, false), (false, true)] {
+    const DELETED: &str = "- rule 0";
+    const TOLD: &str = "the DNS client reads";
+    const PIN: &str = "- 192.0.2.10/32 over 10.1.0.1 on interface 1";
+    // The journal, when it is not the one that the process left. Whether the rule is
+    // gone, and whether the DNS client knows that.
+    for (journal, gone, known, expected) in [
+      (None, true, true, &[TOLD, PIN][..]),
+      (Some(""), true, true, &[]),
+      (Some(""), false, false, &[DELETED, TOLD]),
+      (Some("?\n"), false, false, &[DELETED, TOLD]),
+      // Killed between the two.
+      (Some("?\n"), true, false, &[TOLD]),
+    ] {
       let laptop = Laptop::new(home());
       assert_eq!(laptop.machine().run(Connect, &full_names()), DONE);
       laptop.no_adapter();
       laptop.moves(home(), true);
-      if !journal_is_there {
-        fs::write(laptop.folder.path().join("routes.journal"), "?").unwrap();
+      if let Some(text) = journal {
+        fs::write(laptop.folder.path().join("routes.journal"), text).unwrap();
       }
-      if restart {
+      if gone {
         laptop.fake.net().rules.clear();
+      }
+      if known {
         laptop.fake.net().known.clear();
       }
       laptop.calls();
       laptop.machine();
-      assert!(laptop.is_clean());
-      let calls = laptop.calls();
-      match (journal_is_there, restart) {
-        (true, _) => assert_eq!(calls.last().unwrap(), "- 192.0.2.10/32 over 10.1.0.1 on interface 1"),
-        (_, false) => assert_eq!(calls, ["- rule 0", "the DNS client reads"]),
-        _ => assert_eq!(calls, [""; 0]),
-      }
+      assert_eq!(laptop.calls(), expected, "{journal:?}");
+      assert!(laptop.is_clean(), "{journal:?}");
       laptop.machine();
       assert_eq!(laptop.calls(), [""; 0], "once is enough");
     }
+  }
+
+  #[test]
+  fn names_come_back_when_the_journal_cannot_be_opened() {
+    keep_lines();
+    let laptop = Laptop::new(home());
+    let machine = laptop.machine();
+    assert_eq!(machine.run(Connect, &full_names()), DONE);
+    laptop.calls();
+    let missing = laptop.folder.path().join("missing");
+    let start = |folder: &Path| Machine::with(Box::new(laptop.fake.clone()), folder, WholeMachine).err();
+    let refused = start(laptop.folder.path()).unwrap();
+    assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+    assert_eq!(laptop.calls(), [""; 0], "the tunnel of another process keeps its names");
+
+    // Killed.
+    drop(machine);
+    laptop.no_adapter();
+    let run = TestNetwork { cards: vec![CABLE] };
+    assert!(Machine::with(Box::new(laptop.fake.clone()), &missing, run).is_err());
+    assert_eq!(laptop.calls(), [""; 0], "a run for tests changes no names");
+    LINES.take();
+    for (trouble, calls) in [
+      (Some((0, Trouble::Fails)), &["- rule 0", "the DNS client reads"][..]),
+      (Some((1, Trouble::Fails)), &["- rule 0", "the DNS client reads"]),
+      (None, &["the DNS client reads"]),
+    ] {
+      laptop.trouble(trouble);
+      assert_eq!(start(&missing).unwrap().kind(), io::ErrorKind::NotFound);
+      assert_eq!(laptop.calls(), calls);
+      let told = LINES.take().iter().any(|line| line.contains("a test"));
+      assert_eq!(told, trouble.is_some());
+    }
+    assert!(laptop.has_its_names(&laptop.fake.net()));
   }
 
   /// How many changes `Connect` makes.
@@ -1955,14 +2024,23 @@ mod tests {
 
   #[test]
   fn nothing_is_guessed_from_a_journal_that_cannot_be_read() {
-    let laptop = Laptop::new(home());
-    let journal = laptop.folder.path().join("routes.journal");
-    fs::write(&journal, "gpst-windows routes 2\n+ 0.0.0.0/0 10.1.0.1 1\n").unwrap();
-    let machine = laptop.machine();
-    assert_eq!(laptop.calls(), [""; 0]);
-    assert_eq!(machine.run(Connect, &full()), DONE);
-    assert_eq!(machine.run(Disconnect, &full()), DONE);
-    assert!(laptop.is_clean());
+    for can_be_kept in [true, false] {
+      let laptop = Laptop::new(home());
+      let file = |name: &str| laptop.folder.path().join(name);
+      fs::write(
+        file("routes.journal"),
+        "gpst-windows routes 2\n+ 0.0.0.0/0 10.1.0.1 1\n",
+      )
+      .unwrap();
+      if !can_be_kept {
+        fs::create_dir(file("routes.unreadable")).unwrap();
+      }
+      let machine = laptop.machine();
+      assert_eq!(laptop.calls(), ["the DNS client reads"], "no route");
+      assert_eq!(machine.run(Connect, &full()), DONE);
+      assert_eq!(machine.run(Disconnect, &full()), DONE);
+      assert!(laptop.is_clean());
+    }
   }
 
   #[test]
