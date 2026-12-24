@@ -164,8 +164,10 @@ pub struct Vetted {
   pub certificate: Option<Credential>,
   pub sslkey: Option<Credential>,
   /// Canonical path; `None` keeps openconnect's default script.
+  #[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "no program is run yet"))]
   pub vpnc_script: Option<String>,
   /// Canonical path; `None` keeps the default HIP wrapper lookup.
+  #[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "no program is run yet"))]
   pub csd_wrapper: Option<String>,
   /// The caller's uid. The CSD wrapper runs as this user, with its primary
   /// group and no other groups, so never with more rights than the caller,

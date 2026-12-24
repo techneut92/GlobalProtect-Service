@@ -1501,6 +1501,9 @@ on openconnect is refused, and nothing goes past the proxy:
 
 - **`crates/gpapi`, on Windows:** `shutdown_signal` ends its wait at Ctrl+Break
   too, and when the window of the console is closed.
+- **`apps/gpservice`:** `api.rs` can refuse every new attempt at the end of the
+  service (`close`), and the code says which parts Windows does not use yet. On
+  Linux nothing changes.
 
 ### Third-party components
 

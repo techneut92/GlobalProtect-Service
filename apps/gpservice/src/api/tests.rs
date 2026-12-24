@@ -278,6 +278,22 @@ fn a_connection_that_went_while_its_request_was_checked_starts_no_attempt() {
   });
 }
 
+#[cfg(windows)]
+#[test]
+fn no_attempt_starts_once_the_service_stops() {
+  block_on(async {
+    let (api, rig) = api(false);
+    let app = api.connection(APP);
+    let checking = hold_up();
+    let mut call = pin!(api.connect_auth(&app, me(), fake::request()));
+    assert!(poll!(&mut call).is_pending());
+    api.close();
+    drop(checking);
+    assert!(is_not_controller(call.await));
+    assert_eq!(rig.machine.current().attempt, 0);
+  });
+}
+
 /// Another attempt can start as soon as the one before has ended, also after a
 /// call has found which one it is about.
 #[test]

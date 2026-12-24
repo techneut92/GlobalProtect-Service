@@ -1738,6 +1738,7 @@ mod tests {
   struct Rig {
     machine: Machine,
     events: Events,
+    #[cfg_attr(windows, expect(dead_code, reason = "a test with a settings file reads it"))]
     log: SharedLog,
   }
 

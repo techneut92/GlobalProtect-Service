@@ -52,6 +52,7 @@ pub(crate) enum Request {
   SignIn(Box<ConnectAuthRequest>),
   /// The v5 `Connect`: the caller signed in to the gateway itself, and its
   /// checked request is what openconnect starts from.
+  #[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "only protocol 5 has it"))]
   GatewayCookie {
     portal: String,
     gateway: Gateway,
@@ -1292,6 +1293,7 @@ pub(crate) mod fake {
     AuthRequired,
     Succeed,
     /// Signed in to a gateway of an offer.
+    #[cfg_attr(windows, expect(dead_code, reason = "a test on D-Bus uses it"))]
     SignedIn(Gateway, Vec<Gateway>),
     Fail(FailureKind),
   }
@@ -1711,6 +1713,22 @@ pub(crate) mod fake {
         .unwrap()
         .as_ref()
         .is_some_and(|events| events.send(event).is_ok())
+    }
+
+    /// Holds the gate of the attempt, as its runner does while it starts the
+    /// tunnel, until what this returns is dropped.
+    #[cfg(windows)]
+    pub(crate) async fn hold_gate(&self) -> tokio::sync::oneshot::Sender<()> {
+      let attempt = self.machine.shared.slots().current.clone().expect("an attempt runs");
+      let (go_on, held) = tokio::sync::oneshot::channel();
+      let (locked, is_locked) = tokio::sync::oneshot::channel();
+      tokio::spawn(async move {
+        let _gate = attempt.gate.lock().await;
+        let _ = locked.send(());
+        let _ = held.await;
+      });
+      is_locked.await.expect("the gate is free");
+      go_on
     }
 
     pub(crate) fn kind(&self) -> String {

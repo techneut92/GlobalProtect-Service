@@ -109,7 +109,7 @@ pub(crate) struct Clients {
   /// `Disconnect` stops the watch.
   pub watched: Option<String>,
   pub probing: HashMap<u32, usize>,
-  connections: Vec<Arc<str>>,
+  pub connections: Vec<Arc<str>>,
 }
 
 impl Clients {
@@ -369,6 +369,12 @@ impl Api {
       Some(attempt) => self.machine.end(attempt, DisconnectReason::ControllerLost).await,
       None => false,
     }
+  }
+
+  /// No attempt starts any more for the connections that there are.
+  #[cfg(windows)]
+  pub(crate) fn close(&self) {
+    self.clients().connections.clear();
   }
 
   /// Start an attempt for `caller`: its user becomes the owner, whose
