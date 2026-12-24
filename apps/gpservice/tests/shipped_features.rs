@@ -18,7 +18,7 @@ fn tree(args: &[&str]) -> String {
 
 fn edges(kinds: &str, args: &[&str]) -> String {
   let output = Command::new(env!("CARGO"))
-    .args(["tree", "-e", kinds, "--locked", "--offline"])
+    .args(["tree", "-e", kinds, "--locked"])
     .args(args)
     .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
     .output()
@@ -27,23 +27,30 @@ fn edges(kinds: &str, args: &[&str]) -> String {
   String::from_utf8(output.stdout).unwrap()
 }
 
-/// Without `-p`, cargo takes the default members, as a package build does.
+/// Without `-p`, cargo takes the default members, as a package build does. A
+/// crate for one system is only in the tree of that one, and cargo fetches what
+/// it does not have of the other.
 #[test]
 fn the_shipped_crates_have_no_test_features() {
-  let shipped = tree(&[]);
-  for name in [
-    "gpclient v",
-    "gpservice v",
-    "gpauth v",
-    "openconnect v",
-    "gpst v",
-    "gpapi v",
-    "tunnel-types v",
+  for (target, own) in [
+    ("x86_64-unknown-linux-gnu", "openconnect v"),
+    ("x86_64-pc-windows-msvc", "gpst-windows v"),
   ] {
-    assert!(shipped.contains(name), "{name} is not in the tree");
-  }
-  for feature in TEST_FEATURES {
-    assert!(!shipped.contains(feature), "a normal build has {feature}");
+    let shipped = tree(&["--target", target]);
+    for name in [
+      own,
+      "gpclient v",
+      "gpservice v",
+      "gpauth v",
+      "gpst v",
+      "gpapi v",
+      "tunnel-types v",
+    ] {
+      assert!(shipped.contains(name), "{name} is not in the tree of {target}");
+    }
+    for feature in TEST_FEATURES {
+      assert!(!shipped.contains(feature), "a build for {target} has {feature}");
+    }
   }
 }
 

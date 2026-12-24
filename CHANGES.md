@@ -1416,6 +1416,8 @@ on openconnect is refused, and nothing goes past the proxy:
   and drivers of other programs that use Wintun.
   An adapter that is disabled or removed ends the tunnel, and its session stays
   open: the DLL would close a handle that the driver has closed.
+  `apps/gpservice/tests/shipped_features.rs` looks for test features in the
+  builds for Linux and for Windows, on either system.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
   dependencies on Unix only.
 - `packaging/windows/cargo.toml` (new) links the C runtime of Windows statically,
