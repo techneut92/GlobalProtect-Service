@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-This document describes the engine that runs the tunnel of a GlobalProtect session: the protocol as the engine speaks it, how the engine behaves, and why. It is the tunnel engine of gpservice and gpclient, on Linux. Issue: #86.
+This document describes the engine that runs the tunnel of a GlobalProtect session: the protocol as the engine speaks it, how the engine behaves, and why. It is the tunnel engine of gpservice, on Linux and Windows, and of `gpclient connect`, which is there on Linux only. Where no system is named, this document describes Linux; §1.3 has the main differences on Windows. Issue: #86.
 
 **Conventions.**
 
@@ -37,6 +37,7 @@ All protocol logic is in a state machine without IO, so every rule can be tested
 ### 1.3 What the engine does
 
 - **Linux:** gpservice's attempts from both sign-in paths, protocol v6 and the v5 `Connect`, and `gpclient connect` (§4.11).
+- **Windows:** gpservice's attempts of protocol v6. The device is an adapter of Wintun. Code of gpservice itself sets up the network (`crates/gpst-windows`) and makes the HIP report (`crates/hip-report`), and a request that names a vpnc-script is refused. There is no settings file, so the rekey policy and the proxy come with the request. A smart card signs through Windows. The sign-in always uses rustls, while the tunnel chooses its library as on Linux.
 - **TLS 1.2 and 1.3** with the library that signed in: OpenSSL without a client certificate or with one from a file, rustls with ring for one on a PKCS#11 token (§3.16).
 - **Every ESP suite a gateway may choose,** whatever the engine offered (§3.7): AES-128-CBC and AES-256-CBC, each with HMAC-MD5-96, HMAC-SHA1-96 or HMAC-SHA256-128; AES-128-GCM with an ICV of 16, 12 or 8 bytes; AES-256-GCM with one of 16 bytes.
 - **Gateways behind a network load balancer (NLB)** (§3.18). No real gateway has confirmed this part.
@@ -50,7 +51,8 @@ All protocol logic is in a state machine without IO, so every rule can be tested
 |---|---|
 | Prelogin, portal and gateway login | gpapi does it; the engine starts from the issued cookie |
 | Making the HIP report | the wrapper makes it, as the user (§3.9) |
-| Windows and macOS | the driver's tun, clock and scripts are Linux's. gpclient has no `connect` there (§4.11) |
+| `gpclient connect` on Windows | the app connects there, through gpservice (§4.11) |
+| macOS | the driver's tun, clock and network setup are those of Linux and Windows. gpclient has no `connect` there (§4.11) |
 | vhost-net, GSO, GRO, `recvmmsg`, a tun with several queues | they change the speed, not the behaviour (§8.10, §10) |
 | Keeping the old tunnel until a rekey's getconfig is answered | how a gateway treats two tunnels of one cookie is not known (§3.10) |
 
@@ -64,7 +66,8 @@ What a user of gpservice or gpclient could miss is listed at the end of §3.20.
 |---|---|
 | `crates/tunnel-types` | The types that the engine shares with gpservice and gpclient, and the readers of the configuration files (§2.9) |
 | `crates/gpst-core` | The core: codecs, ESP and the session's state machine. No runtime, sockets, TLS, clock or random source of its own; `#![forbid(unsafe_code)]` |
-| `crates/gpst` | The driver, and the public `Tunnel`. Linux only |
+| `crates/gpst` | The driver, and the public `Tunnel`. Linux and Windows |
+| `crates/gpst-windows` | The network of a tunnel on Windows: the Wintun adapter, the address, the routes and the DNS settings. What works these out builds on every system, for its tests |
 | `crates/gp-testgw` | Dev only: the test gateway, with a proxy in front of it, a device that pings, and the measures (§8) |
 | `crates/tunnel-compare` | Dev only: the scenarios in real time, and the comparison tests (§8.5, §8.6) |
 | `fuzz/` | A workspace of its own: cargo-fuzz targets for gpst-core, run by hand on nightly (§8.8) |
@@ -77,8 +80,9 @@ tunnel-types <---- gpst-core <---- gpst <---- gpservice, gpclient (Linux)
 ```
 
 - **gp-testgw depends on neither gpst-core nor gpst.** gpst-core can then dev-depend on it without linking a second copy of itself, whose types would not match the first. Tests that would bring such a copy into gpst-core are in tunnel-compare.
+- **On Windows** gpst and gpservice also use gpst-windows, which uses gpst-core. gpclient has only the HIP report there and does not use gpst.
 - **A shipped build selects the shipped crates only.** Selecting every member would unify the features of the dev-only crates into the binaries; with gpapi's `test-support`, the sign-in ignores the machine's proxy. So the Makefile builds `-p gpclient -p gpservice -p gpauth`, and the workspace's `default-members` are the same three, for builds without `-p` such as the Nix package. `apps/gpservice/tests/shipped_features.rs` checks this, and that gpst-core has neither tokio nor a TLS library (§8.10).
-- **Licences.** These five crates and `fuzz/` are GPL-3.0-only. gpapi is MIT.
+- **Licences.** These six crates and `fuzz/` are GPL-3.0-only. gpapi is MIT.
 
 ### 2.2 Dependencies and build profile
 
@@ -86,7 +90,8 @@ tunnel-types <---- gpst-core <---- gpst <---- gpservice, gpclient (Linux)
 |---|---|
 | tunnel-types | `libc`, `zeroize` |
 | gpst-core | `aes`, `aes-gcm`, `hmac`, `md-5`, `sha1`, `sha2`, `base64`, `httparse`, `xml` (xml-rs), `zeroize` |
-| gpst | `tokio`, `rustls` with ring, `rustls-native-certs`, `openssl`, `socket2`, `libc`, `uzers`, `getrandom`, `zeroize`, `anyhow`, `log` |
+| gpst | `tokio`, `rustls` with ring, `rustls-native-certs`, `openssl`, `socket2`, `libc`, `getrandom`, `zeroize`, `anyhow`, `log`; `uzers` on Linux, `windows-sys` on Windows |
+| gpst-windows | `ipnet`; on Windows also `log`, `sha2`, `tokio`, `windows-registry`, `windows-sys` |
 
 - **Features.** `aes-gcm` has `hazmat` on, for the 8-byte ICV, and its defaults off. The ciphers, `hmac` and each hash have their own `zeroize` on (§7.5): the one of `hmac` does not cover the keyed states of the hash.
 - **No runtime, TLS or C in the core.** It has to run in virtual time and inside a fuzzer.
@@ -1287,7 +1292,7 @@ Each row is something that gpservice or gpclient uses. "gpclient" marks what onl
 | a login that the gateway asks for with a 401 | gpapi signs in before the tunnel, and the engine has no user name or password; a 401 is `Invalid` (§3.17, row 26) |
 | signing in, one-time password tokens and browser forms inside the engine | gpapi, gpauth and the app do that |
 | proxy authentication other than Basic, PAC files, `https://` proxies | §3.19 |
-| client keys in a TPM or a system key store | gpservice takes a `pkcs11:` URI or a file that it opened itself, and the sign-in loads no other |
+| client keys in a TPM or a system key store | gpservice takes a `pkcs11:` URI or a file that it opened itself, and the sign-in loads no other. On Windows it also takes a smart card that Windows lists, but no other key of Windows |
 | a certificate on a token with its key in a file, or the reverse | §3.17, row 25 |
 | a `winsign:` certificate for the tunnel | it signs through Windows, for the sign-in only. gpservice refuses it, and gpclient connects the tunnel without it, with a warning |
 | a CA file, a server name or cipher settings of the caller's own | the system's CA store and crypto policy count, as for the sign-in (§3.16) |
@@ -1508,7 +1513,7 @@ There is no way back within this version. A gateway that the engine cannot serve
   - The credentials file belongs to root or to the caller; with sudo that is the user behind it.
   - Neither gpauth nor the vpnc-script, the HIP wrapper or the program of `--script-tun` gets the login, in an argument or in the environment.
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
-- **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` and `launch-gui` are there on every system.
+- **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` is there on every system, `launch-gui` on Linux and macOS.
 
 Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; it runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
@@ -2182,7 +2187,7 @@ The workflow `.github/workflows/build.yaml` runs:
 
 `apps/gpservice/tests/shipped_features.rs` holds the shape of a normal build with `cargo tree`:
 
-- `the_shipped_crates_have_no_test_features`: over the default members together, as a package build takes them, no crate has its `testing` or `test-support` feature (`TEST_FEATURES`), and openconnect is not among the crates. `a_build_of_every_member_shows_every_test_feature` is the control.
+- `the_shipped_crates_have_no_test_features`: over the default members together, as a package build takes them, for Linux and for Windows, no crate has its `testing` or `test-support` feature (`TEST_FEATURES`), and openconnect is not among the crates. `a_build_of_every_member_shows_every_test_feature` is the control.
 - `the_tunnel_core_has_no_runtime_and_no_tls`: gpst-core has none of `tokio`, `rustls` and `openssl`, which gpst has.
 
 **Build cost,** measured on 2026-12-23 from an empty `target/release`, in a container with 8 CPUs and two build jobs on an AMD Ryzen 9 9950X3D2:
@@ -2323,7 +2328,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | No ESP behind a proxy (§3.19) | UDP ASSOCIATE of SOCKS5 | HTTP CONNECT carries no UDP, and not every SOCKS5 proxy offers it |
 | Basic, or the user name and password of SOCKS5, and no other scheme (§3.19) | NTLM, Digest, Negotiate | a relay on the machine can do those |
 | No proxy settings of the desktop and no PAC file | read them, or suggest them in the app | a root service has no desktop session, and a PAC file is a script from the network |
-| The engine runs on Linux only | a driver with Wintun, one with utun; the core needs no change | `gpclient connect` is for Linux only (§4.11) |
+| The engine does not run on macOS | a driver with utun; the core needs no change | `gpclient connect` is for Linux only (§4.11) |
 
 ## 11. Risks
 
