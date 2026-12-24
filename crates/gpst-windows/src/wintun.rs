@@ -29,7 +29,7 @@ use std::{
   io::{self, Read as _},
   mem::transmute_copy,
   os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
-  path::Path,
+  path::{Path, PathBuf},
   ptr::null_mut,
   slice,
   sync::{Arc, OnceLock},
@@ -125,7 +125,7 @@ impl Wintun {
     if let Some(wintun) = LOADED.get() {
       return Ok(wintun);
     }
-    let wintun = Wintun::load(&std::env::current_exe()?.with_file_name(DLL))?;
+    let wintun = Wintun::load(&beside_the_program()?)?;
     Ok(LOADED.get_or_init(|| wintun))
   }
 
@@ -134,18 +134,7 @@ impl Wintun {
   #[expect(unsafe_code, reason = "loads a DLL")]
   fn load(path: &Path) -> io::Result<Wintun> {
     let failed = |error| told(&format!("Cannot load {}", path.display()), &error);
-    // While it is open here nobody can change or move it.
-    let mut file = OpenOptions::new()
-      .read(true)
-      .share_mode(FILE_SHARE_READ)
-      .open(path)
-      .map_err(failed)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(failed)?;
-    if <[u8; 32]>::from(Sha256::digest(&bytes)) != SHA256 {
-      let other = "it is not the DLL of Wintun 0.14.1 for x64";
-      return Err(failed(io::Error::new(io::ErrorKind::InvalidData, other)));
-    }
+    let file = verified(path).map_err(failed)?;
     // A link in `path` can lead to another file by now.
     let place = place(&file).map_err(failed)?;
     let search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
@@ -174,6 +163,31 @@ impl Wintun {
       Ok(wintun)
     }
   }
+}
+
+fn beside_the_program() -> io::Result<PathBuf> {
+  Ok(std::env::current_exe()?.with_file_name(DLL))
+}
+
+/// The file at `path`, when it is the DLL that we know. While it is open nobody
+/// can change or move it.
+fn verified(path: &Path) -> io::Result<File> {
+  let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
+  let mut bytes = Vec::new();
+  file.read_to_end(&mut bytes)?;
+  if <[u8; 32]>::from(Sha256::digest(&bytes)) != SHA256 {
+    let other = "it is not the DLL of Wintun 0.14.1 for x64";
+    return Err(io::Error::new(io::ErrorKind::InvalidData, other));
+  }
+  Ok(file)
+}
+
+/// Whether the DLL is there, without loading it. A tunnel finds out only when it
+/// makes its adapter, after the sign-in.
+pub fn check() -> io::Result<()> {
+  let path = beside_the_program()?;
+  let found = verified(&path).map(drop);
+  found.map_err(|error| told(&format!("Cannot load {}", path.display()), &error))
 }
 
 /// The path of the open `file` without a link in it. It ends with a zero.

@@ -1523,6 +1523,8 @@ on openconnect is refused, and nothing goes past the proxy:
   An attempt asks before the sign-in and again after it, and then ends as a tunnel
   that failed (`Tunnel::refusal` in `attempt.rs`). On Linux there is never such a
   reason.
+- **`crates/gpst-windows`:** `wintun::check` looks at the DLL without loading it.
+  `Machine::repair` tries again to take back what a tunnel left when none is up.
 
 ### Third-party components
 

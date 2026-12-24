@@ -294,6 +294,17 @@ fn only_the_dll_that_we_know_is_loaded() {
   assert!(error.to_string().contains("no such file.dll"), "{error}");
 }
 
+/// Without loading it, as that alone can change the machine.
+#[test]
+fn the_check_looks_at_the_dll_beside_the_program() {
+  let path = beside_the_program().unwrap();
+  assert_eq!(path, std::env::current_exe().unwrap().with_file_name("wintun.dll"));
+  match (check(), path.exists()) {
+    (Ok(()), there) => assert!(there),
+    (Err(error), _) => assert!(error.to_string().contains(path.to_str().unwrap()), "{error}"),
+  }
+}
+
 #[test]
 fn what_is_loaded_is_the_file_that_was_read_wherever_a_link_leads() {
   let folder = std::env::temp_dir().join(format!("gpst-windows-{}", process::id()));

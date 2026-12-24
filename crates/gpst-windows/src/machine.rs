@@ -1665,7 +1665,7 @@ mod tests {
   fn what_a_disconnect_could_not_take_back_goes_later() {
     for (env, deletes) in [(split(), 7), (split_names(), 13), (full_names(), 11)] {
       for number in 0..deletes {
-        for again in ["disconnect", "connect", "the next process"] {
+        for again in ["disconnect", "connect", "a wake-up", "the next process"] {
           let laptop = Laptop::new(home());
           let machine = laptop.machine();
           assert_eq!(machine.run(Connect, &env), DONE);
@@ -1683,6 +1683,7 @@ mod tests {
               assert_eq!(machine.run(Connect, &env), DONE);
               assert_eq!(machine.run(Disconnect, &env), DONE);
             }
+            "a wake-up" => assert!(machine.repair()),
             _ => {
               drop(machine);
               laptop.machine();
