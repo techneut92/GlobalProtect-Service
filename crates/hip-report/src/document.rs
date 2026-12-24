@@ -98,7 +98,7 @@ pub(crate) enum FullScan {
 
 /// A volume of a disk that stays in the machine.
 pub(crate) struct Volume {
-  /// With its colon.
+  /// The path of its root, `C:\` or that of a volume without a letter.
   pub drive: String,
   pub encryption: Option<Encryption>,
   pub protected: Option<bool>,

@@ -67,7 +67,7 @@ fn facts() -> Facts {
     defender: Some(defender()),
     firewalls: Some(Vec::new()),
     profiles: Some(vec![Some(true); 3]),
-    volumes: Some(vec![volume("C:", Some(Encryption::Full), Some(true))]),
+    volumes: Some(vec![volume("C:\\", Some(Encryption::Full), Some(true))]),
     update_agent_version: text("1300.1.2.3"),
     automatic_updates: Some(true),
     missing_updates: Some(vec![
@@ -363,11 +363,11 @@ fn a_volume_is_encrypted_when_its_protection_is_on_too() {
     (None, None, "unknown"),
   ];
   for (encryption, protected, expected) in volumes {
-    assert_eq!(volume("C:", encryption, protected).state(), expected);
+    assert_eq!(volume("C:\\", encryption, protected).state(), expected);
   }
   // None is left out, so that no other volume speaks for it.
   let facts = Facts {
-    volumes: Some(vec![volume("C:", Some(Full), Some(true)), volume("D:", None, None)]),
+    volumes: Some(vec![volume("C:\\", Some(Full), Some(true)), volume("D:\\", None, None)]),
     ..Facts::default()
   };
   let product = &category(&facts, "disk-encryption").unwrap()[0];

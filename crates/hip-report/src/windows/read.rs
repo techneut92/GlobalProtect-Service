@@ -264,14 +264,17 @@ pub(super) fn firewall_profiles() -> Result<Vec<Option<bool>>, Failure> {
 #[derive(Deserialize)]
 #[serde(rename = "Win32_EncryptableVolume", rename_all = "PascalCase")]
 pub(super) struct EncryptableVolume {
+  /// The name that a volume has without a letter, `\\?\Volume{...}\`.
+  #[serde(rename = "DeviceID")]
+  pub device_id: String,
   pub drive_letter: Option<String>,
   pub volume_type: Option<u32>,
   pub conversion_status: Option<u32>,
   pub protection_status: Option<u32>,
 }
 
-/// The volumes that have a letter. Windows tells it to administrators and
-/// services alone.
+/// The volumes that stay in the machine, one that is mounted in a folder too.
+/// Windows tells it to administrators and services alone.
 pub(super) fn volumes() -> Result<Vec<Volume>, Failure> {
   let wmi = wmi(r"ROOT\CIMV2\Security\MicrosoftVolumeEncryption")?;
   wmi.set_proxy_blanket(AuthLevel::PktPrivacy)?;
@@ -289,7 +292,7 @@ pub(super) fn volume(volume: EncryptableVolume) -> Option<Volume> {
     return None;
   }
   Some(Volume {
-    drive: told(volume.drive_letter)?,
+    drive: told(volume.drive_letter).map_or(volume.device_id, |letter| letter + "\\"),
     encryption: match volume.conversion_status {
       Some(0) => Some(Encryption::None),
       Some(1) => Some(Encryption::Full),

@@ -108,7 +108,7 @@
             <drives>
               {%- for volume in volumes %}
               <entry>
-                <drive-name>{{ volume.drive }}\</drive-name>
+                <drive-name>{{ volume.drive }}</drive-name>
                 <enc-state>{{ volume.state() }}</enc-state>
               </entry>
               {%- endfor %}

@@ -134,8 +134,10 @@ fn defender_says_what_it_knows() {
 
 #[test]
 fn a_volume_has_the_state_that_windows_documents() {
+  const NAME: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\";
   let of = |conversion_status, protection_status| {
     let volume = volume(EncryptableVolume {
+      device_id: NAME.into(),
       drive_letter: Some("C:".into()),
       volume_type: Some(0),
       conversion_status,
@@ -153,16 +155,20 @@ fn a_volume_has_the_state_that_windows_documents() {
   assert!(of(Some(1), Some(2)) == (Some(Encryption::Full), None));
   assert!(of(Some(6), None) == (None, None));
 
-  let without = |volume_type, letter: Option<&str>| {
-    volume(EncryptableVolume {
+  let named = |volume_type, letter: Option<&str>| {
+    let volume = volume(EncryptableVolume {
+      device_id: NAME.into(),
       drive_letter: letter.map(Into::into),
       volume_type: Some(volume_type),
-      conversion_status: Some(1),
-      protection_status: Some(1),
-    })
+      conversion_status: Some(0),
+      protection_status: Some(0),
+    });
+    volume.map(|volume| volume.drive)
   };
-  assert!(without(2, Some("E:")).is_none(), "a stick");
-  assert!(without(1, None).is_none(), "a volume without a letter");
+  assert_eq!(named(1, Some("D:")).as_deref(), Some(r"D:\"));
+  // It can be mounted in a folder, and the others must not speak for it.
+  assert_eq!(named(1, None).as_deref(), Some(NAME));
+  assert_eq!(named(2, Some("E:")), None, "a stick");
 }
 
 #[test]
