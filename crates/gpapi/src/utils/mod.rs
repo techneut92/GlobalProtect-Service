@@ -6,6 +6,8 @@ pub mod checksum;
 pub mod cng;
 pub mod crypto;
 pub mod env_utils;
+#[cfg(any(windows, test, feature = "test-support"))]
+mod guesses;
 pub mod host_utils;
 pub mod openssl;
 pub mod pkcs11;

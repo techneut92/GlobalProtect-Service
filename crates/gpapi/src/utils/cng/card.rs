@@ -22,6 +22,7 @@ pub struct CardIdentity {
   container: String,
   chain: Vec<CertificateDer<'static>>,
   pin: SecretString,
+  user: u32,
 }
 
 impl fmt::Debug for CardIdentity {
@@ -32,12 +33,14 @@ impl fmt::Debug for CardIdentity {
 
 impl CardIdentity {
   /// `container` is the name of the key at the provider of Windows for smart
-  /// cards. `chain` is in DER, the leaf first and without the root.
-  pub fn new(container: String, chain: Vec<Vec<u8>>, pin: &str) -> Self {
+  /// cards. `chain` is in DER, the leaf first and without the root. `user` gave
+  /// the PIN, see [`super::client_cert_resolver`].
+  pub fn new(container: String, chain: Vec<Vec<u8>>, pin: &str, user: u32) -> Self {
     Self {
       container,
       chain: chain.into_iter().map(CertificateDer::from).collect(),
       pin: pin.into(),
+      user,
     }
   }
 
@@ -50,7 +53,7 @@ impl CardIdentity {
 
   /// As [`super::client_cert_resolver`].
   pub fn client_cert_resolver(&self) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
-    super::client_cert_resolver(self.calls()?, self.chain.clone(), self.pin.expose_secret())
+    super::client_cert_resolver(self.calls()?, self.chain.clone(), self.pin.expose_secret(), self.user)
   }
 
   /// Whether the card with the key is there.

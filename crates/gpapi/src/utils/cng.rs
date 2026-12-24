@@ -10,7 +10,9 @@
 //! a failure that does not explain itself counts as a refusal.
 //!
 //! After a signature its PIN stays known here until the process ends, as it does
-//! to Windows, and another one is refused without the card.
+//! to Windows, and another one is refused without the card. Each user can give
+//! three others, and then no PIN of that user is taken any more: this process must
+//! not be a way to guess the PIN that the card would lock after.
 
 use std::{
   collections::HashMap,
@@ -30,9 +32,12 @@ use rustls::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
-use super::pkcs11::{
-  StaticClientCertResolver, TokenError, TokenErrorKind, identity,
-  signer::{Hash, KeyKind, KeySession, only_in_tls12},
+use super::{
+  guesses::Guesses,
+  pkcs11::{
+    StaticClientCertResolver, TokenError, TokenErrorKind, identity,
+    signer::{Hash, KeyKind, KeySession, only_in_tls12},
+  },
 };
 
 #[cfg(windows)]
@@ -117,6 +122,25 @@ struct Known {
   /// The PIN that it signed with last. Windows keeps that one for the process, and
   /// nobody knows whether it would look at another.
   signed_with: Option<SecretString>,
+  guesses: Guesses,
+}
+
+/// The same for every PIN that [`Known::allow`] refuses, also for the right one
+/// after too many others.
+const OTHER_PIN: &str = "this is not the PIN that it took before, or there were too many others. If the PIN \
+                         was changed, or this one is right, restart the computer";
+
+impl Known {
+  /// Refuses another PIN than the one that signed. The card has no part in it, so
+  /// this is no refusal of the PIN by the card.
+  fn allow(&mut self, user: u32, pin: &SecretString) -> Result<(), TokenError> {
+    let first = self.signed_with.as_ref().unwrap_or(pin);
+    if self.guesses.allow(user, first.expose_secret() == pin.expose_secret()) {
+      Ok(())
+    } else {
+      Err(unusable(OTHER_PIN))
+    }
+  }
 }
 
 /// By the hash of the certificate. Only a card that has the key adds to it.
@@ -173,7 +197,8 @@ pub fn card_present(calls: impl Calls) -> bool {
 /// The client certificate `chain`, the leaf first and without the root, whose
 /// key `calls` reaches. It opens the key, and finds out whether an RSA key signs
 /// with PSS, once for each process. The card gets `pin` with the first signature,
-/// so that can be the one of a handshake.
+/// so that can be the one of a handshake. `user` is who gave it: a number that no
+/// other user of this process has.
 ///
 /// As with `pkcs11::client_cert_resolver`, a signature blocks its thread for as
 /// long as the card or a touch on it takes, and only one is made at a time. When
@@ -182,9 +207,10 @@ pub fn client_cert_resolver(
   calls: impl Calls,
   chain: Vec<CertificateDer<'static>>,
   pin: &str,
+  user: u32,
 ) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
   let leaf = chain.first().ok_or_else(|| unusable("no client certificate"))?;
-  let key = CardKey::open(calls, leaf, pin)?;
+  let key = CardKey::open(calls, leaf, pin, user)?;
   let pss = key.signs_pss()?;
   let certified = Arc::new(CertifiedKey::new(chain, Arc::new(CngKey { key, pss })));
   Ok(Arc::new(StaticClientCertResolver { certified }))
@@ -206,6 +232,8 @@ impl<C: Calls> Clone for CardKey<C> {
 struct Inner<C: Calls> {
   calls: C,
   pin: SecretString,
+  /// Who gave it. It goes into no log and no error.
+  user: u32,
   kind: KeyKind,
   certificate: [u8; 32],
   /// How many refusals there were when this PIN came.
@@ -224,6 +252,8 @@ enum Failed {
   At(Call, Code),
   /// The card would get the PIN again while it is unproven.
   Unproven,
+  /// Another PIN signed since this one came, see [`Known::allow`].
+  Other(TokenError),
 }
 
 struct Open<K> {
@@ -235,29 +265,29 @@ struct Open<K> {
 }
 
 impl<C: Calls> CardKey<C> {
-  /// Opens the key of the certificate `leaf`, in DER. The card gets `pin` with
-  /// the first signature: Windows holds on to the card for a moment only.
-  pub fn open(calls: C, leaf: &[u8], pin: &str) -> Result<Self, TokenError> {
+  /// Opens the key of the certificate `leaf`, in DER, for `user`, see
+  /// [`client_cert_resolver`]. The card gets `pin` with the first signature:
+  /// Windows holds on to the card for a moment only.
+  pub fn open(calls: C, leaf: &[u8], pin: &str, user: u32) -> Result<Self, TokenError> {
     if pin.is_empty() || pin.contains('\0') {
       return Err(unusable("a PIN is required for the smart card"));
     }
-    let certificate = X509::from_der(leaf).map_err(|_| unusable("the client certificate cannot be read"))?;
-    if let Some(known) = lock(&KNOWN).get(&openssl::sha::sha256(leaf))
-      && let Some(other) = &known.signed_with
-      && other.expose_secret() != pin
-    {
-      // The card did not refuse it, and it can be the new one.
-      let why = "this is not the PIN that it took before. If the PIN was changed, restart the computer";
-      return Err(unusable(why));
-    }
+    let parsed = X509::from_der(leaf).map_err(|_| unusable("the client certificate cannot be read"))?;
+    let (certificate, pin) = (openssl::sha::sha256(leaf), SecretString::from(pin));
+    let refusals = match lock(&KNOWN).get_mut(&certificate) {
+      Some(known) => {
+        known.allow(user, &pin)?;
+        known.refusals
+      }
+      None => 0,
+    };
     let key = Self(Arc::new(Inner {
       calls,
-      pin: pin.into(),
-      kind: kind(&certificate)?,
-      certificate: openssl::sha::sha256(leaf),
-      refusals: lock(&KNOWN)
-        .get(&openssl::sha::sha256(leaf))
-        .map_or(0, |known| known.refusals),
+      pin,
+      user,
+      kind: kind(&parsed)?,
+      certificate,
+      refusals,
       state: Mutex::new(State {
         session: KeySession::Lost,
         unproven: false,
@@ -354,6 +384,10 @@ impl<C: Calls> Inner<C> {
           let why = "no signature came of it, so the card does not get it again";
           return Err(self.refuse(state, TokenError::new(TokenErrorKind::PinRejected, why)));
         }
+        Err(Failed::Other(error)) => {
+          state.session = KeySession::Refused(error.clone());
+          return Err(error);
+        }
       };
       warn!("{call} failed: {code}");
       let error = |kind| TokenError::new(kind, detail(call, code));
@@ -412,6 +446,9 @@ impl<C: Calls> Inner<C> {
       return Ok(Vec::new());
     };
     if !open.given {
+      if let Some(known) = lock(&KNOWN).get_mut(&self.certificate) {
+        known.allow(self.user, &self.pin).map_err(Failed::Other)?;
+      }
       if mem::replace(unproven, true) {
         return Err(Failed::Unproven);
       }
@@ -428,7 +465,9 @@ impl<C: Calls> Inner<C> {
       .map_err(|code| Failed::At(Call::Sign, code))?;
     *unproven = false;
     let mut known = lock(&KNOWN);
-    known.entry(self.certificate).or_default().signed_with = Some(self.pin.clone());
+    let known = known.entry(self.certificate).or_default();
+    known.signed_with = Some(self.pin.clone());
+    known.guesses.proved(self.user);
     Ok(signature)
   }
 

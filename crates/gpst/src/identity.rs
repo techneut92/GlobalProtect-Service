@@ -595,7 +595,7 @@ mod tests {
       card.card().late = late;
       let (calls, there) = (card.clone(), card.clone());
       let source = Source::Token {
-        open: Arc::new(move || Ok(client_cert_resolver(calls.clone(), calls.chain(), FakeCard::PIN)?)),
+        open: Arc::new(move || Ok(client_cert_resolver(calls.clone(), calls.chain(), FakeCard::PIN, 1000)?)),
         present: Arc::new(move || card_present(there.clone())),
       };
       let refused = Refused::default();

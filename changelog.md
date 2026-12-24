@@ -82,7 +82,9 @@
   once more. **After a signature the service remembers the PIN until it ends,** also
   when you disconnect, since Windows does so too. It takes no other PIN for that
   certificate, unless the card refuses the first: when you change the PIN of your
-  card, restart the computer. **A trial for the owner of a card shows whether a
+  card, restart the computer. After three other PINs it takes none from that user
+  any more, not even the right one, so that no program can guess the PIN. Restart
+  the computer then as well. **A trial for the owner of a card shows whether a
   service can sign with it:**
   `cargo build -p gpapi --example card_trial`, and then the program itself as
   administrator. It asks for the PIN once, signs as the user and as a test service

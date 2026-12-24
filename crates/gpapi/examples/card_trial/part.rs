@@ -132,7 +132,7 @@ pub fn sign_all(calls: impl Calls, work: Work, limit: Duration, shown: bool) -> 
 fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenError> {
   let other = |error: ErrorStack| TokenError::new(TokenErrorKind::TokenError, error.to_string());
   let certificate = X509::from_der(&work.leaf).map_err(other)?;
-  let key = CardKey::open(calls, &work.leaf, &work.pin)?;
+  let key = CardKey::open(calls, &work.leaf, &work.pin, 0)?;
   let schemes = schemes(&certificate);
   for (index, scheme) in schemes.iter().copied().enumerate() {
     if index + 1 == schemes.len() {

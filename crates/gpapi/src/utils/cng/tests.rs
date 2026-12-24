@@ -2,6 +2,11 @@
 //! by keys of CNG that are not stored. No test reaches a card, a reader or the
 //! certificates of the user.
 
+use std::sync::{
+  Barrier,
+  atomic::{AtomicUsize, Ordering},
+};
+
 use rustls::DEFAULT_VERSIONS;
 
 use super::*;
@@ -13,9 +18,16 @@ use crate::{
 use openssl::ssl::SslVersion;
 
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
+/// Numbers that no text has by accident.
+const USER: u32 = 424_242;
+const ANOTHER: u32 = 535_353;
 
 fn open(card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
-  CardKey::open(card.clone(), &card.chain()[0], pin)
+  open_for(USER, card, pin)
+}
+
+fn open_for(user: u32, card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
+  CardKey::open(card.clone(), &card.chain()[0], pin, user)
 }
 
 fn ready(card: &FakeCard) -> CardKey<FakeCard> {
@@ -29,7 +41,7 @@ fn sign(key: &CardKey<FakeCard>) -> Result<(), TokenError> {
 }
 
 fn resolver(card: &FakeCard) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
-  client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN)
+  client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN, USER)
 }
 
 /// Windows holds on to a card for a moment only. A PIN from before that is gone
@@ -113,6 +125,18 @@ const OTHER_WORDS: [Code; 12] = [
   Code(0x1234),
 ];
 
+/// How `user` is refused with `pin`, by this process and not by the card.
+fn refused(user: u32, card: &FakeCard, pin: &str) -> TokenError {
+  let counted = || {
+    let card = card.card();
+    (card.opened, card.pins_given, card.asked)
+  };
+  let before = counted();
+  let error = open_for(user, card, pin).map(|_| ()).unwrap_err();
+  assert_eq!(counted(), before, "the card had a part in it");
+  error
+}
+
 /// Windows has the right PIN for this process by then, so a signature would say
 /// nothing of the one that came with this request, perhaps of another user.
 #[test]
@@ -122,15 +146,9 @@ fn another_pin_than_the_one_that_signed_is_refused_without_the_card() {
   let unknown = open(&card, "another-pin").map(|_| ());
   assert!(unknown.is_ok(), "nothing signed yet");
   sign(&first).unwrap();
-  let counted = || {
-    let card = card.card();
-    (card.opened, card.pins_given)
-  };
-  let before = counted();
-  let error = open(&card, "another-pin").map(|_| ()).unwrap_err();
+  let error = refused(USER, &card, "another-pin");
   assert_eq!(error.kind, TokenErrorKind::TokenError);
   assert!(!error.to_string().contains("another-pin"), "{error}");
-  assert_eq!(counted(), before);
   sign(&ready(&card)).unwrap();
 }
 
@@ -141,13 +159,107 @@ fn a_changed_pin_is_no_refused_one_and_the_user_hears_what_to_do() {
   let first = ready(&card);
   sign(&first).unwrap();
   card.card().pin = "a-new-pin".into();
-  let error = open(&card, "a-new-pin").map(|_| ()).unwrap_err();
+  let error = refused(USER, &card, "a-new-pin");
   assert!(!error.kind.is_pin(), "{error}");
   assert!(error.to_string().ends_with("restart the computer"), "{error}");
 
   // Once the card refused the old one, the new one may go to it.
   assert!(sign(&first).unwrap_err().kind.is_pin());
   sign(&open(&card, "a-new-pin").unwrap()).unwrap();
+}
+
+/// Else a program finds the PIN here, with as many guesses as it likes.
+#[test]
+fn after_three_guesses_the_right_pin_gets_the_answer_of_a_wrong_one() {
+  let card = FakeCard::new();
+  let first = ready(&card);
+  sign(&first).unwrap();
+  let answers: Vec<_> = (0..50)
+    .map(|guess| refused(USER, &card, &format!("guess-{guess}")))
+    .collect();
+  let right = refused(USER, &card, FakeCard::PIN);
+  assert!(answers.iter().all(|answer| *answer == right), "{answers:?}");
+  // What signs already goes on, and that opens nothing for a guess.
+  sign(&first).unwrap();
+  assert_eq!(refused(USER, &card, FakeCard::PIN), right);
+  assert_eq!(refused(USER, &card, "guess"), right);
+  assert_eq!(card.card().wrong_tries, 0);
+}
+
+#[test]
+fn the_guesses_of_one_user_are_not_those_of_another() {
+  let card = FakeCard::new();
+  let name = "the-card-that-two-users-guess-at";
+  card.insert(name);
+  let sign_for = |user, pin| {
+    let chain = card.chain().iter().map(|certificate| certificate.to_vec()).collect();
+    let resolver = CardIdentity::new(name.into(), chain, pin, user).client_cert_resolver()?;
+    let signer = resolver.resolve(&[], &[SCHEME]).unwrap().key.choose_scheme(&[SCHEME]);
+    signer.unwrap().sign(b"handshake").unwrap();
+    Ok::<_, TokenError>(())
+  };
+  sign_for(USER, FakeCard::PIN).unwrap();
+  for _ in 0..5 {
+    sign_for(ANOTHER, "guess").unwrap_err();
+    sign_for(USER, FakeCard::PIN).unwrap();
+  }
+  let right = sign_for(ANOTHER, FakeCard::PIN).unwrap_err();
+  assert_eq!(right, sign_for(ANOTHER, "guess").unwrap_err());
+  sign_for(USER, FakeCard::PIN).unwrap();
+}
+
+#[test]
+fn a_signature_sets_the_guesses_of_its_user_back() {
+  let card = FakeCard::new();
+  sign(&ready(&card)).unwrap();
+  let guess = |times| (0..times).for_each(|_| drop(refused(USER, &card, "guess")));
+  for _ in 0..4 {
+    guess(2);
+    sign(&ready(&card)).unwrap();
+  }
+  // To open the key is no signature, and that of another user is none of this one.
+  guess(2);
+  drop(ready(&card));
+  sign(&open_for(ANOTHER, &card, FakeCard::PIN).unwrap()).unwrap();
+  guess(1);
+  refused(USER, &card, FakeCard::PIN);
+}
+
+#[test]
+fn guesses_at_the_same_time_count_as_those_one_after_another() {
+  for _ in 0..50 {
+    let card = FakeCard::new();
+    sign(&ready(&card)).unwrap();
+    let (start, answered) = (Barrier::new(8), AtomicUsize::new(0));
+    thread::scope(|scope| {
+      for _ in 0..8 {
+        scope.spawn(|| {
+          start.wait();
+          assert!(open(&card, "guess").is_err());
+          let before = answered.fetch_add(1, Ordering::SeqCst) + 1;
+          let right = open(&card, FakeCard::PIN);
+          assert!(before < 3 || right.is_err(), "{before} guesses were answered by then");
+        });
+      }
+    });
+    refused(USER, &card, FakeCard::PIN);
+  }
+}
+
+/// Windows could sign for it with the PIN that it has by then. That one would be
+/// taken for the right one from then on.
+#[test]
+fn a_guess_from_before_the_first_signature_does_not_go_on_after_it() {
+  let card = FakeCard::new();
+  let guesses = ["guess-1", "guess-2"].map(|pin| open(&card, pin).unwrap());
+  let first = ready(&card);
+  sign(&first).unwrap();
+  let answer = refused(ANOTHER, &card, "guess");
+  for guess in guesses.iter().cycle().take(6) {
+    assert_eq!(sign(guess).unwrap_err(), answer);
+  }
+  assert_eq!(card.card().pins_given, 1);
+  sign(&ready(&card)).unwrap();
 }
 
 #[test]
@@ -512,6 +624,10 @@ fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
     let signer = certified.key.choose_scheme(&[SCHEME]).unwrap();
     shown.push(format!("{:?} {signer:?}", certified.key));
     let key = ready(&card);
+    sign(&key).unwrap();
+    for _ in 0..4 {
+      shown.push(format!("{:?}", refused(USER, &card, "another-pin")));
+    }
     for code in [Code::NOT_AUTHENTICATED, Code::SILENT_CONTEXT, Code::WRONG_CHV] {
       card.card().sign_gives.push_back(code);
       let digest = Hash::Sha256.digest(b"handshake").unwrap();
@@ -525,8 +641,11 @@ fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
     lines.iter().any(|line| line.contains("SCARD_W_CARD_NOT_AUTHENTICATED")),
     "{lines:?}"
   );
+  assert!(lines.iter().any(|line| line.contains("3 other PINs")), "{lines:?}");
   for text in shown.iter().chain(&lines) {
-    assert!(!text.contains(FakeCard::PIN), "{text}");
+    for secret in [FakeCard::PIN, "another-pin", &USER.to_string()] {
+      assert!(!text.contains(secret), "{text}");
+    }
   }
 }
 
@@ -566,7 +685,7 @@ mod windows {
       (Algorithm::P384, &ecdsa),
     ] {
       let (key, certificate, _) = client(algorithm);
-      let key = CardKey::open(key, &certificate.to_der().unwrap(), "any").unwrap();
+      let key = CardKey::open(key, &certificate.to_der().unwrap(), "any", USER).unwrap();
       for scheme in schemes {
         let signature = key.sign(*scheme, b"handshake").unwrap();
         let what = format!("{algorithm:?}, {scheme:?}");
@@ -582,7 +701,7 @@ mod windows {
     for algorithm in [Algorithm::Rsa, Algorithm::P256, Algorithm::P384] {
       let (key, certificate, ca) = client(algorithm);
       let der = certificate.to_der().unwrap();
-      let resolver = client_cert_resolver(key, vec![der.clone().into()], "any").unwrap();
+      let resolver = client_cert_resolver(key, vec![der.clone().into()], "any", USER).unwrap();
       for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
         let config = client_config(Arc::clone(&resolver), true).unwrap();
         let seen = sign_in_with(config, &ca, only(version))

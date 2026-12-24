@@ -263,7 +263,7 @@ impl Client {
     let identity = target
       .client_certificate
       .as_ref()
-      .map(ClientIdentity::new)
+      .map(|certificate| ClientIdentity::new(certificate, caller.uid))
       .transpose()
       .map_err(|err| {
         failure::of(
@@ -3015,7 +3015,7 @@ mod tests {
     ] {
       let card = FakeCard::new();
       card.card().sign_gives.push_back(code);
-      let resolver = client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN).unwrap();
+      let resolver = client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN, 4242).unwrap();
       refused_in_automatic_mode(resolver, kind);
       let card = card.card();
       assert_eq!((card.pins_given, card.asked), (1, 1), "{code}");

@@ -82,21 +82,29 @@ async fn app_for<R>(front: &Front<R>, gateway: &Gateway) -> App {
 
 async fn app_asking<R>(front: &Front<R>, request: &Value) -> App {
   let mut app = front.app(me()).await;
-  let params = json!({ "target": request["target"] });
+  let prompt = look(&mut app, &request["target"]).await;
+  assert_eq!(prompt["prompt"]["kind"], "password", "{prompt}");
+  app
+}
+
+/// What the service says of a look at `target`.
+async fn look(app: &mut App, target: &Value) -> Value {
   let deadline = Instant::now() + WAIT;
   loop {
-    let prompt = app.call(Method::Probe, params.clone()).await.unwrap();
+    let reply = app.call(Method::Probe, json!({ "target": target })).await;
     // The tests of this program run side by side, and share what one service has
-    // room for.
-    let full = prompt["failure"]["detail"]
-      .as_str()
-      .is_some_and(|detail| detail.starts_with("Too many probes"));
-    if full && Instant::now() < deadline {
-      sleep(Duration::from_millis(5)).await;
-      continue;
+    // room for. The last look of another user can still be ending, too.
+    let full = match &reply {
+      Ok(reply) => {
+        let detail = reply["failure"]["detail"].as_str();
+        detail.is_some_and(|detail| detail.starts_with("Too many probes"))
+      }
+      Err(refusal) => refusal.code == ErrorCode::Busy,
+    };
+    if !full || Instant::now() >= deadline {
+      return reply.unwrap();
     }
-    assert_eq!(prompt["prompt"]["kind"], "password", "{prompt}");
-    return app;
+    sleep(Duration::from_millis(5)).await;
   }
 }
 
@@ -346,6 +354,39 @@ fn a_card_that_refuses_the_pin_gets_it_once_and_one_that_is_gone_never() {
     let failure = failure_of(&mut app, request).await;
     assert_eq!(failure.kind, FailureKind::TokenRemoved, "{}", failure.detail);
     assert_eq!(tries(&card), (0, 0));
+  });
+}
+
+/// The service knows the PIN after a signature, and the card counts no guess
+/// that is held against that one.
+#[test]
+fn a_look_at_a_gateway_does_not_tell_whether_a_guessed_pin_is_right() {
+  block_on(async {
+    let front = faked(&Arc::default());
+    let gateway = demanding(Setup::tls_only().sign_in());
+    let card = FakeCard::new();
+    let request = with_card(&gateway, &card, "the-card-of-the-guesses");
+    let with_pin = |pin: &str| {
+      let mut target = request["target"].clone();
+      target["clientCertificate"]["pin"] = pin.into();
+      target
+    };
+    let mut app = app_asking(&front, &request).await;
+    let signed = card.card().signed_for.len();
+    assert!(signed > 0);
+    let mut answers = Vec::new();
+    for pin in ["guess-1", "guess-2", "guess-3", "guess-4", FakeCard::PIN, "guess-5"] {
+      answers.push(look(&mut app, &with_pin(pin)).await);
+    }
+    assert_eq!(answers[0]["failure"]["kind"], "tokenError", "{answers:?}");
+    assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
+    assert_eq!(card.card().signed_for.len(), signed);
+
+    // They are the guesses of that user, and no other one's.
+    let mut app = front.app(another()).await;
+    let answer = look(&mut app, &with_pin(FakeCard::PIN)).await;
+    assert_ne!(answer["failure"]["kind"], "tokenError", "{answer}");
+    assert!(card.card().signed_for.len() > signed);
   });
 }
 
