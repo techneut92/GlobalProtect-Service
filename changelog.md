@@ -15,8 +15,10 @@
   effect: leave that one out.
 - **Building from source needs less:** Rust, a C compiler, `make`, `pkg-config` and
   the development package of OpenSSL. There are no submodules any more, so leave
-  out `git submodule update`. The Nix flake is for Linux only now, and
-  `nix build github:techneut92/GlobalProtect-Service` works.
+  out `git submodule update`. In an existing checkout `git pull` leaves their
+  files behind: remove them with `rm -rf crates/openconnect`. The Nix flake is
+  for Linux only now, and `nix build github:techneut92/GlobalProtect-Service`
+  works.
 
 ### Removed
 
