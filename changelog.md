@@ -41,7 +41,9 @@
   place. If you built `gpclient` for a Mac, stay on 1.8.0 there.
 - **The dependency on the openconnect package.** The packages ask for `iproute`
   (`iproute2` outside Fedora) in its place, for the `ip` command, and your package
-  manager installs it. Remove openconnect if nothing else of yours needs it.
+  manager installs it. Remove openconnect if nothing else of yours needs it. The
+  package of the Ubuntu 26.04 apt repository still depends on openconnect: leave
+  it installed there.
 - **The dependency on p11-kit,** which came with openconnect or was one of its own.
   If your smart card works only through a module that p11-kit is set up with, keep
   p11-kit installed: it is still the last one to be tried.
