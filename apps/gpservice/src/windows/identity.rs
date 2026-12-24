@@ -168,14 +168,27 @@ mod tests {
 
   use super::*;
 
-  /// The SID of the user of this process, as another program tells it.
-  fn own_sid() -> String {
+  /// What another program tells of this process.
+  fn whoami(what: &str) -> String {
     let whoami = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
-      .args(["/user", "/fo", "csv", "/nh"])
+      .args([what, "/fo", "csv", "/nh"])
       .output()
       .unwrap();
-    let line = String::from_utf8_lossy(&whoami.stdout).into_owned();
+    String::from_utf8_lossy(&whoami.stdout).into_owned()
+  }
+
+  fn own_sid() -> String {
+    let line = whoami("/user");
     line.trim().rsplit(',').next().unwrap().trim_matches('"').to_string()
+  }
+
+  /// Whether this process is elevated, by its integrity level: high, or that of
+  /// the system.
+  fn elevated() -> bool {
+    let groups = whoami("/groups");
+    ["\"S-1-16-12288\"", "\"S-1-16-16384\""]
+      .iter()
+      .any(|level| groups.contains(level))
   }
 
   /// The token of this process as one that a thread can act with.
@@ -234,8 +247,11 @@ mod tests {
 
   #[test]
   fn an_administrator_is_privileged_only_when_elevated() {
+    let elevated = elevated();
+    if !elevated {
+      println!("Not elevated, so no administrator is recognised here");
+    }
     let token = own_token(false);
-    let elevated = administrator(null_mut()).unwrap();
     let whole = identify(|| act_with(&token)).unwrap();
     assert_is_itself();
     assert_eq!((whole.to_string(), whole.privileged()), (own_sid(), elevated));
