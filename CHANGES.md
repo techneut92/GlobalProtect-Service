@@ -1389,7 +1389,9 @@ on openconnect is refused, and nothing goes past the proxy:
   it runs on Windows too, as do the tests of `crates/gpst-core`. `timed.rs` (new):
   there it looks before it reads, since Windows can lose what comes just as the
   time of a read ends. The read still takes an error off the socket.
-  The records can keep only the last packets, for a run of hours.
+  `examples/serve.rs` (new) runs the gateway on its own, on every system, with
+  all addresses and routes in 198.18.0.0/15. The records can keep only the last
+  packets, for a run of hours.
 - **`crates/gpst`:** builds on Windows: the clock, the UDP socket of ESP, which
   sends fragments only once the path is found to be smaller, and what TCP tells
   of a path. In place of the vpnc-script, code of the process sets up the

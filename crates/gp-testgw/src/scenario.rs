@@ -328,6 +328,20 @@ impl Default for ConfigTemplate {
 }
 
 impl ConfigTemplate {
+  /// For a client with an adapter on this machine: all of it is in
+  /// 198.18.0.0/15, which is for tests of network devices (RFC 2544) and has no
+  /// real host. The default names no route, and then a client sends everything
+  /// into the tunnel.
+  pub fn on_an_adapter() -> Self {
+    ConfigTemplate {
+      ip_address: Some("198.18.0.2".into()),
+      gw_address: Some("198.18.255.1".into()),
+      mtu: Some("1400".into()),
+      access_routes: vec!["198.18.0.0/15".into()],
+      ..ConfigTemplate::default()
+    }
+  }
+
   /// A client rekeys a minute before the `<timeout>`, so this gives a rekey
   /// every `interval`.
   pub fn rekey_every(mut self, interval: Duration) -> Self {
