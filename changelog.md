@@ -79,10 +79,11 @@
   the newest protocol. The rules for the PIN are those of Linux: one that the card
   refused is never given to it again. Nor is one that no signature came of, since
   Windows does not always say that a PIN is wrong: then the user has to give it
-  once more. After a signature the service takes no other PIN for that card, until
-  the card refuses the first. Windows remembers the PIN for the service, and
-  nobody knows whether it would look at the other. **A trial for the owner of a
-  card shows whether a service can sign with it:**
+  once more. **After a signature the service remembers the PIN until it ends,** also
+  when you disconnect, since Windows does so too. It takes no other PIN for that
+  certificate, unless the card refuses the first: when you change the PIN of your
+  card, restart the computer. **A trial for the owner of a card shows whether a
+  service can sign with it:**
   `cargo build -p gpapi --example card_trial`, and then the program itself as
   administrator. It asks for the PIN once, signs as the user and as a test service
   that it removes again, each with a pause as before a reconnect, and is never

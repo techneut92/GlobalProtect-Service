@@ -128,13 +128,24 @@ fn another_pin_than_the_one_that_signed_is_refused_without_the_card() {
   };
   let before = counted();
   let error = open(&card, "another-pin").map(|_| ()).unwrap_err();
-  assert_eq!(error.kind, TokenErrorKind::PinIncorrect);
+  assert_eq!(error.kind, TokenErrorKind::TokenError);
   assert!(!error.to_string().contains("another-pin"), "{error}");
   assert_eq!(counted(), before);
   sign(&ready(&card)).unwrap();
+}
 
-  // The card has a new PIN. Once it refused the old one, the new one may go to it.
+/// The card did not refuse it, so whoever keeps the PIN has to go on keeping it.
+#[test]
+fn a_changed_pin_is_no_refused_one_and_the_user_hears_what_to_do() {
+  let card = FakeCard::new();
+  let first = ready(&card);
+  sign(&first).unwrap();
   card.card().pin = "a-new-pin".into();
+  let error = open(&card, "a-new-pin").map(|_| ()).unwrap_err();
+  assert!(!error.kind.is_pin(), "{error}");
+  assert!(error.to_string().ends_with("restart the computer"), "{error}");
+
+  // Once the card refused the old one, the new one may go to it.
   assert!(sign(&first).unwrap_err().kind.is_pin());
   sign(&open(&card, "a-new-pin").unwrap()).unwrap();
 }

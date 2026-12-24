@@ -1602,8 +1602,10 @@ asks for openconnect gets it too, with a warning:
   certificate can be one on a smart card, as Windows lists it
   (`utils/cng/card.rs`, new). The request names its key and brings the
   certificates and the PIN. `guard.rs` checks them, and `gp_params.rs` and
-  `spec.rs` sign with the card. The signer refuses another PIN than the one that
-  signed before (`utils/cng.rs`). On other systems such a certificate is refused.
+  `spec.rs` sign with the card. The signer keeps the PIN that signed until the
+  process ends, as Windows does, and refuses another one (`utils/cng.rs`), as a
+  `TokenError`, since the card did not refuse it. On other systems such a
+  certificate is refused.
 - **`crates/gpapi`, on Windows:** `utils/reverse_dns.rs` (new) looks up the name of
   an address for the internal host detection (`portal/config.rs`), with DNS and the
   hosts file only. Other systems use the crate `dns-lookup` as before.

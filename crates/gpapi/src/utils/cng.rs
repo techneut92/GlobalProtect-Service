@@ -8,6 +8,9 @@
 //! and could offer the wrong one once more. Nobody knows whether a PIN is right
 //! until a signature came of it. Before that the card does not get it again, and
 //! a failure that does not explain itself counts as a refusal.
+//!
+//! After a signature its PIN stays known here until the process ends, as it does
+//! to Windows, and another one is refused without the card.
 
 use std::{
   collections::HashMap,
@@ -243,8 +246,9 @@ impl<C: Calls> CardKey<C> {
       && let Some(other) = &known.signed_with
       && other.expose_secret() != pin
     {
-      let why = "the card took another PIN before. When its PIN is a new one, restart the computer";
-      return Err(TokenError::new(TokenErrorKind::PinIncorrect, why));
+      // The card did not refuse it, and it can be the new one.
+      let why = "this is not the PIN that it took before. If the PIN was changed, restart the computer";
+      return Err(unusable(why));
     }
     let key = Self(Arc::new(Inner {
       calls,
