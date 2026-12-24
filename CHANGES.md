@@ -1573,11 +1573,12 @@ asks for openconnect gets it too, with a warning:
   (`cli.rs`). `windows/folder.rs` (new) makes the folders of the service in
   `%ProgramData%\GP Client`, and refuses one that is a link or that somebody else
   owns. When others can change one, as after "Continue" in Explorer, it puts its own
-  access list back on that and on all that is in it. Before the engine reconnects after a wake-up,
-  the service gives the gateway its way outside the tunnel again, and without a
-  tunnel it takes back what one left (`vpn_task.rs`). It waits for a network only
-  as long as the gateway has no way, and not for an exclusion that has none. The
-  route that Linux keeps for that is not there on Windows (`gateway_pin.rs`).
+  access list back on that and on all that is in it. Before the engine reconnects
+  after a wake-up, the service gives the gateway its way outside the tunnel again,
+  and without a tunnel it takes back what one left (`vpn_task.rs`). It waits for a
+  network only as long as the gateway has no way, and not for an exclusion that has
+  none. The route that Linux keeps for that is not there on Windows
+  (`gateway_pin.rs`).
   `windows/other_vpn.rs` (new) finds the adapter of another VPN that is up, by its
   type and by the names of two drivers, and then the service does not connect. A
   test with a real adapter runs only when it is asked for (`tests/console.rs`).
@@ -1628,6 +1629,13 @@ asks for openconnect gets it too, with a warning:
   of each user (`utils/pkcs11.rs`, with `utils/guesses.rs` of the signer for
   Windows). After three of them it serves that user no more, also not with the
   right PIN, until the token has its next login.
+
+## 2026-12-24: The tests run on Windows too
+
+- **CI:** `build.yaml` has a job `test-windows` with clippy and the tests of the
+  crates that are built for Windows, at the same events as `test`. OpenSSL is built
+  there with NASM. A release waits for this job as well. Both jobs fetch the crates
+  of all systems first, which the test `shipped_features` reads.
 
 ### Third-party components
 
