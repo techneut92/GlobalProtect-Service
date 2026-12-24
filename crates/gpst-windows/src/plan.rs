@@ -14,7 +14,7 @@ use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use ipnet::{IpNet, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -199,6 +199,13 @@ impl Plan {
       plan.without_ipv6();
       plan.left_out.push(format!("IPv6: {why}"));
     }
+    // No tunnel carries the connection that it runs on.
+    if let Some(gateway) = plan.pinned()
+      && plan.inclusions.contains(&gateway)
+    {
+      plan.inclusions.retain(|route| *route != gateway);
+      plan.left_out.push(format!("the route {gateway}, the gateway itself"));
+    }
     Ok(plan)
   }
 
@@ -237,6 +244,20 @@ impl Plan {
   /// proxy on a loopback address, which needs none.
   pub fn pinned(&self) -> Option<IpNet> {
     (!self.gateway.is_loopback()).then(|| self.gateway.into())
+  }
+
+  /// The routes into the tunnel, the default routes as the last.
+  pub fn into_tunnel(&self) -> impl Iterator<Item = IpNet> {
+    let v4 = self.default_v4.then(|| Ipv4Net::default().into());
+    let v6 = self.default_v6.then(|| Ipv6Net::default().into());
+    self.inclusions.iter().copied().chain(v4).chain(v6)
+  }
+
+  /// Whether the tunnel takes the connection to the gateway, unless a route of
+  /// its own keeps that outside.
+  pub fn takes_gateway(&self) -> bool {
+    let gateway = self.pinned();
+    gateway.is_some_and(|gateway| self.into_tunnel().any(|route| route.contains(&gateway)))
   }
 
   /// All that is not inside `range`, for a run that may touch nothing else. An
@@ -771,6 +792,38 @@ mod tests {
     ] {
       assert_eq!(outside(changes), [named]);
     }
+  }
+
+  #[test]
+  fn a_gateway_inside_a_route_of_the_tunnel_is_seen() {
+    let with = |gateway: &str, routes: &str| {
+      let settings = Settings {
+        addr6: Some("fd00::2".into()),
+        split_includes: texts(routes),
+        ..settings()
+      };
+      let mut env = env(&settings, None);
+      env.retain(|(name, _)| name != "VPNGATEWAY");
+      env.push(("VPNGATEWAY".into(), Some(gateway.into())));
+      Plan::read(&env).unwrap()
+    };
+    for (gateway, routes, taken) in [
+      ("192.0.2.10", "", true),
+      ("2001:db8::10", "", true),
+      ("127.0.0.1", "", false),
+      ("192.0.2.10", "192.0.0.0/16 fd00:20::/48", true),
+      ("192.0.2.10", "10.20.0.0/16 fd00:20::/48", false),
+      ("192.0.2.10", "10.20.0.0/16", false),
+      ("2001:db8::10", "10.20.0.0/16", true),
+    ] {
+      assert_eq!(with(gateway, routes).takes_gateway(), taken, "{gateway} in {routes}");
+    }
+    let itself = with("192.0.2.10", "192.0.2.10/32 10.20.0.0/16 fd00:20::/48");
+    assert_eq!(itself.inclusions, nets("10.20.0.0/16 fd00:20::/48"));
+    assert_eq!(itself.left_out, ["the route 192.0.2.10/32, the gateway itself"]);
+    assert!(!itself.takes_gateway());
+    let all = with("192.0.2.10", "");
+    assert_eq!(all.into_tunnel().collect::<Vec<_>>(), nets("0.0.0.0/0 ::/0"));
   }
 
   #[test]

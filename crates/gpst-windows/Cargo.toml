@@ -8,10 +8,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gpst-core = { path = "../gpst-core" }
 ipnet = "2.12"
+log.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-log.workspace = true
 sha2 = "0.11"
 tokio = { workspace = true, features = ["sync"] }
 windows-sys = { version = "0.101", features = [
@@ -19,19 +20,19 @@ windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
-gpst-core = { path = "../gpst-core" }
 gpst-windows = { path = ".", features = ["testing"] }
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 env_logger.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "time"] }
-windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 
 [[example]]
 name = "adapter"
