@@ -17,13 +17,17 @@ use std::{
 };
 
 use gp_testgw::{Answer, Conns, Fault, Gateway, RequestKind, Setup, device::pair};
+#[cfg(windows)]
+use gp_testgw::{ConfigTemplate, certs::pin};
 #[cfg(unix)]
 use gp_testgw::{Device, Suite, scenario::DeviceKnobs};
-use gpst::{ConnectEnd, Tunnel};
 #[cfg(unix)]
-use gpst::{Network, Transport};
+use gpst::Network;
+use gpst::{ConnectEnd, Transport, Tunnel};
 #[cfg(windows)]
 use gpst::{ScriptReason, ScriptStatus};
+#[cfg(windows)]
+use gpst_windows::plan::Plan;
 use log::Level;
 
 use crate::support::{Run, Script, Seen, client, limits};
@@ -351,6 +355,33 @@ fn a_setup_that_cannot_ends_the_attempt() {
     assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
     assert_eq!(gateway.records().count(RequestKind::Logout), 1);
   }
+}
+
+/// What `serve` of gp-testgw gives a client with a real adapter: a pin in the
+/// place of a CA, and nothing that touches the machine outside its range.
+#[cfg(windows)]
+#[test]
+fn a_gateway_for_an_adapter_stays_in_its_range() {
+  let setup = Setup::default().strict().config(|_| ConfigTemplate::on_an_adapter());
+  let gateway = Gateway::start(setup);
+  let script = Script::new(|script, reason, env| {
+    if reason == ScriptReason::Connect {
+      let plan = Plan::read(env).unwrap();
+      assert_eq!(plan.inclusions, ["198.18.0.0/15".parse().unwrap()]);
+      let outside = plan.outside("198.18.0.0/15".parse().unwrap());
+      script.append("outside", &format!("{outside:?}"));
+    }
+    ScriptStatus::Exited(0)
+  });
+  let run = Run::start(&gateway, |spec, hooks| {
+    script.beside(&mut spec.network);
+    hooks.roots = Some(Vec::new());
+    spec.peer_cert_pin = Some(pin(&gateway.certificates().valid.cert));
+  });
+  run.carries(Transport::Esp);
+  assert_eq!(run.up().ipv4.as_deref(), Some("198.18.0.2"));
+  run.disconnect();
+  assert_eq!(script.read("outside"), "[]");
 }
 
 /// Not a test: the program of the next one, which starts it. It hands the
