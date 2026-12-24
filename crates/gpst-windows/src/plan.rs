@@ -38,7 +38,8 @@ pub struct Plan {
   /// The domains that the user chose: only names in these and in `search` go to
   /// the tunnel's servers. None for every name.
   pub scope: Option<Vec<String>>,
-  /// What was refused and is in none of the lists, for the log.
+  /// What was refused and is in none of the lists, for the log. So it says the
+  /// kind and never the value, which is a part of the configuration of the gateway.
   pub left_out: Vec<String>,
 }
 
@@ -54,7 +55,7 @@ fn routes<'a>(vars: &Vars<'a>, count: &str, left_out: &mut Vec<String>) -> Vec<(
     return Vec::new();
   };
   let Ok(number) = text.parse::<usize>() else {
-    left_out.push(format!("the routes of {count}, of which there are {text:?}"));
+    left_out.push(format!("the list {count}, which does not say how long it is"));
     return Vec::new();
   };
   let get = |index: usize, part: &str| {
@@ -76,7 +77,7 @@ fn network(address: &str, length: &str) -> Result<IpNet, String> {
   parsed
     .and_then(|(address, length)| IpNet::new(address, length).ok())
     .map(|network| network.trunc())
-    .ok_or_else(|| format!("the route {address:?} with the prefix length {length:?}"))
+    .ok_or_else(|| "a route that is no network".to_owned())
 }
 
 /// An IPv6 address with its prefix length, 128 when there is none.
@@ -114,13 +115,13 @@ impl Plan {
     let gateway: Option<IpAddr> = get("VPNGATEWAY").and_then(|text| text.parse().ok());
     let mtu = get("INTERNAL_IP4_MTU").and_then(|text| text.parse().ok());
     let mtu: u32 = mtu.filter(|mtu| *mtu > 0).ok_or("the tunnel has no MTU")?;
-    let no_address = |text: &str| format!("{text:?} is no address for the tunnel");
+    let no_address = || "the address for the tunnel cannot be read".to_owned();
     let v4 = get("INTERNAL_IP4_ADDRESS")
-      .map(|text| text.parse::<Ipv4Addr>().map_err(|_| no_address(text)))
+      .map(|text| text.parse::<Ipv4Addr>().map_err(|_| no_address()))
       .transpose()?;
     // The first has the address with its prefix length, in spite of its name.
     let v6 = get("INTERNAL_IP6_NETMASK").or(get("INTERNAL_IP6_ADDRESS")).map(|text| {
-      let address = ipv6_address(text).ok_or_else(|| no_address(text))?;
+      let address = ipv6_address(text).ok_or_else(no_address)?;
       (mtu >= IPV6_MTU)
         .then_some(address)
         .ok_or_else(|| format!("an MTU of {mtu} is too small for it"))
@@ -159,9 +160,7 @@ impl Plan {
       for (address, length) in routes(&vars, list, &mut plan.left_out) {
         match network(address, length) {
           Ok(IpNet::V4(network)) if matches!(network.addr().octets(), [0 | 127, ..] | [169, 254, ..]) => {
-            plan
-              .left_out
-              .push(format!("the exclusion {network}, which no router forwards"));
+            plan.left_out.push("an exclusion that no router forwards".to_owned());
           }
           Ok(network) => plan.exclusions.push(network),
           Err(refused) => plan.left_out.push(refused),
@@ -189,7 +188,7 @@ impl Plan {
     for text in get("INTERNAL_IP4_DNS").unwrap_or_default().split_whitespace() {
       match text.parse::<IpAddr>() {
         Ok(server) if !server.is_unspecified() => plan.servers.push(server),
-        _ => plan.left_out.push(format!("the DNS server {text:?}")),
+        _ => plan.left_out.push("a DNS server that is no address".to_owned()),
       }
     }
     plan.search = plan.domains(get("CISCO_DEF_DOMAIN").unwrap_or_default());
@@ -204,7 +203,7 @@ impl Plan {
       && plan.inclusions.contains(&gateway)
     {
       plan.inclusions.retain(|route| *route != gateway);
-      plan.left_out.push(format!("the route {gateway}, the gateway itself"));
+      plan.left_out.push("a route to the gateway itself".to_owned());
     }
     Ok(plan)
   }
@@ -234,7 +233,7 @@ impl Plan {
     for text in texts.filter(|text| !text.is_empty()) {
       match domain(text) {
         Some(domain) => domains.push(domain),
-        None => self.left_out.push(format!("the domain {text:?}")),
+        None => self.left_out.push("a domain that is not one".to_owned()),
       }
     }
     domains
@@ -461,10 +460,7 @@ mod tests {
     assert_eq!(plan.inclusions, nets("10.20.0.0/16 fd00:20::/48"));
     assert_eq!(
       plan.left_out,
-      [
-        "the route \"10.0.0.0\" with the prefix length \"-1\"",
-        "the route \"fd00:60::\" with the prefix length \"-5\"",
-      ]
+      ["a route that is no network", "a route that is no network",]
     );
     for (family, address, lengths) in [
       ("", "10.0.0.0", ["33", "256", "x"]),
@@ -620,7 +616,7 @@ mod tests {
       (
         "INTERNAL_IP6_ADDRESS",
         "fd00::x",
-        "IPv6: \"fd00::x\" is no address for the tunnel",
+        "IPv6: the address for the tunnel cannot be read",
       ),
       ("INTERNAL_IP4_MTU", "1279", "IPv6: an MTU of 1279 is too small for it"),
     ] {
@@ -658,9 +654,9 @@ mod tests {
     assert_eq!(
       plan.left_out[..3],
       [
-        "the routes of CISCO_SPLIT_EXC, of which there are \"x\"",
-        "the route \"10.2.0.0\" with the prefix length \"\"",
-        "the route \"\" with the prefix length \"\"",
+        "the list CISCO_SPLIT_EXC, which does not say how long it is",
+        "a route that is no network",
+        "a route that is no network",
       ]
     );
   }
@@ -820,7 +816,7 @@ mod tests {
     }
     let itself = with("192.0.2.10", "192.0.2.10/32 10.20.0.0/16 fd00:20::/48");
     assert_eq!(itself.inclusions, nets("10.20.0.0/16 fd00:20::/48"));
-    assert_eq!(itself.left_out, ["the route 192.0.2.10/32, the gateway itself"]);
+    assert_eq!(itself.left_out, ["a route to the gateway itself"]);
     assert!(!itself.takes_gateway());
     let all = with("192.0.2.10", "");
     assert_eq!(all.into_tunnel().collect::<Vec<_>>(), nets("0.0.0.0/0 ::/0"));

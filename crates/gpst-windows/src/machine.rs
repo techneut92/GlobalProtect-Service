@@ -20,6 +20,10 @@
 //! One moment is left in which the next start would delete a route of somebody
 //! else: that one made it between our look at the routing table and our own call,
 //! and we were killed before we could take it out of the journal.
+//!
+//! The log and a `NotStarted` never name an address, a network or a domain of the
+//! tunnel, since the configuration of the gateway stays out of the log. Only the
+//! refusal of a run for tests does.
 
 #![deny(
   clippy::unwrap_used,
@@ -30,7 +34,7 @@
 )]
 
 use std::{
-  collections::BTreeSet,
+  collections::{BTreeMap, BTreeSet},
   io,
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
   path::Path,
@@ -46,10 +50,6 @@ use crate::{
   plan::Plan,
   route::{Route, Row, Table, Way},
 };
-
-/// The most lines that a list gets in the log. A gateway can name very many
-/// routes.
-const LINES: usize = 8;
 
 /// All calls that read or change the network of the machine. A fake takes their
 /// place in tests.
@@ -132,40 +132,44 @@ struct State {
 struct Tunnel {
   adapter: String,
   interface: u64,
-  /// The gateway and the exclusions.
-  outside: Vec<IpNet>,
+  gateway: Option<IpNet>,
+  exclusions: Vec<IpNet>,
   /// What we set on its adapter.
   addresses: Vec<IpAddr>,
   routes: Vec<Route>,
 }
 
-/// Logs each of `texts` behind `what`, as far as there is room.
+/// Logs `texts` behind `what`, one line for all that are the same: a gateway can
+/// name very many routes.
 fn log_each(level: Level, what: &str, texts: &[String]) {
-  for text in texts.iter().take(LINES) {
-    log!(target: "gpst", level, "{what}: {text}");
+  let mut times = BTreeMap::new();
+  for text in texts {
+    let count = times.entry(text).or_insert(0_usize);
+    *count = count.saturating_add(1);
   }
-  let more = texts.len().saturating_sub(LINES);
-  if more > 0 {
-    log!(target: "gpst", level, "{what}: {more} more");
-  }
-}
-
-fn text(route: &Route) -> String {
-  let Route { to, via, interface } = route;
-  if via.is_unspecified() {
-    format!("{to} on interface {interface}")
-  } else {
-    format!("{to} over {via} on interface {interface}")
+  for (text, count) in times {
+    log!(target: "gpst", level, "{what}: {text} ({count})");
   }
 }
 
-/// The routes to make for `networks` to stay outside the tunnel, and what to say
-/// of those that have no way there.
-fn missing(table: &Table, networks: impl IntoIterator<Item = IpNet>) -> (BTreeSet<Route>, Vec<String>) {
+fn places<'a>(routes: impl IntoIterator<Item = &'a Route>) -> Vec<String> {
+  let places = routes
+    .into_iter()
+    .map(|route| format!("a route on interface {}", route.interface));
+  places.collect()
+}
+
+fn family(v6: bool) -> &'static str {
+  if v6 { "IPv6" } else { "IPv4" }
+}
+
+/// The routes to make for `networks` to stay outside the tunnel, and `what` they
+/// are for each that has no way there.
+fn missing(table: &Table, what: &str, networks: impl IntoIterator<Item = IpNet>) -> (BTreeSet<Route>, Vec<String>) {
   let (mut routes, mut failed) = (BTreeSet::new(), Vec::new());
   for network in networks {
     match table.way(network) {
-      Way::None => failed.push(format!("{network} has no way outside the tunnel")),
+      Way::None => failed.push(format!("{what} has no way outside the tunnel")),
       Way::Here | Way::Over { present: true, .. } => {}
       Way::Over { route, present: false } => {
         routes.insert(route);
@@ -173,6 +177,14 @@ fn missing(table: &Table, networks: impl IntoIterator<Item = IpNet>) -> (BTreeSe
     }
   }
   (routes, failed)
+}
+
+/// Both, for the gateway and the exclusions.
+fn outside(table: &Table, gateway: Option<IpNet>, exclusions: &[IpNet]) -> [(BTreeSet<Route>, Vec<String>); 2] {
+  let (pin, no_pin) = missing(table, "the gateway", gateway);
+  let (mut others, no_way) = missing(table, "an exclusion", exclusions.iter().copied());
+  others.retain(|route| !pin.contains(route));
+  [(pin, no_pin), (others, no_way)]
 }
 
 impl<R: Reach> Machine<R> {
@@ -257,22 +269,18 @@ impl<R: Reach> Machine<R> {
       .map_err(|error| format!("the routing table: {error}"))?;
     // All ways come from the table as it is before the first change.
     let table = Table::new(rows, interface, state.journal.routes());
-    let (pin, no_pin) = missing(&table, plan.pinned());
-    let (mut exclusions, no_way) = missing(&table, plan.exclusions.iter().copied());
-    exclusions.retain(|route| !pin.contains(route));
-    if let Some(route) = pin.iter().chain(&exclusions).find(|route| !self.reach.allows(route)) {
-      return Err(format!("this run is not allowed to make the route {}", text(route)));
+    let [(pin, no_pin), (exclusions, no_way)] = outside(&table, plan.pinned(), &plan.exclusions);
+    let refused = pin.iter().chain(&exclusions).filter(|route| !self.reach.allows(route));
+    if let Some(first) = places(refused).first() {
+      return Err(format!("this run is not allowed to make {first}"));
     }
 
     let State { journal, tunnel } = &mut *state;
     let tunnel = tunnel.insert(Tunnel {
       adapter: adapter.to_owned(),
       interface,
-      outside: plan
-        .pinned()
-        .into_iter()
-        .chain(plan.exclusions.iter().copied())
-        .collect(),
+      gateway: plan.pinned(),
+      exclusions: plan.exclusions.clone(),
       addresses: Vec::new(),
       routes: Vec::new(),
     });
@@ -289,12 +297,11 @@ impl<R: Reach> Machine<R> {
       let default = if v6 { plan.default_v6 } else { plan.default_v4 };
       // The lowest there is, to go before the default route of any other adapter.
       let set = self.system.set_interface(interface, v6, plan.mtu, default.then_some(0));
-      let set = set
-        .map_err(|error| format!("the MTU for {address}: {error}"))
-        .and_then(|()| {
-          let added = self.system.add_address(interface, address);
-          added.map_err(|error| format!("the address {address}: {error}"))
-        });
+      let set = set.map_err(|error| format!("the MTU of {}: {error}", family(v6)));
+      let set = set.and_then(|()| {
+        let added = self.system.add_address(interface, address);
+        added.map_err(|error| format!("the address of {}: {error}", family(v6)))
+      });
       match set {
         Ok(()) => tunnel.addresses.push(address),
         // IPv4 is there: its address comes first.
@@ -322,9 +329,10 @@ impl<R: Reach> Machine<R> {
         // The system made it with the address, or the gateway named it twice.
         Ok(false) => {}
         Err(error) if to.prefix_len() == 0 && (to.addr().is_ipv4() || families == 1) => {
-          return Err(format!("the default route {to} into the tunnel: {error}"));
+          let family = family(to.addr().is_ipv6());
+          return Err(format!("the default route of {family} into the tunnel: {error}"));
         }
-        Err(error) => failed.push(format!("the route {to} into the tunnel: {error}")),
+        Err(error) => failed.push(format!("a route into the tunnel: {error}")),
       }
     }
 
@@ -338,11 +346,7 @@ impl<R: Reach> Machine<R> {
       );
     }
 
-    log_each(
-      Level::Info,
-      "Outside the tunnel",
-      &pin.iter().map(text).collect::<Vec<_>>(),
-    );
+    log_each(Level::Info, "The gateway stays outside the tunnel", &places(&pin));
     info!(
       target: "gpst",
       "The network of the tunnel is set: MTU {}, {} routes into it, {} exclusions",
@@ -372,14 +376,15 @@ impl<R: Reach> Machine<R> {
       }
     };
     let table = Table::new(rows, tunnel.interface, journal.routes());
-    let (mut new, mut failed) = missing(&table, tunnel.outside.iter().copied());
-    new.retain(|route| {
-      let allowed = self.reach.allows(route);
-      if !allowed {
-        failed.push(format!("this run is not allowed to make the route {}", text(route)));
-      }
-      allowed
-    });
+    let [(pin, no_pin), (exclusions, no_way)] = outside(&table, tunnel.gateway, &tunnel.exclusions);
+    let all = pin.into_iter().chain(exclusions);
+    let (new, refused): (BTreeSet<Route>, BTreeSet<Route>) = all.partition(|route| self.reach.allows(route));
+    let mut failed = [no_pin, no_way].concat();
+    failed.extend(
+      places(&refused)
+        .iter()
+        .map(|route| format!("this run is not allowed to make {route}")),
+    );
     failed.extend(self.make(journal, &new));
     // The old ones go last, so that there is a way at each moment. One without
     // another way stays: its network can come back.
@@ -391,11 +396,7 @@ impl<R: Reach> Machine<R> {
     let old: BTreeSet<Route> = old.copied().collect();
     failed.extend(self.unmake(journal, &old));
 
-    log_each(
-      Level::Info,
-      "A new way outside the tunnel",
-      &new.iter().map(text).collect::<Vec<_>>(),
-    );
+    log_each(Level::Info, "A new way outside the tunnel", &places(&new));
     log_each(Level::Error, "Failed to repair the way outside the tunnel", &failed);
     failed.is_empty()
   }
@@ -415,12 +416,12 @@ impl<R: Reach> Machine<R> {
     {
       for route in tunnel.routes.iter().rev() {
         if let Err(error) = self.system.delete_route(route) {
-          failed.push(format!("the route {}: {error}", text(route)));
+          failed.push(format!("a route into the tunnel: {error}"));
         }
       }
       for address in tunnel.addresses.iter().rev() {
         if let Err(error) = self.system.delete_address(tunnel.interface, *address) {
-          failed.push(format!("the address {address}: {error}"));
+          failed.push(format!("the address of {}: {error}", family(address.is_ipv6())));
         }
       }
     }
@@ -446,7 +447,7 @@ impl<R: Reach> Machine<R> {
         not_ours.insert(*route);
       }
       if let Err(error) = made {
-        failed.push(format!("the route {}: {error}", text(route)));
+        failed.push(format!("a route on interface {}: {error}", route.interface));
       }
     }
     failed.extend(forget(journal, &not_ours));
@@ -458,14 +459,17 @@ impl<R: Reach> Machine<R> {
     let (mut failed, mut gone) = (Vec::new(), BTreeSet::new());
     for route in routes {
       if !self.reach.allows(route) {
-        failed.push(format!("this run is not allowed to delete the route {}", text(route)));
+        failed.push(format!(
+          "this run is not allowed to delete a route on interface {}",
+          route.interface
+        ));
         continue;
       }
       match self.system.delete_route(route) {
         Ok(_) => {
           gone.insert(*route);
         }
-        Err(error) => failed.push(format!("the route {}: {error}", text(route))),
+        Err(error) => failed.push(format!("a route on interface {}: {error}", route.interface)),
       }
     }
     failed.extend(forget(journal, &gone));
@@ -487,6 +491,7 @@ fn forget(journal: &mut Journal, routes: &BTreeSet<Route>) -> Option<String> {
 )]
 mod tests {
   use std::{
+    cell::RefCell,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -496,6 +501,7 @@ mod tests {
     ScriptReason::{AttemptReconnect, Connect, Disconnect, PreInit, Reconnect},
     ScriptStatus::{Exited, NotStarted},
   };
+  use log::{LevelFilter, Log, Metadata, Record};
   use tempfile::TempDir;
 
   use super::*;
@@ -506,6 +512,34 @@ mod tests {
   const ADAPTER: &str = "test";
 
   type Env = Vec<(String, Option<String>)>;
+
+  fn text(route: &Route) -> String {
+    let Route { to, via, interface } = route;
+    if via.is_unspecified() {
+      format!("{to} on interface {interface}")
+    } else {
+      format!("{to} over {via} on interface {interface}")
+    }
+  }
+
+  thread_local! {
+    static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// Keeps the lines of each test apart.
+  struct Lines;
+
+  impl Log for Lines {
+    fn enabled(&self, _metadata: &Metadata) -> bool {
+      true
+    }
+
+    fn log(&self, record: &Record) {
+      LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+    }
+
+    fn flush(&self) {}
+  }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   enum Trouble {
@@ -1110,7 +1144,7 @@ mod tests {
     let machine = laptop.machine();
     let status = machine.run(Connect, &full());
     assert!(
-      matches!(&status, NotStarted(why) if why.contains("192.0.2.10/32 has no way")),
+      matches!(&status, NotStarted(why) if why.contains("the gateway has no way")),
       "{status:?}"
     );
     assert_eq!(laptop.calls(), [""; 0]);
@@ -1199,6 +1233,48 @@ mod tests {
     assert_eq!(machine.run(Connect, &full()), DONE);
     assert_eq!(machine.run(Disconnect, &full()), DONE);
     assert!(laptop.is_clean());
+  }
+
+  #[test]
+  fn the_configuration_of_the_gateway_stays_out_of_the_log() {
+    log::set_logger(&Lines).unwrap();
+    log::set_max_level(LevelFilter::Trace);
+    let mut refused = env(&[
+      ("INTERNAL_IP4_ADDRESS", "10.0.0.x"),
+      ("INTERNAL_IP4_DNS", "10.0.0.53 10.0.0.y"),
+      ("CISCO_DEF_DOMAIN", "example.com -.example.com"),
+      ("CISCO_SPLIT_EXC", "2"),
+      ("CISCO_SPLIT_EXC_0_ADDR", "127.0.0.0"),
+      ("CISCO_SPLIT_EXC_0_MASKLEN", "8"),
+      ("CISCO_SPLIT_EXC_1_ADDR", "10.20.5.0"),
+      ("CISCO_SPLIT_EXC_1_MASKLEN", "z"),
+    ]);
+    let mut said = vec![format!("{:?}", Laptop::new(home()).machine().run(PreInit, &refused))];
+    refused.retain(|(name, _)| name != "INTERNAL_IP4_ADDRESS");
+    refused.push(("INTERNAL_IP4_ADDRESS".into(), Some("10.0.0.2".into())));
+    for env in [refused, split(), full()] {
+      for number in 0..20 {
+        let laptop = Laptop::new(home());
+        let machine = laptop.machine();
+        laptop.trouble(Some((number, Trouble::Fails)));
+        for reason in [Connect, AttemptReconnect, Disconnect] {
+          said.push(format!("{:?}", machine.run(reason, &env)));
+          laptop.moves(if reason == Connect { away() } else { Vec::new() }, true);
+        }
+        machine.run(Connect, &env);
+      }
+    }
+    said.extend(LINES.take());
+    assert!(said.iter().any(|line| line.contains("DNS servers")));
+    assert!(
+      said
+        .iter()
+        .any(|line| line.ends_with("a DNS server that is no address (1)"))
+    );
+    for line in said {
+      let secret = ["10.", "127.", "192.", "fd00", "fe80", "example"];
+      assert!(!secret.iter().any(|secret| line.contains(secret)), "{line}");
+    }
   }
 
   #[test]
