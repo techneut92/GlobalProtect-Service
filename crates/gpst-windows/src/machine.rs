@@ -270,6 +270,12 @@ fn outside(table: &Table, gateway: Option<IpNet>, exclusions: &[IpNet]) -> [(BTr
   [(pin, no_pin), (others, no_way)]
 }
 
+/// The length of the longest prefix of `networks` that `address` is in.
+fn longest(networks: &[IpNet], address: &IpAddr) -> Option<u8> {
+  let around = networks.iter().filter(|network| network.contains(address));
+  around.map(IpNet::prefix_len).max()
+}
+
 /// Deletes each rule for names that there can be: they are ours, whatever the
 /// journal says. Returns whether there was one, and what failed.
 fn delete_rules(system: &dyn System) -> (bool, Vec<String>) {
@@ -439,6 +445,7 @@ impl<R: Reach> Machine<R> {
     failed.extend(self.make(journal, &exclusions).1);
 
     let families = plan.addresses.len();
+    let mut inside = Vec::new();
     for to in plan.into_tunnel() {
       let via = if to.addr().is_ipv4() {
         Ipv4Addr::UNSPECIFIED.into()
@@ -447,15 +454,32 @@ impl<R: Reach> Machine<R> {
       };
       let route = Route { to, via, interface };
       match self.system.add_route(&route) {
-        Ok(true) => tunnel.routes.push(route),
-        // The system made it with the address, or the gateway named it twice.
-        Ok(false) => {}
+        Ok(new) => {
+          inside.push(to);
+          // Or the system made it with the address, or the gateway named it twice.
+          if new {
+            tunnel.routes.push(route);
+          }
+        }
         Err(error) if to.prefix_len() == 0 && (to.addr().is_ipv4() || families == 1) => {
           let family = family(to.addr().is_ipv6());
           return Err(format!("the default route of {family} into the tunnel: {error}"));
         }
         Err(error) => failed.push(format!("a route into the tunnel: {error}")),
       }
+    }
+
+    // The names would go to whoever has the address of such a server outside the
+    // tunnel.
+    let servers = plan.servers.len();
+    plan
+      .servers
+      .retain(|server| longest(&inside, server) > longest(&plan.exclusions, server));
+    let lost = servers.saturating_sub(plan.servers.len());
+    if lost > 0 {
+      failed.push(format!(
+        "{lost} DNS servers have no way into the tunnel, and get no names"
+      ));
     }
 
     // As the last, when the servers can be reached. `undo` begins with them.
@@ -1360,6 +1384,43 @@ mod tests {
       !LINES.take().iter().any(|line| line.contains("policy")),
       "it changes nothing"
     );
+  }
+
+  /// A laptop on which the change of `Connect` that begins with `what` failed, and
+  /// what the log says of it.
+  fn failing(env: &Env, what: &str) -> (Laptop, Machine<WholeMachine>, Vec<String>) {
+    let laptop = Laptop::new(home());
+    assert_eq!(laptop.machine().run(Connect, env), DONE);
+    let number = laptop.calls().iter().position(|call| call.starts_with(what)).unwrap();
+    let laptop = Laptop::new(home());
+    let machine = laptop.machine();
+    laptop.trouble(Some((number, Trouble::Fails)));
+    LINES.take();
+    assert_eq!(machine.run(Connect, env), Exited(1), "{what}");
+    laptop.trouble(None);
+    (laptop, machine, LINES.take())
+  }
+
+  #[test]
+  fn a_dns_server_without_a_way_into_the_tunnel_gets_no_names() {
+    for (env, servers, left) in [
+      (split_names(), "10.9.0.53", None),
+      (split_names(), "10.9.0.53 10.20.0.53", Some("10.20.0.53")),
+      // In the exclusion, which goes before the wider network.
+      (split_names(), "10.20.5.53", None),
+      // Another route leads there.
+      (split_names(), "10.20.0.53", Some("10.20.0.53")),
+      (full_names(), "10.0.0.53", Some("10.0.0.53")),
+    ] {
+      let env = changed(env, &[("INTERNAL_IP4_DNS", servers)]);
+      let route = format!("+ {}/32", servers.split(' ').next().unwrap());
+      let (laptop, machine, _) = failing(&env, &route);
+      let known = laptop.fake.net().known.clone();
+      let got: Vec<&str> = known.iter().map(|rule| rule.servers.as_str()).collect();
+      assert_eq!(got, left.into_iter().collect::<Vec<_>>(), "{servers}");
+      assert_eq!(machine.run(Disconnect, &env), DONE);
+      assert!(laptop.is_clean());
+    }
   }
 
   /// Rules of another program, one of them for a name that ours are for too.

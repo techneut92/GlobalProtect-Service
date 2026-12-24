@@ -1411,8 +1411,9 @@ on openconnect is refused, and nothing goes past the proxy:
   to the gateway outside the tunnel, and tells whether that route is there. A
   route that another program made does not count as an address of this machine.
   `dns.rs` gives the values of the DNS settings and of the rules for names. Each
-  DNS server gets a route into the tunnel. One of a family that the tunnel does
-  not have is left out, and so is an address as a domain.
+  DNS server gets a route into the tunnel, and no names without a way there. One of
+  a family that the tunnel does not have is left out, and so is an address as a
+  domain.
   `machine.rs` sets the address, the MTU and the routes with IP Helper (`net.rs`),
   then the DNS settings (`net/dns.rs`), and takes them back. The rules for names
   lie in volatile keys of the registry with fixed names, so that a restart, the
