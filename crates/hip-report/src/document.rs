@@ -246,9 +246,10 @@ fn firewalls(facts: &Facts) -> Option<Vec<Firewall<'_>>> {
   let own = own.first();
   if own.is_some() || facts.profiles.is_some() {
     // Another firewall can take its place, and the profiles do not tell that.
+    // A list without any firewall is not the whole list.
     let in_charge = match own {
       Some(own) => own.on,
-      None => (facts.firewalls.is_some() && all.iter().all(|other| other.on == Some(false))).then_some(true),
+      None => (!all.is_empty() && all.iter().all(|other| other.on == Some(false))).then_some(true),
     };
     let profiles = facts.profiles.as_deref().and_then(every);
     all.push(Firewall {

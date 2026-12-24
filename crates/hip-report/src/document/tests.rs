@@ -65,7 +65,7 @@ fn facts() -> Facts {
     ]),
     products: Some(vec![product("Microsoft Defender Antivirus", Some(true))]),
     defender: Some(defender()),
-    firewalls: Some(Vec::new()),
+    firewalls: Some(vec![product(WINDOWS_FIREWALL, Some(true))]),
     profiles: Some(vec![Some(true); 3]),
     volumes: Some(vec![volume("C:\\", Some(Encryption::Full), Some(true))]),
     update_agent_version: text("1300.1.2.3"),
@@ -272,7 +272,6 @@ fn a_full_scan_that_never_was_differs_from_one_that_is_not_known() {
 
 #[test]
 fn the_firewall_is_on_when_each_profile_is() {
-  const WINDOWS: &str = "Windows Firewall";
   let (on, off) = (Some(true), Some(false));
   for (profiles, expected) in [
     (vec![on, on, on], Some("yes")),
@@ -282,11 +281,11 @@ fn the_firewall_is_on_when_each_profile_is() {
     (vec![], None),
   ] {
     let facts = Facts {
-      firewalls: Some(Vec::new()),
+      firewalls: Some(vec![product(WINDOWS_FIREWALL, on)]),
       profiles: Some(profiles),
       ..Facts::default()
     };
-    assert_eq!(state_of_firewalls(&facts), said(&[(WINDOWS, expected)]));
+    assert_eq!(state_of_firewalls(&facts), said(&[(WINDOWS_FIREWALL, expected)]));
   }
 }
 
@@ -306,12 +305,15 @@ fn beside_another_firewall_that_of_windows_is_not_said_to_be_on() {
   ] {
     assert_eq!(state_of_firewalls(&facts), said(&expected));
   }
-  // Nobody can tell whether there is another.
-  let facts = Facts {
-    firewalls: None,
-    ..both(None, true)
-  };
-  assert_eq!(state_of_firewalls(&facts), said(&[(WINDOWS, None)]));
+  // Nobody can tell whether there is another. A list that is empty does not
+  // have that of Windows either, so it is not the whole.
+  for firewalls in [None, Some(Vec::new())] {
+    let facts = Facts {
+      firewalls,
+      ..both(None, true)
+    };
+    assert_eq!(state_of_firewalls(&facts), said(&[(WINDOWS, None)]));
+  }
 }
 
 #[test]

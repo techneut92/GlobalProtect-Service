@@ -181,6 +181,10 @@ fn security_center(kind: WSC_SECURITY_PROVIDER) -> Result<Vec<Product>, Failure>
       },
     });
   }
+  // That of Windows itself is always there.
+  if products.is_empty() {
+    return Err("it lists none".into());
+  }
   Ok(products)
 }
 
