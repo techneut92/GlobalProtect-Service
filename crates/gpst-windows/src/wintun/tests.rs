@@ -285,6 +285,9 @@ fn each_name_keeps_its_guid() {
   assert_eq!(shown(&guid(TEST)), "98a12e8c-def0-8d79-911cb28d71a0895a");
 }
 
+/// A device that every system has.
+const ROOT: &str = r"HTREE\ROOT\0";
+
 /// The name and the GUID of an interface that every system has.
 #[expect(unsafe_code, reason = "asks the system")]
 fn loopback() -> (String, GUID) {
@@ -309,7 +312,7 @@ fn the_name_of_another_adapter_is_left_alone() {
   let (name, _) = loopback();
   assert_eq!(find(&name), None, "it is not ours");
   let start = Instant::now();
-  let refused = wait_for_place(&name, &guid(&name), LONG).unwrap_err();
+  let refused = wait_for_place(&name, &guid(&name), ROOT, LONG).unwrap_err();
   assert!(start.elapsed() < LONG, "it does not go by itself");
   assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
   assert!(refused.to_string().contains(&name), "{refused}");
@@ -319,20 +322,41 @@ fn the_name_of_another_adapter_is_left_alone() {
 fn an_adapter_of_ours_that_stays_is_not_taken_from_its_process() {
   // Loopback stands for it.
   let (name, guid) = loopback();
-  assert!(known(&guid).is_some_and(|(_, present)| present));
+  assert!(known(&guid).is_some());
   let start = Instant::now();
-  let error = wait_for_place(&name, &guid, SHORT).unwrap_err();
+  let error = wait_for_place(&name, &guid, ROOT, SHORT).unwrap_err();
   assert!(start.elapsed() >= SHORT);
   assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
   // Also when somebody gave it another name.
-  let error = wait_for_place("no such adapter", &guid, SHORT).unwrap_err();
+  let error = wait_for_place("no such adapter", &guid, ROOT, SHORT).unwrap_err();
   assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
 }
 
 #[test]
 fn a_name_that_nobody_has_can_be_made() {
   let start = Instant::now();
-  wait_for_place("no such adapter", &guid("no such adapter"), LONG).unwrap();
+  let guid = guid("no such adapter");
+  wait_for_place("no such adapter", &guid, &device(&guid), LONG).unwrap();
   assert!(start.elapsed() < LONG);
   assert_eq!(find("no such adapter"), None);
+}
+
+/// As after a kill of the process that made it.
+#[test]
+fn an_adapter_of_ours_whose_device_is_gone_can_be_made_again() {
+  // Loopback stands for the interface, which is up here and down then.
+  let (name, interface) = loopback();
+  let gone = device(&guid("no such adapter"));
+  assert!(is_there(ROOT) && !is_there(&gone));
+  let start = Instant::now();
+  wait_for_place(&name, &interface, &gone, LONG).unwrap();
+  assert!(start.elapsed() < LONG);
+}
+
+#[test]
+fn the_device_has_the_guid_as_windows_writes_it() {
+  assert_eq!(
+    device(&guid(TEST)),
+    r"SWD\Wintun\{98A12E8C-DEF0-8D79-911C-B28D71A0895A}"
+  );
 }

@@ -26,7 +26,7 @@ use std::{
   ffi::{CStr, OsStr, c_void},
   fs::{File, OpenOptions},
   io::{self, Read as _},
-  mem::{transmute_copy, zeroed},
+  mem::transmute_copy,
   os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, io::AsRawHandle as _},
   path::Path,
   ptr::null_mut,
@@ -41,13 +41,14 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 use windows_sys::{
   Win32::{
+    Devices::DeviceAndDriverInstallation::{CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_NO_SUCH_DEVNODE},
     Foundation::{
       ERROR_BUFFER_OVERFLOW, ERROR_HANDLE_EOF, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, FARPROC, GetLastError, HANDLE,
       HMODULE, INVALID_HANDLE_VALUE, NO_ERROR, WIN32_ERROR,
     },
     NetworkManagement::{
-      IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid, GetIfEntry2, MIB_IF_ROW2},
-      Ndis::{IfOperStatusNotPresent, NET_LUID_LH},
+      IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid},
+      Ndis::NET_LUID_LH,
     },
     Storage::FileSystem::{FILE_SHARE_READ, GetFinalPathNameByHandleW, VOLUME_NAME_DOS},
     System::{
@@ -225,25 +226,45 @@ fn guid(name: &str) -> GUID {
 }
 
 /// The LUID of our adapter `name`, whichever process has it. Another one with
-/// that name is not found.
+/// that name is not found, and neither is ours when it is gone.
 pub fn find(name: &str) -> Option<u64> {
-  known(&guid(name)).filter(|(_, present)| *present).map(|(luid, _)| luid)
+  let guid = guid(name);
+  known(&guid).filter(|_| is_there(&device(&guid)))
 }
 
-/// The LUID of the interface with `guid`, and whether it is there: Windows still
-/// knows some that are gone.
+/// The LUID of the interface with `guid`. Windows still knows some that are gone.
 #[expect(unsafe_code, reason = "asks the system")]
-fn known(guid: &GUID) -> Option<(u64, bool)> {
-  // SAFETY: a row of numbers, for which zeros are valid, and which the calls
-  // fill. Each member of the LUID is made of the same bytes.
+fn known(guid: &GUID) -> Option<u64> {
+  let mut luid = NET_LUID_LH::default();
+  // SAFETY: two numbers, and each member of the answer is made of the same bytes.
   unsafe {
-    let mut row: MIB_IF_ROW2 = zeroed();
-    if ConvertInterfaceGuidToLuid(guid, &raw mut row.InterfaceLuid) != NO_ERROR {
-      return None;
-    }
-    let present = GetIfEntry2(&raw mut row) == NO_ERROR && row.OperStatus != IfOperStatusNotPresent;
-    Some((row.InterfaceLuid.Value, present))
+    let found = ConvertInterfaceGuidToLuid(guid, &raw mut luid) == NO_ERROR;
+    found.then_some(luid.Value)
   }
+}
+
+/// The device that Wintun makes for the adapter with `guid`.
+fn device(guid: &GUID) -> String {
+  let GUID {
+    data1,
+    data2,
+    data3,
+    data4,
+  } = guid;
+  let [a, b, c, d, e, f, g, h] = data4;
+  format!(
+    r"SWD\Wintun\{{{data1:08X}-{data2:04X}-{data3:04X}-{a:02X}{b:02X}-{c:02X}{d:02X}{e:02X}{f:02X}{g:02X}{h:02X}}}"
+  )
+}
+
+/// Whether Windows has `device` now. Its interface does not tell: after a kill of
+/// the process it stays as one that is down, just like one that is disabled.
+#[expect(unsafe_code, reason = "asks the system")]
+fn is_there(device: &str) -> bool {
+  let mut node = 0;
+  // SAFETY: a text that ends with a zero, and a number for the answer.
+  let found = unsafe { CM_Locate_DevNodeW(&raw mut node, wide(device).as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+  found != CR_NO_SUCH_DEVNODE
 }
 
 /// The LUID of the interface that has `name`, also of one that is gone.
@@ -263,16 +284,16 @@ fn holder(name: &str) -> Option<u64> {
 /// Wintun takes the name away from an adapter that has it, so when that is not
 /// ours nothing is made. Ours goes a moment after the process that made it, and
 /// is waited for until `limit`. When it stays, a process still uses it.
-fn wait_for_place(name: &str, guid: &GUID, limit: Duration) -> io::Result<()> {
+fn wait_for_place(name: &str, guid: &GUID, device: &str, limit: Duration) -> io::Result<()> {
   let start = Instant::now();
   loop {
     let ours = known(guid);
-    let other = holder(name).filter(|holder| ours.is_none_or(|(luid, _)| luid != *holder));
+    let other = holder(name).filter(|holder| ours != Some(*holder));
     if other.is_some() {
       let text = format!("Another adapter has the name {name}");
       return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
     }
-    if !ours.is_some_and(|(_, present)| present) {
+    if ours.is_none() || !is_there(device) {
       return Ok(());
     }
     if start.elapsed() >= limit {
@@ -454,7 +475,7 @@ impl Device {
   pub fn create(name: &str) -> io::Result<Device> {
     let wintun = Wintun::get()?;
     let guid = guid(name);
-    wait_for_place(name, &guid, LEAVES)?;
+    wait_for_place(name, &guid, &device(&guid), LEAVES)?;
     let start = Instant::now();
     let device = Device::over(Adapter::create(wintun, name, &guid)?)?;
     info!(target: "gpst", "The adapter {name} was made in {} ms", start.elapsed().as_millis());

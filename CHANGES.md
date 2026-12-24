@@ -1418,6 +1418,8 @@ on openconnect is refused, and nothing goes past the proxy:
   and drivers of other programs that use Wintun.
   An adapter that is disabled or removed ends the tunnel, and its session stays
   open: the DLL would close a handle that the driver has closed.
+  After a kill of the process Windows keeps the interface but not its device, so
+  the next adapter is made when the device is gone.
   `apps/gpservice/tests/shipped_features.rs` looks for test features in the
   builds for Linux and for Windows, on either system.
 - The crates that need Unix (`uzers`, `zbus`, `zbus_polkit`, `openconnect`) are
