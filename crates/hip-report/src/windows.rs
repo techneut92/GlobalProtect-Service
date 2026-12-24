@@ -1,6 +1,7 @@
 //! The report of this Windows machine, read from Windows itself.
 
 mod read;
+mod updates;
 
 use std::{
   collections::{BTreeSet, HashMap},
@@ -16,6 +17,7 @@ use std::{
 use clap::{Args, Parser};
 use log::warn;
 
+pub use self::updates::search as search_updates;
 use crate::document::{Facts, document};
 
 /// How long a source gets. They are asked side by side, and one report waits
@@ -66,6 +68,8 @@ pub fn report_for(options: &[String]) -> anyhow::Result<String> {
 
 /// The report about this machine. It takes a moment, or some of the 60 s when
 /// Windows does not answer.
+///
+/// Which updates are missing is in it after [`search_updates`] alone.
 pub fn report(args: &HipArgs) -> anyhow::Result<String> {
   static ONE: Mutex<()> = Mutex::new(());
   let _one = lock(&ONE);
@@ -88,6 +92,7 @@ fn facts(args: &HipArgs) -> Facts {
     .as_deref()
     .and_then(|cookie| serde_urlencoded::from_str(cookie).ok())
     .unwrap_or_default();
+  let updates = updates::latest();
   let system = system.answer(until);
   let name = system.as_ref().and_then(|system| system.caption.as_deref());
   Facts {
@@ -109,10 +114,9 @@ fn facts(args: &HipArgs) -> Facts {
     firewalls: firewalls.answer(until),
     profiles: profiles.answer(until),
     volumes: volumes.answer(until),
-    // To look for missing updates takes minutes, and nobody does so yet.
-    update_agent_version: None,
-    automatic_updates: None,
-    missing_updates: None,
+    update_agent_version: updates.as_ref().and_then(|updates| updates.agent_version.clone()),
+    automatic_updates: updates.as_ref().and_then(|updates| updates.automatic),
+    missing_updates: updates.map(|updates| updates.missing),
   }
 }
 

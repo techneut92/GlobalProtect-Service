@@ -11,4 +11,4 @@ mod windows;
 #[cfg(unix)]
 pub use report::{HipArgs, report};
 #[cfg(windows)]
-pub use windows::{HipArgs, report, report_for};
+pub use windows::{HipArgs, report, report_for, search_updates};
