@@ -5,6 +5,7 @@
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
 use gpst_core::core::{ScriptReason, ScriptStatus};
+use gpst_windows::machine::{Machine, Reach};
 use log::warn;
 use tokio::{task::spawn_blocking, time::timeout};
 
@@ -32,6 +33,12 @@ pub trait Setup: Send + Sync {
   /// It must not panic. A release build ends the process there, without a
   /// `Disconnect`: what stays behind then is for the next start to clean up.
   fn run(&self, reason: ScriptReason, env: &Env) -> ScriptStatus;
+}
+
+impl<R: Reach> Setup for Machine<R> {
+  fn run(&self, reason: ScriptReason, env: &Env) -> ScriptStatus {
+    Machine::run(self, reason, env)
+  }
 }
 
 /// Runs `setup` until it is done.
@@ -89,6 +96,7 @@ pub mod tests {
   };
 
   use gp_testgw::{Gateway, certs::HOST};
+  use gpst_windows::machine::TestNetwork;
   use rustls::pki_types::CertificateDer;
   use tunnel_types::ConnectEnd;
 
@@ -137,6 +145,24 @@ pub mod tests {
   }
 
   /// In a debug build; a release build ends there.
+  #[test]
+  fn the_network_of_the_machine_is_a_setup() {
+    let folder = tempfile::tempdir().unwrap();
+    let machine = Machine::start(folder.path(), TestNetwork { cards: Vec::new() }).unwrap();
+    let env = [
+      ("VPNGATEWAY", "127.0.0.1"),
+      ("INTERNAL_IP4_ADDRESS", "198.18.0.2"),
+      ("INTERNAL_IP4_MTU", "1400"),
+    ];
+    let env = env.map(|(name, value)| (name.to_owned(), Some(value.to_owned())));
+    // Without a route the gateway asks for all traffic.
+    let status = run_one(&(Arc::new(machine) as _), env.to_vec(), SLOW);
+    assert!(
+      matches!(&status, ScriptStatus::NotStarted(why) if why.contains("the default route of IPv4")),
+      "{status:?}"
+    );
+  }
+
   #[test]
   fn a_run_that_panics_counts_as_not_started() {
     let setup = setup(|_, _| panic!("a test"));
