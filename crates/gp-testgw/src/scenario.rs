@@ -365,6 +365,10 @@ pub struct Setup {
   /// in [`Connection::tunnel_bytes`](crate::records::Connection), for golden
   /// vectors.
   pub capture_tunnel: bool,
+  /// Keep only the last arrivals and the last departures in the records, at
+  /// least this many of each and at most twice as many; `None` for all. For a
+  /// gateway that runs for hours.
+  pub packets_kept: Option<usize>,
 }
 
 impl Default for Setup {
@@ -379,6 +383,7 @@ impl Default for Setup {
       certificate: CertKind::Valid,
       second_listener: false,
       capture_tunnel: false,
+      packets_kept: None,
     }
   }
 }

@@ -279,6 +279,9 @@ impl GatewayModel {
       Input::Tick => {}
     }
     self.on_time();
+    if let Some(kept) = self.setup.packets_kept {
+      self.records.keep_last(kept);
+    }
   }
 
   pub fn poll_output(&mut self) -> Option<Output> {

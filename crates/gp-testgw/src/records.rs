@@ -162,6 +162,10 @@ pub struct Records {
   pub configs: Vec<ConfigRecord>,
   pub arrivals: Vec<Arrival>,
   pub departures: Vec<Departure>,
+  /// How many of the oldest arrivals and departures are no longer there, with
+  /// [`Setup::packets_kept`](crate::scenario::Setup).
+  pub forgotten_arrivals: usize,
+  pub forgotten_departures: usize,
   pub control_requests: Vec<ControlRequest>,
   pub esp: EspDrops,
   /// When the gateway first answered a probe.
@@ -170,7 +174,22 @@ pub struct Records {
   pub violations: Vec<String>,
 }
 
+/// Leaves the last `kept` of `packets` once there are more than twice as many,
+/// as each time moves the rest, and tells how many went.
+fn drop_oldest<T>(packets: &mut Vec<T>, kept: usize) -> usize {
+  if packets.len() <= kept.saturating_mul(2) {
+    return 0;
+  }
+  packets.drain(..packets.len() - kept).len()
+}
+
 impl Records {
+  /// Forgets all but the last `kept` packets each way.
+  pub(crate) fn keep_last(&mut self, kept: usize) {
+    self.forgotten_arrivals += drop_oldest(&mut self.arrivals, kept);
+    self.forgotten_departures += drop_oldest(&mut self.departures, kept);
+  }
+
   /// The requests of connection `conn`, in order.
   pub fn requests_on(&self, conn: usize) -> Vec<RequestKind> {
     self

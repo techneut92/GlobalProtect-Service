@@ -836,3 +836,22 @@ fn the_client_closing_is_recorded_once() {
   assert_eq!(model.records().connections[0].closed_by_client, Some(SECOND));
   assert!(bytes(&mut model, SECOND * 3, 0, &post(HIP_CHECK)).is_empty());
 }
+
+#[test]
+fn a_bound_keeps_the_last_packets_and_counts_the_others() {
+  for (kept, left) in [(None, 25), (Some(10), 14), (Some(0), 0)] {
+    let mut model = configured(Setup {
+      packets_kept: kept,
+      ..Setup::default()
+    });
+    for seq in 1..=25 {
+      assert!(answered(&mut model, SECOND, &echo(seq, PEER_HOST)));
+    }
+    let records = model.records();
+    assert_eq!((records.arrivals.len(), records.departures.len()), (left, left));
+    let forgotten = (records.forgotten_arrivals, records.forgotten_departures);
+    assert_eq!(forgotten, (25 - left, 25 - left), "{kept:?}");
+    let last = records.arrivals.last().map(|arrival| arrival.echo);
+    assert_eq!(last, (left > 0).then_some(Some((7, 25))));
+  }
+}
