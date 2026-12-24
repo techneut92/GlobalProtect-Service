@@ -21,20 +21,22 @@ pub const RULE_OPTIONS: u32 = 8;
 /// More names do not work in one rule. Windows does not document it; Tailscale
 /// found it.
 const NAMES_IN_A_RULE: usize = 50;
-/// A bound on what a gateway can have us write.
-const RULES: usize = 8;
+/// A bound on what a gateway can have us write. Never less than in an earlier
+/// version, or the rules of that one stay behind.
+const RULES: usize = 16;
 
 /// A rule: a key of the registry with these values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
   pub key: String,
-  /// `Name`: domains with a dot in front, or a dot alone for every name.
+  /// `Name`: a domain with a dot in front for all names that end in it, one
+  /// without for that name alone, or a dot alone for every name.
   pub names: Vec<String>,
   /// `GenericDNSServers`, separated by semicolons.
   pub servers: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Dns {
   /// The servers of the adapter for each family, separated by commas. Empty
   /// where only some names go into the tunnel: Windows could ask them any name.
@@ -43,14 +45,22 @@ pub struct Dns {
   /// The search list of the adapter, separated by commas.
   pub search: String,
   pub rules: Vec<Rule>,
-  /// How many domains no rule had room for, for the log.
+  /// How many names no rule had room for, for the log.
   pub left_out: usize,
 }
 
-/// The keys of all rules that we can have made. A rule outlives a crash and a
-/// restart, so these are fixed, and what is under them is ours to delete.
+/// The keys of all rules that we can have made. A rule outlives the process, so
+/// these are fixed, and what is under them is ours to delete.
 pub fn rule_keys() -> impl Iterator<Item = String> {
-  (0..RULES).map(|index| format!("{{F2F10E2E-10AE-499C-B76C-5E4D585DDD8{index}}}"))
+  (0..RULES).map(|index| format!("{{F2F10E2E-10AE-499C-B76C-5E4D585DDD8{index:X}}}"))
+}
+
+/// What a rule has for `domain`. Microsoft says of the one with a dot in front
+/// that it holds for each name that ends in it, and not whether the domain itself
+/// is one. Without any dot a name stands for a host in every domain.
+fn names(domain: &str) -> impl Iterator<Item = String> {
+  let itself = domain.contains('.').then(|| domain.to_owned());
+  [format!(".{domain}")].into_iter().chain(itself)
 }
 
 fn joined<'a>(servers: impl Iterator<Item = &'a IpAddr>, separator: &str) -> String {
@@ -63,12 +73,13 @@ impl Dns {
     if plan.servers.is_empty() {
       return None;
     }
+    // Each name once, as two rules for the same one can cancel each other.
     let names: BTreeSet<String> = match &plan.scope {
       None => BTreeSet::from([".".to_owned()]),
       Some(scope) => scope
         .iter()
         .chain(&plan.search)
-        .map(|name| format!(".{name}"))
+        .flat_map(|domain| names(domain))
         .collect(),
     };
     let names: Vec<String> = names.into_iter().collect();
@@ -94,6 +105,20 @@ impl Dns {
       left_out: names.len().saturating_sub(NAMES_IN_A_RULE * RULES),
     })
   }
+
+  /// What is left where Windows ignores our rules. Of a choice of domains that is
+  /// nothing: the search list would only make names that no server outside the
+  /// tunnel knows.
+  pub fn without_rules(self) -> Dns {
+    if self.servers_v4.is_empty() && self.servers_v6.is_empty() {
+      return Dns::default();
+    }
+    Dns {
+      rules: Vec::new(),
+      left_out: 0,
+      ..self
+    }
+  }
 }
 
 #[cfg(test)]
@@ -107,6 +132,7 @@ mod tests {
       ("VPNGATEWAY", "192.0.2.10"),
       ("INTERNAL_IP4_MTU", "1400"),
       ("INTERNAL_IP4_ADDRESS", "10.0.0.2"),
+      ("INTERNAL_IP6_ADDRESS", "fd00::2"),
       ("INTERNAL_IP4_DNS", servers),
       ("CISCO_DEF_DOMAIN", search),
       ("GP_DNS_DOMAINS", scope.unwrap_or_default()),
@@ -154,7 +180,9 @@ mod tests {
         search: "example.com".into(),
         rules: vec![Rule {
           key: "{F2F10E2E-10AE-499C-B76C-5E4D585DDD80}".into(),
-          names: vec![".a.example".into(), ".example.com".into()],
+          names: [".a.example", ".example.com", "a.example", "example.com"]
+            .map(String::from)
+            .into(),
           servers: "10.0.0.53;fd00::53".into(),
         }],
         left_out: 0,
@@ -168,7 +196,25 @@ mod tests {
     assert_eq!((none.servers_v4.as_str(), none.rules.len()), ("", 0));
     let gateway = dns("10.0.0.53", "example.com .", Some("~.")).unwrap();
     assert_eq!(gateway.rules.len(), 1);
-    assert_eq!(gateway.rules[0].names, [".example.com"]);
+    assert_eq!(gateway.rules[0].names, [".example.com", "example.com"]);
+  }
+
+  #[test]
+  fn a_domain_without_a_dot_never_stands_for_a_host() {
+    let one = dns("10.0.0.53", "", Some("corp")).unwrap();
+    assert_eq!(one.rules[0].names, [".corp"]);
+  }
+
+  #[test]
+  fn without_rules_only_a_tunnel_for_every_name_keeps_its_servers() {
+    let all = dns("10.0.0.53 fd00::53", "example.com", None).unwrap();
+    let expected = Dns {
+      rules: Vec::new(),
+      ..all.clone()
+    };
+    assert_eq!(all.without_rules(), expected);
+    let some = dns("10.0.0.53 fd00::53", "example.com", Some("a.example")).unwrap();
+    assert_eq!(some.without_rules(), Dns::default());
   }
 
   #[test]
@@ -179,12 +225,13 @@ mod tests {
       let sizes: Vec<usize> = dns.rules.iter().map(|rule| rule.names.len()).collect();
       (sizes, dns.left_out, dns.rules)
     };
-    assert_eq!(many(50).0, [50]);
-    let (sizes, left_out, rules) = many(51);
-    assert_eq!((sizes, left_out), (vec![50, 1], 0));
+    // Two names for each.
+    assert_eq!(many(25).0, [50]);
+    let (sizes, left_out, rules) = many(26);
+    assert_eq!((sizes, left_out), (vec![50, 2], 0));
     assert_ne!(rules[0].key, rules[1].key);
     let (sizes, left_out, rules) = many(403);
-    assert_eq!((sizes, left_out), (vec![50; 8], 3));
+    assert_eq!((sizes, left_out), (vec![50; 16], 6));
     let keys: Vec<String> = rules.into_iter().map(|rule| rule.key).collect();
     assert_eq!(keys, rule_keys().collect::<Vec<_>>(), "all are found again");
   }

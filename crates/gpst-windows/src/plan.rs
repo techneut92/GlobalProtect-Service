@@ -26,12 +26,13 @@ pub struct Plan {
   pub addresses: Vec<IpAddr>,
   /// The networks that keep the way they have now, to set before the inclusions.
   pub exclusions: Vec<IpNet>,
-  /// The networks that go into the tunnel, without the default routes.
+  /// The networks that go into the tunnel, without the default routes. The DNS
+  /// servers are among them, each with a route of its own.
   pub inclusions: Vec<IpNet>,
   pub default_v4: bool,
   pub default_v6: bool,
-  /// The DNS servers of both families, in the gateway's order. Without any, the
-  /// DNS of the machine stays as it is.
+  /// The DNS servers that the tunnel carries, in the gateway's order. Without
+  /// any, the DNS of the machine stays as it is.
   pub servers: Vec<IpAddr>,
   /// The gateway's own domains, the search list.
   pub search: Vec<String>,
@@ -87,7 +88,8 @@ fn ipv6_address(text: &str) -> Option<Ipv6Net> {
 }
 
 /// `text` as a domain in lower case, without a dot at either end. An empty one
-/// is refused, as a rule for it would hold for every name.
+/// is refused, as a rule for it would hold for every name, and so is an IPv4
+/// address.
 fn domain(text: &str) -> Option<String> {
   let name = text.trim_matches('.');
   let label = |label: &str| {
@@ -98,7 +100,15 @@ fn domain(text: &str) -> Option<String> {
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
   };
-  (name.len() <= 253 && name.split('.').all(label)).then(|| name.to_ascii_lowercase())
+  let last = name.rsplit('.').next().unwrap_or_default();
+  let number = last.bytes().all(|byte| byte.is_ascii_digit());
+  (name.len() <= 253 && name.split('.').all(label) && !number).then(|| name.to_ascii_lowercase())
+}
+
+/// Whether `address` can be that of a server somewhere else.
+fn is_server(address: &IpAddr) -> bool {
+  let broadcast = *address == IpAddr::V4(Ipv4Addr::BROADCAST);
+  !(address.is_unspecified() || address.is_loopback() || address.is_multicast() || broadcast)
 }
 
 impl Plan {
@@ -186,9 +196,25 @@ impl Plan {
     }
 
     for text in get("INTERNAL_IP4_DNS").unwrap_or_default().split_whitespace() {
-      match text.parse::<IpAddr>() {
-        Ok(server) if !server.is_unspecified() => plan.servers.push(server),
-        _ => plan.left_out.push("a DNS server that is no address".to_owned()),
+      let server = text.parse().ok().map(|server: IpAddr| server.to_canonical());
+      let Some(server) = server.filter(is_server) else {
+        plan.left_out.push("a DNS server that is no address of one".to_owned());
+        continue;
+      };
+      // Windows would ask it beside the tunnel, where it is not or is another one.
+      let carried = plan.addresses.iter().any(|own| own.is_ipv4() == server.is_ipv4());
+      if !carried || plan.pinned() == Some(server.into()) {
+        plan
+          .left_out
+          .push("a DNS server that the tunnel does not carry".to_owned());
+        continue;
+      }
+      plan.servers.push(server);
+      // The resolver of Linux asks a server over the interface that it belongs to,
+      // and Windows follows the routes. One like it outside the tunnel goes.
+      plan.exclusions.retain(|net| *net != server.into());
+      if !plan.inclusions.contains(&server.into()) {
+        plan.inclusions.push(server.into());
       }
     }
     plan.search = plan.domains(get("CISCO_DEF_DOMAIN").unwrap_or_default());
@@ -375,7 +401,7 @@ mod tests {
         "02-full-ipv4",
         Plan {
           exclusions: nets("10.20.5.0/24"),
-          inclusions: nets("192.168.10.0/24 10.30.0.0/16 10.20.0.0/16"),
+          inclusions: nets("192.168.10.0/24 10.30.0.0/16 10.20.0.0/16 10.0.0.53/32 10.0.0.54/32"),
           servers: ips("10.0.0.53 10.0.0.54"),
           search: texts("corp.example.com example.com"),
           ..split()
@@ -387,7 +413,7 @@ mod tests {
           mtu: 1300,
           addresses: ips("10.0.0.2 fd00::2"),
           exclusions: nets("fd00:20:5::/64"),
-          inclusions: nets("10.20.0.0/16 fd00:30::/64 fd00:20::/48"),
+          inclusions: nets("10.20.0.0/16 fd00:30::/64 fd00:20::/48 10.0.0.53/32 fd00::53/128"),
           servers: ips("10.0.0.53 fd00::53"),
           search: texts("corp.example.com"),
           ..split()
@@ -406,8 +432,10 @@ mod tests {
       (
         "05-dns-limits",
         Plan {
-          servers: ips("10.0.0.53 10.0.0.54 fd00::53"),
+          inclusions: nets("10.0.0.53/32 10.0.0.54/32"),
+          servers: ips("10.0.0.53 10.0.0.54"),
           search: texts("a.example.com b.example.com c.example.com"),
+          left_out: vec!["a DNS server that the tunnel does not carry".into()],
           ..full()
         },
       ),
@@ -431,7 +459,7 @@ mod tests {
       (
         "10-no-netmask",
         Plan {
-          inclusions: nets("10.20.0.0/16"),
+          inclusions: nets("10.20.0.0/16 10.0.0.53/32"),
           servers: ips("10.0.0.53"),
           ..split()
         },
@@ -625,10 +653,10 @@ mod tests {
         mtu: plan.mtu,
         addresses: ips("10.0.0.2"),
         exclusions: Vec::new(),
-        inclusions: nets("10.20.0.0/16"),
+        inclusions: nets("10.20.0.0/16 10.0.0.53/32"),
         default_v6: false,
         servers: ips("10.0.0.53"),
-        left_out: vec![why.to_owned()],
+        left_out: vec!["a DNS server that the tunnel does not carry".to_owned(), why.to_owned()],
         ..both.clone()
       };
       assert_eq!(plan, expected);
@@ -664,14 +692,96 @@ mod tests {
   #[test]
   fn the_dns_servers_of_both_families_keep_their_order() {
     let servers = |text: &str| {
-      let plan = changed(&[("INTERNAL_IP4_DNS", text)]).unwrap();
+      let plan = changed(&[("INTERNAL_IP6_ADDRESS", "fd00::2"), ("INTERNAL_IP4_DNS", text)]).unwrap();
       (plan.servers, plan.left_out)
     };
     let four = "10.0.0.53 fd00::53 10.0.0.54 fd00::54";
     assert_eq!(servers(four), (ips(four), Vec::new()));
     assert_eq!(servers(""), (Vec::new(), Vec::new()));
-    let (good, refused) = servers("0.0.0.0 10.0.0.53 :: dns.example.com 10.0.0.53,");
-    assert_eq!((good, refused.len()), (ips("10.0.0.53"), 4));
+    assert_eq!(servers("::ffff:10.0.0.53").0, ips("10.0.0.53"));
+    let refused = "0.0.0.0 :: dns.example.com 10.0.0.53, 127.0.0.1 ::1 224.0.0.251 ff02::fb 255.255.255.255";
+    let (good, left_out) = servers(&format!("{refused} 10.0.0.53"));
+    assert_eq!((good, left_out.len()), (ips("10.0.0.53"), 9));
+  }
+
+  #[test]
+  fn a_dns_server_gets_a_route_into_the_tunnel_or_is_left_out() {
+    let with = |more: &[(&str, &str)]| {
+      let split = [
+        ("CISCO_SPLIT_INC", "1"),
+        ("CISCO_SPLIT_INC_0_ADDR", "10.20.0.0"),
+        ("CISCO_SPLIT_INC_0_MASKLEN", "16"),
+      ];
+      let plan = changed(&[&split, more].concat()).unwrap();
+      (plan.servers, plan.inclusions, plan.left_out.len())
+    };
+    let v6 = ("INTERNAL_IP6_ADDRESS", "fd00::2");
+    for (more, servers, routes, left_out) in [
+      // Outside the routes, inside one, and named as a route already.
+      (
+        &[("INTERNAL_IP4_DNS", "10.0.0.53")][..],
+        "10.0.0.53",
+        "10.20.0.0/16 10.0.0.53/32",
+        0,
+      ),
+      (
+        &[("INTERNAL_IP4_DNS", "10.20.0.53")],
+        "10.20.0.53",
+        "10.20.0.0/16 10.20.0.53/32",
+        0,
+      ),
+      (
+        &[
+          ("INTERNAL_IP4_DNS", "10.20.0.53 10.20.0.53"),
+          ("CISCO_SPLIT_INC_0_ADDR", "10.20.0.53"),
+          ("CISCO_SPLIT_INC_0_MASKLEN", "32"),
+        ],
+        "10.20.0.53 10.20.0.53",
+        "10.20.0.53/32",
+        0,
+      ),
+      // Of a family that is not in the tunnel, and that is.
+      (&[("INTERNAL_IP4_DNS", "fd00::53")], "", "10.20.0.0/16", 1),
+      (
+        &[("INTERNAL_IP4_DNS", "fd00::53"), v6],
+        "fd00::53",
+        "10.20.0.0/16 fd00::53/128",
+        0,
+      ),
+      (
+        &[
+          ("INTERNAL_IP4_DNS", "10.0.0.53 fd00::53"),
+          v6,
+          ("INTERNAL_IP4_ADDRESS", ""),
+        ],
+        "fd00::53",
+        "10.20.0.0/16 fd00::53/128",
+        1,
+      ),
+      // The gateway itself.
+      (
+        &[("INTERNAL_IP4_DNS", "192.0.2.10 10.0.0.53")],
+        "10.0.0.53",
+        "10.20.0.0/16 10.0.0.53/32",
+        1,
+      ),
+    ] {
+      assert_eq!(with(more), (ips(servers), nets(routes), left_out), "{more:?}");
+    }
+
+    let plan = changed(&[
+      ("INTERNAL_IP4_DNS", "10.0.0.53"),
+      ("CISCO_SPLIT_EXC", "2"),
+      ("CISCO_SPLIT_EXC_0_ADDR", "10.0.0.53"),
+      ("CISCO_SPLIT_EXC_0_MASKLEN", "32"),
+      ("CISCO_SPLIT_EXC_1_ADDR", "10.0.0.0"),
+      ("CISCO_SPLIT_EXC_1_MASKLEN", "24"),
+    ]);
+    let plan = plan.unwrap();
+    assert_eq!(
+      (plan.exclusions, plan.inclusions),
+      (nets("10.0.0.0/24"), nets("10.0.0.53/32"))
+    );
   }
 
   #[test]
@@ -712,6 +822,8 @@ mod tests {
       "~.",
       "a..b",
       "*.example.com",
+      "10.0.0.1",
+      "7",
       "-a.example",
       "a-.example",
       "a;b",

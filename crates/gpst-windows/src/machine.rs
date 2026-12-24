@@ -1380,7 +1380,7 @@ mod tests {
     assert!(
       said
         .iter()
-        .any(|line| line.ends_with("a DNS server that is no address (1)"))
+        .any(|line| line.ends_with("a DNS server that is no address of one (1)"))
     );
     for line in said {
       let secret = ["10.", "127.", "192.", "fd00", "fe80", "example"];
