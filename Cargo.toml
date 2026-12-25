@@ -15,7 +15,7 @@ default-members = ["apps/gpclient", "apps/gpservice", "apps/gpauth"]
 
 [workspace.package]
 rust-version = "1.95"
-version = "1.8.0"
+version = "1.9.0"
 authors = ["Dylan Westra <dylanwestra@gmail.com>"]
 homepage = "https://github.com/techneut92/GlobalProtect-Service"
 edition = "2024"

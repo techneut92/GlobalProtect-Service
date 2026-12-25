@@ -30,7 +30,7 @@ The VPN tunnel runs on this project's own engine,
 > **command-line** client, or to install the backend on Linux yourself.
 
 <p align="center">
-  <img width="345" src="docs/screenshots/gp-client-frontend.png" alt="GP Client, the desktop app that drives this backend">
+  <img width="406" src="docs/screenshots/gp-client-frontend.png" alt="GP Client, the desktop app that drives this backend">
 </p>
 
 > **GlobalProtect** is a trademark of Palo Alto Networks. This is an independent,
@@ -441,7 +441,8 @@ make build           # or: cargo build --release -p gpclient -p gpservice -p gpa
 sudo make install
 ```
 
-Build options: `OFFLINE=1` (vendored deps). A DevContainer
+Build options: `OFFLINE=1` (vendored deps), and `PRERELEASE=rc.N` in a checkout of
+a release candidate, so that the programs say which one they are. A DevContainer
 (`.devcontainer/`) is provided for a reproducible toolchain.
 
 `make rpm`, `make deb`, `make pkgbuild` and `make apk` build a package into
