@@ -156,7 +156,7 @@ impl Report {
     if self.dry {
       add("DRY RUN: a key in software, and a process in place of the service");
     }
-    add(&format!("Version {}, {}", env!("CARGO_PKG_VERSION"), os()));
+    add(&format!("Version {}, {}", common::constants::VERSION, os()));
     add(&format!("Key: {}", self.key));
     add(&format!("PIN: {}", cache(self.cache)));
     add(if self.remote {

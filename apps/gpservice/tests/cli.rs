@@ -57,9 +57,13 @@ fn protocol_prints_the_range() {
   assert_eq!(backend_protocol(&output), Some(range));
 }
 
+/// The one that the app gets beside the commit. The programs of a tag `vX.Y.Z-rc.N`
+/// say the rc.N too.
+const VERSION: &str = common::constants::VERSION;
+
 #[test]
 fn gp_client_1_6_1_reads_the_version() {
-  let expected = env!("CARGO_PKG_VERSION");
+  let expected = VERSION;
   let output = run("--version");
   let prefix = format!("gpservice {expected} (");
   let commit = output
@@ -78,5 +82,11 @@ fn gp_client_1_6_1_reads_the_version() {
     env!("CARGO_PKG_VERSION_MINOR"),
     env!("CARGO_PKG_VERSION_PATCH"),
   ];
-  assert_eq!(version_parts(&version), parts.map(|part| part.parse::<u64>().unwrap()));
+  let parts = parts.map(|part| part.parse::<u64>().unwrap());
+  assert_eq!(version_parts(&version)[..3], parts);
+
+  let candidate = parse_version("gpservice 1.9.0-rc.1 (abcdef123)").unwrap();
+  assert_eq!(candidate, "1.9.0-rc.1");
+  assert!(version_parts(&candidate) > version_parts("1.8.0"));
+  assert!(version_parts(&candidate) < version_parts("1.9.1"));
 }

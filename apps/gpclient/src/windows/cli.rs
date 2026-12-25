@@ -1,12 +1,15 @@
 //! The command line on Windows. The app and the service connect there, so it
 //! has the HIP report alone.
 
+use std::sync::LazyLock;
+
 use clap::{Parser, Subcommand};
 use gpapi::{clap::InfoLevelVerbosity, logger};
 
 use crate::hip::{HipHandler, HipOptions};
 
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
+static VERSION: LazyLock<String> =
+  LazyLock::new(|| format!("{} ({})", common::constants::VERSION, compile_time::date_str!()));
 
 #[derive(Subcommand)]
 enum CliCommand {
@@ -15,7 +18,7 @@ enum CliCommand {
 }
 
 #[derive(Parser)]
-#[command(version = VERSION, author, about = "The command line of the GlobalProtect VPN client.")]
+#[command(version = VERSION.as_str(), author, about = "The command line of the GlobalProtect VPN client.")]
 struct Cli {
   #[command(subcommand)]
   command: CliCommand,

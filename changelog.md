@@ -121,6 +121,11 @@
   files behind: remove them with `rm -rf crates/openconnect`. The Nix flake is
   for Linux only now, and `nix build github:techneut92/GlobalProtect-Service`
   works.
+- **A release candidate says that it is one:** `gpservice`, `gpclient` and `gpauth`
+  of a tag `vX.Y.Z-rc.N` print `X.Y.Z-rc.N`, and the app gets that version too, so
+  GP Client from 2.0.0 on sees that the release after it is newer. They said
+  `X.Y.Z` before. Who builds the programs without `make` sets `GP_PRERELEASE=rc.N`
+  for that.
 - **The service keeps the rules on who may use the VPN apart from D-Bus,** so
   that the version for Windows can follow the same ones. On Linux nothing
   changes.

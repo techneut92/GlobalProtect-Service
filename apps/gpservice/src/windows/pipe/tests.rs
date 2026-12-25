@@ -343,7 +343,7 @@ fn the_hello_is_answered_also_when_the_versions_do_not_meet() {
   block_on(async {
     let front = front();
     let expected = json!({
-      "range": [PROTOCOL_MIN, PROTOCOL_MAX], "version": VERSION, "features": ["tunnelEngine", "proxy"],
+      "range": [PROTOCOL_MIN, PROTOCOL_MAX], "version": *VERSION, "features": ["tunnelEngine", "proxy"],
     });
     for (range, served) in [
       (RANGE, true),

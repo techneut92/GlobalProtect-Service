@@ -1657,6 +1657,18 @@ asks for openconnect gets it too, with a warning:
   there with NASM. A release waits for this job as well. Both jobs fetch the crates
   of all systems first, which the test `shipped_features` reads.
 
+## 2026-12-25: A release candidate says that it is one
+
+- **`crates/common`:** `build.rs` puts the version of the programs together from that
+  of the workspace and the `rc.N` in the environment variable `GP_PRERELEASE`. It is
+  empty or not set in every other build, and any other form ends the build.
+  `gpservice`, `gpclient` and `gpauth` take their version from there.
+- **Packages:** the Makefile sets `GP_PRERELEASE` from `PRERELEASE`, and `make tarball`
+  packs that file as it packs the commit. A build from a checkout on Windows sets the
+  variable itself. `packaging/tests/versions.sh` checks what a build from a tarball
+  gets, and the jobs that install the rpm and the deb compare what the programs say
+  with the version of the package.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

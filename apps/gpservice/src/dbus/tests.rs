@@ -1332,7 +1332,7 @@ fn the_interfaces_are_the_ones_clients_name() {
     front.v5.introspect_to_writer(&mut xml, 0);
     assert!(xml.contains(&format!("<method name=\"{STOP_IF_IDLE}\">")), "{xml}");
     assert_eq!(front.v6.protocol_range(), (5, 6));
-    assert_eq!(front.v6.version(), crate::cli::VERSION);
+    assert_eq!(front.v6.version(), *crate::cli::VERSION);
     assert_eq!(front.v6.features(), ["tunnelEngine", "proxy"]);
   });
 }

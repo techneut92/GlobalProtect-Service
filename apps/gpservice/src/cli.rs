@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::LazyLock;
 #[cfg(windows)]
 use std::{env, io, panic, path::PathBuf, thread};
 
@@ -35,12 +36,13 @@ use crate::{
 #[cfg(unix)]
 use tunnel_types::settings_file::Anchor;
 
-/// `<package version> (<short commit>)`, which `--version` and the
-/// `Version` property report.
-pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GPSERVICE_COMMIT"), ")");
+/// `<version> (<short commit>)`, which `--version` and the `Version` property
+/// report.
+pub(crate) static VERSION: LazyLock<String> =
+  LazyLock::new(|| format!("{} ({})", common::constants::VERSION, env!("GPSERVICE_COMMIT")));
 
 #[derive(Parser)]
-#[command(version = VERSION)]
+#[command(version = VERSION.as_str())]
 #[cfg_attr(windows, command(args_conflicts_with_subcommands = true))]
 struct Cli {
   #[cfg(windows)]
@@ -171,7 +173,7 @@ impl Cli {
       Some(Command::Uninstall(which)) => return service::uninstall(which.installation()).map(|()| 0),
       _ => {}
     }
-    info!("gpservice started: {}", VERSION);
+    info!("gpservice started: {}", *VERSION);
     self.serve().await?;
     info!("gpservice stopped");
     Ok(0)

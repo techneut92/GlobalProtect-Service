@@ -218,7 +218,7 @@ fn status(state: ServiceState, exit_code: ServiceExitCode) -> ServiceStatus {
 }
 
 fn serve(installation: &Installation, manager: &Manager, asked: mpsc::UnboundedReceiver<Asked>) -> anyhow::Result<()> {
-  info!("gpservice started: {VERSION}");
+  info!("gpservice started: {}", *VERSION);
   // Not the runtime of the program, which waits as long as its work takes.
   let runtime = tokio::runtime::Runtime::new()?;
   let served = runtime.block_on(async {

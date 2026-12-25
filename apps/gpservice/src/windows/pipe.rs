@@ -367,7 +367,7 @@ impl Open {
       Ok((caller, place, range)) => {
         let reply = HelloReply {
           range: RANGE,
-          version: VERSION.to_owned(),
+          version: VERSION.clone(),
           features: api::FEATURES.map(str::to_owned).to_vec(),
         };
         let agreed = matches!(negotiate(range.0, range.1), Compat::Ok(_));

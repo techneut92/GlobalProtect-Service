@@ -2,10 +2,12 @@
 # Checks a built or installed gpservice: `--version` as GP Client 1.6.1 parses
 # it, `--protocol`, both D-Bus interfaces on a private bus it is started on by
 # D-Bus activation, and `--stop-idle` against it. Touches no other bus.
-# Usage: packaging/tests/gpservice.sh <path to gpservice>
+# Usage: packaging/tests/gpservice.sh <path to gpservice> [<version it says>]
+# Without a version it is the one in Cargo.toml.
 set -eu
 
-bin=$(realpath "${1:?usage: gpservice.sh <path to gpservice>}")
+bin=$(realpath "${1:?usage: gpservice.sh <path to gpservice> [<version it says>]}")
+version=${2:-}
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 daemon=
@@ -23,7 +25,7 @@ fail() {
   failures=$((failures + 1))
 }
 
-version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+[ -n "$version" ] || version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
 
 # parse_version of GP Client 1.6.1 (src-tauri/src/system.rs): the first
 # whitespace-separated token that starts with a digit and holds a dot, with
@@ -71,6 +73,7 @@ expect() {
 # The port against outputs whose parse is known from the Rust originals.
 expect "parse of a 1.7.0 output" "$(parse_version 'gpservice 1.7.0 (650416ef0)')" 1.7.0
 expect "parse with an all-digit commit" "$(parse_version 'gpservice 1.7.0 (123456789)')" 1.7.0
+expect "parse of a release candidate" "$(parse_version 'gpservice 1.9.0-rc.1 (650416ef0)')" 1.9.0-rc.1
 expect "parse of a 1.6.1 output" "$(parse_version 'gpservice 1.6.1')" 1.6.1
 expect "parts of v1.7.0-rc.1" "$(version_parts v1.7.0-rc.1)" "1 7 0 0 1"
 

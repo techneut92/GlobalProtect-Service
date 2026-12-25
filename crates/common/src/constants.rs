@@ -1,3 +1,6 @@
+/// The version of the programs: `X.Y.Z`, and `X.Y.Z-rc.N` in a release candidate.
+pub const VERSION: &str = env!("GP_VERSION");
+
 pub const GP_USER_AGENT: &str = "PAN GlobalProtect";
 pub const GP_CLIENT_VERSION_LINUX: &str = "6.3.3-619";
 pub const GP_CLIENT_VERSION_WINDOWS: &str = "6.3.3-650";

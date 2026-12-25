@@ -175,7 +175,8 @@ async fn a_client_signs_in_through_the_program_in_a_console() {
   let (hello, _) = call(&mut pipe, "Hello", json!({ "range": RANGE })).await;
   assert_eq!(hello["result"]["range"], json!(RANGE), "{hello}");
   let version = hello["result"]["version"].as_str().unwrap();
-  assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{hello}");
+  let expected = format!("{} (", common::constants::VERSION);
+  assert!(version.starts_with(&expected), "{hello}");
   let (state, _) = call(&mut pipe, "State", Value::Null).await;
   let idle = json!({"attempt": 0, "state": {"kind": "disconnected", "reason": {"kind": "idle"}}});
   assert_eq!(state["result"], idle);

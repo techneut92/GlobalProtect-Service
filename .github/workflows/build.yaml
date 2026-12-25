@@ -372,7 +372,11 @@ jobs:
         test -x /usr/libexec/gpclient/hipreport.sh
         if rpm -q openconnect; then exit 1; fi
         if rpm -ql globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
-        gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+        # The programs of a release candidate say that they are one.
+        version=$(rpm -q --qf '%{VERSION}' globalprotect-openconnect-dw | tr '~' '-')
+        gpclient --version | grep -F "gpclient $version ("
+        gpauth --version | grep -F "gpauth $version ("
+        gp/packaging/tests/gpservice.sh /usr/bin/gpservice "$version"
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
     - name: rpm-ostree checks
       run: |
@@ -427,7 +431,11 @@ jobs:
         test -x /usr/libexec/gpclient/hipreport.sh
         if dpkg -s openconnect; then exit 1; fi
         if dpkg -L globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
-        gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+        # The programs of a release candidate say that they are one.
+        version=$(dpkg-query -W -f '${Version}' globalprotect-openconnect-dw | sed 's/-[^-]*$//; s/~/-/')
+        gpclient --version | grep -F "gpclient $version ("
+        gpauth --version | grep -F "gpauth $version ("
+        gp/packaging/tests/gpservice.sh /usr/bin/gpservice "$version"
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
 
   # Upgrade over a resident backend, in a container with a system bus of its
