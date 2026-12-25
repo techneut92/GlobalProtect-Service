@@ -67,7 +67,7 @@ rpm)
   ;;
 apk)
   # abuild takes the Rust of the Alpine release, 1.95 or newer from 3.24 on.
-  run docker.io/library/alpine:3.24 sh -c '
+  run docker.io/library/alpine:3.25 sh -c '
     set -eux
     apk update
     apk add alpine-sdk tar
