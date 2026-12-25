@@ -124,8 +124,9 @@
 - **A release candidate says that it is one:** `gpservice`, `gpclient` and `gpauth`
   of a tag `vX.Y.Z-rc.N` print `X.Y.Z-rc.N`, and the app gets that version too, so
   GP Client from 2.0.0 on sees that the release after it is newer. They said
-  `X.Y.Z` before. Who builds the programs without `make` sets `GP_PRERELEASE=rc.N`
-  for that.
+  `X.Y.Z` before. Your own build from a checkout of such a tag has to be told: use
+  `make build PRERELEASE=rc.N`, or set `GP_PRERELEASE=rc.N` without `make`. A build
+  with Nix says `X.Y.Z`.
 - **The service keeps the rules on who may use the VPN apart from D-Bus,** so
   that the version for Windows can follow the same ones. On Linux nothing
   changes.

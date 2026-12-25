@@ -1665,10 +1665,11 @@ asks for openconnect gets it too, with a warning:
   empty or not set in every other build, and any other form ends the build.
   `gpservice`, `gpclient` and `gpauth` take their version from there.
 - **Packages:** the Makefile sets `GP_PRERELEASE` from `PRERELEASE`, and `make tarball`
-  packs that file as it packs the commit. A build from a checkout on Windows sets the
-  variable itself. `packaging/tests/versions.sh` checks what a build from a tarball
-  gets, and the jobs that install the rpm and the deb compare what the programs say
-  with the version of the package.
+  packs that file as it packs the commit. A checkout of the tag has no such file, so
+  a build there is told: `make build PRERELEASE=rc.N`, or the variable without `make`,
+  as on Windows. The Nix flake does not set it. `packaging/tests/versions.sh` checks
+  what a build from a tarball gets, and the jobs that install the rpm and the deb
+  compare what the programs say with the version of the package.
 
 ### Third-party components
 

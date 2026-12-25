@@ -1040,7 +1040,7 @@ mod windows {
   /// The provider for smart cards itself, as far as it goes without a card: it opens, and
   /// then looks for a key. Elsewhere a card can be in the reader of whoever runs the tests.
   #[test]
-  fn the_provider_for_smart_cards_misses_the_card_and_takes_the_flags() {
+  fn the_provider_for_smart_cards_takes_the_flags_to_open_and_misses_the_card() {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
       return;
     }
