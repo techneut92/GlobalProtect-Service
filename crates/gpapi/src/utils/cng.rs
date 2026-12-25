@@ -381,6 +381,7 @@ impl<C: Calls> Inner<C> {
 impl<K> State<K> {
   /// Nothing more goes to the card with this PIN.
   fn refuse(&mut self, error: TokenError) -> TokenError {
+    let error = error.into_final();
     self.session = KeySession::Refused(error.clone());
     error
   }

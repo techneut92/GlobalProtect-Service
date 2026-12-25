@@ -89,13 +89,14 @@
   your card, the new one works there. The rules for the PIN are those of Linux: a
   connection never gives the card a PIN again that it refused. Nor one that no
   signature came of, since Windows does not always say that a PIN is wrong: then
-  you have to give it once more. **A trial for the owner of a card shows whether a
-  service can sign with it:** `cargo build -p gpapi --example card_trial`, and then
-  the program itself as administrator. It asks for the PIN once and signs as you.
-  Then another process of yours tries to sign without the PIN, which should fail.
-  Last, it signs as a test service that it removes again. It is never shipped. The
-  error says so when the key of the chosen certificate is not on the card that is
-  in: Windows goes on listing the certificates of cards that were in before.
+  the connection ends, and you have to give it once more. **A trial for the owner of
+  a card shows whether a service can sign with it:**
+  `cargo build -p gpapi --example card_trial`, and then the program itself as
+  administrator. It asks for the PIN once and signs as you. Then another process of
+  yours tries to sign without the PIN, which should fail. Last, it signs as a test
+  service that it removes again. It is never shipped. The error says so when the key
+  of the chosen certificate is not on the card that is in: Windows goes on listing
+  the certificates of cards that were in before.
 - **On Windows the check for the internal network asks DNS only.** For an address
   without a name Windows also asked the computers nearby, which held up every
   connection from elsewhere for more than four seconds, and any of them could

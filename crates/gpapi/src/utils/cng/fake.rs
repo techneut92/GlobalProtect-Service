@@ -4,6 +4,7 @@
 use std::{
   collections::{HashMap, HashSet, VecDeque},
   io::{self, PipeReader, PipeWriter},
+  panic,
   sync::{
     Arc, LazyLock, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicUsize, Ordering},
@@ -65,7 +66,8 @@ pub struct Card {
   /// How long after its last use Windows loses the PIN, whatever `cache` says.
   pub loses_after: Option<Duration>,
   pub present: bool,
-  /// What the next calls give, in the place of what they would do.
+  /// What the next calls give, in the place of what they would do. The process of
+  /// one that gives [`Code::PROCESS_ENDED`] ends, also when a thread plays it.
   pub open_gives: VecDeque<Code>,
   pub pin_gives: VecDeque<Code>,
   pub sign_gives: VecDeque<Code>,
@@ -291,7 +293,7 @@ impl Calls for FakeCard {
     card.there()?;
     card.pins_given += 1;
     if let Some(code) = card.pin_gives.pop_front() {
-      return Err(code);
+      return Err(given(code, card));
     }
     let for_one = card.cache == Some(PinCache::None);
     if for_one {
@@ -317,7 +319,7 @@ impl Calls for FakeCard {
       card.there()?;
       card.asked += 1;
       if let Some(code) = card.sign_gives.pop_front() {
-        return Err(code);
+        return Err(given(code, card));
       }
       let loses_after = card.loses_after;
       let kept = card.kept.remove(&self.process.number);
@@ -345,6 +347,15 @@ impl Calls for FakeCard {
     card.signed_for.push(scheme);
     Ok(signature(&self.client.key, scheme, digest))
   }
+}
+
+fn given(code: Code, card: MutexGuard<'_, Card>) -> Code {
+  drop(card);
+  if code == Code::PROCESS_ENDED {
+    // Without the message of a panic.
+    panic::resume_unwind(Box::new(code));
+  }
+  code
 }
 
 /// What CNG gives for `digest`.

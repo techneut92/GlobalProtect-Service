@@ -21,7 +21,7 @@ pub enum Failure {
   HipTooBig,
   /// The signer failed and the token is absent.
   TokenGone,
-  /// The token refused the PIN: another try could lock it.
+  /// The token refused the PIN, or can have done so: another try could lock it.
   PinRefused,
   /// The program in the place of the tun device ended.
   TunProgramExited,

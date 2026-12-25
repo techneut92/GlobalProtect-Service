@@ -266,7 +266,8 @@ impl Tunnel {
 
   /// How the token refused the PIN, once it has: every attempt of this tunnel
   /// that needs the token then ends for it. A new tunnel would give the token
-  /// the same PIN again, and a card locks after a few wrong ones.
+  /// the same PIN again, and a card locks after a few wrong ones. The same holds
+  /// for any other failure that [is final](TokenError::is_final).
   pub fn refused_pin(&self) -> Option<TokenErrorKind> {
     self.refused.refused().map(|pin| pin.kind)
   }

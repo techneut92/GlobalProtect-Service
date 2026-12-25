@@ -21,6 +21,7 @@ use gp_testgw::certs::{HOST, pin};
 use gp_testgw::proxy::{Proxy, ProxyKind, ProxySetup};
 use gp_testgw::{Answer, CertKind, Certificates, Conns, Fault, Gateway, Nlb, Parts, RequestKind, Setup, device, nlb};
 use gpapi::testing::issue;
+use gpapi::utils::cng::{Code, FakeCard, PinCache};
 use gpapi::utils::pkcs11::TokenError;
 use gpst::{ClientCert, IpFamily, Network, Spec, TestHooks};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
@@ -1559,6 +1560,35 @@ fn a_pin_refused_while_the_tunnel_is_up_is_not_given_again() {
     assert_eq!((card.asked(), native.built()), (2, 1), "one refusal, and no rebuild");
     until("the tunnel thread still runs", || !rig.machine.busy()).await;
     assert_eq!(card.asked(), 2, "the logout asks for no signature either");
+  });
+}
+
+/// As above, with a card that says nothing: its process ends when it has the PIN.
+#[test]
+fn a_card_that_fails_with_the_pin_while_the_tunnel_is_up_ends_it_at_once() {
+  runtime().block_on(async {
+    let gateway = demanding(Setup::tls_only());
+    let card = FakeCard::new();
+    card.card().cache = Some(PinCache::None);
+    let identity = card.identity("the-card-that-fails-while-the-tunnel-is-up", FakeCard::PIN);
+    let native = Native::to(&gateway, move |_, hooks| {
+      hooks.client_cert = Some(identity.client_cert_resolver().unwrap());
+    });
+    let rig = rig_with(Arc::clone(&native));
+    rig.begin(fake::input(false));
+    rig.reaches("connected").await;
+    card.card().pin_gives.push_back(Code::PROCESS_ENDED);
+    rig.resumer.resume().await;
+    let reason = rig.disconnected().await;
+    assert!(
+      matches!(reason, DisconnectReason::Dropped { retries: 0, .. }),
+      "{reason:?}"
+    );
+    let failure = failure_of(reason);
+    assert_eq!(failure.kind, FailureKind::TokenError);
+    assert!(failure.detail.contains("its process ended"), "{}", failure.detail);
+    until("the tunnel thread still runs", || !rig.machine.busy()).await;
+    assert_eq!((card.card().pins_given, native.built()), (2, 1));
   });
 }
 

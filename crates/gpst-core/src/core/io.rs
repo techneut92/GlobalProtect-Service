@@ -134,8 +134,8 @@ pub enum ConnError {
   Unsupported(String),
   /// The signer failed, and the token that holds the key is absent.
   TokenGone,
-  /// The token refused the PIN, in its words. A card locks after a few tries,
-  /// so nothing tries again by itself (design §3.12).
+  /// The token refused the PIN, or can have done so, in its words. A card locks
+  /// after a few tries, so nothing tries again by itself (design §3.12).
   PinRefused(String),
   /// The proxy does not lead to the gateway: what the line says of it, behind
   /// its address (design §3.19).

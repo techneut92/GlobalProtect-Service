@@ -42,9 +42,15 @@ pub(crate) fn of(kind: FailureKind, detail: &str, server: Option<&str>) -> Failu
   }
 }
 
-/// The smart card refused the PIN, which it does not get again.
+/// The smart card refused the PIN, or failed for good with it, and does not get it
+/// again.
 pub(crate) fn refused_pin(refused: TokenErrorKind, server: &str) -> Failure {
-  of(token_kind(refused), "The smart card refused the PIN", Some(server))
+  let detail = if refused.is_pin() {
+    "The smart card refused the PIN"
+  } else {
+    "The smart card failed while it had the PIN, and does not get it again"
+  };
+  of(token_kind(refused), detail, Some(server))
 }
 
 /// `reason` for a user who asked for openconnect. GP Client 2.1.0 puts the

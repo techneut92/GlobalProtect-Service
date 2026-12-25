@@ -14,7 +14,10 @@ use std::{
 use gp_testgw::{At, Certificates, Fault, Gateway, Parts, Setup, Suite, records::Carrier};
 use gpapi::{
   testing::{Issued, issue, issue_for},
-  utils::pkcs11::{TokenError, TokenErrorKind},
+  utils::{
+    cng::{Code, FakeCard, PinCache},
+    pkcs11::{TokenError, TokenErrorKind},
+  },
 };
 use gpst::{ConnectEnd, Limits, Transport};
 use log::Level;
@@ -429,6 +432,33 @@ fn a_refused_pin_is_never_tried_again() {
   run.tunnel.pause();
   assert_eq!(run.ended().end, refused);
   assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// The card gets the PIN for each signature. When its process ends with it, nobody
+/// knows whether the PIN was wrong, and the identity signs nothing more. Trying on
+/// would only keep the user waiting.
+#[test]
+fn a_card_whose_process_ends_with_the_pin_ends_the_reconnect_at_once() {
+  let gateway = demanding(Setup::tls_only());
+  let card = FakeCard::new();
+  card.card().cache = Some(PinCache::None);
+  let identity = card.identity("the-card-whose-process-ends-at-a-reconnect", FakeCard::PIN);
+  let look = identity.clone();
+  let run = Run::start(&gateway, |_, hooks| {
+    hooks.client_cert = Some(identity.client_cert_resolver().unwrap());
+    hooks.token_present = Some(Arc::new(move || look.present()));
+    hooks.limits = limits(quick);
+  });
+  run.up();
+  assert_eq!(card.card().pins_given, 1);
+  card.card().pin_gives.push_back(Code::PROCESS_ENDED);
+  run.tunnel.pause();
+  let ended = run.ended();
+  assert_eq!(ended.end, CODE_PIN_REFUSED, "{:#?}", ended.lines);
+  assert_eq!(ended.tunnel.refused_pin(), Some(TokenErrorKind::TokenError));
+  let line = ended.tunnel.last_error_line().unwrap();
+  assert!(line.contains("its process ended"), "{line}");
+  assert_eq!(card.card().pins_given, 2, "the logout gives it no more either");
 }
 
 /// The login that extends a session gives the PIN itself, beside the tunnel.

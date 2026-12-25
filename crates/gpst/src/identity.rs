@@ -56,7 +56,7 @@ pub struct Turns {
   refused: Mutex<Option<RefusedPin>>,
 }
 
-/// How the token refused the PIN, and its words.
+/// How the token refused the PIN, or failed for good with it, and its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedPin {
   pub kind: TokenErrorKind,
@@ -73,9 +73,9 @@ impl Turns {
     *lock(&self.refused) = Some(pin.clone());
   }
 
-  /// Keeps `error` when it is a refusal of the PIN and the first one.
+  /// Keeps `error` when the token may not get the PIN again and it is the first one.
   pub fn refuse_from(&self, error: &TokenError) {
-    if error.kind.is_pin() {
+    if error.is_final() {
       lock(&self.refused).get_or_insert_with(|| RefusedPin {
         kind: error.kind,
         text: redact_pkcs11_pin(&error.to_string()),
@@ -199,7 +199,7 @@ fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
   };
   match token.unsupported_algorithm() {
     Some(algorithm) => cannot_sign(algorithm),
-    None if is_pin(token.kind) => NoIdentity::PinRefused(RefusedPin { kind: token.kind, text }),
+    None if token.is_final() => NoIdentity::PinRefused(RefusedPin { kind: token.kind, text }),
     None if !present() => NoIdentity::Gone(text),
     None => NoIdentity::Failed(text),
   }
@@ -208,14 +208,6 @@ fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
 /// An error with its causes, without a PIN.
 fn chain(error: &anyhow::Error) -> String {
   redact_pkcs11_pin(&format!("{error:#}"))
-}
-
-/// The token refused the PIN, so trying it again could lock the token.
-fn is_pin(kind: TokenErrorKind) -> bool {
-  match kind {
-    TokenErrorKind::PinIncorrect | TokenErrorKind::PinLocked | TokenErrorKind::PinRejected => true,
-    TokenErrorKind::TokenRemoved | TokenErrorKind::TokenError => false,
-  }
 }
 
 fn file_key_signs(id: Id) -> Result<(), NoIdentity> {
@@ -361,7 +353,7 @@ impl Watch {
       };
       let text = redact_pkcs11_pin(&token.map_or_else(|| error.to_string(), TokenError::to_string));
       self.set(match token {
-        Some(token) if is_pin(token.kind) => {
+        Some(token) if token.is_final() => {
           let pin = RefusedPin { kind: token.kind, text };
           self.refused.refuse(&pin);
           Outcome::PinRefused(pin)
@@ -651,14 +643,17 @@ mod tests {
       Ok(_) => panic!("it opened"),
       Err(error) => error,
     };
-    for kind in [
-      TokenErrorKind::PinIncorrect,
-      TokenErrorKind::PinLocked,
-      TokenErrorKind::PinRejected,
+    let failed = |kind| TokenError::new(kind, "C_Login failed");
+    for error in [
+      failed(TokenErrorKind::PinIncorrect),
+      failed(TokenErrorKind::PinLocked),
+      failed(TokenErrorKind::PinRejected),
+      failed(TokenErrorKind::TokenError).into_final(),
     ] {
-      // The kind counts below other errors too, and without the token.
-      let error = move || anyhow::Error::new(TokenError::new(kind, "C_Login failed")).context("Opening it failed");
-      let (source, asked) = closed(error, false);
+      // It counts below other errors too, and without the token.
+      let kind = error.kind;
+      let error = move || anyhow::Error::new(error.clone()).context("Opening it failed");
+      let (source, asked) = closed(error.clone(), false);
       let refused = Refused::default();
       let told = NoIdentity::PinRefused(RefusedPin {
         kind,

@@ -353,7 +353,11 @@ fn an_end_before() {
     let shared = Shared::new(&format!("ends at {call}"));
     let identity = shared.identity(FakeCard::PIN);
     let error = sign(&identity).unwrap_err();
-    assert_eq!(error.kind, TokenErrorKind::TokenError, "{call}");
+    assert_eq!(
+      (error.kind, error.is_final()),
+      (TokenErrorKind::TokenError, false),
+      "{call}"
+    );
     assert!(error.to_string().contains("its process ended"), "{call}: {error}");
     assert!(identity.present(), "{call}: that does not say that the card is gone");
     shared.fault_is("");
@@ -368,10 +372,15 @@ fn an_end_with() {
     let shared = Shared::new(&format!("ends at {call}"));
     let identity = shared.identity(FakeCard::PIN);
     let clone = identity.clone();
-    assert_eq!(kind(&identity), Some(TokenErrorKind::TokenError), "{call}");
+    let error = sign(&identity).unwrap_err();
+    assert_eq!(
+      (error.kind, error.is_final()),
+      (TokenErrorKind::TokenError, true),
+      "{call}"
+    );
     shared.fault_is("");
     for identity in [&identity, &clone] {
-      assert_eq!(kind(identity), Some(TokenErrorKind::TokenError), "{call}");
+      assert_eq!(sign(identity).unwrap_err(), error, "{call}");
     }
     assert_eq!((shared.count("pin"), shared.count("start")), (1, 1), "{call}");
     shared.soon_free(LONG);
@@ -385,7 +394,8 @@ fn an_end_after() {
   sign(&identity).unwrap();
   shared.soon_free(LONG);
   shared.fault_is("");
-  assert_eq!(kind(&identity), Some(TokenErrorKind::TokenError));
+  let error = sign(&identity).unwrap_err();
+  assert_eq!((error.kind, error.is_final()), (TokenErrorKind::TokenError, false));
   sign(&identity).unwrap();
   sign(&identity).unwrap();
   assert_eq!((shared.count("pin"), shared.count("start")), (2, 2));

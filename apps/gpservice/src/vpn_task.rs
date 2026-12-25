@@ -257,10 +257,10 @@ pub(crate) trait Link: Send + Sync {
   fn peer_cert_rejection(&self) -> Option<PeerCertRejection>;
   /// What the engine cannot serve, when the connection ended for it.
   fn unsupported(&self) -> Option<String>;
-  /// How the smart card refused the PIN, once it has.
+  /// How the smart card refused the PIN, or failed for good with it, once it has.
   fn refused_pin(&self) -> Option<TokenErrorKind>;
-  /// Says that the card refused the PIN beside the connection, which must not
-  /// give it again.
+  /// Tells the connection of such a failure beside it, so that it does not give the
+  /// card the PIN again.
   fn refuse_pin(&self, error: &TokenError);
 }
 
