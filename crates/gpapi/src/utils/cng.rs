@@ -241,15 +241,15 @@ impl<C: Calls> CardKey<C> {
   }
 
   /// Whether the card with the key is there. It gets no PIN for this, and a signature
-  /// that is being made goes first. Only a failure that says that the card is gone
+  /// that is being made goes first. Only a failure that says that this card is not in
   /// counts, and when it is still so at a second look: it can be back, or another
   /// program reset it.
   pub fn present(&self) -> bool {
     let _state = lock(&self.0.state);
     let look = || look_at(&self.0.calls).err();
-    let doubtful = |failure: &Failure| failure.code.is_removed() || failure.code == Code::RESET_CARD;
+    let doubtful = |failure: &Failure| failure.is_without_card() || failure.code == Code::RESET_CARD;
     let gone = look().filter(doubtful).and_then(|_| look());
-    let Some(gone) = gone.filter(|failure| failure.code.is_removed()) else {
+    let Some(gone) = gone.filter(|failure| failure.is_without_card()) else {
       return true;
     };
     let hidden = lock(&self.0.sleep).is_some_and(Sleep::hides_a_card);

@@ -42,6 +42,15 @@ pub struct Failure {
   pub code: Code,
 }
 
+impl Failure {
+  /// The card with the key is not in, also when another one is.
+  pub(super) fn is_without_card(self) -> bool {
+    // The only window that the opening of a key can need asks for its card.
+    let no_card_has_it = matches!(self.code, Code::BAD_KEYSET | Code::SILENT_CONTEXT);
+    self.code.is_removed() || self.call == Call::OpenKey && no_card_has_it
+  }
+}
+
 impl From<Failure> for Code {
   fn from(failure: Failure) -> Self {
     failure.code
@@ -56,6 +65,7 @@ impl fmt::Display for Failure {
       return write!(f, "{what}, at {call}");
     }
     let why = match code {
+      Code::SILENT_CONTEXT if call == Call::OpenKey => ": Windows wants to ask for the card in a window of its own",
       Code::SILENT_CONTEXT => ": Windows wants to ask for the PIN in a window of its own",
       Code::NO_SERVICE => ": the smart card service of Windows does not run, as when there is no reader",
       Code::BAD_KEYSET => ": the key of the chosen certificate is not on the card that is in",

@@ -669,8 +669,12 @@ fn only_a_card_that_is_gone_at_a_second_look_is_missed() {
     (&[Code::RESET_CARD, Code::REMOVED_CARD], false),
     (&[Code::REMOVED_CARD, Code::NO_SMARTCARD], false),
     (&[Code::NO_READERS, Code::NO_READERS], false),
+    // No card that is in has the key, or Windows wants to ask for the one that has it.
+    (&[Code::BAD_KEYSET], true),
+    (&[Code::BAD_KEYSET, Code::BAD_KEYSET], false),
+    (&[Code::SILENT_CONTEXT, Code::SILENT_CONTEXT], false),
+    (&[Code::REMOVED_CARD, Code::BAD_KEYSET], false),
     // These say nothing of whether it is there.
-    (&[Code::BAD_KEYSET, Code::BAD_KEYSET], true),
     (&[Code::COMM_ERROR, Code::COMM_ERROR], true),
     (&[Code::SHARING_VIOLATION, Code::SHARING_VIOLATION], true),
     (&[Code::BAD_FLAGS, Code::BAD_FLAGS], true),
@@ -689,6 +693,10 @@ fn only_a_card_that_is_gone_at_a_second_look_is_missed() {
     "",
   );
   assert!(nameless.present(), "that there is no PIN says nothing of the card");
+  // Another call has the key open already.
+  for code in [Code::BAD_KEYSET, Code::SILENT_CONTEXT] {
+    assert!(!Call::ExportKey.failed(code).is_without_card(), "{code}");
+  }
 }
 
 /// The reader and the smart card service come back some seconds after the computer.
@@ -706,6 +714,10 @@ fn a_card_gets_time_to_come_back_after_sleep_and_no_pin_for_it() {
   );
   key.clone().woke();
   assert!(key.present());
+  card.card().present = true;
+  card.card().open_gives = [Code::BAD_KEYSET; 2].into();
+  assert!(key.present(), "Windows can say so of a reader that is not ready");
+  card.pull();
   assert_eq!(sign(&key).unwrap_err().kind, TokenErrorKind::TokenRemoved);
   assert_eq!(card.card().pins_given, 1);
   card.card().present = true;
@@ -773,6 +785,7 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
     (Code::NO_READERS, TokenErrorKind::TokenRemoved),
     (Code::NO_SERVICE, TokenErrorKind::TokenRemoved),
     (Code::BAD_KEYSET, TokenErrorKind::TokenError),
+    (Code::SILENT_CONTEXT, TokenErrorKind::TokenError),
     (Code::ANOTHER_KEY, TokenErrorKind::TokenError),
     (Code::CANCELLED_BY_USER, TokenErrorKind::TokenError),
     (Code(0x1234), TokenErrorKind::TokenError),
@@ -826,6 +839,11 @@ fn a_key_that_does_not_open_fails_with_the_call_that_came_furthest() {
   assert_eq!(open_as_one_of(&[0, 1, 2], second), Ok(1));
 
   assert_eq!(flags.to_string(), "NCryptExportKey returned 0x80090009 (NTE_BAD_FLAGS)");
+  let asks = OpenKey.failed(Code::SILENT_CONTEXT).to_string();
+  assert!(
+    asks.ends_with("Windows wants to ask for the card in a window of its own"),
+    "{asks}"
+  );
   assert_eq!(
     other.to_string(),
     "the card has another key by that name than the one of the certificate, at NCryptExportKey"
@@ -1037,6 +1055,8 @@ mod windows {
     let failure = looked.unwrap_err();
     eprintln!("the provider for smart cards says: {failure}");
     assert_ne!(failure.code, Code::BAD_FLAGS, "{failure}");
+    // Or a tunnel goes on without its card.
+    assert!(failure.call != Call::OpenKey || failure.is_without_card(), "{failure}");
   }
 
   #[test]
