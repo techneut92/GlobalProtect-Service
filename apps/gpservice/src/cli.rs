@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use crate::{attempt::Machine, auth_flow::GatewayAuth, vpn_task::VpnTunnel};
 #[cfg(windows)]
 use crate::{
+  folder,
   network::TunnelNetwork,
   pipe::{ConsoleName, Server},
   service::{self, Installation},
@@ -145,6 +146,8 @@ impl Cli {
       Some(Command::Service(which)) => Some(service::run(which.installation()).map_err(|err| err.to_string())),
       // What goes wrong is an answer to the service, which logs that.
       Some(Command::SmartCard) => {
+        // The driver of the card, which is code of others, has the rights of the service.
+        folder::follow_no_links_of_users();
         let served = cng::serve(|container, leaf| SmartCard::new(container, leaf).ok());
         Some(served.map_err(|err| err.to_string()))
       }

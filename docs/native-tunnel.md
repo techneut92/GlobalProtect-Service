@@ -1775,6 +1775,7 @@ What is started is `/bin/sh`, which changes to the home directory and becomes th
 | what it is told: the name of the key and its certificate, the PIN, and what to sign | over its input and output, two pipes without a name. Each message has its length first, 80 KiB at most, and one strict form (`utils/cng/wire.rs`). An answer to another question, or of another form, ends the process and is no signature |
 | no handle but its ends of the two pipes, no window and no console | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `DETACHED_PROCESS`. A program that the service starts in the same moment can get these ends as well. That is only `ipconfig` of Windows |
 | the folder of the program as its working directory | only administrators can change that one |
+| no link that a user made leads it elsewhere, where Windows can do that | `ProcessRedirectionTrustPolicy`, before it does anything. The service sets that for itself only, and the driver of the card is code of others with the same rights |
 | one call at a time, all on one thread | a driver that hangs holds up nobody but its own attempt |
 | ended when a call takes longer than two minutes, or when it goes on for 5 s after the last copy of the identity | a thread of the service waits for that, so no drop does |
 | ended with the service, also after a crash of that | a job object that it is in from its start, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. A crash of its own shows no window and leaves no copy of its memory for Windows to report |
