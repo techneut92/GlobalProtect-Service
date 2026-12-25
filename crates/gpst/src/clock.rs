@@ -9,6 +9,7 @@ use std::{
 use gpst_core::Time;
 
 /// The time on `CLOCK_BOOTTIME`.
+#[cfg(unix)]
 pub fn now() -> Time {
   let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
   // SAFETY: `now` is a valid timespec for the call to fill.
@@ -17,6 +18,15 @@ pub fn now() -> Time {
   let seconds = u64::try_from(now.tv_sec).unwrap_or_default();
   let nanos = u32::try_from(now.tv_nsec).unwrap_or_default();
   Time(Duration::new(seconds, nanos))
+}
+
+/// The interrupt time, which counts from the start of the system.
+#[cfg(windows)]
+pub fn now() -> Time {
+  let mut ticks = 0u64;
+  // SAFETY: it fills the number, in units of 100 ns.
+  unsafe { windows_sys::Win32::System::WindowsProgramming::QueryInterruptTimePrecise(&raw mut ticks) };
+  Time(Duration::from_nanos(ticks * 100))
 }
 
 /// Seconds since the epoch.

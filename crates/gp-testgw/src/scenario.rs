@@ -223,6 +223,9 @@ pub enum Fault {
     times: Option<u32>,
     answer: Answer,
   },
+  /// From `from` on the gateway no longer takes the cookie: it refuses each
+  /// configuration and each tunnel. What runs goes on.
+  SessionEnded { from: At },
   /// The HIP check asks for a report.
   HipReportNeeded,
   /// The listener refuses every connection after the first.
@@ -328,6 +331,20 @@ impl Default for ConfigTemplate {
 }
 
 impl ConfigTemplate {
+  /// For a client with an adapter on this machine: all of it is in
+  /// 198.18.0.0/15, which is for tests of network devices (RFC 2544) and has no
+  /// real host. The default names no route, and then a client sends everything
+  /// into the tunnel.
+  pub fn on_an_adapter() -> Self {
+    ConfigTemplate {
+      ip_address: Some("198.18.0.2".into()),
+      gw_address: Some("198.18.255.1".into()),
+      mtu: Some("1400".into()),
+      access_routes: vec!["198.18.0.0/15".into()],
+      ..ConfigTemplate::default()
+    }
+  }
+
   /// A client rekeys a minute before the `<timeout>`, so this gives a rekey
   /// every `interval`.
   pub fn rekey_every(mut self, interval: Duration) -> Self {
@@ -361,6 +378,10 @@ pub struct Setup {
   pub certificate: CertKind,
   /// A second listener with a certificate of its own, for redirects.
   pub second_listener: bool,
+  /// Keep only the last arrivals and the last departures in the records, at
+  /// least this many of each and at most twice as many; `None` for all. For a
+  /// gateway that runs for hours.
+  pub packets_kept: Option<usize>,
 }
 
 impl Default for Setup {
@@ -374,6 +395,7 @@ impl Default for Setup {
       seed: 7,
       certificate: CertKind::Valid,
       second_listener: false,
+      packets_kept: None,
     }
   }
 }

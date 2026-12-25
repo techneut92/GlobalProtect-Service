@@ -4,6 +4,7 @@ use std::{
   fs::File,
   path::{Path, PathBuf},
   str::FromStr,
+  sync::LazyLock,
 };
 
 use anyhow::bail;
@@ -13,6 +14,7 @@ use gpapi::{
   logger,
   utils::openssl,
 };
+use hip_report::HipArgs;
 use log::info;
 use sysinfo::{Pid, System};
 use tempfile::NamedTempFile;
@@ -22,7 +24,7 @@ use tunnel_types::settings_file::Anchor;
 
 use crate::{
   GP_CLIENT_LOCK_FILE,
-  hip::{HipArgs, HipHandler},
+  hip::HipHandler,
   launch_gui::{LaunchGuiArgs, LaunchGuiHandler},
 };
 #[cfg(target_os = "linux")]
@@ -31,7 +33,8 @@ use crate::{
   disconnect::{DisconnectArgs, DisconnectHandler},
 };
 
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
+static VERSION: LazyLock<String> =
+  LazyLock::new(|| format!("{} ({})", common::constants::VERSION, compile_time::date_str!()));
 
 #[cfg(target_os = "linux")]
 pub(crate) struct SharedArgs<'a> {
@@ -75,7 +78,7 @@ enum CliCommand {
 
 #[derive(Parser)]
 #[command(
-  version = VERSION,
+  version = VERSION.as_str(),
   author,
   about = "A GlobalProtect VPN client that supports the SSO authentication method.",
   help_template = "\
@@ -222,7 +225,7 @@ pub(crate) async fn run_with(args: impl IntoIterator<Item = OsString>, files: &F
 
   init_logger(&cli);
 
-  info!("gpclient started: {}", VERSION);
+  info!("gpclient started: {}", *VERSION);
 
   if let Err(err) = cli.run(files).await {
     handle_error(err, &cli);

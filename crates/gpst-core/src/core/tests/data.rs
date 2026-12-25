@@ -90,6 +90,25 @@ fn packets_wait_until_the_connect_script_is_done() {
 }
 
 #[test]
+fn a_device_that_is_long_in_coming_does_not_make_the_gateway_dead() {
+  let (mut rig, conn) = at_the_tunnel_get();
+  rig.data(conn, "START_TUNNEL");
+  rig.runs(ScriptReason::PreInit);
+  assert_eq!(rig.next(), Action::CreateTun);
+  // The driver waits for the device, so it tells the core no time either.
+  rig.now = rig.now.after(Duration::from_secs(60));
+  rig.input(Input::TunUp { name: DEVICE.into() });
+  rig.runs(ScriptReason::Connect);
+  assert_eq!(sent(&mut rig, conn), [gpst::KEEPALIVE], "the keepalive that is overdue");
+  assert!(!rig.logged(DEAD));
+  // The timers go on from here.
+  rig.secs(20);
+  assert!(!rig.logged(DEAD));
+  rig.pass(Duration::from_millis(1));
+  assert!(rig.logged(DEAD));
+}
+
+#[test]
 fn a_frame_that_start_tunnel_cuts_goes_on_in_the_next_read() {
   let frames = [frame(100), frame(200)].concat();
   // In the first frame's header, in its packet, at its end and beyond it.

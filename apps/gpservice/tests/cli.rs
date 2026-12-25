@@ -1,4 +1,5 @@
-//! What GP Client 1.6.1 reads from the command line of gpservice.
+//! What GP Client reads from the command line of gpservice, in the words of
+//! 1.6.1 on Linux.
 
 use std::process::Command;
 
@@ -43,16 +44,26 @@ fn backend_protocol(text: &str) -> Option<(u32, u32)> {
   Some((nums.next()?, nums.next()?))
 }
 
+/// Windows never had a client of protocol 5.
 #[test]
-fn protocol_prints_5_6() {
+fn protocol_prints_the_range() {
+  let (text, range) = if cfg!(windows) {
+    ("6 6\n", (6, 6))
+  } else {
+    ("5 6\n", (5, 6))
+  };
   let output = run("--protocol");
-  assert_eq!(output, "5 6\n");
-  assert_eq!(backend_protocol(&output), Some((5, 6)));
+  assert_eq!(output, text);
+  assert_eq!(backend_protocol(&output), Some(range));
 }
+
+/// The one that the app gets beside the commit. The programs of a tag `vX.Y.Z-rc.N`
+/// say the rc.N too.
+const VERSION: &str = common::constants::VERSION;
 
 #[test]
 fn gp_client_1_6_1_reads_the_version() {
-  let expected = env!("CARGO_PKG_VERSION");
+  let expected = VERSION;
   let output = run("--version");
   let prefix = format!("gpservice {expected} (");
   let commit = output
@@ -71,5 +82,11 @@ fn gp_client_1_6_1_reads_the_version() {
     env!("CARGO_PKG_VERSION_MINOR"),
     env!("CARGO_PKG_VERSION_PATCH"),
   ];
-  assert_eq!(version_parts(&version), parts.map(|part| part.parse::<u64>().unwrap()));
+  let parts = parts.map(|part| part.parse::<u64>().unwrap());
+  assert_eq!(version_parts(&version)[..3], parts);
+
+  let candidate = parse_version("gpservice 1.9.0-rc.1 (abcdef123)").unwrap();
+  assert_eq!(candidate, "1.9.0-rc.1");
+  assert!(version_parts(&candidate) > version_parts("1.8.0"));
+  assert!(version_parts(&candidate) < version_parts("1.9.1"));
 }

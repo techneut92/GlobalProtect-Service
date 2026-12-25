@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use zbus::message::Header;
 use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 
-use crate::guard::Caller;
+use crate::caller::Caller;
 
 pub(crate) const POLKIT_ACTION: &str = "io.github.techneut92.gpservice.manage";
 

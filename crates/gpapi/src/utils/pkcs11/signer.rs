@@ -2,6 +2,7 @@
 
 use std::{
   borrow::Cow,
+  ffi::c_ulong,
   fmt,
   sync::{Arc, Mutex, PoisonError},
 };
@@ -47,7 +48,7 @@ const ECDSA_SCHEMES: [SignatureScheme; 3] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Curve {
+pub(in crate::utils) enum Curve {
   P256,
   P384,
   P521,
@@ -55,7 +56,7 @@ pub(super) enum Curve {
 
 impl Curve {
   /// The length of a number modulo the curve's order.
-  fn bytes(self) -> usize {
+  pub(in crate::utils) fn bytes(self) -> usize {
     match self {
       Self::P256 => 32,
       Self::P384 => 48,
@@ -74,7 +75,7 @@ impl Curve {
 
 /// A key this signer can use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum KeyKind {
+pub(in crate::utils) enum KeyKind {
   /// With the length of its modulus in bytes, when that is known.
   Rsa(Option<usize>),
   Ecdsa(Curve),
@@ -96,7 +97,7 @@ impl fmt::Display for KeyKind {
 impl KeyKind {
   /// The schemes the key can be used with, the preferred one first, for a
   /// server that offers `offered`.
-  fn schemes(self, offered: &[SignatureScheme]) -> Vec<SignatureScheme> {
+  pub(in crate::utils) fn schemes(self, offered: &[SignatureScheme]) -> Vec<SignatureScheme> {
     match self {
       Self::Rsa(modulus) => RSA_SCHEMES
         .into_iter()
@@ -116,7 +117,7 @@ impl KeyKind {
 
   /// What TLS sends for the token's signature `raw`. PKCS#11 gives the two
   /// numbers of an ECDSA signature one after the other, TLS wants them in DER.
-  fn signature(self, raw: Vec<u8>) -> Result<Vec<u8>, TokenError> {
+  pub(in crate::utils) fn signature(self, raw: Vec<u8>) -> Result<Vec<u8>, TokenError> {
     let Self::Ecdsa(_) = self else {
       return Ok(raw);
     };
@@ -148,7 +149,7 @@ fn fits(scheme: SignatureScheme, bytes: usize) -> bool {
 }
 
 /// Schemes that rustls passes on from a TLS 1.2 server only.
-fn only_in_tls12(scheme: SignatureScheme) -> bool {
+pub(in crate::utils) fn only_in_tls12(scheme: SignatureScheme) -> bool {
   use SignatureScheme as S;
   matches!(
     scheme,
@@ -157,14 +158,14 @@ fn only_in_tls12(scheme: SignatureScheme) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hash {
+pub(in crate::utils) enum Hash {
   Sha256,
   Sha384,
   Sha512,
 }
 
 impl Hash {
-  fn of(scheme: SignatureScheme) -> Option<Self> {
+  pub(in crate::utils) fn of(scheme: SignatureScheme) -> Option<Self> {
     use SignatureScheme as S;
     match scheme {
       S::RSA_PSS_SHA256 | S::RSA_PKCS1_SHA256 | S::ECDSA_NISTP256_SHA256 => Some(Self::Sha256),
@@ -174,7 +175,7 @@ impl Hash {
     }
   }
 
-  fn bytes(self) -> usize {
+  pub(in crate::utils) fn bytes(self) -> usize {
     match self {
       Self::Sha256 => 32,
       Self::Sha384 => 48,
@@ -182,7 +183,7 @@ impl Hash {
     }
   }
 
-  fn digest(self, message: &[u8]) -> Result<Vec<u8>, TokenError> {
+  pub(in crate::utils) fn digest(self, message: &[u8]) -> Result<Vec<u8>, TokenError> {
     let digest = match self {
       Self::Sha256 => MessageDigest::sha256(),
       Self::Sha384 => MessageDigest::sha384(),
@@ -234,7 +235,7 @@ impl Hash {
     PkcsPssParams {
       hash_alg,
       mgf,
-      s_len: (self.bytes() as u64).into(),
+      s_len: (self.bytes() as c_ulong).into(),
     }
   }
 }
@@ -421,8 +422,9 @@ impl<S: TokenSession> OpenKey<S> {
   }
 }
 
-enum KeySession<S> {
-  Open(OpenKey<S>),
+/// What there is of a key on a card: a `K` while it is open.
+pub(in crate::utils) enum KeySession<K> {
+  Open(K),
   /// The session ended; the next signature opens another.
   Lost,
   /// The token refused the PIN. It is not tried again: cards lock after a few
@@ -439,7 +441,7 @@ pub(super) struct TokenKey<R: Reader> {
   kind: KeyKind,
   mechanisms: Mechanisms,
   /// One signature at a time: a session has room for one operation.
-  session: Mutex<KeySession<R::Session>>,
+  session: Mutex<KeySession<OpenKey<R::Session>>>,
 }
 
 impl<R: Reader> TokenKey<R> {
@@ -523,7 +525,12 @@ impl<R: Reader> TokenKey<R> {
     })
   }
 
-  fn sign_in(&self, state: &mut KeySession<R::Session>, plan: Plan, message: &[u8]) -> Result<Vec<u8>, TokenError> {
+  fn sign_in(
+    &self,
+    state: &mut KeySession<OpenKey<R::Session>>,
+    plan: Plan,
+    message: &[u8],
+  ) -> Result<Vec<u8>, TokenError> {
     let mechanism = plan
       .mechanism()
       .ok_or_else(|| TokenError::unsupported_key(self.kind.to_string()))?;

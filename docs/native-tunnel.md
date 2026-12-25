@@ -1,6 +1,6 @@
 # Native GlobalProtect tunnel engine
 
-This document describes the engine that runs the tunnel of a GlobalProtect session: the protocol as the engine speaks it, how the engine behaves, and why. It is the tunnel engine of gpservice and gpclient, on Linux. Issue: #86.
+This document describes the engine that runs the tunnel of a GlobalProtect session: the protocol as the engine speaks it, how the engine behaves, and why. It is the tunnel engine of gpservice, on Linux and Windows, and of `gpclient connect`, which is there on Linux only. Where no system is named, this document describes Linux; §1.3 has the main differences on Windows. Issue: #86.
 
 **Conventions.**
 
@@ -37,6 +37,7 @@ All protocol logic is in a state machine without IO, so every rule can be tested
 ### 1.3 What the engine does
 
 - **Linux:** gpservice's attempts from both sign-in paths, protocol v6 and the v5 `Connect`, and `gpclient connect` (§4.11).
+- **Windows:** gpservice's attempts of protocol v6. The device is an adapter of Wintun. Code of gpservice itself sets up the network (`crates/gpst-windows`) and makes the HIP report (`crates/hip-report`), and a request that names a vpnc-script is refused. There is no settings file, so the rekey policy and the proxy come with the request. A smart card signs through Windows, whose calls a process of its own makes (§7.4). The sign-in always uses rustls, while the tunnel chooses its library as on Linux.
 - **TLS 1.2 and 1.3** with the library that signed in: OpenSSL without a client certificate or with one from a file, rustls with ring for one on a PKCS#11 token (§3.16).
 - **Every ESP suite a gateway may choose,** whatever the engine offered (§3.7): AES-128-CBC and AES-256-CBC, each with HMAC-MD5-96, HMAC-SHA1-96 or HMAC-SHA256-128; AES-128-GCM with an ICV of 16, 12 or 8 bytes; AES-256-GCM with one of 16 bytes.
 - **Gateways behind a network load balancer (NLB)** (§3.18). No real gateway has confirmed this part.
@@ -50,7 +51,8 @@ All protocol logic is in a state machine without IO, so every rule can be tested
 |---|---|
 | Prelogin, portal and gateway login | gpapi does it; the engine starts from the issued cookie |
 | Making the HIP report | the wrapper makes it, as the user (§3.9) |
-| Windows and macOS | the driver's tun, clock and scripts are Linux's. gpclient has no `connect` there (§4.11) |
+| `gpclient connect` on Windows | the app connects there, through gpservice (§4.11) |
+| macOS | the driver's tun, clock and network setup are those of Linux and Windows. gpclient has no `connect` there (§4.11) |
 | vhost-net, GSO, GRO, `recvmmsg`, a tun with several queues | they change the speed, not the behaviour (§8.10, §10) |
 | Keeping the old tunnel until a rekey's getconfig is answered | how a gateway treats two tunnels of one cookie is not known (§3.10) |
 
@@ -64,7 +66,8 @@ What a user of gpservice or gpclient could miss is listed at the end of §3.20.
 |---|---|
 | `crates/tunnel-types` | The types that the engine shares with gpservice and gpclient, and the readers of the configuration files (§2.9) |
 | `crates/gpst-core` | The core: codecs, ESP and the session's state machine. No runtime, sockets, TLS, clock or random source of its own; `#![forbid(unsafe_code)]` |
-| `crates/gpst` | The driver, and the public `Tunnel`. Linux only |
+| `crates/gpst` | The driver, and the public `Tunnel`. Linux and Windows |
+| `crates/gpst-windows` | The network of a tunnel on Windows: the Wintun adapter, the address, the routes and the DNS settings. What works these out builds on every system, for its tests |
 | `crates/gp-testgw` | Dev only: the test gateway, with a proxy in front of it, a device that pings, and the measures (§8) |
 | `crates/tunnel-compare` | Dev only: the scenarios in real time, and the comparison tests (§8.5, §8.6) |
 | `fuzz/` | A workspace of its own: cargo-fuzz targets for gpst-core, run by hand on nightly (§8.8) |
@@ -77,8 +80,9 @@ tunnel-types <---- gpst-core <---- gpst <---- gpservice, gpclient (Linux)
 ```
 
 - **gp-testgw depends on neither gpst-core nor gpst.** gpst-core can then dev-depend on it without linking a second copy of itself, whose types would not match the first. Tests that would bring such a copy into gpst-core are in tunnel-compare.
+- **On Windows** gpst and gpservice also use gpst-windows, which uses gpst-core. gpclient has only the HIP report there and does not use gpst.
 - **A shipped build selects the shipped crates only.** Selecting every member would unify the features of the dev-only crates into the binaries; with gpapi's `test-support`, the sign-in ignores the machine's proxy. So the Makefile builds `-p gpclient -p gpservice -p gpauth`, and the workspace's `default-members` are the same three, for builds without `-p` such as the Nix package. `apps/gpservice/tests/shipped_features.rs` checks this, and that gpst-core has neither tokio nor a TLS library (§8.10).
-- **Licences.** These five crates and `fuzz/` are GPL-3.0-only. gpapi is MIT.
+- **Licences.** These six crates and `fuzz/` are GPL-3.0-only. gpapi is MIT.
 
 ### 2.2 Dependencies and build profile
 
@@ -86,7 +90,8 @@ tunnel-types <---- gpst-core <---- gpst <---- gpservice, gpclient (Linux)
 |---|---|
 | tunnel-types | `libc`, `zeroize` |
 | gpst-core | `aes`, `aes-gcm`, `hmac`, `md-5`, `sha1`, `sha2`, `base64`, `httparse`, `xml` (xml-rs), `zeroize` |
-| gpst | `tokio`, `rustls` with ring, `rustls-native-certs`, `openssl`, `socket2`, `libc`, `uzers`, `getrandom`, `zeroize`, `anyhow`, `log` |
+| gpst | `tokio`, `rustls` with ring, `rustls-native-certs`, `openssl`, `socket2`, `libc`, `getrandom`, `zeroize`, `anyhow`, `log`; `uzers` on Linux, `windows-sys` on Windows |
+| gpst-windows | `ipnet`; on Windows also `log`, `sha2`, `tokio`, `windows-registry`, `windows-sys` |
 
 - **Features.** `aes-gcm` has `hazmat` on, for the 8-byte ICV, and its defaults off. The ciphers, `hmac` and each hash have their own `zeroize` on (§7.5): the one of `hmac` does not cover the keyed states of the hash.
 - **No runtime, TLS or C in the core.** It has to run in virtual time and inside a fuzzer.
@@ -344,6 +349,7 @@ A tunnel with hooks panics before it would open `/dev/net/tun`. A run with `clie
 | `utils::pkcs11::client_cert_resolver` | rustls's resolver for a token. The certificate is sent whatever CAs the server names. A signature blocks its thread, and one is made at a time |
 | `utils::pkcs11::protocol_versions` | the TLS versions to offer: 1.2 alone for a key that signs no scheme of TLS 1.3 |
 | `utils::pkcs11::token_present` | whether the token is there (§3.12) |
+| `utils::cng::CardIdentity`, on Windows | the same for a smart card as Windows has it: the resolver, and whether the card is there. A process of its own makes the calls (§3.12, §7.4) |
 | `TokenError::unsupported_algorithm` | the `{algorithm}` of §4.7, when nothing can sign with the key |
 | `utils::request::openssl_identity` | certificate, key and chain from PEM (encrypted keys included) or PKCS#12. The certificate is the one that belongs to the key, wherever it stands in the file; the chain follows in the order of its issuers. A key that belongs to none is an error |
 
@@ -360,7 +366,7 @@ A tunnel with hooks panics before it would open `/dev/net/tun`. A run with `clie
 | issuing CAs | added from the system's store, then the token, without the root |
 | `CKA_ALWAYS_AUTHENTICATE` (PIV slot 9c) | a context-specific login with the same PIN before each signature |
 | a token that needs no login | no PIN is needed, and a given one is not used |
-| a token that is already unlocked | used only if this process unlocked it, for the same user with the same PIN |
+| a token that is already unlocked | used only if this process unlocked it, for the same user with the same PIN. The token looks at no PIN then, so after three other PINs of that user the signer refuses the right one with the same words, until the login ends (`utils/guesses.rs`) |
 | several tokens | those that the `token`, `manufacturer`, `model` and `serial` of the URIs fit; of these the first that shows the certificate without a login, else the first that opens. The PIN goes to no other (§3.17, rows 41 and 42) |
 | a session that ended: the card was pulled and put back, or the module finalized | a new session on the same token, with a login and the signature again, once |
 | a refused PIN | never tried again by the same identity, since a card locks after a few |
@@ -611,7 +617,7 @@ A socket that does not open logs "Connect UDP socket: {error}" (error), once per
 
 **When a probe is answered,** in this order: the main connection closes, the health check starts (§3.8), and the queued packets go out over ESP. Data that comes in `Probing` is delivered too.
 
-**Dead peer detection in `Esp`.** A probe goes out `dpd` after the last authentic packet, and again every `dpd/2` in whole seconds, at least 1. More than `2 * dpd` after that packet the peer is dead, and the state is `Probing`, whose rules run in the same `handle`. There is no keepalive on ESP. The health follows (§3.8); its lossy verdict brings the fallback at once.
+**Dead peer detection in `Esp`.** A probe goes out `dpd` after the last authentic packet, and again every `dpd/2` in whole seconds, at least 1. More than `2 * dpd` after that packet the peer is dead, and the state is `Probing`, whose rules run in the same `handle`. There is no keepalive on ESP. The health follows (§3.8); its lossy verdict brings the fallback at once. While the driver creates the device it reads nothing, so `TunUp` counts as a sign of the gateway, over TLS too: on Windows a new adapter can take longer than `2 * dpd`.
 
 **A receive error,** such as ECONNREFUSED after an ICMP port unreachable, in `Esp` or `Probing`:
 
@@ -838,14 +844,21 @@ If ESP stays blocked after a loss, as on a network that lets no UDP through, the
 
 **Interruptions.** A pause restarts the loop at once with a fresh budget (§3.13). A cancel quits with a logout.
 
-**A removed smart card.** When a signature fails and gpapi's `token_present` says that the token is gone, the attempt ends at once with `TokenGone`, since the session cannot sign again. gpservice makes `SmartCardRemoved` of it. A HIP check beside the tunnel that meets this counts as `OutOfReach`, and the tunnel goes on.
+**A removed smart card.** When a signature fails and gpapi's `token_present` says that the token is gone, the attempt ends at once with `TokenGone`, since the session cannot sign again. gpservice makes `SmartCardRemoved` of it. A HIP check beside the tunnel that meets this counts as `OutOfReach`, and the tunnel goes on. On Windows `CardKey::present` in gpapi says it (`utils/cng.rs`), from the code that the provider gives:
+
+- Only a code that says that the card is gone counts, such as `SCARD_W_REMOVED_CARD` or `SCARD_E_NO_READERS_AVAILABLE`, and only when a second look says so too. The first one can be about a card that is back, or that another program reset. Any other failure says nothing of the card, so the reconnect goes on and meets it itself. Neither look gives a PIN.
+- At `NCryptOpenKey` two more codes count: `NTE_BAD_KEYSET`, since no card that is in has the key, and `NTE_SILENT_CONTEXT`, since the only window that this call can need asks for the card. So a tunnel ends for another card in the reader too. Microsoft does not say which code a silent call gives when the card was pulled from a reader that stays, and no real card has shown it.
+- When the computer wakes up, the reader and the smart card service of Windows come back some seconds after it. So a card that seems to be gone counts as there from the order to sleep until 25 s after the wake-up (`Resumer` in `apps/gpservice/src/vpn_task.rs` tells it). A card that was taken out meanwhile ends the tunnel at the first try after that.
+- Windows ends its smart card service with the last reader. A process that used it before can go on to hear that afterwards, so the next opening of the key starts a new one.
 
 **A refused PIN is never tried again,** since a card locks after a few wrong ones:
 
 - The identity is opened once per attempt, before the first connection, and serves every handshake of it.
-- When the token answers with `TokenErrorKind::PinIncorrect`, `PinLocked` or `PinRejected`, while the identity opens or during a signature, the `Tunnel` keeps the token's words. From then on nothing of it asks the token again: no later `connect()`, no HIP check, no logout. Signatures take turns under the same lock, so two handshakes at once give a wrong PIN once.
+- When the token answers with `TokenErrorKind::PinIncorrect`, `PinLocked` or `PinRejected` while the identity opens or during a signature, the `Tunnel` keeps the token's words. From then on nothing of it asks the token again: no later `connect()`, no HIP check, no logout. Signatures take turns under the same lock, so two handshakes at once give a wrong PIN once.
 - The attempt ends with `PinRefused`, at the first setup and at a reconnect, without another try. The line with the token's words stays the last error line (§6.6). A HIP check beside the tunnel counts it as `OutOfReach`, and the tunnel goes on until the next connection it needs.
 - **In gpservice** a new link has a new `Tunnel`, which would give the wrong PIN again. So this end is final there too: `Tunnel::refused_pin()` tells it apart, not the code. The sign-in, the ticket, the extension and the `TunnelSpec` share one `RefusedPin` (`apps/gpservice/src/client_identity.rs`), which also asks the running tunnel, and tells it with `Tunnel::refuse_pin` what the others met. Once the PIN is refused, the ticket logs out without the certificate (§4.4), an extension fails before any request, a tunnel that ends is not built again, and automatic mode gives the PIN to no other gateway. The user reads that the PIN is wrong or that the card is locked.
+- **On Windows** the PIN holds for one attempt or one look at a server. Windows keeps the PIN of a card for a process and has no documented call to forget it, so gpapi (`utils/cng.rs`) has each `CardIdentity` make its calls in a process of its own (§7.4). All copies of the identity share that one, and it ends with the last of them. The next attempt gives its PIN to the card again: one that the user changed works there, and the card itself counts a wrong one, of whichever user. When the process ends, hangs or answers nonsense while it has a PIN that no signature came of yet, nobody knows what the card made of it. The identity then gives the PIN to no other process either, and the error has the kind `PinRejected`: it ends the attempt as a refused PIN does, also when the tunnel was up, and GP Client gives such a PIN to the card again only when the user types it. The text says what happened, and that nobody knows whether the PIN is right. An extension that meets it later says that the card refused the PIN or failed while it had it. After such an end at another time only that call fails, and the next one starts a new process. Whether the key signs with RSA-PSS stays known for as long as the service runs, since each trial can take a touch.
+- **How long Windows keeps the PIN** the driver of the card says (`NCRYPT_SCARD_PIN_INFO`). When it does not, the log has the reason, and it goes as if Windows keeps the PIN for the process. That costs no try, whatever the truth is. Without a kept PIN a signature fails for the want of it, and the card gets the PIN once more only when a signature came of it before. A card that gets the PIN for each signature gets it again after `SCARD_E_UNSUPPORTED_FEATURE` or `NTE_NOT_SUPPORTED` too, as its driver had the PIN by then. After `NTE_BAD_FLAGS` or `NTE_BAD_ALGID` it does not, since Windows can give these before it asks a card. When only a window of Windows could ask for the PIN, the first signature fails without it.
 
 ### 3.13 Pause
 
@@ -913,7 +926,7 @@ A cancel during the logout of a failure makes the end `Cancelled` and changes no
 | `Interrupted` | -EINTR | a pause before the tunnel was first up |
 | `HipTooBig` | -E2BIG | the HIP wrapper wrote over 1 MiB |
 | `TokenGone` | -ENODEV | a signature failed and the token is absent (§3.12) |
-| `PinRefused` | -EKEYREJECTED | the token refused the PIN (§3.12) |
+| `PinRefused` | -EKEYREJECTED | the token refused the PIN, or can have done so (§3.12) |
 | `TunProgramExited` | -EPIPE | the program in the place of the device ended (§5.1) |
 | `Local` | 1 | the device; a script that cannot start while the device comes up; a runtime that cannot start; a second `connect()` while one runs (§3.14) |
 
@@ -1287,7 +1300,7 @@ Each row is something that gpservice or gpclient uses. "gpclient" marks what onl
 | a login that the gateway asks for with a 401 | gpapi signs in before the tunnel, and the engine has no user name or password; a 401 is `Invalid` (§3.17, row 26) |
 | signing in, one-time password tokens and browser forms inside the engine | gpapi, gpauth and the app do that |
 | proxy authentication other than Basic, PAC files, `https://` proxies | §3.19 |
-| client keys in a TPM or a system key store | gpservice takes a `pkcs11:` URI or a file that it opened itself, and the sign-in loads no other |
+| client keys in a TPM or a system key store | gpservice takes a `pkcs11:` URI or a file that it opened itself, and the sign-in loads no other. On Windows it also takes a smart card that Windows lists, but no other key of Windows |
 | a certificate on a token with its key in a file, or the reverse | §3.17, row 25 |
 | a `winsign:` certificate for the tunnel | it signs through Windows, for the sign-in only. gpservice refuses it, and gpclient connects the tunnel without it, with a warning |
 | a CA file, a server name or cipher settings of the caller's own | the system's CA store and crypto policy count, as for the sign-in (§3.16) |
@@ -1325,7 +1338,7 @@ The log lines of an attempt:
 1. The smart card of the sign-in is gone: the attempt ends with that as its reason.
 2. The tunnel was never up: the attempt fails, with the last error line (§6.6) as the detail.
 3. The gateway no longer accepts the session (`-EPERM`): the session has ended.
-4. The card refused the PIN, or the engine cannot serve the gateway: "a reconnect cannot help; not reconnecting", and the attempt ends with that failure.
+4. The card refused the PIN or can have done so (§3.12), or the engine cannot serve the gateway: "a reconnect cannot help; not reconnecting", and the attempt ends with that failure.
 5. Anything else: new tunnels with the same cookie, with backoff, for at most 600 s. Before each, `Host::reachable` tries the gateway, or the proxy, at two addresses with 2 s each.
 
 ### 4.2 Shared types and programs
@@ -1508,7 +1521,7 @@ There is no way back within this version. A gateway that the engine cannot serve
   - The credentials file belongs to root or to the caller; with sudo that is the user behind it.
   - Neither gpauth nor the vpnc-script, the HIP wrapper or the program of `--script-tun` gets the login, in an argument or in the environment.
   - Without a proxy, but with `HTTPS_PROXY` or `ALL_PROXY` set, a line says that the variable applies to the sign-in only.
-- **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` and `launch-gui` are there on every system.
+- **On macOS and Windows** gpclient has no `connect` and no `disconnect`. `hip` is there on every system, `launch-gui` on Linux and macOS.
 
 Tests: `apps/gpclient/src/connect/engine_tests.rs` and its `through_a_proxy.rs` run gpclient as a process against gp-testgw, with a program in the place of the device. `apps/gpclient/tests/container.rs` uses `/dev/net/tun`, in CI only; it runs only when `GPCLIENT_CONTAINER_TEST` has its name, in a network namespace that is not the machine's and has no routes and no interface but `lo`.
 
@@ -1760,11 +1773,26 @@ gpservice runs as root, and the engine inside it needs that for the device (`CAP
 
 What is started is `/bin/sh`, which changes to the home directory and becomes the wrapper (`exec`). A start holds the tunnel's thread until its exec, and the file system of a home directory or a wrapper can hang, perhaps for want of this very tunnel. This way that hang is the wrapper's: the tunnel goes on, and the limit of 60 s ends it. `pre_exec` makes system calls only and takes no lock.
 
+**The process for a smart card,** on Windows only, is `gpservice smart-card`, a hidden command. It makes the calls to one card for one `CardIdentity` (§3.12), and starts at the first of them:
+
+| Property | How |
+|---|---|
+| it goes no further than its service | it runs as LocalSystem too, takes no name and opens no pipe that another program could reach. A user who starts it by hand has only the rights of that user, and without the right first message it ends with an error |
+| what it is told: the name of the key and its certificate, the PIN, and what to sign | over its input and output, two pipes without a name. Each message has its length first, 80 KiB at most, and one strict form (`utils/cng/wire.rs`). An answer to another question, or of another form, ends the process and is no signature |
+| no handle but its ends of the two pipes, no window and no console | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `DETACHED_PROCESS`. A program that the service starts in the same moment can get these ends as well. That is only `ipconfig` of Windows |
+| the folder of the program as its working directory | only administrators can change that one |
+| no link that a user made leads it elsewhere, where Windows can do that | `ProcessRedirectionTrustPolicy`, before it does anything. The service sets that for itself only, and the driver of the card is code of others with the same rights |
+| one call at a time, all on one thread | a driver that hangs holds up nobody but its own attempt |
+| ended when a call takes longer than two minutes, or when it goes on for 5 s after the last copy of the identity | a thread of the service waits for that, so no drop does |
+| ended with the service, also after a crash of that | a job object that it is in from its start, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. A crash of its own shows no window and leaves no copy of its memory for Windows to report |
+
+An administrator can read the memory of this process as well as that of the service. What it limits is time: Windows has no PIN any more once the attempt is over.
+
 ### 7.5 Secrets
 
 - **Never logged, at any level:** ESP keys, the cookie and its values, the PIN, the getconfig and HIP documents, the proxy's password, and of NLB the `hs-key`, the texts of `enc-hs-key` and `tunnel-opaque` and the decrypted response, but for the text of an error in it. A URL that carries a password is never repeated in an error (§3.19). The types that hold them (`Cookie`, `Key`, `Packet`, the XML elements, `Proxy`) show none of it in `Debug`. The test `secrets_never_reach_the_log` searches every line of whole sessions for each secret, in every form a line could carry it.
-- **Zeroized on drop:** the cookie and the request that carries it, the cookie jar, the ESP keys with the cipher state of the SAs, the secrets of NLB, the proxy's login on its way, the client certificate's key and passwords.
-- **Never on a command line:** `authcookie`, `persistent-cookie` and the proxy's password. gpclient takes that password only from a file (§3.19), and no child has it in its environment.
+- **Zeroized on drop:** the cookie and the request that carries it, the cookie jar, the ESP keys with the cipher state of the SAs, the secrets of NLB, the proxy's login on its way, the client certificate's key and passwords, and the messages with the PIN on both sides of the process for a smart card.
+- **Never on a command line:** `authcookie`, `persistent-cookie`, the proxy's password and the PIN for the process of a smart card. gpclient takes that password only from a file (§3.19), and no child has it in its environment.
 - **Never in the repository:** material of a real gateway, such as getconfig answers, captures and logs with addresses. The golden vectors have test keys only.
 
 ### 7.6 The configuration file
@@ -1877,12 +1905,13 @@ The harness, `crates/gpst-core/tests/sim/`, runs a `Core` against the `GatewayMo
 
 **gp-testgw,** the test gateway, serves L2 to L5.
 
-- **`GatewayModel`** has no I/O. Inputs are an accept, bytes and a close per connection, a datagram and a tick; outputs are bytes, a close, a datagram and the state of a listener. It parses HTTP and frames as streams, echoes ICMP over ESP and TLS, and records every request in full and every packet with its time, transport, SPI and sequence number. Keys and SPIs are random, and distinct per direction and per configuration.
+- **`GatewayModel`** has no I/O. Inputs are an accept, bytes and a close per connection, a datagram and a tick; outputs are bytes, a close, a datagram and the state of a listener. It parses HTTP and frames as streams, echoes ICMP over ESP and TLS, and records every request in full and every packet with its time, transport, SPI and sequence number. With `Setup::packets_kept` it forgets the oldest packets and only counts them. Keys and SPIs are random, and distinct per direction and per configuration.
 - **Strict mode** makes these a violation: a request or a frame that does not come in a TLS record of its own, an ESP sequence number that a 64-packet window refuses, and a next header or an ethertype that does not match the packet. So an engine that started its numbers again under the same keys would fail every strict run.
 - **Its own cryptography.** ESP and the framing are its own, on OpenSSL. The engine's are on RustCrypto, so two implementations have to agree. A test can put another one in with `gp_testgw::esp::EspCodec`.
 - **The real shell** runs the model on loopback sockets, with OpenSSL for TLS, one thread per connection and one each for UDP, time and accepting. `Gateway::with_parts` takes another address, certificates issued before, or a TLS side per connection.
+- **On its own** it runs as the program `examples/serve.rs`, for a client in another process, which may have a real tun. It listens on 127.0.0.1 and gives its ports, its pin and a cookie in lines for a script. Every address and route is in 198.18.0.0/15 (`ConfigTemplate::on_an_adapter`), and it does not start with another one: with the default configuration, which names no route, the client would take the default route of the machine. The top of the file describes the options, among them rekeys and faults at given times.
 - **Certificates.** gpapi's `testing` module issues a test CA, and under it a valid, an expired, a not yet valid and a wrong-host certificate; there is a self-signed one as well. The engine trusts the test CA through `TestHooks::roots` (§3.16).
-- **Faults** stand on the scenario's timeline (`Fault` in `scenario.rs`): a late first answer, an outage that also freezes open connections, ESP loss, answers on a wrong SPI, probes or data unanswered, strays on the old SPI, any answer to any request on chosen connections, a report asked for, the states of a listener (gone, refusing, full, closing at the accept, silent in the handshake), a closed UDP socket, a tunnel that is not read, a closed tunnel, and a refused renegotiation. ESP loss is keyed on the content of a packet (seed, direction, ICMP id and sequence number), so two clients that send the same pings lose the same ones.
+- **Faults** stand on the scenario's timeline (`Fault` in `scenario.rs`): a late first answer, an outage that also freezes open connections, ESP loss, answers on a wrong SPI, probes or data unanswered, strays on the old SPI, any answer to any request on chosen connections, a session that has ended, a report asked for, the states of a listener (gone, refusing, full, closing at the accept, silent in the handshake), a closed UDP socket, a tunnel that is not read, a closed tunnel, and a refused renegotiation. ESP loss is keyed on the content of a packet (seed, direction, ICMP id and sequence number), so two clients that send the same pings lose the same ones.
 - **NLB** (`Setup::nlb`). The configurations carry the NLB elements, all or some of them, with new keys and texts each time. Every address (`ip-address`, `gw-address`, `default-gateway`, `connected-gw-ip`, VIP, private gateway) differs from every other one, so a client that takes the wrong one shows. The UDP socket has a control side that checks each request byte for byte and answers with a response sealed by OpenSSL, late, damaged or not at all. ESP probes are answered only from the VIP to the private gateway. The model follows §3.18 and no capture of a real gateway, so it shows that the engine keeps to that section and not that such a gateway works.
 - **Proxies.** `gp_testgw::proxy` is an HTTP CONNECT or a SOCKS5 proxy in front of its own test gateway. It knows the gateway by a name that no resolver has, so a client that looks the name up itself fails. A request for any other host is refused and is a violation. It records a hash in the place of a login. Its faults (`ProxyFault`, `After407`) are the ones that the rows `proxy_*` of §8.5 name. It counts the datagrams that come to the ESP port at its address.
 
@@ -1901,7 +1930,8 @@ The tests are in `crates/gpst/tests/l3/`, one file per subject, and in the modul
 | the TLS sessions, in memory (`tls/tests.rs`) | `every_file_identity_signs_in_both_versions`, `a_gateway_with_cbc_suites_or_rsa_key_exchange_only_works_without_a_token`, `a_renegotiation_is_answered_on_openssl_and_refused_on_rustls`, `a_renegotiation_with_another_certificate_ends_the_session_whatever_the_policy`, `a_session_is_not_resumed`, `a_pin_never_overrides_a_bad_handshake_signature` | §3.16 and §3.17 |
 | slow work beside the tunnel | `a_handshake_that_blocks_in_the_signer_does_not_stop_the_tunnel`, `a_slow_wrapper_does_not_stop_the_tunnel`, `a_wrapper_whose_start_hangs_does_not_stop_the_tunnel` | every ping is answered meanwhile, over ESP and over TLS; a disconnect ends a start that hangs within 1 s. `a_slow_signer_and_a_slow_wrapper_leave_no_gap` is the same in real time (ignored): 3 s each, no gap of 100 ms |
 | a slow signer at a reconnect | `a_slow_signer_delays_only_the_reconnect`, `a_slow_signer_during_a_dead_peer_delays_only_the_reconnect`, `a_cancel_during_a_blocking_signature_ends_within_1_s` | the first try succeeds as soon as the signer signs |
-| tokens and PINs | `a_vanished_token_ends_the_attempt_at_once`, `a_refused_pin_is_never_tried_again`, `a_pin_refused_while_the_token_opens_is_never_tried_again`, `a_pin_refused_beside_the_tunnel_ends_its_next_handshake_without_a_signature` | -ENODEV and -EKEYREJECTED without a second try; a refused PIN reaches the token once in the life of a `Tunnel`, the logout included (§3.12) |
+| tokens and PINs | `a_vanished_token_ends_the_attempt_at_once`, `a_refused_pin_is_never_tried_again`, `a_pin_refused_while_the_token_opens_is_never_tried_again`, `a_pin_refused_beside_the_tunnel_ends_its_next_handshake_without_a_signature`, `a_card_whose_process_ends_with_the_pin_ends_the_reconnect_at_once` | -ENODEV and -EKEYREJECTED without a second try; a refused PIN reaches the token once in the life of a `Tunnel`, the logout included (§3.12) |
+| the process for a smart card on Windows (§7.4) | `crates/gpapi/tests/card_process.rs`, on every system, with a card in memory and real processes: a refused and a changed PIN, copies that share one, one that ends before, during and after a call, answers nonsense, hangs or does not end | the PIN reaches the card once, no call waits for ever, and no process is left |
 | back pressure | `load.rs`: `a_flood_waits_in_the_socket_until_the_device_is_up`, `nothing_that_came_before_the_device_was_up_is_lost`; `a_rekey_during_a_stalled_write_is_prepared_beside_the_tunnel` | §2.7 and §5.1; a tunnel that the gateway does not read delays no rekey (§3.17, row 18) |
 | HIP wrapper | `hip.rs`, and `gpst::hip`: `the_wrapper_gets_its_arguments_and_its_report_is_sent`, `a_disconnect_kills_a_wrapper_that_runs`, `it_has_no_descriptor_but_its_own_no_blocked_signal_and_its_own_group`, `a_stop_kills_its_whole_group`, `it_starts_in_the_home_directory_of_its_user` | §3.9 and §7.4. The change of user runs only as root: `the_wrapper_runs_as_its_user` (ignored) |
 | scripts | `script.rs`: `scripts_run_one_after_another_at_their_times`, `a_cancel_waits_for_the_script_that_runs`, `an_interrupt_of_the_clients_group_stops_no_script`, `no_script_runs_before_a_transport_carries` | §5.3 |
@@ -2142,7 +2172,7 @@ The other tests of gpservice use a fake link and know no engine. Most of those b
 | `a_failure_of_the_engine_maps_to_its_kind` | the `FailureKind` of a tunnel that never came up |
 | in `src/auth_flow.rs`: `a_gateway_the_engine_cannot_serve_ends_with_its_reason`, `automatic_mode_names_the_reason_when_no_gateway_is_left`, `automatic_mode_keeps_the_reason_when_a_later_gateway_works`, `automatic_mode_keeps_the_reason_when_a_later_gateway_fails` | the same end in a whole attempt, and which gateway's reason stays |
 | `a_removed_smart_card_ends_the_native_reconnects_at_once` | `SmartCardRemoved`, without waiting for `reconnect_timeout` |
-| `a_refused_pin_reaches_the_card_once_in_an_attempt`, `a_pin_refused_while_the_tunnel_is_up_is_not_given_again`, `a_pin_refused_beside_the_tunnel_is_not_given_by_its_reconnect`, `a_refused_pin_ends_the_reconnects_of_any_link`, `a_pin_refused_beside_the_link_ends_its_reconnects_too`; in `src/auth_flow.rs` `automatic_mode_gives_a_refused_pin_to_no_other_gateway`, `a_pin_refused_in_the_tunnel_is_given_to_the_card_no_more`, `a_logout_asks_the_card_unless_it_refused_the_pin`, `a_dropped_session_asks_the_card_unless_it_refused_the_pin`, `an_extension_does_not_give_a_refused_pin_again` | a PIN that a card refused reaches no card again: not at a reconnect, at another gateway, at the logout or at a session extension. The logout still goes out |
+| `a_refused_pin_reaches_the_card_once_in_an_attempt`, `a_pin_refused_while_the_tunnel_is_up_is_not_given_again`, `a_card_that_fails_with_the_pin_while_the_tunnel_is_up_ends_it_at_once`, `a_pin_refused_beside_the_tunnel_is_not_given_by_its_reconnect`, `a_refused_pin_ends_the_reconnects_of_any_link`, `a_pin_refused_beside_the_link_ends_its_reconnects_too`; in `src/auth_flow.rs` `automatic_mode_gives_a_refused_pin_to_no_other_gateway`, `a_pin_refused_in_the_tunnel_is_given_to_the_card_no_more`, `a_logout_asks_the_card_unless_it_refused_the_pin`, `a_dropped_session_asks_the_card_unless_it_refused_the_pin`, `an_extension_does_not_give_a_refused_pin_again` | a PIN that a card refused reaches no card again: not at a reconnect, at another gateway, at the logout or at a session extension. The logout still goes out |
 | `a_token_signs_for_the_native_engine_and_gets_a_wrong_pin_once` | the same on SoftHSM (ignored). It needs `GP_PKCS11_MODULE` and `SOFTHSM2_CONF`, as the signer's own tests in `crates/gpapi/src/utils/pkcs11/softhsm.rs` do |
 
 **A proxy (§3.19)**
@@ -2181,7 +2211,7 @@ The workflow `.github/workflows/build.yaml` runs:
 
 `apps/gpservice/tests/shipped_features.rs` holds the shape of a normal build with `cargo tree`:
 
-- `the_shipped_crates_have_no_test_features`: over the default members together, as a package build takes them, no crate has its `testing` or `test-support` feature (`TEST_FEATURES`), and openconnect is not among the crates. `a_build_of_every_member_shows_every_test_feature` is the control.
+- `the_shipped_crates_have_no_test_features`: over the default members together, as a package build takes them, for Linux and for Windows, no crate has its `testing` or `test-support` feature (`TEST_FEATURES`), and openconnect is not among the crates. `a_build_of_every_member_shows_every_test_feature` is the control.
 - `the_tunnel_core_has_no_runtime_and_no_tls`: gpst-core has none of `tokio`, `rustls` and `openssl`, which gpst has.
 
 **Build cost,** measured on 2026-12-23 from an empty `target/release`, in a container with 8 CPUs and two build jobs on an AMD Ryzen 9 9950X3D2:
@@ -2322,7 +2352,7 @@ Settled choices, each with the reason it was made and what else there is. A rule
 | No ESP behind a proxy (§3.19) | UDP ASSOCIATE of SOCKS5 | HTTP CONNECT carries no UDP, and not every SOCKS5 proxy offers it |
 | Basic, or the user name and password of SOCKS5, and no other scheme (§3.19) | NTLM, Digest, Negotiate | a relay on the machine can do those |
 | No proxy settings of the desktop and no PAC file | read them, or suggest them in the app | a root service has no desktop session, and a PAC file is a script from the network |
-| The engine runs on Linux only | a driver with Wintun, one with utun; the core needs no change | `gpclient connect` is for Linux only (§4.11) |
+| The engine does not run on macOS | a driver with utun; the core needs no change | `gpclient connect` is for Linux only (§4.11) |
 
 ## 11. Risks
 

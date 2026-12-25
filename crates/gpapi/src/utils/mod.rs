@@ -2,13 +2,17 @@ pub mod xml;
 
 pub mod base64;
 pub mod checksum;
+#[cfg(any(windows, test, feature = "test-support"))]
+pub mod cng;
 pub mod crypto;
 pub mod env_utils;
+mod guesses;
 pub mod host_utils;
 pub mod openssl;
 pub mod pkcs11;
 pub mod redact;
 pub mod request;
+pub(crate) mod reverse_dns;
 pub mod winsign;
 
 mod shutdown_signal;

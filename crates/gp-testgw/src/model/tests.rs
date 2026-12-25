@@ -698,6 +698,28 @@ fn answer_faults_pick_their_request_connection_and_count() {
 }
 
 #[test]
+fn a_session_that_ended_gets_no_configuration_and_no_tunnel() {
+  let end = Fault::SessionEnded { from: At::secs(5) };
+  let mut model = configured(Setup::default().fault(end));
+  let answer = |model: &mut GatewayModel, at, conn, request: &[u8]| {
+    let answers = sent(&bytes(model, at, conn, request));
+    answers.first().map(|answer| status(answer).to_owned())
+  };
+  for (conn, at, config, tunnel) in [(1, SECOND * 4, "200", "START_TUNNEL"), (2, SECOND * 5, "403", "502")] {
+    open(&mut model, at, conn);
+    assert_eq!(answer(&mut model, at, conn, &post(GETCONFIG)).as_deref(), Some(config));
+    let given = sent(&bytes(&mut model, at, conn, TUNNEL));
+    assert!(given[0].contains(tunnel), "{given:?}");
+  }
+  // The tunnel of before goes on, and the client can still log out.
+  assert_eq!(model.records().connections[1].closed_by_gateway, None);
+  assert_eq!(
+    answer(&mut model, SECOND * 6, 0, &post("/ssl-vpn/logout.esp")).as_deref(),
+    Some("200")
+  );
+}
+
+#[test]
 fn error_texts_silence_and_the_hip_report() {
   let mut model = model(
     Setup::default()
@@ -813,4 +835,23 @@ fn the_client_closing_is_recorded_once() {
   model.handle(SECOND * 2, Input::Closed { conn: 0 });
   assert_eq!(model.records().connections[0].closed_by_client, Some(SECOND));
   assert!(bytes(&mut model, SECOND * 3, 0, &post(HIP_CHECK)).is_empty());
+}
+
+#[test]
+fn a_bound_keeps_the_last_packets_and_counts_the_others() {
+  for (kept, left) in [(None, 25), (Some(10), 14), (Some(0), 0)] {
+    let mut model = configured(Setup {
+      packets_kept: kept,
+      ..Setup::default()
+    });
+    for seq in 1..=25 {
+      assert!(answered(&mut model, SECOND, &echo(seq, PEER_HOST)));
+    }
+    let records = model.records();
+    assert_eq!((records.arrivals.len(), records.departures.len()), (left, left));
+    let forgotten = (records.forgotten_arrivals, records.forgotten_departures);
+    assert_eq!(forgotten, (25 - left, 25 - left), "{kept:?}");
+    let last = records.arrivals.last().map(|arrival| arrival.echo);
+    assert_eq!(last, (left > 0).then_some(Some((7, 25))));
+  }
 }

@@ -9,24 +9,22 @@ license.workspace = true
 [dependencies]
 common = { path = "../../crates/common" }
 gpapi = { path = "../../crates/gpapi", features = ["clap", "logger"] }
+hip-report = { path = "../../crates/hip-report" }
 
 anyhow.workspace = true
-askama.workspace = true
-jiff.workspace = true
 clap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
+compile-time.workspace = true
+
+# Of the connection.
+[target.'cfg(unix)'.dependencies]
 env_logger.workspace = true
 log.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
-sysinfo.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-serde_urlencoded.workspace = true
-whoami.workspace = true
-tempfile.workspace = true
 reqwest.workspace = true
-compile-time.workspace = true
-netdev.workspace = true
-xmltree.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+tempfile.workspace = true
+whoami.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpst = { path = "../../crates/gpst" }

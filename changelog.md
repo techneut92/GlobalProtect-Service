@@ -2,6 +2,108 @@
 
 ## [Unreleased]
 
+### Added
+
+- **A HIP report that says what is true on Windows.** `gpclient hip` prints it
+  there: the antivirus products and firewalls that Windows knows, whether they
+  are on, BitLocker, and the name, the domain and the adapters of the machine.
+  What the program cannot find out is left out. The log names each part of
+  Windows that gave no answer, but not a single value that is missing. With
+  `--updates` it looks for missing updates first. The report for a client that
+  only calls itself Windows is made up, and no part of a build for Windows. The
+  service sends the true one to a gateway that asks for it, and looks for missing
+  updates at its start and once a day, in what Windows knows already.
+- **The address, the MTU and the routes of a tunnel can be set on Windows** from
+  what the gateway sends, and are taken back at the end, or at the next start
+  after a crash. The routes of other programs stay. What cannot be used is left out, and the rest stays. After a
+  change of network the old way to the gateway stays until the new one is there.
+  After a sleep the tunnel is back as soon as the gateway can be reached, also on a
+  network with IPv4 only.
+- **On Windows names go to the DNS servers of the tunnel**: every name, or those in
+  the chosen domains and the ones of the gateway. Each server gets a route into the
+  tunnel, and one that the tunnel does not reach gets no names. The names come back
+  first at the end, or at the next start after a crash, also when the file that
+  says what is left cannot be used. If the program does not start again, choose
+  Restart: after Shut down Windows can come back with the same settings. The rules
+  of an organization and of other programs stay as they are. **When a policy has
+  such rules, Windows ignores those of a VPN client**, and the log says what does
+  not work then.
+- **A tunnel adapter for Windows,** with the signed `wintun.dll` of wintun.net,
+  version 0.14.1. The file is not part of this repository and has to lie beside
+  the program. No other version of it is loaded. A packet that this version
+  leaves waiting now and then comes a moment later. When Windows is slow to make
+  the adapter, the gateway does not count as gone meanwhile, so ESP stays up. The
+  tunnel ends when somebody disables or removes the adapter. **Other programs that
+  use Wintun** can lose their adapter to this file, or stop: it removes those that
+  old versions made and those that are disabled, and replaces an older driver. GP
+  Client asks you first when that can happen to the adapter of another VPN.
+- **A test gateway that runs on its own,** for developers:
+  `cargo run -p gp-testgw --example serve`. It listens on this machine only, and
+  a tunnel to it changes no route but that of 198.18.0.0/15. Rekeys, faults and
+  the end of the session come at the times that its options give.
+- **The first parts build and pass their tests on Windows,** the service among
+  them. `gpservice --console --pipe NAME` runs it in a console, and a client on
+  that named pipe can connect through it. A tunnel there is one for tests: it
+  gets an adapter of its own and nothing outside 198.18.0.0/15, and a gateway that
+  asks for more is refused. Only the option `--real-network` gives it the network
+  of the computer.
+- **A service of Windows.** `gpservice install` makes it, or updates the one that
+  is there, and starts it. `gpservice uninstall` removes it with its adapter,
+  routes and folder, and works a second time too. Both need an administrator and
+  end with 0 only when all of it worked. The program has to be in the folder for
+  programs. The service starts with the computer and again after a crash. It logs
+  out before the computer shuts down, and connects again after a sleep. With
+  `--test` the commands are about another service, for developers, which sets
+  nothing outside 198.18.0.0/15.
+- **What stays after `gpservice uninstall`:** the driver of Wintun, since other
+  programs can use it, and a folder that another user made in the place of that of
+  the service. While another program looks at the service, such as the window
+  Services, Windows keeps it, stopped, until that lets go of it.
+- **The service on Windows writes a log** in `%ProgramData%\GP Client\logs`, five
+  files of at most 4 MB that only administrators can read. Open them with a program
+  that runs as administrator, not with "Continue" in Explorer: that lets you, and
+  every program of yours, change the folder. The next start, update or removal of
+  the service takes that back, with a warning in the log. Users are numbers in it,
+  and the name in a client certificate is left out.
+  What a server said cannot look like a message of the service there: each line
+  after the first begins with a mark, and a long message is cut.
+- **On Windows the service says why no tunnel can start before it signs in:**
+  `wintun.dll` is missing or is another version, or another VPN is up. It does not
+  connect beside that one and names its adapter. A connection of the VPN client
+  of Windows itself is not recognised.
+- **What the service has to take back on Windows** is in
+  `%ProgramData%\GP Client\state`, a folder that only administrators can change.
+  When others could, it only takes back what is surely its own, and warns about
+  the rest. When this folder, that of the log or the one above both belongs to
+  another user, or when there is a link in it, the service does not start. Then there
+  is no log: Windows has only the error 2 of the service, and `gpservice install`
+  says why.
+- **A whole tunnel on Windows to that test gateway,** for developers:
+  `cargo run -p gpst --example console`. It connects to this machine only, sets
+  nothing outside 198.18.0.0/15, and takes all of it back at the end.
+- **Signing in with a smart card on Windows.** The service signs with it through the
+  driver of the card, from the first look at the server to the logout, with a
+  certificate that Windows lists and the PIN of the user. It needs a client with
+  the newest protocol. **The PIN is for one connection:** Windows forgets it when you
+  disconnect, and the next connection needs it again. When you changed the PIN of
+  your card, the new one works there. The rules for the PIN are those of Linux: a
+  connection never gives the card a PIN again that it refused. Nor one that no
+  signature came of, since Windows does not always say that a PIN is wrong: then
+  the connection ends, and you have to give it once more. A tunnel ends when the
+  card is taken out and the connection to the gateway has to be made again. After a
+  sleep the card gets some seconds to come back first. **A trial for the owner of
+  a card shows whether a service can sign with it:**
+  `cargo build -p gpapi --example card_trial`, and then the program itself as
+  administrator. It asks for the PIN once and signs as you. Then another process of
+  yours tries to sign without the PIN, which should fail. Last, it signs as a test
+  service that it removes again. It is never shipped. The error says so when the key
+  of the chosen certificate is not on the card that is in: Windows goes on listing
+  the certificates of cards that were in before.
+- **On Windows the check for the internal network asks DNS only.** For an address
+  without a name Windows also asked the computers nearby, which held up every
+  connection from elsewhere for more than four seconds, and any of them could
+  answer.
+
 ### Changed
 
 - **The message about a gateway that `native` cannot serve** asks you to report
@@ -19,6 +121,15 @@
   files behind: remove them with `rm -rf crates/openconnect`. The Nix flake is
   for Linux only now, and `nix build github:techneut92/GlobalProtect-Service`
   works.
+- **A release candidate says that it is one:** `gpservice`, `gpclient` and `gpauth`
+  of a tag `vX.Y.Z-rc.N` print `X.Y.Z-rc.N`, and the app gets that version too, so
+  GP Client from 2.0.0 on sees that the release after it is newer. They said
+  `X.Y.Z` before. Your own build from a checkout of such a tag has to be told: use
+  `make build PRERELEASE=rc.N`, or set `GP_PRERELEASE=rc.N` without `make`. A build
+  with Nix says `X.Y.Z`.
+- **The service keeps the rules on who may use the VPN apart from D-Bus,** so
+  that the version for Windows can follow the same ones. On Linux nothing
+  changes.
 
 ### Removed
 
@@ -37,7 +148,7 @@
 - **`gpclient connect --engine`,** which only 1.8.0 had. It is an error now, also
   with `native`: leave the option out, in scripts and systemd units too.
 - **`gpclient connect` and `gpclient disconnect` on macOS.** They ran on
-  openconnect, and `native` is for Linux only, so no other command takes their
+  openconnect, and `native` does not run there, so no other command takes their
   place. If you built `gpclient` for a Mac, stay on 1.8.0 there.
 - **The dependency on the openconnect package.** The packages ask for `iproute`
   (`iproute2` outside Fedora) in its place, for the `ip` command, and your package
@@ -56,6 +167,22 @@
   its name on D-Bus just before it listened for calls. A call that came in
   between was lost, and the program that made it waited in vain. This was rare,
   and needs a busy computer.
+- **The service could connect for an app that was already gone,** when the app
+  was killed while the service still checked its request. Nobody was left to
+  answer a question or to disconnect. Such a request now starts nothing.
+- **On a machine with several users a disconnect could end the connection of
+  another one,** when that one connected at the same moment. The state and the
+  counters of that new connection could also be shown to the user who had the
+  VPN before.
+
+### Security
+
+- **A program cannot guess the PIN of a smart card that is in use any more.** While
+  a connection had the card unlocked, another program of the same user could ask
+  the service about one PIN after another until it had the right one, and the card
+  did not count them. After three wrong PINs the service now takes none, not even
+  the right one, until that connection or sign-in has ended. The connection itself
+  goes on.
 
 ## [1.8.0] - 2026-12-24
 

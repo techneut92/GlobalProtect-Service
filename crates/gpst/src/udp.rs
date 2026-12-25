@@ -17,6 +17,12 @@ const SEND_BUFFER_PACKETS: usize = 32;
 /// The kernel tells no one when it has buffers again.
 const NO_BUFFERS_WAIT: Duration = Duration::from_millis(2);
 
+#[cfg(unix)]
+const NO_BUFFERS: i32 = libc::ENOBUFS;
+/// `libc` has another number for Windows, which no socket gives.
+#[cfg(windows)]
+const NO_BUFFERS: i32 = windows_sys::Win32::Networking::WinSock::WSAENOBUFS;
+
 /// With the errors, since an ICMP message alone makes a socket no more
 /// readable than before.
 pub const READABLE: Interest = Interest::READABLE.add(Interest::ERROR);
@@ -44,6 +50,15 @@ impl Udp {
     {
       debug!(target: "gpst", "Cannot send UDP from {local}, the HTTPS connection's address: {error}");
     }
+    #[cfg(windows)]
+    {
+      if let Err(error) = crate::winsock::never_fragment(&socket, remote.is_ipv6()) {
+        debug!(target: "gpst", "ESP can leave in fragments: {error}");
+      }
+      if let Err(error) = crate::winsock::ignore_time_exceeded(&socket) {
+        debug!(target: "gpst", "A datagram lost on the way can show as an error: {error}");
+      }
+    }
     socket.set_nonblocking(true)?;
     socket.connect(&remote.into())?;
     let mtu = i32::try_from(send_buffer / SEND_BUFFER_PACKETS).unwrap_or(i32::MAX);
@@ -63,7 +78,7 @@ impl Udp {
       return Err(io::ErrorKind::WouldBlock.into());
     }
     // Asked of the kernel: tokio refuses until it has polled the socket once.
-    match SockRef::from(&self.socket).send(datagram.data()) {
+    match self.give(datagram.data()) {
       Ok(_) => Ok(()),
       Err(error) => match waits(&error) {
         Some(no_buffers) => {
@@ -74,6 +89,29 @@ impl Udp {
         }
         None => Err(error),
       },
+    }
+  }
+
+  #[cfg(not(windows))]
+  fn give(&self, datagram: &[u8]) -> io::Result<usize> {
+    SockRef::from(&self.socket).send(datagram)
+  }
+
+  /// Once the path is found to be smaller than the datagrams of the tunnel,
+  /// they leave in fragments: else none of the large ones would leave again,
+  /// while the small ones keep ESP alive.
+  #[cfg(windows)]
+  fn give(&self, datagram: &[u8]) -> io::Result<usize> {
+    use crate::winsock;
+
+    let socket = SockRef::from(&self.socket);
+    match socket.send(datagram) {
+      Err(error) if winsock::too_long(&error) => {
+        winsock::fragment(&*socket, self.socket.local_addr()?.is_ipv6())?;
+        debug!(target: "gpst", "ESP leaves in fragments from now on: the path is smaller than {} bytes", datagram.len());
+        socket.send(datagram)
+      }
+      sent => sent,
     }
   }
 
@@ -115,6 +153,10 @@ impl Udp {
         }
         None
       }
+      #[cfg(windows)]
+      Err(error) if crate::winsock::cut_short(&error) => Some(Ok(Packet::new(&self.buffer))),
+      #[cfg(windows)]
+      Err(error) if crate::winsock::time_exceeded(&error) => self.receive(),
       Err(error) => Some(Err(error)),
     }
   }
@@ -128,7 +170,7 @@ pub fn nothing_yet() -> io::Result<()> {
 /// Whether a send that failed with `error` can work later, and then whether
 /// the kernel had no buffers.
 pub fn waits(error: &io::Error) -> Option<bool> {
-  if error.raw_os_error() == Some(libc::ENOBUFS) {
+  if error.raw_os_error() == Some(NO_BUFFERS) {
     Some(true)
   } else {
     (error.kind() == io::ErrorKind::WouldBlock).then_some(false)
@@ -196,7 +238,12 @@ mod tests {
           break received.unwrap_err();
         }
       };
-      assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+      let kind = if cfg!(windows) {
+        io::ErrorKind::ConnectionReset
+      } else {
+        io::ErrorKind::ConnectionRefused
+      };
+      assert_eq!(error.kind(), kind);
     });
   }
 
@@ -219,6 +266,23 @@ mod tests {
     });
   }
 
+  /// Loopback has no path to outgrow, so the limit of UDP itself stands for it:
+  /// the system refuses both with the same error.
+  #[cfg(windows)]
+  #[test]
+  fn a_datagram_that_is_too_long_lets_the_next_ones_leave_in_fragments() {
+    block_on(async {
+      let gateway = gateway();
+      let mut udp = Udp::open(UdpGen(1), None, gateway.local_addr().unwrap(), 48_000).unwrap();
+      let whole = |udp: &Udp| crate::winsock::leaves_whole(&udp.socket, false);
+      assert_eq!(whole(&udp), Some(true));
+      let refused = udp.send(Packet::new(&[0; 65_508])).unwrap_err();
+      assert!(crate::winsock::too_long(&refused), "{refused:?}");
+      assert_eq!(whole(&udp), Some(false));
+      udp.send(Packet::new(&[1; 1400])).unwrap();
+      assert_eq!(gateway.recv(&mut [0; 2000]).unwrap(), 1400);
+    });
+  }
   #[test]
   fn a_datagram_without_room_waits_and_a_second_one_does_not() {
     block_on(async {
@@ -241,10 +305,17 @@ mod tests {
 
   #[test]
   fn only_a_lack_of_room_is_worth_waiting() {
+    #[cfg(unix)]
+    use libc::{EAGAIN, ECONNREFUSED, EMSGSIZE};
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::{
+      WSAECONNRESET as ECONNREFUSED, WSAEMSGSIZE as EMSGSIZE, WSAEWOULDBLOCK as EAGAIN,
+    };
+
     let errno = io::Error::from_raw_os_error;
-    assert_eq!(waits(&errno(libc::ENOBUFS)), Some(true));
-    assert_eq!(waits(&errno(libc::EAGAIN)), Some(false));
-    assert_eq!(waits(&errno(libc::ECONNREFUSED)), None);
-    assert_eq!(waits(&errno(libc::EMSGSIZE)), None);
+    assert_eq!(waits(&errno(NO_BUFFERS)), Some(true));
+    assert_eq!(waits(&errno(EAGAIN)), Some(false));
+    assert_eq!(waits(&errno(ECONNREFUSED)), None);
+    assert_eq!(waits(&errno(EMSGSIZE)), None);
   }
 }

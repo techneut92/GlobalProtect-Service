@@ -14,6 +14,15 @@ use crate::{
 };
 use tunnel_types::{Proxy, VpnSessionInfo, VpnSessionWarning, configuration::split_route};
 
+#[cfg(not(windows))]
+const NO_DEVICE: &str = "Failed to open the tun device";
+#[cfg(windows)]
+const NO_DEVICE: &str = "The adapter of the tunnel cannot be opened";
+#[cfg(not(windows))]
+const DEVICE_FAILED: &str = "The tun device failed";
+#[cfg(windows)]
+const DEVICE_FAILED: &str = "The adapter of the tunnel failed";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Tun {
   #[default]
@@ -126,6 +135,29 @@ fn is_a_default(route: &str) -> bool {
   length.is_some_and(|length: u8| length <= 1)
 }
 
+/// What a run of the script for `reason` has to say, when it did not go well.
+#[cfg(not(windows))]
+fn script_line(reason: &str, status: &ScriptStatus) -> Option<String> {
+  match status {
+    ScriptStatus::Exited(0) => None,
+    ScriptStatus::Exited(status) => Some(format!("The vpnc-script returned error {status} ({reason})")),
+    ScriptStatus::Killed(signal) => Some(format!("The vpnc-script exited abnormally, signal {signal} ({reason})")),
+    ScriptStatus::NotStarted(error) => Some(format!("Failed to run the vpnc-script ({reason}): {error}")),
+  }
+}
+
+/// Windows runs no script: the program sets up the network itself.
+#[cfg(windows)]
+fn script_line(reason: &str, status: &ScriptStatus) -> Option<String> {
+  match status {
+    ScriptStatus::Exited(0) => None,
+    ScriptStatus::Exited(_) | ScriptStatus::Killed(_) => {
+      Some(format!("The setup of the network failed in part ({reason})"))
+    }
+    ScriptStatus::NotStarted(error) => Some(format!("The network cannot be set up ({reason}): {error}")),
+  }
+}
+
 impl Core {
   /// The first time something carries the tunnel, the device comes up, with
   /// the settings of the latest setup.
@@ -179,6 +211,9 @@ impl Core {
     if self.scripts.tun != Tun::Creating || matches!(self.phase, Phase::Quitting(_)) {
       return;
     }
+    // The driver waits for the device, which can take Windows longer than a
+    // gateway may be silent.
+    self.nobody_listened();
     self.scripts.env.set_tundev(Some(&name));
     if let Some(configured) = &self.for_tun {
       let configuration = configured.settings.configuration(&name, Some(&configured.gateway));
@@ -195,9 +230,9 @@ impl Core {
   pub(super) fn tun_failed(&mut self, error: &str) {
     let line = if self.scripts.tun == Tun::Creating {
       self.scripts.tun = Tun::Down;
-      format!("Failed to open the tun device: {error}")
+      format!("{NO_DEVICE}: {error}")
     } else if self.scripts.device().is_some() {
-      format!("The tun device failed: {error}")
+      format!("{DEVICE_FAILED}: {error}")
     } else {
       return;
     };
@@ -218,14 +253,7 @@ impl Core {
     let Some((_, reason)) = self.scripts.running.take_if(|(running, _)| *running == task) else {
       return;
     };
-    let name = reason.name();
-    let line = match status {
-      ScriptStatus::Exited(0) => None,
-      ScriptStatus::Exited(status) => Some(format!("The vpnc-script returned error {status} ({name})")),
-      ScriptStatus::Killed(signal) => Some(format!("The vpnc-script exited abnormally, signal {signal} ({name})")),
-      ScriptStatus::NotStarted(error) => Some(format!("Failed to run the vpnc-script ({name}): {error}")),
-    };
-    if let Some(line) = line {
+    if let Some(line) = script_line(reason.name(), status) {
       self.out.line(Line::error(line));
     }
     let started = !matches!(status, ScriptStatus::NotStarted(_));

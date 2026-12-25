@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::LazyLock};
 
 use auth::{BrowserAuthenticator, auth_prelogin};
 use clap::Parser;
@@ -16,11 +16,12 @@ use serde_json::json;
 use tempfile::NamedTempFile;
 use tunnel_types::{Proxy, proxy_credentials};
 
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", compile_time::date_str!(), ")");
+static VERSION: LazyLock<String> =
+  LazyLock::new(|| format!("{} ({})", common::constants::VERSION, compile_time::date_str!()));
 
 #[derive(Parser)]
 #[command(
-  version = VERSION,
+  version = VERSION.as_str(),
   author,
   about = "The authentication component for the GlobalProtect VPN client, supports the SSO authentication method.",
   help_template = "\
@@ -175,7 +176,7 @@ pub async fn run() {
   let cli = Cli::parse();
 
   init_logger(&cli);
-  info!("gpauth started: {}", VERSION);
+  info!("gpauth started: {}", *VERSION);
 
   if let Err(err) = cli.run().await {
     handle_error(err, &cli);

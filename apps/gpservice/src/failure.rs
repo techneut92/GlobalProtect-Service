@@ -42,9 +42,14 @@ pub(crate) fn of(kind: FailureKind, detail: &str, server: Option<&str>) -> Failu
   }
 }
 
-/// The smart card refused the PIN, which it does not get again.
+/// The smart card refused the PIN, or can have done so, and does not get it again.
 pub(crate) fn refused_pin(refused: TokenErrorKind, server: &str) -> Failure {
-  of(token_kind(refused), "The smart card refused the PIN", Some(server))
+  let detail = match refused {
+    // Also when its driver ended with the PIN, and nobody knows whether it is right.
+    TokenErrorKind::PinRejected => "The smart card refused the PIN, or failed while it had it",
+    _ => "The smart card refused the PIN",
+  };
+  of(token_kind(refused), detail, Some(server))
 }
 
 /// `reason` for a user who asked for openconnect. GP Client 2.1.0 puts the
@@ -366,6 +371,21 @@ mod tests {
       kind: ServerTlsErrorKind::TlsHandshake,
     });
     assert_eq!(classify(&error), FailureKind::PinIncorrect);
+  }
+
+  /// A card that failed with the PIN did not say that it is wrong.
+  #[test]
+  fn a_pin_that_can_be_right_is_not_told_as_a_refused_one() {
+    let shown = |kind| refused_pin(kind, "vpn.example.com");
+    for kind in [TokenErrorKind::PinIncorrect, TokenErrorKind::PinLocked] {
+      assert_eq!(shown(kind).detail, "The smart card refused the PIN");
+    }
+    let doubtful = shown(TokenErrorKind::PinRejected);
+    assert_eq!(doubtful.kind, FailureKind::PinRejected);
+    assert_eq!(
+      doubtful.detail,
+      "The smart card refused the PIN, or failed while it had it"
+    );
   }
 
   #[test]

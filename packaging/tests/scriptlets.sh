@@ -147,11 +147,6 @@ esac
 grep -q "^conflicts=(\"\${_pkgname}\"" packaging/aur/globalprotect-openconnect-dw-git/PKGBUILD ||
   fail "globalprotect-openconnect-dw-git does not conflict with globalprotect-openconnect-dw"
 
-# This package builds the tag of its pkgver. 1.8.0 still had openconnect, so its
-# PKGBUILD and .SRCINFO keep what that needs until they name the next version.
-with_openconnect=none
-[ "$version" != 1.8.0 ] || with_openconnect=packaging/aur/globalprotect-openconnect-dw/
-
 # The tunnel runs `ip`, and nothing needs the openconnect package. The packages
 # have openconnect in their own names, so only the whole word counts.
 word() {
@@ -159,7 +154,6 @@ word() {
 }
 for file in packaging/rpm/globalprotect-openconnect.spec.in packaging/deb/control.in packaging/apk/APKBUILD.in \
   packaging/pkgbuild/PKGBUILD.in packaging/aur/*/PKGBUILD packaging/aur/*/.SRCINFO; do
-  case $file in "$with_openconnect"*) continue ;; esac
   word iproute2 "$file" || fail "$file does not depend on iproute2"
   if word openconnect "$file"; then
     fail "$file names the openconnect package"
@@ -194,7 +188,7 @@ for id in $spdx; do
   done
   grep -q "^license=\".*$id" packaging/apk/APKBUILD.in || fail "APKBUILD.in lacks $id"
 done
-if grep -rIl LGPL --exclude-dir=tests packaging Makefile | grep -v "^$with_openconnect"; then
+if grep -rIl LGPL --exclude-dir=tests packaging Makefile; then
   fail "a packaging file still names the licence of a library that is gone"
 fi
 grep -q '^license = "GPL-3.0-only"$' Cargo.toml || fail "Cargo.toml's licence is not GPL-3.0-only"

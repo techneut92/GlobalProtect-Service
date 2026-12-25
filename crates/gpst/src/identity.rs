@@ -199,7 +199,7 @@ fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
   };
   match token.unsupported_algorithm() {
     Some(algorithm) => cannot_sign(algorithm),
-    None if is_pin(token.kind) => NoIdentity::PinRefused(RefusedPin { kind: token.kind, text }),
+    None if token.kind.is_pin() => NoIdentity::PinRefused(RefusedPin { kind: token.kind, text }),
     None if !present() => NoIdentity::Gone(text),
     None => NoIdentity::Failed(text),
   }
@@ -208,14 +208,6 @@ fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
 /// An error with its causes, without a PIN.
 fn chain(error: &anyhow::Error) -> String {
   redact_pkcs11_pin(&format!("{error:#}"))
-}
-
-/// The token refused the PIN, so trying it again could lock the token.
-fn is_pin(kind: TokenErrorKind) -> bool {
-  match kind {
-    TokenErrorKind::PinIncorrect | TokenErrorKind::PinLocked | TokenErrorKind::PinRejected => true,
-    TokenErrorKind::TokenRemoved | TokenErrorKind::TokenError => false,
-  }
 }
 
 fn file_key_signs(id: Id) -> Result<(), NoIdentity> {
@@ -236,7 +228,12 @@ fn lines(certificate: &X509Ref) -> Vec<Line> {
       lines.push(Line::error(format!("Client certificate expires soon at: {date}")));
     }
   }
-  lines.push(Line::info(format!("Using client certificate '{}'", name(certificate))));
+  // It is often the name of a person, and the log of the service on Windows has
+  // numbers for users.
+  lines.push(Line::info(match cfg!(windows) {
+    true => "Using a client certificate".to_owned(),
+    false => format!("Using client certificate '{}'", name(certificate)),
+  }));
   lines
 }
 
@@ -256,31 +253,57 @@ fn name(certificate: &X509Ref) -> String {
 
 /// The seconds until `time`, and its date for the log.
 fn expiry(time: &Asn1TimeRef) -> Option<(i64, String)> {
-  const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-  ];
+  const DAY: i64 = 86_400;
+  /// The first day of 1970 was a Thursday.
+  const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
   let since = |from: &Asn1TimeRef| {
     let diff = from.diff(time).ok()?;
-    Some(i64::from(diff.days) * 86_400 + i64::from(diff.secs))
+    Some(i64::from(diff.days) * DAY + i64::from(diff.secs))
   };
   let left = since(&*Asn1Time::days_from_now(0).ok()?)?;
-  let unix: libc::time_t = since(&*Asn1Time::from_unix(0).ok()?)?;
-  // SAFETY: a tm of zeros is valid, and gmtime_r fills it from a valid time.
-  let tm = unsafe {
-    let mut tm: libc::tm = std::mem::zeroed();
-    (!libc::gmtime_r(&raw const unix, &raw mut tm).is_null()).then_some(tm)?
-  };
-  let day = DAYS.get(usize::try_from(tm.tm_wday).ok()?)?;
-  let month = MONTHS.get(usize::try_from(tm.tm_mon).ok()?)?;
-  let year = i64::from(tm.tm_year) + 1900;
-  let date = format!(
-    "{day}, {:02} {month} {year} {:02}:{:02}:{:02} GMT",
-    tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
-  );
-  Some((left, date))
+  let unix = since(&*Asn1Time::from_unix(0).ok()?)?;
+  let (days, second) = (unix.div_euclid(DAY), unix.rem_euclid(DAY));
+  let weekday = DAYS.get(usize::try_from(days.rem_euclid(7)).ok()?)?;
+  let (year, month, day) = date(days);
+  let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+  Some((
+    left,
+    format!("{weekday}, {day:02} {month} {year} {hour:02}:{minute:02}:{second:02} GMT"),
+  ))
 }
 
+/// The year, month and day of the month, `days` after the first of 1970.
+fn date(mut days: i64) -> (i64, &'static str, i64) {
+  const MONTHS: [(&str, i64); 12] = [
+    ("Jan", 31),
+    ("Feb", 28),
+    ("Mar", 31),
+    ("Apr", 30),
+    ("May", 31),
+    ("Jun", 30),
+    ("Jul", 31),
+    ("Aug", 31),
+    ("Sep", 30),
+    ("Oct", 31),
+    ("Nov", 30),
+    ("Dec", 31),
+  ];
+  // After 400 years the calendar repeats itself.
+  const CYCLE: i64 = 146_097;
+  let mut year = 1970 + 400 * days.div_euclid(CYCLE);
+  days = days.rem_euclid(CYCLE);
+  loop {
+    let leap = i64::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+    for (month, length) in MONTHS {
+      let length = length + if month == "Feb" { leap } else { 0 };
+      if days < length {
+        return (year, month, days + 1);
+      }
+      days -= length;
+    }
+    year += 1;
+  }
+}
 /// What the signer of one handshake did. The engine learns from it why the
 /// handshake failed, and never asks a token twice that refused the PIN.
 #[derive(Debug)]
@@ -330,7 +353,7 @@ impl Watch {
       };
       let text = redact_pkcs11_pin(&token.map_or_else(|| error.to_string(), TokenError::to_string));
       self.set(match token {
-        Some(token) if is_pin(token.kind) => {
+        Some(token) if token.kind.is_pin() => {
           let pin = RefusedPin { kind: token.kind, text };
           self.refused.refuse(&pin);
           Outcome::PinRefused(pin)
@@ -415,7 +438,10 @@ impl Signer for WatchedSigner {
 mod tests {
   use std::sync::atomic::{AtomicUsize, Ordering};
 
-  use gpapi::testing::{Issued, issue, issue_for};
+  use gpapi::{
+    testing::{Issued, issue, issue_for},
+    utils::cng::FakeCard,
+  };
   use gpst_core::Level;
   use openssl::{dsa::Dsa, pkey::PKey};
 
@@ -430,7 +456,11 @@ mod tests {
 
   #[test]
   fn the_certificate_and_its_end_get_their_lines() {
-    let using = (Level::Info, "Using client certificate 'client'".to_owned());
+    let text = match cfg!(windows) {
+      true => "Using a client certificate",
+      false => "Using client certificate 'client'",
+    };
+    let using = (Level::Info, text.to_owned());
     let valid = issue("client", (-1, 61), None, false);
     assert_eq!(texts(&valid.cert), std::slice::from_ref(&using));
 
@@ -449,10 +479,20 @@ mod tests {
   fn a_date_is_written_in_gmt() {
     let time = Asn1Time::from_unix(1_792_938_605).unwrap();
     assert_eq!(expiry(&time).unwrap().1, "Sun, 25 Oct 2026 14:30:05 GMT");
+    let time = Asn1Time::from_unix(1_791_210_605).unwrap();
+    assert_eq!(expiry(&time).unwrap().1, "Mon, 05 Oct 2026 14:30:05 GMT");
     let time = Asn1Time::from_unix(951_782_400).unwrap();
     let (left, date) = expiry(&time).unwrap();
     assert_eq!(date, "Tue, 29 Feb 2000 00:00:00 GMT");
     assert!(left < 0);
+    for (text, shown) in [
+      ("19691231235959Z", "Wed, 31 Dec 1969 23:59:59 GMT"),
+      ("20991231235959Z", "Thu, 31 Dec 2099 23:59:59 GMT"),
+      ("21000301000000Z", "Mon, 01 Mar 2100 00:00:00 GMT"),
+      ("99991231235959Z", "Fri, 31 Dec 9999 23:59:59 GMT"),
+    ] {
+      assert_eq!(expiry(&Asn1Time::from_str(text).unwrap()).unwrap().1, shown);
+    }
   }
 
   #[test]
@@ -535,6 +575,52 @@ mod tests {
     let next = Watch::new(refused);
     next.sign(|| panic!("the token was asked again")).unwrap_err();
     assert_eq!(next.outcome(), told);
+  }
+
+  /// The rule about a refused PIN on a card in the calls of Windows, whether it
+  /// looks at the PIN when it gets it or at the signature.
+  #[test]
+  fn a_pin_that_a_card_of_windows_refused_is_given_to_it_by_nobody_again() {
+    for late in [false, true] {
+      let card = FakeCard::new();
+      card.card().pin = "another".into();
+      card.card().late = late;
+      let there = card.clone();
+      // A new one each time, which knows nothing of the refusal.
+      let identity = move || there.identity("the-card-that-refuses-the-engine", FakeCard::PIN);
+      let look = identity.clone();
+      let source = Source::Token {
+        open: Arc::new(move || Ok(identity().client_cert_resolver()?)),
+        present: Arc::new(move || look().present()),
+      };
+      let refused = Refused::default();
+      let sign = || {
+        let (Identity::Token(token), _) = source.open(&refused).map_err(|error| format!("{error:?}"))? else {
+          panic!("not of a token");
+        };
+        let watched = Watched {
+          inner: token.resolver,
+          watch: Watch::new(Arc::clone(&refused)),
+        };
+        let signer = watched
+          .resolve(&[], &SCHEMES)
+          .unwrap()
+          .key
+          .choose_scheme(&SCHEMES)
+          .unwrap();
+        signer.sign(b"handshake").map_err(|error| error.to_string())
+      };
+      for _ in 0..4 {
+        sign().unwrap_err();
+        assert_eq!(
+          refused.refused().unwrap().kind,
+          TokenErrorKind::PinIncorrect,
+          "late: {late}"
+        );
+      }
+      let card = card.card();
+      assert_eq!((card.pins_given, card.wrong_tries), (1, 1), "late: {late}");
+    }
   }
 
   /// A token that never opens, and how often it was asked.

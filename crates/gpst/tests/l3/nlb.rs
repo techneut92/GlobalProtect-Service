@@ -23,7 +23,13 @@ fn the_client_gets_its_address_from_the_load_balancer() {
       config.dns = vec!["10.0.0.53".into()];
       config
     }));
+    #[cfg(unix)]
     let script = Script::new("env > \"$DIR/$reason\"");
+    #[cfg(windows)]
+    let script = Script::new(|script, reason, env| {
+      script.append_env(reason.name(), reason, env, "\n");
+      gpst::ScriptStatus::Exited(0)
+    });
     let run = Run::start(&gateway, |spec, _| {
       spec.no_esp = no_esp;
       script.beside(&mut spec.network);

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Checks the versions `make` gives the packages of a release and of a release
-# candidate, that a release candidate sorts between the previous release and
-# its own where dpkg or rpm is installed, and that scripts/release-sources.sh
-# refuses a release with a crate from git.
+# candidate, and the programs built from their tarballs, that a release
+# candidate sorts between the previous release and its own where dpkg or rpm is
+# installed, and that scripts/release-sources.sh refuses a release with a crate
+# from git.
 # Usage: packaging/tests/versions.sh
 set -eu
 
@@ -29,6 +30,18 @@ expect "release packages" "$(packages '')" "rpm $version deb $version arch $vers
 expect "release candidate" "$(make -s --no-print-directory version PRERELEASE=rc.2)" "$version-rc.2"
 expect "release candidate packages" "$(packages rc.2)" \
   "rpm $version~rc.2 deb $version~rc.2 arch ${version}rc2 apk ${version}_rc2 "
+
+# What the build of the programs gets from the tarball that `make` packs.
+mkdir "$work/source"
+cp Makefile Cargo.toml "$work/source"
+echo rc.9 >"$work/source/PRERELEASE"
+for prerelease in '' rc.2; do
+  name=globalprotect-openconnect-dw-$version${prerelease:+-$prerelease}
+  make -s --no-print-directory -C "$work/source" tarball "PRERELEASE=$prerelease" >"$work/message"
+  tar -xzf "$work/source/.build/tarball/$name.tar.gz" -C "$work"
+  told=$(make -s --no-print-directory -C "$work/$name" build CARGO='printenv GP_PRERELEASE; :')
+  expect "GP_PRERELEASE of the build in $name" "$told" "$prerelease"
+done
 
 if command -v dpkg >/dev/null; then
   dpkg --compare-versions "$version~rc.2-1" lt "$version-1" || fail "dpkg sorts $version~rc.2 above $version"

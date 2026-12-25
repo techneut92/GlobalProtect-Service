@@ -470,7 +470,7 @@ impl<'a> Driver<'a> {
     let (script, results) = (script.clone(), self.results.clone());
     let slow = self.hooks.slow_script.unwrap_or(script::SLOW);
     tokio::spawn(async move {
-      let status = script::run(script.as_os_str(), reason, env, slow).await;
+      let status = script::run(&script, reason, env, slow).await;
       let _ = results.send(Input::ScriptDone { task, status }).await;
     });
     None

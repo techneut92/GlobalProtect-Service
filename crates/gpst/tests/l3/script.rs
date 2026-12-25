@@ -1,31 +1,41 @@
 //! The vpnc-script, and a program in the place of the device (design §5.1,
 //! §5.3).
 
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+#[cfg(unix)]
 use std::{
-  collections::BTreeMap,
-  fs,
   os::{
     fd::FromRawFd as _,
     unix::{net::UnixDatagram, process::CommandExt as _},
   },
-  path::Path,
   process::{Command, Stdio},
   sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   thread,
-  time::Duration,
 };
 
-use gp_testgw::{Answer, At, Conns, Device, Fault, Gateway, RequestKind, Setup, Suite, scenario::DeviceKnobs};
-use gpst::{ConnectEnd, Network, Transport, Tunnel};
+use gp_testgw::{Answer, Conns, Fault, Gateway, RequestKind, Setup, device::pair};
+#[cfg(windows)]
+use gp_testgw::{ConfigTemplate, certs::pin};
+#[cfg(unix)]
+use gp_testgw::{Device, Suite, scenario::DeviceKnobs};
+#[cfg(unix)]
+use gpst::Network;
+use gpst::{ConnectEnd, Transport, Tunnel};
+#[cfg(windows)]
+use gpst::{ScriptReason, ScriptStatus};
+#[cfg(windows)]
+use gpst_windows::plan::Plan;
 use log::Level;
 
+use crate::support::{Run, Script, Seen, client, limits};
+#[cfg(unix)]
 use crate::{
   load,
   mini::{Mini, flood},
-  support::{Run, Script, Seen, limits, wait},
+  support::wait,
 };
 
 /// What `env -0` wrote, less what the shell sets itself.
@@ -90,7 +100,13 @@ fn the_script_gets_the_environment_of_the_golden_vectors() {
       answer: Answer::Body(fs::read_to_string(&file).unwrap()),
     };
     let gateway = Gateway::start(Setup::default().fault(document));
+    #[cfg(unix)]
     let script = Script::new("env -0 > \"$DIR/$reason\"");
+    #[cfg(windows)]
+    let script = Script::new(|script, reason, env| {
+      script.append_env(reason.name(), reason, env, "\0");
+      ScriptStatus::Exited(0)
+    });
     let run = Run::start(&gateway, |spec, hooks| {
       spec.mtu = mtu;
       script.beside(&mut spec.network);
@@ -114,7 +130,15 @@ fn the_script_gets_the_environment_of_the_golden_vectors() {
 #[test]
 fn scripts_run_one_after_another_at_their_times() {
   let gateway = Gateway::start(Setup::tls_only().strict());
+  #[cfg(unix)]
   let script = Script::new("echo \"begin $reason\" >> \"$DIR/log\"; sleep 0.02; echo \"end $reason\" >> \"$DIR/log\"");
+  #[cfg(windows)]
+  let script = Script::new(|script, reason, _| {
+    script.append("log", &format!("begin {}\n", reason.name()));
+    std::thread::sleep(Duration::from_millis(20));
+    script.append("log", &format!("end {}\n", reason.name()));
+    ScriptStatus::Exited(0)
+  });
   let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
   run.up();
   run.tunnel.pause();
@@ -131,10 +155,20 @@ fn scripts_run_one_after_another_at_their_times() {
 #[test]
 fn a_cancel_waits_for_the_script_that_runs() {
   let gateway = Gateway::start(Setup::tls_only().strict());
+  #[cfg(unix)]
   let script = Script::new(
     "echo \"$reason\" >> \"$DIR/log\"\n\
      if [ $reason = connect ]; then while [ -d \"$DIR\" ] && [ ! -e \"$DIR/go\" ]; do sleep 0.01; done; echo done >> \"$DIR/log\"; fi",
   );
+  #[cfg(windows)]
+  let script = Script::new(|script, reason, _| {
+    script.append("log", &format!("{}\n", reason.name()));
+    if reason == ScriptReason::Connect {
+      script.wait_for("go");
+      script.append("log", "done\n");
+    }
+    ScriptStatus::Exited(0)
+  });
   let run = Run::start(&gateway, |spec, hooks| {
     script.beside(&mut spec.network);
     hooks.slow_script = Some(Duration::from_millis(20));
@@ -143,7 +177,12 @@ fn a_cancel_waits_for_the_script_that_runs() {
     script.read("log").contains("connect").then_some(())
   });
   run.tunnel.disconnect();
-  run.wait_line("The vpnc-script still runs (reason connect) after 0 s");
+  let what = if cfg!(windows) {
+    "setup of the network"
+  } else {
+    "vpnc-script"
+  };
+  run.wait_line(&format!("The {what} still runs (reason connect) after 0 s"));
   assert!(run.runs());
   assert_eq!(script.read("log"), "pre-init\nconnect\n");
   script.touch("go");
@@ -156,8 +195,10 @@ fn a_cancel_waits_for_the_script_that_runs() {
   assert_eq!(gateway.records().count(RequestKind::Logout), 1);
 }
 
+#[cfg(unix)]
 static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 extern "C" fn count_interrupt(_: libc::c_int) {
   INTERRUPTS.fetch_add(1, Ordering::Relaxed);
 }
@@ -165,6 +206,7 @@ extern "C" fn count_interrupt(_: libc::c_int) {
 /// Not a test: the client of the next one, which starts it. An interrupt
 /// disconnects it, as it does gpclient. Its script is slow while there is a
 /// file `hold-<reason>` in `GPST_TEST_CLIENT`.
+#[cfg(unix)]
 #[test]
 #[ignore = "the client of another test, which starts it"]
 fn the_client() {
@@ -201,6 +243,8 @@ fn the_client() {
 }
 
 /// A Ctrl-C in a terminal is an interrupt for each process of the group.
+/// Windows runs no process in the place of the script.
+#[cfg(unix)]
 #[test]
 fn an_interrupt_of_the_clients_group_stops_no_script() {
   let directory = tempfile::tempdir().unwrap();
@@ -246,23 +290,33 @@ fn an_interrupt_of_the_clients_group_stops_no_script() {
 #[test]
 fn a_script_that_fails_is_told_and_no_more() {
   let gateway = Gateway::start(Setup::tls_only().strict());
+  #[cfg(unix)]
   let script = Script::new("[ $reason != connect ] || exit 3");
+  #[cfg(windows)]
+  let script = Script::new(|_, reason, _| ScriptStatus::Exited(if reason == ScriptReason::Connect { 3 } else { 0 }));
   let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
   run.up();
   let device = run.ping(&gateway, Duration::from_millis(1));
   run.wait("an answer", || (!device.log().answers.is_empty()).then_some(()));
   let ended = run.disconnect();
-  assert!(
-    ended.has(Level::Warn, "The vpnc-script returned error 3 (connect)"),
-    "{:#?}",
-    ended.lines
-  );
+  let line = if cfg!(windows) {
+    "The setup of the network failed in part (connect)"
+  } else {
+    "The vpnc-script returned error 3 (connect)"
+  };
+  assert!(ended.has(Level::Warn, line), "{:#?}", ended.lines);
 }
 
 #[test]
 fn no_script_runs_before_a_transport_carries() {
   let gateway = Gateway::start(Setup::tls_only().fault(Fault::silent_at(RequestKind::TunnelGet)));
+  #[cfg(unix)]
   let script = Script::new("echo \"$reason\" >> \"$DIR/log\"");
+  #[cfg(windows)]
+  let script = Script::new(|script, reason, _| {
+    script.append("log", &format!("{}\n", reason.name()));
+    ScriptStatus::Exited(0)
+  });
   let run = Run::start(&gateway, |spec, hooks| {
     script.beside(&mut spec.network);
     hooks.limits = limits(|limits| limits.exchange = Duration::from_millis(200));
@@ -275,8 +329,66 @@ fn no_script_runs_before_a_transport_carries() {
   assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
 }
 
+/// What cannot set up the network ends the attempt, which takes back only what
+/// `Connect` began. A script that starts always ends with a status instead.
+#[cfg(windows)]
+#[test]
+fn a_setup_that_cannot_ends_the_attempt() {
+  for (stops_at, runs) in [
+    (ScriptReason::PreInit, "pre-init\n"),
+    (ScriptReason::Connect, "pre-init\nconnect\ndisconnect\n"),
+  ] {
+    let gateway = Gateway::start(Setup::tls_only().strict());
+    let script = Script::new(move |script, reason, _| {
+      script.append("log", &format!("{}\n", reason.name()));
+      if reason == stops_at {
+        ScriptStatus::NotStarted("no address".to_owned())
+      } else {
+        ScriptStatus::Exited(0)
+      }
+    });
+    let run = Run::start(&gateway, |spec, _| script.beside(&mut spec.network));
+    let ended = run.ended();
+    assert_eq!(ended.end, ConnectEnd::Exited(1), "{:#?}", ended.lines);
+    let line = format!("The network cannot be set up ({}): no address", stops_at.name());
+    assert_eq!(ended.tunnel.last_error_line(), Some(line));
+    assert_eq!(script.read("log"), runs);
+    assert!(!ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
+    assert_eq!(gateway.records().count(RequestKind::Logout), 1);
+  }
+}
+
+/// What `serve` of gp-testgw gives a client with a real adapter: a pin in the
+/// place of a CA, and nothing that touches the machine outside its range.
+#[cfg(windows)]
+#[test]
+fn a_gateway_for_an_adapter_stays_in_its_range() {
+  let setup = Setup::default().strict().config(|_| ConfigTemplate::on_an_adapter());
+  let gateway = Gateway::start(setup);
+  let script = Script::new(|script, reason, env| {
+    if reason == ScriptReason::Connect {
+      let plan = Plan::read(env).unwrap();
+      assert_eq!(plan.inclusions, ["198.18.0.0/15".parse().unwrap()]);
+      let outside = plan.outside("198.18.0.0/15".parse().unwrap());
+      script.append("outside", &format!("{outside:?}"));
+    }
+    ScriptStatus::Exited(0)
+  });
+  let run = Run::start(&gateway, |spec, hooks| {
+    script.beside(&mut spec.network);
+    hooks.roots = Some(Vec::new());
+    spec.peer_cert_pin = Some(pin(&gateway.certificates().valid.cert));
+  });
+  run.carries(Transport::Esp);
+  assert_eq!(run.up().ipv4.as_deref(), Some("198.18.0.2"));
+  run.disconnect();
+  assert_eq!(script.read("outside"), "[]");
+}
+
 /// Not a test: the program of the next one, which starts it. It hands the
-/// tunnel's packets to the socket `test` of its directory, and back.
+/// tunnel's packets to the socket `test` of its directory, and back. Windows
+/// has no program in the place of the device.
+#[cfg(unix)]
 #[test]
 #[ignore = "the program of another test, which starts it"]
 fn the_program() {
@@ -308,6 +420,7 @@ fn the_program() {
 }
 
 /// The command that starts [`the_program`] with `directory`.
+#[cfg(unix)]
 fn the_program_in(directory: &str) -> String {
   let me = std::env::current_exe().unwrap();
   format!(
@@ -316,6 +429,8 @@ fn the_program_in(directory: &str) -> String {
   )
 }
 
+/// With a program in the place of the device, which Windows does not have.
+#[cfg(unix)]
 #[test]
 fn a_script_tun_gets_the_packets_and_the_environment() {
   for ends_itself in [false, true] {
@@ -366,7 +481,9 @@ fn a_script_tun_gets_the_packets_and_the_environment() {
   }
 }
 
-/// Its socket often shows the end of a program before the program does.
+/// Its socket often shows the end of a program before the program does. Windows
+/// has no such program.
+#[cfg(unix)]
 #[test]
 fn a_program_that_ends_under_traffic_ends_the_attempt_as_a_program() {
   for reads in [true, false] {
@@ -419,18 +536,14 @@ fn a_program_that_ends_under_traffic_ends_the_attempt_as_a_program() {
 
 #[test]
 fn a_device_whose_other_end_is_closed_ends_the_attempt() {
-  let at = |millis| At::Config(1, Duration::from_millis(millis));
-  let gateway = Gateway::start(Setup::tls_only().strict().fault(Fault::Outage {
-    from: at(500),
-    until: at(1500),
-  }));
-  let mut run = Run::start(&gateway, |_, _| ());
-  run.up();
-  // A ping whose answer finds nobody: the gateway holds it back until then.
-  thread::sleep(Duration::from_millis(600));
-  run.device.send(&gp_testgw::device::ping(0).packet()).unwrap();
-  run.device = UnixDatagram::unbound().unwrap();
-  let ended = run.ended();
+  let gateway = Gateway::start(Setup::tls_only().strict());
+  let (spec, hooks, device) = client(&gateway, gateway.port());
+  // A ping whose answer finds nobody. Only that shows the end of the device, so
+  // it is closed before the tunnel is up and the ping can be answered.
+  device.send(&gp_testgw::device::ping(0).packet()).unwrap();
+  drop(device);
+  let ended = Run::of(Tunnel::with_test_hooks(spec, hooks).unwrap(), pair().unwrap().0).ended();
   assert_eq!(ended.end, ConnectEnd::Exited(1), "{:#?}", ended.lines);
+  assert!(ended.seen.iter().any(|seen| matches!(seen, Seen::Up(_))));
   assert_eq!(gateway.records().count(RequestKind::Logout), 1);
 }

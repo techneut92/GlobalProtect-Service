@@ -1,7 +1,13 @@
 //! What a tunnel is made from, and its checks.
 
-use std::{fmt, net::Ipv6Addr, os::fd::OwnedFd, path::PathBuf, sync::Arc, time::Duration};
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket as TunEnd;
+use std::{fmt, net::Ipv6Addr, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::{os::fd::OwnedFd as TunEnd, path::PathBuf};
 
+#[cfg(windows)]
+use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::{
   pkcs11::{client_cert_resolver, token_present},
   redact::redact_pkcs11_pin,
@@ -10,11 +16,11 @@ use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, Verif
 use tunnel_types::{Proxy, RekeyPolicy};
 use zeroize::Zeroizing;
 
-use crate::{
-  hip::{Wrapper, shown},
-  identity::Source,
-  programs::check_executable,
-};
+#[cfg(windows)]
+use crate::script::Setup;
+use crate::{hip::Wrapper, identity::Source};
+#[cfg(unix)]
+use crate::{hip::shown, programs::check_executable};
 
 /// The version of the client when none is set.
 const CLIENT_VERSION: &str = "6.3.0-33";
@@ -22,6 +28,11 @@ const CLIENT_VERSION: &str = "6.3.0-33";
 const MTU_MIN: u32 = 576;
 /// The shortest interval of dead peer detection a user can set.
 const DPD_MIN: u32 = 2;
+/// The room for an interface's name, with the zero that ends it.
+#[cfg(unix)]
+const NAME_SIZE: usize = libc::IFNAMSIZ;
+#[cfg(windows)]
+const NAME_SIZE: usize = 128;
 
 /// The value of `os-version` when none is set: a short name of the system.
 fn platform(client_os: ClientOs) -> &'static str {
@@ -78,6 +89,9 @@ pub enum ClientCert {
     /// Whose login the token gets, see gpapi's `client_cert_resolver`.
     uid: u32,
   },
+  /// On a smart card, as Windows lists it.
+  #[cfg(windows)]
+  Card(CardIdentity),
   /// The bytes of a PEM or PKCS#12 file, and of one with the key.
   File {
     cert: Vec<u8>,
@@ -87,25 +101,42 @@ pub enum ClientCert {
 }
 
 /// The program that writes the HIP report, and the user it runs as.
+#[cfg(unix)]
 pub struct HipWrapper {
   pub program: PathBuf,
   pub uid: u32,
 }
 
+/// What writes the HIP report: code of this process, which gets the arguments
+/// that the program has elsewhere. It runs on a thread that may block, and
+/// nothing stops it. Its error goes to the log, so it repeats nothing of the
+/// report. It must not panic: a release build ends the process there.
+#[cfg(windows)]
+pub type HipWrapper = Arc<dyn Fn(&[String]) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// What sets up the network: a vpnc-script.
+#[cfg(unix)]
+pub type Script = PathBuf;
+/// What sets up the network: code of this process.
+#[cfg(windows)]
+pub type Script = Arc<dyn Setup>;
+
 /// Where the tunnel's packets go.
 pub enum Network {
-  /// A tun device, which the vpnc-script sets up.
+  /// A tun device, which the vpnc-script sets up, or on Windows a `Setup`.
   Device {
+    /// Its name. Linux gives it one without this, and Windows does not.
     interface: Option<String>,
-    script: PathBuf,
+    script: Script,
     /// `GP_DNS_DOMAINS` for the script.
     dns_domains: Option<String>,
   },
   /// A program gets the packets on a socket, whose number is in `VPNFD`.
   Script { program: String },
-  /// One end of a `SOCK_DGRAM` socketpair stands for the device.
+  /// One end of a `SOCK_DGRAM` socketpair stands for the device, or on Windows
+  /// of a pair of UDP sockets.
   #[cfg(feature = "testing")]
-  Injected { fd: OwnedFd, script: Option<PathBuf> },
+  Injected { fd: TunEnd, script: Option<Script> },
 }
 
 impl Spec {
@@ -160,13 +191,13 @@ impl std::error::Error for SpecError {}
 pub enum Target {
   Device {
     interface: Option<String>,
-    script: PathBuf,
+    script: Script,
   },
   Program(String),
   #[cfg_attr(not(feature = "testing"), allow(dead_code))]
   Injected {
-    fd: OwnedFd,
-    script: Option<PathBuf>,
+    fd: TunEnd,
+    script: Option<Script>,
   },
 }
 
@@ -225,11 +256,15 @@ impl Checked {
       check_pin(pin)?;
     }
     let (host, port) = host_port(&server)?;
+    #[cfg(unix)]
     let hip = hip.map(|hip| {
       check_executable(&hip.program)?;
       Wrapper::new(&hip.program, hip.uid)
     });
+    #[cfg(unix)]
     let hip = hip.transpose()?;
+    #[cfg(windows)]
+    let hip = hip.map(Wrapper);
     let (target, dns_domains) = target(network)?;
     let interval = if hip_interval.is_zero() {
       Limits::DEFAULT.hip_interval
@@ -288,6 +323,15 @@ fn source(cert: ClientCert) -> Result<Source, SpecError> {
       });
       Source::Token { open, present }
     }
+    #[cfg(windows)]
+    ClientCert::Card(card) => {
+      let present = {
+        let card = card.clone();
+        Arc::new(move || card.present())
+      };
+      let open = Arc::new(move || Ok(card.client_cert_resolver()?));
+      Source::Token { open, present }
+    }
     ClientCert::File { cert, key, password } => Source::File {
       cert: Zeroizing::new(cert),
       key: key.map(Zeroizing::new),
@@ -305,14 +349,15 @@ fn target(network: Network) -> Result<(Target, Option<String>), SpecError> {
     } => {
       if let Some(interface) = &interface {
         without_nul("interface", Some(interface))?;
-        if interface.len() >= libc::IFNAMSIZ {
+        if interface.len() >= NAME_SIZE {
           return Err(SpecError::new(format!(
             "The interface name is longer than {} bytes",
-            libc::IFNAMSIZ - 1
+            NAME_SIZE - 1
           )));
         }
       }
       without_nul("DNS domains", dns_domains.as_deref())?;
+      #[cfg(unix)]
       check_executable(&script)?;
       Ok((Target::Device { interface, script }, dns_domains))
     }
@@ -395,13 +440,18 @@ impl Settings {
   fn of(spec: &Spec) -> Settings {
     let or_not_set = |value: &Option<String>| value.clone().unwrap_or_else(|| "(not set)".to_owned());
     let flag = |value: bool| i32::from(value).to_string();
-    let (script, script_tun, dns_domains) = match &spec.network {
-      Network::Device {
-        script, dns_domains, ..
-      } => (shown(script), false, dns_domains.clone()),
-      Network::Script { program } => (program.clone(), true, None),
+    #[cfg(unix)]
+    let script = match &spec.network {
+      Network::Device { script, .. } => shown(script),
+      Network::Script { program } => program.clone(),
       #[cfg(feature = "testing")]
-      Network::Injected { script, .. } => (script.as_deref().map(shown).unwrap_or_default(), false, None),
+      Network::Injected { script, .. } => script.as_deref().map(shown).unwrap_or_default(),
+    };
+    let (script_tun, dns_domains) = match &spec.network {
+      Network::Device { dns_domains, .. } => (false, dns_domains.clone()),
+      Network::Script { .. } => (true, None),
+      #[cfg(feature = "testing")]
+      Network::Injected { .. } => (false, None),
     };
     let family = match spec.ip_family {
       IpFamily::System => 0,
@@ -414,10 +464,16 @@ impl Settings {
       ("OS", spec.client_os.name().to_owned()),
       ("CLIENT_VERSION", or_not_set(&spec.client_version)),
       ("HOST_ID", or_not_set(&spec.host_id)),
+      #[cfg(unix)]
       ("VPNC_SCRIPT", script),
       ("SCRIPT_TUN", flag(script_tun)),
+      #[cfg(windows)]
+      ("HIP_REPORT", flag(spec.hip.is_some())),
+      #[cfg(unix)]
       ("CSD_USER", spec.hip.as_ref().map_or(0, |hip| hip.uid).to_string()),
+      #[cfg(unix)]
       ("CSD_GROUP", "0".to_owned()),
+      #[cfg(unix)]
       (
         "CSD_WRAPPER",
         spec.hip.as_ref().map_or("(not set)".into(), |hip| shown(&hip.program)),
@@ -440,6 +496,8 @@ impl Settings {
     }
     match &spec.client_cert {
       Some(ClientCert::Pkcs11 { uri, .. }) => settings.push(("CLIENT_CERT", redact_pkcs11_pin(uri))),
+      #[cfg(windows)]
+      Some(ClientCert::Card(_)) => settings.push(("CLIENT_CERT", "on a smart card".to_owned())),
       Some(ClientCert::File { .. }) => settings.push(("CLIENT_CERT", "from a file".to_owned())),
       None => {}
     }
@@ -448,6 +506,7 @@ impl Settings {
 
   fn lines(self, hip: Option<&Wrapper>) -> Vec<String> {
     let lines = self.0.into_iter().map(|(key, value)| match (key, hip) {
+      #[cfg(unix)]
       ("CSD_GROUP", Some(hip)) => format!("{key}: {}", hip.gid),
       _ => format!("{key}: {value}"),
     });
@@ -461,10 +520,20 @@ mod tests {
 
   use super::*;
 
-  fn device(script: &str) -> Network {
+  #[cfg(unix)]
+  fn script(path: &str) -> Script {
+    path.into()
+  }
+
+  #[cfg(windows)]
+  fn script(_path: &str) -> Script {
+    crate::script::tests::setup(|_, _| unreachable!("no attempt runs"))
+  }
+
+  fn device(path: &str) -> Network {
     Network::Device {
       interface: None,
-      script: script.into(),
+      script: script(path),
       dns_domains: None,
     }
   }
@@ -520,15 +589,19 @@ mod tests {
       spec.ignore_tls_errors = true;
       spec.peer_cert_pin = Some(format!("pin-sha256:{}=", "A".repeat(43)));
       spec.reconnect_timeout = Duration::from_secs(7);
-      spec.hip = Some(HipWrapper {
+      #[cfg(unix)]
+      let hip = HipWrapper {
         program: "/bin/sh".into(),
         uid: 0,
-      });
+      };
+      #[cfg(windows)]
+      let hip: HipWrapper = Arc::new(|_| unreachable!("no attempt runs"));
+      spec.hip = Some(hip);
       spec.rekey = RekeyPolicy::Off;
       spec.proxy = Some(proxy());
       spec.network = Network::Device {
         interface: Some("tun-15-letters!".into()),
-        script: "/bin/sh".into(),
+        script: script("/bin/sh"),
         dns_domains: Some("a.example,b.example".into()),
       };
     });
@@ -608,21 +681,27 @@ mod tests {
       refused(|spec| spec.user_agent = "PAN\r\nX-Header: 1".into()),
       "The user agent contains a control character"
     );
-    assert_eq!(
-      refused(|spec| spec.network = device("/etc/passwd")),
-      "/etc/passwd is not executable"
-    );
-    assert!(refused(|spec| spec.network = device("/etc")).contains("not executable"));
+    #[cfg(unix)]
+    {
+      assert_eq!(
+        refused(|spec| spec.network = device("/etc/passwd")),
+        "/etc/passwd is not executable"
+      );
+      let directory = std::env::temp_dir();
+      let directory = refused(|spec| spec.network = device(directory.to_str().unwrap()));
+      assert!(directory.contains("not executable"), "{directory}");
+      // A command line is no file, so it can only fail when it runs.
+      assert!(check(|spec| spec.network = device("/usr/share/vpnc-script --flag")).is_ok());
+    }
     let long = refused(|spec| {
       spec.network = Network::Device {
-        interface: Some("tun-16-letters!!".into()),
-        script: "/bin/sh".into(),
+        interface: Some("x".repeat(NAME_SIZE)),
+        script: script("/bin/sh"),
         dns_domains: None,
       }
     });
-    assert_eq!(long, "The interface name is longer than 15 bytes");
-    // A command line is no file, so it can only fail when it runs.
-    assert!(check(|spec| spec.network = device("/usr/share/vpnc-script --flag")).is_ok());
+    let most = if cfg!(windows) { 127 } else { 15 };
+    assert_eq!(long, format!("The interface name is longer than {most} bytes"));
     for pin in [
       "pin-sha256:AAAA",
       "sha256:x",
@@ -662,5 +741,12 @@ mod tests {
     }
     let lines = check(|_| ()).unwrap().settings;
     assert!(!lines.iter().any(|line| line.starts_with("PROXY")), "{lines:#?}");
+    for (key, there) in [
+      ("VPNC_SCRIPT", cfg!(unix)),
+      ("CSD_WRAPPER", cfg!(unix)),
+      ("HIP_REPORT", cfg!(windows)),
+    ] {
+      assert_eq!(lines.iter().any(|line| line.starts_with(key)), there, "{key}");
+    }
   }
 }

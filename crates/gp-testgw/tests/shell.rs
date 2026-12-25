@@ -196,6 +196,11 @@ fn strict_mode_fails_the_test_that_breaks_it() {
   exchange(&mut tls, &request[10..]);
 }
 
+/// Windows tries a port that refuses for 2 s before it says so, and takes the
+/// connection when the port opens meanwhile.
+const REFUSED_WITHIN: Duration = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+const REFUSED_UNTIL: Duration = Duration::from_millis(if cfg!(windows) { 3000 } else { 500 });
+
 fn connect_within(port: u16, limit: Duration) -> std::io::Result<TcpStream> {
   TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), limit)
 }
@@ -203,7 +208,7 @@ fn connect_within(port: u16, limit: Duration) -> std::io::Result<TcpStream> {
 #[test]
 fn the_listener_refuses_or_leaves_connections_unanswered_on_its_port() {
   let gateway = Gateway::start(Setup::default().fault(Fault::NoListener));
-  let refused = connect_within(gateway.port(), Duration::from_secs(1)).unwrap_err();
+  let refused = connect_within(gateway.port(), REFUSED_WITHIN).unwrap_err();
   assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
 
   let gateway = Gateway::start(Setup::default().fault(Fault::BacklogFull));
@@ -213,11 +218,11 @@ fn the_listener_refuses_or_leaves_connections_unanswered_on_its_port() {
 
   let gateway = Gateway::start(Setup::default().fault(Fault::ListenerRefuses {
     from: At::START,
-    until: Some(At::Start(Duration::from_millis(500))),
+    until: Some(At::Start(REFUSED_UNTIL)),
   }));
-  let refused = connect_within(gateway.port(), Duration::from_secs(1)).unwrap_err();
+  let refused = connect_within(gateway.port(), REFUSED_WITHIN).unwrap_err();
   assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
-  while gateway.elapsed() < Duration::from_millis(600) {
+  while gateway.elapsed() < REFUSED_UNTIL + Duration::from_millis(100) {
     std::thread::sleep(Duration::from_millis(20));
   }
   let mut tls = connect(&gateway);
@@ -264,7 +269,11 @@ fn a_held_handshake_and_a_closed_udp_socket() {
   assert!(hello.is_some());
   stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
   let mut buffer = [0; 16];
-  assert_eq!(stream.read(&mut buffer).unwrap_err().kind(), ErrorKind::WouldBlock);
+  let silence = stream.read(&mut buffer).unwrap_err().kind();
+  assert!(
+    matches!(silence, ErrorKind::WouldBlock | ErrorKind::TimedOut),
+    "{silence}"
+  );
   drop(stream);
   let closed = gateway.wait(Duration::from_secs(5), |records| {
     records.connections[0].closed_by_client
@@ -283,7 +292,8 @@ fn a_held_handshake_and_a_closed_udp_socket() {
     udp
       .recv(&mut buffer)
       .err()
-      .filter(|error| error.kind() == ErrorKind::ConnectionRefused)
+      // Windows says that the connection was reset.
+      .filter(|error| matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset))
   });
   assert!(refused.is_some(), "no ICMP port unreachable");
 }

@@ -10,6 +10,8 @@ IGNORE_RUST_VERSION ?= 0
 # A release candidate, tag vX.Y.Z-rc.N, carries rc.N in the PRERELEASE file.
 PRERELEASE = $(shell cat PRERELEASE 2>/dev/null)
 VERSION = $(shell grep '^version' Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')$(if $(PRERELEASE),-$(PRERELEASE))
+# The programs say it too (crates/common/build.rs).
+export GP_PRERELEASE = $(PRERELEASE)
 # The package versions sort a release candidate below its release.
 RPM_VERSION = $(subst -,~,$(VERSION))
 DEB_VERSION = $(RPM_VERSION)
@@ -86,7 +88,9 @@ tarball: clean-tarball
 
 	@echo "Creating tarball..."
 	echo "$(GIT_COMMIT)" > .build/tarball/GIT_COMMIT
-	tar --exclude .vendor --exclude target --transform 's,^,${PKG}/,' -czf .build/tarball/${PKG}.tar.gz * .cargo -C .build/tarball GIT_COMMIT
+	# Also when it is empty: a file that was left here is packed with the rest, and the last one counts.
+	echo "$(PRERELEASE)" > .build/tarball/PRERELEASE
+	tar --exclude .vendor --exclude target --transform 's,^,${PKG}/,' -czf .build/tarball/${PKG}.tar.gz * .cargo -C .build/tarball GIT_COMMIT PRERELEASE
 
 build: build-rs
 

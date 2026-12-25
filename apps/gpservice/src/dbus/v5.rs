@@ -10,10 +10,12 @@ use zbus::fdo;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 
-use super::{Active, Core, IN_USE, INTERFACE_V5, Interface, NotStarted, OBJ_PATH, RESTARTING, Refused, v5_json};
+use super::{Active, Core, INTERFACE_V5, Interface, OBJ_PATH, RESTARTING, Refused, sender, v5_json};
+use crate::api::{IN_USE, NotStarted};
 use crate::attempt::{AttemptInput, Request, TEARDOWN_LIMIT, V5Answer};
+use crate::caller::Caller;
 use crate::compat_v5;
-use crate::guard::{self, Caller, Rejection, Vetted};
+use crate::guard::{self, Rejection, Vetted};
 
 pub(crate) struct Service1 {
   core: Arc<Core>,
@@ -50,6 +52,7 @@ impl Service1 {
   ) -> fdo::Result<T> {
     self
       .core
+      .api
       .vet(check)
       .await
       .ok_or_else(|| fdo::Error::Failed("request check failed".into()))?
@@ -60,17 +63,18 @@ impl Service1 {
   /// cancelled attempt still tears down, starts once that ends, as 1.6.1
   /// served it. While an attempt runs, the caller's connect does nothing and
   /// the caller gets the current state again, as 1.6.1 did.
-  async fn start(&self, header: &Header<'_>, caller: Caller, input: AttemptInput) -> fdo::Result<()> {
+  async fn start(&self, header: &Header<'_>, active: &Active, caller: Caller, input: AttemptInput) -> fdo::Result<()> {
     if self.core.controls(caller) {
-      self.core.machine.torn_down(TEARDOWN_LIMIT).await;
+      self.core.api.machine.torn_down(TEARDOWN_LIMIT).await;
     }
-    match self.core.start(header, caller, input) {
+    match self.core.api.start(&active.connection, caller, input) {
       Ok(_) => Ok(()),
+      Err(NotStarted::Gone) => Err(fdo::Error::Failed("the caller left the bus".into())),
       Err(NotStarted::InUse) => Err(in_use(caller, "a connect")),
       Err(NotStarted::Busy) => {
         warn!("An attempt is running; ignoring the connect request");
         if let (Some(sender), Some(conn)) = (header.sender(), self.core.conn.get()) {
-          let state = v5_json(&self.core.visible(Some(caller)));
+          let state = v5_json(&self.core.api.visible(Some(caller)));
           let sent = conn
             .emit_signal(
               Some(sender.clone()),
@@ -119,7 +123,7 @@ impl Service1 {
   /// Start a connection with a gateway cookie. `request` is the JSON
   /// `ConnectRequest` ({info, args}).
   pub(crate) async fn connect(&self, #[zbus(header)] header: Header<'_>, request: String) -> fdo::Result<()> {
-    let (caller, _active) = self.admit(&header).await?;
+    let (caller, active) = self.admit(&header).await?;
     let request: ConnectRequest = parse(&request, "ConnectRequest")?;
     let (request, vetted) = self.vet(caller, move || Vetted::connect(request, caller)).await?;
     let info = request.info();
@@ -133,12 +137,12 @@ impl Service1 {
       flags: crate::attempt::AttemptFlags { v5: true },
       caller,
     };
-    self.start(&header, caller, input).await
+    self.start(&header, &active, caller, input).await
   }
 
   pub(crate) async fn disconnect(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
     let (caller, _active) = self.admit(&header).await?;
-    if self.core.disconnect(&header, caller).await {
+    if self.core.api.disconnect(sender(&header), caller).await.is_ok() {
       Ok(())
     } else {
       Err(in_use(caller, "a disconnect"))
@@ -151,7 +155,11 @@ impl Service1 {
   /// uses the VPN.
   pub(crate) async fn probe(&self, #[zbus(header)] header: Header<'_>, request: String) -> fdo::Result<String> {
     let (caller, _active) = self.admit(&header).await?;
-    let probing = self.core.start_probe(caller).ok_or_else(|| in_use(caller, "a probe"))?;
+    let probing = self
+      .core
+      .api
+      .start_probe(caller)
+      .ok_or_else(|| in_use(caller, "a probe"))?;
     let request: ProbeRequest = parse(&request, "ProbeRequest")?;
     let (request, vetted) = self
       .vet(caller, move || {
@@ -160,11 +168,12 @@ impl Service1 {
       .await?;
     let reply = self
       .core
+      .api
       .tokio
       .spawn(crate::auth_flow::probe(
         request,
         vetted,
-        self.core.settings.clone(),
+        self.core.api.settings.clone(),
         probing,
       ))
       .await
@@ -175,7 +184,7 @@ impl Service1 {
   /// Sign in with a captured credential and start the tunnel. Progress
   /// arrives as `VpnStateChanged`.
   pub(crate) async fn connect_auth(&self, #[zbus(header)] header: Header<'_>, request: String) -> fdo::Result<()> {
-    let (caller, _active) = self.admit(&header).await?;
+    let (caller, active) = self.admit(&header).await?;
     let request: ConnectAuthRequest = parse(&request, "ConnectAuthRequest")?;
     let (request, vetted) = self
       .vet(caller, move || {
@@ -191,7 +200,7 @@ impl Service1 {
       flags,
       caller,
     };
-    self.start(&header, caller, input).await
+    self.start(&header, &active, caller, input).await
   }
 
   /// Answer the MFA challenge with the one-time code; without one, nothing
@@ -199,7 +208,7 @@ impl Service1 {
   pub(crate) async fn submit_mfa(&self, #[zbus(header)] header: Header<'_>, code: String) -> fdo::Result<()> {
     let (caller, _active) = self.admit(&header).await?;
     self.check_control(caller, "an MFA code")?;
-    let _ = self.core.machine.answer_v5(V5Answer::Mfa(code));
+    let _ = self.core.api.machine.answer_v5(V5Answer::Mfa(code));
     Ok(())
   }
 
@@ -210,6 +219,7 @@ impl Service1 {
     guard::plain("chosen gateway", &gateway).map_err(|err| rejected(caller, &err))?;
     self
       .core
+      .api
       .machine
       .answer_v5(V5Answer::Gateway(gateway))
       .map_err(|_| fdo::Error::InvalidArgs("The chosen gateway is not one the portal offered".into()))
@@ -226,7 +236,7 @@ impl Service1 {
   /// not see the attempt gets the disconnected state.
   pub(crate) async fn status(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<String> {
     let (caller, _active) = self.admit(&header).await?;
-    Ok(v5_json(&self.core.visible(Some(caller))))
+    Ok(v5_json(&self.core.api.visible(Some(caller))))
   }
 
   /// For the package upgrade hook (`gpservice --stop-idle`), root only: exit

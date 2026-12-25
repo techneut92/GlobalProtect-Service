@@ -1363,6 +1363,26 @@ fn a_flood_over_esp_before_the_device_is_up_stays_in_the_socket() {
 }
 
 #[test]
+fn a_device_that_is_long_in_coming_does_not_make_the_gateway_dead() {
+  let (mut esp, conn) = Esp::probing(config());
+  esp.answer();
+  esp.closes(conn);
+  esp.runs(ScriptReason::PreInit);
+  assert_eq!(esp.next(), Action::CreateTun);
+  // The driver waits for the device, so it tells the core no time either.
+  esp.now = esp.now.after(Duration::from_secs(60));
+  esp.input(Input::TunUp { name: DEVICE.into() });
+  esp.runs(ScriptReason::Connect);
+  assert!(!esp.logged(DEAD));
+  assert!(esp.is_up());
+  // The timers go on from here.
+  esp.secs(20);
+  assert_eq!(esp.probes().len(), 3);
+  esp.pass(Duration::from_millis(1));
+  assert!(esp.logged(DEAD));
+}
+
+#[test]
 fn a_pause_while_the_device_comes_up_keeps_what_waits_for_it() {
   let (mut esp, conn) = Esp::probing(config());
   esp.answer();

@@ -3,6 +3,8 @@
 //! cannot decode. The portal is a closed local port, so every sign-in
 //! fails at prelogin and no tunnel starts.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;
@@ -18,8 +20,7 @@ use serde_json::Value;
 use zbus::OwnedVariant;
 
 fn closed_port() -> String {
-  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-  format!("127.0.0.1:{}", listener.local_addr().unwrap().port())
+  "127.0.0.1:1".to_string()
 }
 
 fn v6_request(server: &str) -> String {

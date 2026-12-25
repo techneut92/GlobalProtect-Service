@@ -10,7 +10,6 @@ common = { path = "../common" }
 tunnel-types = { path = "../tunnel-types" }
 anyhow.workspace = true
 base64.workspace = true
-dns-lookup.workspace = true
 log.workspace = true
 reqwest.workspace = true
 openssl.workspace = true
@@ -32,7 +31,6 @@ chacha20poly1305 = "0.11"
 redact-engine.workspace = true
 url.workspace = true
 regex.workspace = true
-uzers.workspace = true
 serde_urlencoded.workspace = true
 md5.workspace = true
 sha256.workspace = true
@@ -48,12 +46,55 @@ clap-verbosity-flag = { workspace = true, optional = true }
 env_logger = { workspace = true, optional = true }
 log-reload = { version = "0.1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+uzers.workspace = true
+
 # Dependencies for macOS and Windows only
 [target.'cfg(any(target_os="macos", target_os="windows"))'.dependencies]
 os_info = { version = "3", default-features = false }
 
+[target.'cfg(not(windows))'.dependencies]
+dns-lookup.workspace = true
+
+# Windows has no OpenSSL of its own, so it is built from source and linked in.
+[target.'cfg(windows)'.dependencies]
+openssl = { workspace = true, features = ["vendored"] }
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_Dns",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
+gpapi = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# For the trial of a smart card, which is never shipped.
+[target.'cfg(windows)'.dev-dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.101", features = [
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_IO",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[[example]]
+name = "card_trial"
+test = true
+
+# Its program is also the process that it tests, whose output is a pipe.
+[[test]]
+name = "card_process"
+harness = false
 
 [features]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]

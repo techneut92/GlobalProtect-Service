@@ -6,11 +6,11 @@
 [![Downloads](https://img.shields.io/github/downloads/techneut92/GlobalProtect-Service/total?label=downloads&color=blue)](https://github.com/techneut92/GlobalProtect-Service/releases)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/techneut92)
 
-A GlobalProtect-compatible VPN client for Linux with **smart-card / PKCS#11
-(YubiKey PIV) certificate authentication**, alongside SAML single sign-on and
-username/password. This repository is the **command-line client** (`gpclient`),
-the **privileged backend service** (`gpservice`, a D-Bus daemon), and the
-`gpauth` SAML helper.
+A GlobalProtect-compatible VPN service for Linux and Windows 11 with
+**smart-card (YubiKey PIV) certificate authentication**, alongside SAML single
+sign-on and username/password. This repository is the **privileged backend
+service** (`gpservice`), and for Linux also the **command-line client**
+(`gpclient`) and the `gpauth` SAML helper.
 
 The VPN tunnel runs on this project's own engine,
 [`native`](#tunnel-engine). Up to version 1.8.0
@@ -19,25 +19,19 @@ The VPN tunnel runs on this project's own engine,
 
 **Fully open source under the GPL-3.0.**
 
-> **This repository is CLI + service only** — the command-line client
-> (`gpclient`), the privileged D-Bus service (`gpservice`), and the `gpauth`
-> SAML helper. It has **no GUI** and is **webkit-free**.
+> **This repository has no GUI.** The desktop app, **GP Client**, is a separate
+> project at
+> [github.com/techneut92/gp-client](https://github.com/techneut92/gp-client),
+> and this is the backend it drives.
 >
-> The graphical desktop app, **GP Client**, is a separate side project at
-> [github.com/techneut92/gp-client](https://github.com/techneut92/gp-client)
-> (shipped as a Flatpak). This repository is the privileged backend it drives
-> over D-Bus.
->
-> **Want the GUI? Install GP Client first and launch it** — that's the easiest
-> path. On first run it detects this backend and, if it's missing, walks you
-> through installing it with a single prompt, so you don't need to set anything
-> up here by hand. Reach for this repository directly only if you want the
-> **command-line** client, or prefer to install the backend yourself first.
+> **Want the GUI? Install GP Client first and start it.** On Linux it sees that
+> this backend is missing and installs it with a single prompt. On Windows its
+> installer brings the backend. Use this repository directly only for the
+> **command-line** client, or to install the backend on Linux yourself.
 
 <p align="center">
-  <img width="380" src="docs/screenshots/gp-client-frontend.png" alt="GP Client — the desktop app that drives this backend">
+  <img width="406" src="docs/screenshots/gp-client-frontend.png" alt="GP Client, the desktop app that drives this backend">
 </p>
-<p align="center"><em>GP Client (the desktop app) installs and drives this backend — this repository is the CLI + service it needs. Get it at <a href="https://github.com/techneut92/gp-client">github.com/techneut92/gp-client</a>.</em></p>
 
 > **GlobalProtect** is a trademark of Palo Alto Networks. This is an independent,
 > compatible client and is not affiliated with or endorsed by Palo Alto Networks.
@@ -54,7 +48,9 @@ The VPN tunnel runs on this project's own engine,
 
 ## Quickstart
 
-Install the backend service and CLI. On **Fedora**:
+On **Windows 11**, install
+[GP Client](https://github.com/techneut92/gp-client#windows-11): its installer
+brings this backend. On **Fedora**, install the backend service and CLI:
 
 ```bash
 sudo dnf copr enable techneut92/globalprotect-openconnect-dw
@@ -65,36 +61,36 @@ Re-running `dnf install` updates you to the latest release. See
 [Install](#install) for other distros and the manual packages, and
 [Usage](#usage) to connect.
 
-Prefer a desktop app? **GP Client** — the graphical client — is developed
-separately and ships as a Flatpak:
-[github.com/techneut92/gp-client](https://github.com/techneut92/gp-client). It
-drives this backend over D-Bus.
-
 ## Features
 
-- **Smart-card / PKCS#11 auth** — YubiKey PIV (or any PKCS#11 token) client
-  certificate for portal *and* gateway login.
-- **SAML SSO** — via the system browser (`gpauth`), plus username/password.
-- **Scriptable CLI** — `gpclient` connect/disconnect, fully scriptable.
+- **Smart-card auth:** the client certificate of a YubiKey PIV, or on Linux of any
+  PKCS#11 token, for portal *and* gateway login. On Windows it is a certificate
+  that Windows lists.
+- **SAML SSO** and username/password. On the command line the system browser does
+  the sign-in (`gpauth`).
+- **Scriptable CLI** on Linux: `gpclient` connect and disconnect.
 - Multi-portal and direct-gateway connections.
 - **One backend for both GP Client versions:** protocol 6 for GP Client 2.0
   and protocol 5 for GP Client 1.6.1, served side by side (see
   [Backend service](#backend-service-gpservice)).
 
-> The desktop **GP Client** app (a separate Flatpak) layers an encrypted
-> identity vault, keyring unlock (GNOME Keyring / KWallet / COSMIC), a system
-> tray, and start-at-login on top of this backend.
+> The desktop app **GP Client** adds an encrypted identity vault, a sign-in
+> window, a system tray and start at login on top of this backend.
 
 ## Install
 
-The backend is distributed via **[GitHub Releases](https://github.com/techneut92/GlobalProtect-Service/releases)**
-and distro repos as a **host package** — the privileged, **webkit-free** helper
-that brings up the tunnel (`gpservice` + `gpclient` + `gpauth`). It needs root +
-the TUN device, so it must be a host package (`.rpm`/`.deb`/`.pkg.tar.zst`/`.apk`).
+On Linux the backend is a **host package** (`.rpm`/`.deb`/`.pkg.tar.zst`/`.apk`)
+with `gpservice`, `gpclient` and `gpauth`, since it needs root and the TUN device.
+It comes from **[GitHub Releases](https://github.com/techneut92/GlobalProtect-Service/releases)**
+and the repositories below.
 
-> Looking for the desktop app? **GP Client** ships separately as a Flatpak —
-> see [github.com/techneut92/gp-client](https://github.com/techneut92/gp-client).
-> It talks to this backend over D-Bus.
+### Windows 11
+
+The installer of [GP Client](https://github.com/techneut92/gp-client#windows-11)
+brings `gpservice` and makes it a service of Windows. This repository has no
+download of its own for Windows.
+
+---
 
 ### Fedora
 
@@ -201,9 +197,9 @@ distro-agnostic install.
 
 ## Usage
 
-The desktop app (**GP Client**) is documented in its own repository —
-[github.com/techneut92/gp-client](https://github.com/techneut92/gp-client). Below
-is the command-line client.
+The desktop app (**GP Client**) is documented in
+[its own repository](https://github.com/techneut92/gp-client). Below is the
+command-line client.
 
 ### Command line (`gpclient`)
 
@@ -269,7 +265,7 @@ left, so leave the option out.
 #### Examples
 
 ```bash
-# Smart card (YubiKey PIV) against a gateway — the fork's headline feature:
+# Smart card (YubiKey PIV) against a gateway:
 sudo gpclient connect gp.acme.example --as-gateway \
   --certificate 'pkcs11:manufacturer=piv_II;id=%03;type=cert'
 
@@ -302,9 +298,10 @@ xdg-mime default gpclient.desktop x-scheme-handler/globalprotectcallback
 
 ### Backend service (`gpservice`)
 
-`gpservice` is the root D-Bus service that GP Client connects through. D-Bus
-starts it on the first call, and it exits after a minute without a VPN
-connection, a connected client or an authorised call.
+`gpservice` is the privileged service that GP Client connects through. On Linux it
+is a D-Bus service of root: D-Bus starts it on the first call, and it exits after
+a minute without a VPN connection, a connected client or an authorised call.
+[Windows](#the-service-on-windows) has its own way.
 
 - **Protocols.** It serves protocol 6, for GP Client 2.0, on
   `io.github.techneut92.GPService2` and protocol 5, for GP Client 1.6.1, on
@@ -321,6 +318,20 @@ connection, a connected client or an authorised call.
   left alone, and 1 on another error. A backend with a connection keeps
   running; once the connection ends it exits within a minute. On rpm-ostree,
   the reboot into the new deployment starts the new version.
+
+### The service on Windows
+
+On Windows `gpservice` starts with the computer and GP Client reaches it over a
+named pipe. The installer of GP Client does all that is here by itself.
+
+- `gpservice install` makes the service or updates it, and `gpservice uninstall`
+  removes it with its adapter, routes and folder. Both need an administrator.
+  `gpservice.exe` and version 0.14.1 of `wintun.dll` have to be in one folder
+  under `C:\Program Files`.
+- **The log** is in `%ProgramData%\GP Client\logs`. Open it with a program that
+  runs as administrator.
+- There is no `tunnel.conf`: the rekey policy and the proxy come from the
+  identity in the app.
 
 ### Tunnel engine
 
@@ -345,8 +356,8 @@ the name of your gateway. Until that is solved, the packages of
 [1.8.0](https://github.com/techneut92/GlobalProtect-Service/releases/tag/v1.8.0)
 still have openconnect.
 
-`/etc/gpservice/tunnel.conf` has settings for every connection of this machine.
-No package ships the file.
+On Linux `/etc/gpservice/tunnel.conf` has settings for every connection of this
+machine. No package ships the file.
 
 ```
 # Optional: when the tunnel gets new keys.
@@ -389,8 +400,8 @@ rekey = on-loss
 
 A connection can go through an HTTP proxy (`CONNECT`) or a SOCKS5 proxy, which
 then carries the sign-in and the tunnel. Set it in the app if it has the
-setting, with `gpclient connect --proxy`, or for the whole machine with `proxy`
-in `/etc/gpservice/tunnel.conf`. The first two go before the file.
+setting, with `gpclient connect --proxy`, or on Linux for the whole machine with
+`proxy` in `/etc/gpservice/tunnel.conf`. The first two go before the file.
 
 A user name and password never go into the URL. For the proxy of `tunnel.conf`
 they go into `/etc/gpservice/proxy-credentials`, a file of root with mode 600:
@@ -418,9 +429,9 @@ or to root, with mode 600.
 
 ## Building from source
 
-### CLI + backend
+### On Linux
 
-Prerequisites: Linux, [Rust 1.95+](https://www.rust-lang.org/tools/install), a C
+Prerequisites: [Rust 1.95+](https://www.rust-lang.org/tools/install), a C
 compiler, `make`, `pkg-config` and the development package of OpenSSL.
 
 ```bash
@@ -430,7 +441,8 @@ make build           # or: cargo build --release -p gpclient -p gpservice -p gpa
 sudo make install
 ```
 
-Build options: `OFFLINE=1` (vendored deps). A DevContainer
+Build options: `OFFLINE=1` (vendored deps), and `PRERELEASE=rc.N` in a checkout of
+a release candidate, so that the programs say which one they are. A DevContainer
 (`.devcontainer/`) is provided for a reproducible toolchain.
 
 `make rpm`, `make deb`, `make pkgbuild` and `make apk` build a package into
@@ -440,6 +452,15 @@ for a `vX.Y.Z-rc.N` tag. Its tarball and `make version` say `1.7.0-rc.1`,
 and its packages take a version that sorts below the release: rpm and deb
 `1.7.0~rc.1`, Arch `1.7.0rc1` (pacman sorts a tilde above the release) and
 apk `1.7.0_rc1`. `make package-versions` prints them.
+
+### On Windows
+
+With Rust for `x86_64-pc-windows-msvc`, the C++ build tools of Visual Studio, and
+Strawberry Perl and NASM for the OpenSSL that is built along:
+
+```powershell
+cargo --config packaging/windows/cargo.toml build --release --locked -p gpservice
+```
 
 ## Distribution roadmap
 
@@ -497,6 +518,8 @@ GlobalProtect-openconnect contributors. See [LICENSE](./LICENSE) and
 | [common](./crates/common) · [auth](./crates/auth) · [tunnel-types](./crates/tunnel-types) · [gp-testgw](./crates/gp-testgw) | GPL-3.0 ([common](./crates/common/LICENSE), [auth](./crates/auth/LICENSE), [tunnel-types](./crates/tunnel-types/LICENSE), [gp-testgw](./crates/gp-testgw/LICENSE)) |
 | [gpst](./crates/gpst) | [GPL-3.0](./crates/gpst/LICENSE) |
 | [gpst-core](./crates/gpst-core) | [GPL-3.0](./crates/gpst-core/LICENSE) |
+| [gpst-windows](./crates/gpst-windows) | [GPL-3.0](./crates/gpst-windows/LICENSE) |
+| [hip-report](./crates/hip-report) | [GPL-3.0](./crates/hip-report/LICENSE) |
 | [vpnc-script](./packaging/files/usr/libexec/gpclient/vpnc-script), from openconnect's vpnc-scripts | GPL-2.0-or-later |
 
 The rpm, deb, Arch, AUR, apk and binary packages carry the licence texts of

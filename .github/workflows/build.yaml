@@ -88,6 +88,11 @@ jobs:
       working-directory: gp
       run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+    # The test shipped_features also reads the crates of a build for Windows.
+    - name: cargo fetch
+      working-directory: gp
+      run: cargo fetch --locked
+
     - name: cargo test
       working-directory: gp
       run: env -u DBUS_SESSION_BUS_ADDRESS cargo test --workspace --locked
@@ -113,6 +118,61 @@ jobs:
         packaging/tests/versions.sh
         packaging/tests/tunnel-watch.py
         packaging/tests/gpservice.sh target/debug/gpservice
+
+  # clippy and the tests of what is built for Windows. The tests that make an
+  # adapter, change the network, or install a service are ignored ones, also here.
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # Not --workspace: tunnel-compare is for Unix only.
+      CRATES: >-
+        -p tunnel-types -p gpst-core -p gpst-windows -p gpst -p gpapi
+        -p hip-report -p gp-testgw -p gpservice -p gpclient
+      # OpenSSL is built from source. It needs the Perl for Windows, not the one
+      # that comes with Git. Without NASM it would build too, without a word, and
+      # be slow.
+      OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+      OPENSSL_RUST_USE_NASM: "1"
+    steps:
+    - name: Keep the line ends, which tests compare
+      run: git config --global core.autocrlf false
+
+    - name: Checkout GlobalProtect-openconnect
+      uses: actions/checkout@v7
+      with:
+        path: gp
+        persist-credentials: false
+
+    - name: Install NASM
+      run: |
+        choco install nasm --version 3.2.0 --yes --no-progress
+        Add-Content $env:GITHUB_PATH "$env:ProgramFiles\NASM"
+
+    - name: Install the toolchain of rust-toolchain.toml
+      working-directory: gp
+      run: |
+        $channel = (Select-String '^channel *= *"(.*)"' rust-toolchain.toml).Matches[0].Groups[1].Value
+        rustup toolchain install $channel --profile minimal --component clippy
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: gp
+
+    # The test shipped_features also reads the crates of a build for Linux.
+    - name: cargo fetch
+      working-directory: gp
+      run: cargo fetch --locked
+
+    - name: cargo clippy
+      working-directory: gp
+      run: cargo clippy --config packaging/windows/cargo.toml --locked --all-targets (-split $env:CRATES) -- -D warnings
+
+    - name: cargo test
+      working-directory: gp
+      run: cargo test --config packaging/windows/cargo.toml --locked --no-fail-fast (-split $env:CRATES)
 
   tarball:
     runs-on: ubuntu-latest
@@ -312,7 +372,11 @@ jobs:
         test -x /usr/libexec/gpclient/hipreport.sh
         if rpm -q openconnect; then exit 1; fi
         if rpm -ql globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
-        gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+        # The programs of a release candidate say that they are one.
+        version=$(rpm -q --qf '%{VERSION}' globalprotect-openconnect-dw | tr '~' '-')
+        gpclient --version | grep -F "gpclient $version ("
+        gpauth --version | grep -F "gpauth $version ("
+        gp/packaging/tests/gpservice.sh /usr/bin/gpservice "$version"
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
     - name: rpm-ostree checks
       run: |
@@ -367,7 +431,11 @@ jobs:
         test -x /usr/libexec/gpclient/hipreport.sh
         if dpkg -s openconnect; then exit 1; fi
         if dpkg -L globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
-        gp/packaging/tests/gpservice.sh /usr/bin/gpservice
+        # The programs of a release candidate say that they are one.
+        version=$(dpkg-query -W -f '${Version}' globalprotect-openconnect-dw | sed 's/-[^-]*$//; s/~/-/')
+        gpclient --version | grep -F "gpclient $version ("
+        gpauth --version | grep -F "gpauth $version ("
+        gp/packaging/tests/gpservice.sh /usr/bin/gpservice "$version"
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
 
   # Upgrade over a resident backend, in a container with a system bus of its
@@ -427,6 +495,7 @@ jobs:
     # tag could ship a half-release (backend on COPR but no GitHub release).
     needs:
       - test
+      - test-windows
       - tarball
       - tarball-offline
       - build-gp
@@ -542,6 +611,7 @@ jobs:
       contents: write
     needs:
       - test
+      - test-windows
       - tarball
       - tarball-offline
       - build-gp

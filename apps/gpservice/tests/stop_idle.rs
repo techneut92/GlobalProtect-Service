@@ -1,5 +1,7 @@
 //! `gpservice --stop-idle` against a service on a private session bus.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::os::unix::process::ExitStatusExt;

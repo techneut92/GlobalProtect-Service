@@ -45,12 +45,26 @@ const CONTEXT: Context<'static> = Context {
   peer: Some("192.0.2.10"),
 };
 
+#[cfg(unix)]
 fn cpu_time() -> Duration {
   let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
   // SAFETY: `time` is a timespec that the call may write.
   let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
   assert_eq!(result, 0);
   Duration::new(time.tv_sec.try_into().unwrap(), time.tv_nsec.try_into().unwrap())
+}
+
+/// In cycles, each as a nanosecond: the thread times of Windows move in steps
+/// of 15 ms.
+#[cfg(windows)]
+fn cpu_time() -> Duration {
+  use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+
+  let mut cycles = 0;
+  // SAFETY: `cycles` is a number that the call may write.
+  let result = unsafe { QueryThreadCycleTime(GetCurrentThread(), &raw mut cycles) };
+  assert_ne!(result, 0);
+  Duration::from_nanos(cycles)
 }
 
 fn time(runs: usize, run: impl Fn()) -> Duration {

@@ -5,9 +5,8 @@
 
 use std::{
   fmt, io,
-  io::{Read, Write},
+  io::Write,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
-  os::fd::OwnedFd,
   sync::{
     Arc, Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
@@ -22,7 +21,8 @@ use openssl::{base64, sha::sha256};
 use crate::{
   certs::{HOST, OTHER_HOST},
   http::{self, HttpRequest},
-  shell::{Gateway, listening_socket, reuseport_socket},
+  shell::{Gateway, bound_socket, listening_socket},
+  timed,
 };
 
 /// How often the proxy looks for connections, datagrams and the time.
@@ -404,6 +404,7 @@ impl Shared {
   fn connect(&self) -> io::Result<TcpStream> {
     let gateway = TcpStream::connect_timeout(&self.gateway, CONNECT_TIMEOUT)?;
     gateway.set_nodelay(true)?;
+    let_cut_end_a_read(&gateway);
     let handle = gateway.try_clone()?;
     let mut state = self.lock();
     state.streams.push(handle);
@@ -567,13 +568,41 @@ fn cut(streams: &mut Vec<TcpStream>) {
   }
 }
 
+/// On Windows a read that waits does not see the end that [`cut`] makes, only
+/// the next one does.
+fn let_cut_end_a_read(stream: &TcpStream) {
+  if cfg!(windows) {
+    stream.set_read_timeout(Some(POLL)).unwrap();
+  }
+}
+
+/// Waits for bytes or the end, past the time limit of [`let_cut_end_a_read`].
+fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+  loop {
+    match timed::read(stream, buffer) {
+      Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::TimedOut => {}
+      read => return read,
+    }
+  }
+}
+
+fn receive_exact(stream: &TcpStream, mut buffer: &mut [u8]) -> io::Result<()> {
+  while !buffer.is_empty() {
+    match receive(stream, buffer)? {
+      0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+      len => buffer = &mut buffer[len..],
+    }
+  }
+  Ok(())
+}
+
 /// Takes the connections and the datagrams, and keeps the time of the faults.
 fn accept(shared: &Arc<Shared>, listener: TcpListener, address: SocketAddr, datagrams: Option<&UdpSocket>) {
   /// While the proxy is gone, a bound socket that does not listen holds its
   /// port.
   enum Port {
     Listens(TcpListener),
-    Held(OwnedFd),
+    Held(socket2::Socket),
   }
 
   let mut port = Port::Listens(listener);
@@ -582,7 +611,7 @@ fn accept(shared: &Arc<Shared>, listener: TcpListener, address: SocketAddr, data
     let stops = shared.stop.load(Ordering::Relaxed);
     port = match (port, shared.gone()) {
       (Port::Listens(listener), true) => {
-        let holder = reuseport_socket(address, None);
+        let holder = bound_socket(address, None);
         drop(listener);
         cut(&mut shared.lock().streams);
         shared.set_listens(false);
@@ -616,6 +645,7 @@ fn accept(shared: &Arc<Shared>, listener: TcpListener, address: SocketAddr, data
 fn take(shared: &Arc<Shared>, client: TcpStream) {
   client.set_nonblocking(false).unwrap();
   client.set_nodelay(true).unwrap();
+  let_cut_end_a_read(&client);
   let Ok(handle) = client.try_clone() else {
     return;
   };
@@ -664,9 +694,9 @@ fn relay(shared: &Shared, client: &TcpStream, gateway: &TcpStream, early: &[u8])
   });
 }
 
-fn copy(shared: &Shared, mut from: &TcpStream, mut to: &TcpStream) {
+fn copy(shared: &Shared, from: &TcpStream, mut to: &TcpStream) {
   let mut buffer = vec![0; 16 * 1024];
-  while let Ok(len @ 1..) = from.read(&mut buffer) {
+  while let Ok(len @ 1..) = receive(from, &mut buffer) {
     // The accept loop cuts the connection, once it refuses new ones.
     if shared.gone() {
       continue;
@@ -678,9 +708,9 @@ fn copy(shared: &Shared, mut from: &TcpStream, mut to: &TcpStream) {
 }
 
 /// Reads what the client sends until it closes the connection.
-fn ignore(mut client: &TcpStream) {
+fn ignore(client: &TcpStream) {
   let mut buffer = [0; 4096];
-  while let Ok(1..) = client.read(&mut buffer) {}
+  while let Ok(1..) = receive(client, &mut buffer) {}
 }
 
 /// A connection to the gateway, and what the client sent for it already.
@@ -688,7 +718,7 @@ type Opened = (TcpStream, Vec<u8>);
 
 /// Answers requests until one opens a connection to the gateway; `None` when
 /// the connection ends before.
-fn http_proxy(shared: &Shared, conn: usize, mut client: &TcpStream) -> io::Result<Option<Opened>> {
+fn http_proxy(shared: &Shared, conn: usize, client: &TcpStream) -> io::Result<Option<Opened>> {
   let mut buffer = Vec::new();
   loop {
     let request = loop {
@@ -707,7 +737,7 @@ fn http_proxy(shared: &Shared, conn: usize, mut client: &TcpStream) -> io::Resul
         }
       }
       let mut read = [0; 4096];
-      let len = client.read(&mut read)?;
+      let len = receive(client, &mut read)?;
       if len == 0 {
         return Ok(None);
       }
@@ -984,15 +1014,15 @@ impl Socks {
   }
 }
 
-fn read<const N: usize>(mut client: &TcpStream) -> io::Result<[u8; N]> {
+fn read<const N: usize>(client: &TcpStream) -> io::Result<[u8; N]> {
   let mut bytes = [0; N];
-  client.read_exact(&mut bytes)?;
+  receive_exact(client, &mut bytes)?;
   Ok(bytes)
 }
 
-fn read_some(mut client: &TcpStream, len: u8) -> io::Result<Vec<u8>> {
+fn read_some(client: &TcpStream, len: u8) -> io::Result<Vec<u8>> {
   let mut bytes = vec![0; len.into()];
-  client.read_exact(&mut bytes)?;
+  receive_exact(client, &mut bytes)?;
   Ok(bytes)
 }
 
