@@ -1,15 +1,15 @@
 //! Keep the VPN gateway reachable over the physical interface across a resume.
 //!
-//! When openconnect connects, its vpnc-script installs a host route for the
+//! When the tunnel comes up, its vpnc-script installs a host route for the
 //! gateway (`<gw> via <nexthop> dev <phys>`) so the tunnel's own control traffic
 //! escapes the tunnel. On resume from sleep the physical NIC can flap, and the
 //! kernel drops routes attached to an interface that went down — including that
-//! host route. Without it, openconnect's reconnect/logout sockets fall back to the
+//! host route. Without it, the engine's reconnect/logout sockets fall back to the
 //! default route, which still points at the now-dead `tun0`, and hang for the full
 //! TCP timeout (~2 min) even though the physical network is already back.
 //!
 //! We capture that host route at connect time (when routing is healthy) and
-//! re-assert it just before triggering openconnect's in-place reconnect, so its
+//! re-assert it just before triggering the engine's in-place reconnect, so its
 //! control traffic reaches the portal over the physical NIC immediately — without
 //! tearing the tunnel down. `tun0` stays up, so nothing else can leak in the
 //! meantime (traffic to anywhere but the pinned gateway is still bound to the

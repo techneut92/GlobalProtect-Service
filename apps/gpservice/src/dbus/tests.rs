@@ -29,6 +29,7 @@ use crate::attempt::{TunnelEvent, TunnelUp};
 use crate::auth_flow::{ProbeSlots, probe_within};
 use crate::compat_v5::tests::v5_request;
 use crate::vpn_task::engine_tests::{keep_log, logged};
+use crate::vpn_task::fake_engine::until;
 
 const UID: u32 = 4242;
 const SENDER: &str = ":1.42";
@@ -55,6 +56,33 @@ impl Front {
   fn as_uid(&self, uid: Option<u32>) {
     *self.uid.lock().unwrap() = uid;
   }
+
+  async fn reaches(&self, kind: &str) {
+    until(&format!("never {kind}"), || self.rig.kind() == kind).await;
+  }
+
+  /// Wait until the attempt and its teardown are over.
+  async fn ended(&self) {
+    until("the attempt still runs", || !self.rig.machine.busy()).await;
+  }
+
+  /// Wait until the sign-in got an answer.
+  async fn answered(&self) {
+    until("no answer arrived", || !self.rig.log.lock().unwrap().answers.is_empty()).await;
+  }
+
+  /// Sign in and bring the tunnel up with `event`.
+  async fn connects(&self, event: TunnelEvent) {
+    self.rig.step(Step::Succeed);
+    tunnel(&self.rig, event).await;
+    self.reaches("connected").await;
+  }
+}
+
+/// Send `event` to the tunnel, once it has started.
+async fn tunnel(rig: &Rig, event: TunnelEvent) {
+  until("no tunnel started", || rig.events.lock().unwrap().is_some()).await;
+  assert!(rig.tunnel(event));
 }
 
 fn front_with(uid: Option<u32>, remember: bool) -> Front {
@@ -359,7 +387,7 @@ fn stop_if_idle_waits_for_an_attempt_and_its_teardown() {
     front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap();
     assert!(!front.v5.stop_if_idle(msg.header()).await.unwrap());
     front.rig.step(Step::Fail(FailureKind::Network));
-    settle().await;
+    front.ended().await;
     assert!(front.v5.stop_if_idle(msg.header()).await.unwrap());
     assert!(
       front.v5.status(msg.header()).await.is_err(),
@@ -479,7 +507,7 @@ fn a_gateway_choice_with_a_control_character_is_refused() {
     let msg = call("SelectGateway");
     front.v5.connect_auth(msg.header(), v5_sign_in()).await.unwrap();
     front.rig.step(Step::Gateway);
-    settle().await;
+    front.reaches("gatewaySelect").await;
     let forged = "gw1.example.com\n[2026-12-02T10:00:00Z INFO  gpservice::vpn_task] VPN disconnected";
     let refused = front.v5.select_gateway(msg.header(), forged.to_string()).await;
     assert!(matches!(refused, Err(zbus::fdo::Error::InvalidArgs(_))), "{refused:?}");
@@ -491,7 +519,7 @@ fn a_gateway_choice_with_a_control_character_is_refused() {
       .select_gateway(msg.header(), "gw1.example.com".into())
       .await
       .unwrap();
-    settle().await;
+    front.answered().await;
     assert_eq!(front.rig.log.lock().unwrap().answers, ["gw:gw1.example.com"]);
   });
 }
@@ -502,7 +530,7 @@ fn only_the_owner_and_root_act_on_a_busy_attempt() {
     let front = front(Some(UID));
     others_attempt(&front).await;
     front.rig.step(Step::Mfa("code".into()));
-    settle().await;
+    front.reaches("mfaChallenge").await;
     let msg = call("Any");
 
     assert!(is_in_use(front.v5.disconnect(msg.header()).await));
@@ -521,10 +549,10 @@ fn only_the_owner_and_root_act_on_a_busy_attempt() {
       front.v5.resend_mfa(msg.header()).await.unwrap();
     }
     front.v5.submit_mfa(msg.header(), "123456".into()).await.unwrap();
-    settle().await;
+    front.answered().await;
     assert_eq!(front.rig.log.lock().unwrap().answers, ["mfa:123456"]);
     front.v5.disconnect(msg.header()).await.unwrap();
-    settle().await;
+    front.ended().await;
     assert_eq!(
       front.rig.machine.current().state,
       VpnState::Disconnected {
@@ -557,7 +585,7 @@ fn status_shows_an_attempt_only_to_its_user_and_root() {
       assert!(status.starts_with("{\"connecting\""), "{status}");
     }
     front.rig.step(Step::Fail(FailureKind::Network));
-    settle().await;
+    front.ended().await;
     front.as_uid(Some(UID));
     assert_eq!(front.v5.status(msg.header()).await.unwrap(), disconnected);
   });
@@ -613,7 +641,7 @@ fn another_users_connect_is_refused_while_an_attempt_runs() {
     }
 
     front.rig.step(Step::Fail(FailureKind::Network));
-    settle().await;
+    front.ended().await;
     front.v5.connect(msg.header(), v5_connect(|req| req)).await.unwrap();
     assert_eq!(front.rig.machine.current().attempt, 2);
     let clients = front.core.clients();
@@ -629,17 +657,21 @@ fn another_users_connect_is_refused_while_an_attempt_runs() {
 fn a_connect_runs_on_the_checked_request_with_the_callers_uid() {
   block_on(async {
     let front = front(Some(UID));
+    let signed_in = async |attempts| {
+      let inputs = || front.rig.log.lock().unwrap().inputs.len();
+      until("the sign-in did not start", || inputs() == attempts).await;
+    };
     let msg = call("Connect");
     let request = v5_connect(|req| req.with_hip(true).with_csd_uid(0));
     front.v5.connect(msg.header(), request).await.unwrap();
-    settle().await;
+    signed_in(1).await;
     assert_eq!(front.core.clients().controller, Some((SENDER.to_string(), 1)));
     assert!(front.rig.machine.busy());
     front.v5.disconnect(msg.header()).await.unwrap();
-    settle().await;
+    front.ended().await;
 
     front.v5.connect_auth(msg.header(), v5_sign_in()).await.unwrap();
-    settle().await;
+    signed_in(2).await;
     let checked = Received {
       caller: UID,
       vetted_uid: Some(UID),
@@ -666,11 +698,7 @@ fn a_v5_connect_right_after_a_disconnect_starts_once_the_teardown_ends() {
     let msg = call("Connect");
     front.v5.connect_auth(msg.header(), v5_sign_in()).await.unwrap();
     for (attempt, cookie) in [(1, false), (2, true)] {
-      front.rig.step(Step::Succeed);
-      settle().await;
-      assert!(front.rig.tunnel(fake::up("tun0")));
-      settle().await;
-      assert_eq!(kind(&front.rig.machine.current()), "connected");
+      front.connects(fake::up("tun0")).await;
       front.v5.disconnect(msg.header()).await.unwrap();
       assert_eq!(
         front.rig.machine.current().state,
@@ -710,10 +738,7 @@ fn a_tunnel_still_tearing_down_keeps_other_users_out_and_the_service_up() {
   block_on(async {
     let front = front(Some(UID));
     others_attempt(&front).await;
-    front.rig.step(Step::Succeed);
-    settle().await;
-    front.rig.tunnel(fake::up("tun0"));
-    settle().await;
+    front.connects(fake::up("tun0")).await;
     front.rig.lingering.store(true, std::sync::atomic::Ordering::SeqCst);
     front.as_uid(Some(UID + 1));
     front
@@ -721,8 +746,7 @@ fn a_tunnel_still_tearing_down_keeps_other_users_out_and_the_service_up() {
       .disconnect(call_from("Disconnect", OTHER).header())
       .await
       .unwrap();
-    settle().await;
-    assert_eq!(kind(&front.rig.machine.current()), "disconnected");
+    front.reaches("disconnected").await;
 
     front.as_uid(Some(UID));
     let msg = call("ConnectAuth");
@@ -888,7 +912,7 @@ fn an_engine_or_rekey_policy_this_backend_does_not_know_is_refused() {
       let taken = front.v6.connect_auth(msg.header(), with(field, value.clone())).await;
       assert_eq!(taken.unwrap(), attempt, "{field} {value}");
       front.rig.step(Step::Fail(FailureKind::PortalRejected));
-      settle().await;
+      front.ended().await;
     }
   });
 }
@@ -907,12 +931,11 @@ fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
 
   keep_log();
   let unusable = IsRefused("Cannot use the proxy in /etc/gpservice/tunnel.conf: ");
-  let on_openconnect = IsRefused("A proxy needs the native tunnel engine");
   for (text, mode, of_v6, of_v5) in [
     ("PROXY", 0o644, GoesThrough, GoesThrough),
-    // The app may ask for the native engine, which a v5 client cannot.
-    ("engine = openconnect\nPROXY", 0o644, GoesThrough, on_openconnect),
-    ("native = off\nPROXY", 0o644, on_openconnect, on_openconnect),
+    // openconnect could use no proxy, but is gone.
+    ("engine = openconnect\nPROXY", 0o644, GoesThrough, GoesThrough),
+    ("native = off\nPROXY", 0o644, GoesThrough, GoesThrough),
     (
       "PROXY\nproxy = http://canary-proxy.example.com",
       0o644,
@@ -921,7 +944,7 @@ fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
     ),
     ("\0PROXY", 0o644, unusable, unusable),
     // The controls: a file that names none, and one that is not trusted.
-    ("engine = native", 0o644, Goes, Goes),
+    ("rekey = off", 0o644, Goes, Goes),
     ("PROXY", 0o666, Goes, Goes),
   ] {
     let portal = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -967,8 +990,7 @@ fn a_probe_goes_through_the_proxy_of_the_machine_or_not_at_all() {
       check(of_v6, &failure.detail);
       let kind = match of_v6 {
         Goes | GoesThrough => FailureKind::Network,
-        refused if refused == unusable => FailureKind::Internal,
-        _ => FailureKind::TunnelFailed,
+        IsRefused(_) => FailureKind::Internal,
       };
       assert_eq!(failure.kind, kind);
       let reply = front.v5.probe(msg.header(), v5_probe.to_string()).await.unwrap();
@@ -1077,7 +1099,7 @@ fn a_request_whose_proxy_cannot_be_used_is_refused() {
       let (sign_in, probe) = with(proxied);
       assert_eq!(front.v6.connect_auth(msg.header(), sign_in).await.unwrap(), attempt);
       front.rig.step(Step::Fail(FailureKind::PortalRejected));
-      settle().await;
+      front.ended().await;
       let before = asked.load(Ordering::SeqCst);
       let reply = front.v6.probe(msg.header(), probe).await.unwrap();
       assert!(asked.load(Ordering::SeqCst) > before, "{reply}");
@@ -1100,7 +1122,7 @@ fn v6_connect_auth_returns_the_attempt_and_is_busy_until_it_ends() {
     let busy = front.v6.connect_auth(msg.header(), v6_sign_in()).await;
     assert!(matches!(busy, Err(V6Error::Busy(_))), "{busy:?}");
     front.rig.step(Step::Fail(FailureKind::PortalRejected));
-    settle().await;
+    front.ended().await;
     assert_eq!(front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap(), 2);
   });
 }
@@ -1113,7 +1135,7 @@ fn answers_come_from_the_controller_and_name_the_current_prompt() {
     let other = call_from("Answer", OTHER);
     front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap();
     front.rig.step(Step::Mfa("code".into()));
-    settle().await;
+    front.reaches("mfaChallenge").await;
     let id = front.rig.prompt_id().unwrap();
     let mfa = serde_json::to_string(&PromptAnswer::Mfa {
       response: Secret::new("123456"),
@@ -1132,7 +1154,7 @@ fn answers_come_from_the_controller_and_name_the_current_prompt() {
     front.v6.answer(msg.header(), id, mfa.clone()).await.unwrap();
     let again = front.v6.answer(msg.header(), id, mfa).await;
     assert!(matches!(again, Err(V6Error::StalePrompt(_))), "{again:?}");
-    settle().await;
+    front.answered().await;
     assert_eq!(front.rig.log.lock().unwrap().answers, ["mfa:123456"]);
     assert_eq!(kind(&front.rig.machine.current()), "authenticating");
   });
@@ -1150,7 +1172,7 @@ fn disconnect_names_who_ended_the_attempt() {
     ] {
       front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap();
       front.v6.disconnect(by.header()).await.unwrap();
-      settle().await;
+      front.ended().await;
       assert_eq!(front.rig.machine.current().state, VpnState::Disconnected { reason });
     }
     let sent = front.rig.machine.history().len();
@@ -1182,20 +1204,22 @@ fn extend_session_is_for_the_controller_of_a_tunnel_the_portal_lets_extend() {
     front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap();
     let refused = front.v6.extend_session(msg.header()).await;
     assert!(matches!(refused, Err(V6Error::NotConnected(_))), "{refused:?}");
-    front.rig.step(Step::Succeed);
-    settle().await;
-    front.rig.tunnel(up_with(false));
-    settle().await;
+    front.connects(up_with(false)).await;
     let refused = front.v6.extend_session(msg.header()).await;
     assert!(matches!(refused, Err(V6Error::NotAllowed(_))), "{refused:?}");
     front.rig.tunnel(up_with(true));
-    settle().await;
+    until("the session cannot be extended", || {
+      matches!(front.rig.machine.current().state, VpnState::Connected { info }
+        if info.session.as_ref().is_some_and(|session| session.can_extend))
+    })
+    .await;
     let other = call_from("ExtendSession", OTHER);
     let refused = front.v6.extend_session(other.header()).await;
     assert!(matches!(refused, Err(V6Error::NotController(_))), "{refused:?}");
     front.v6.extend_session(msg.header()).await.unwrap();
-    settle().await;
-    assert_eq!(front.rig.log.lock().unwrap().extensions, 1);
+    let extensions = || front.rig.log.lock().unwrap().extensions;
+    until("the session was not extended", || extensions() > 0).await;
+    assert_eq!(extensions(), 1);
   });
 }
 
@@ -1206,10 +1230,7 @@ fn the_issued_sign_in_goes_to_the_controller_once() {
     let msg = call("TakeIssuedSignIn");
     let other = call_from("TakeIssuedSignIn", OTHER);
     let attempt = front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap();
-    front.rig.step(Step::Succeed);
-    settle().await;
-    front.rig.tunnel(fake::up("tun0"));
-    settle().await;
+    front.connects(fake::up("tun0")).await;
     let refused = front.v6.take_issued_sign_in(other.header(), attempt).await;
     assert!(matches!(refused, Err(V6Error::NotController(_))), "{refused:?}");
     let refused = front.v6.take_issued_sign_in(msg.header(), attempt + 1).await;
@@ -1232,7 +1253,7 @@ fn prompt_details_go_to_the_controller_while_the_prompt_is_current() {
     let other = call_from("PromptDetails", OTHER);
     front.v6.connect_auth(msg.header(), v6_sign_in()).await.unwrap();
     front.rig.step(Step::AuthRequired);
-    settle().await;
+    front.reaches("authRequired").await;
     let id = front.rig.prompt_id().unwrap();
     let state = front.v6.state(msg.header()).await.unwrap();
     assert!(!state.contains(SAML_SENTINEL), "{state}");
@@ -1342,16 +1363,11 @@ impl Drop for PrivateBus {
   }
 }
 
-/// The service on a private bus, over the fakes.
-async fn service_on(bus: &PrivateBus, rig: &Rig) -> Arc<Core> {
-  let conn = bus.connect().await;
-  let core = Core::new(
-    rig.machine.clone(),
-    Gate::Session(conn.clone()),
-    true,
-    fake::no_settings(),
-  );
-  serve(&conn, &core).await.unwrap();
+/// The service on a private bus, over `machine`.
+pub(crate) async fn service_on(bus: &PrivateBus, machine: &Machine) -> Arc<Core> {
+  let core = Core::new(machine.clone(), Gate::Session, true, fake::no_settings());
+  let address = zbus::connection::Builder::address(bus.address.as_str());
+  let conn = serve(address, &core).await.unwrap();
   tokio::spawn(watch_controller(conn.clone(), Arc::clone(&core)));
   let broadcasting = Arc::clone(&core);
   tokio::spawn(async move { broadcast(&conn, &broadcasting).await });
@@ -1368,13 +1384,15 @@ async fn signals(conn: &zbus::Connection, interface: &str, member: &str) -> zbus
   zbus::MessageStream::for_match_rule(rule, conn, None).await.unwrap()
 }
 
-async fn invoke<B>(conn: &zbus::Connection, interface: &str, member: &str, body: &B) -> zbus::Result<Message>
+/// A call that gets no answer fails its test, rather than hold it up for good.
+pub(crate) async fn invoke<B>(conn: &zbus::Connection, interface: &str, member: &str, body: &B) -> zbus::Result<Message>
 where
   B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-  conn
-    .call_method(Some(BUS_NAME), OBJ_PATH, Some(interface), member, body)
+  let call = conn.call_method(Some(BUS_NAME), OBJ_PATH, Some(interface), member, body);
+  tokio::time::timeout(Duration::from_secs(10), call)
     .await
+    .unwrap_or_else(|_| panic!("no answer to {member}"))
 }
 
 fn error_name(error: &zbus::Error) -> String {
@@ -1419,7 +1437,7 @@ fn r9_v5_and_v6_clients_share_one_attempt() {
   block_on(async {
     let bus = PrivateBus::start();
     let rig = fake::rig(false);
-    let core = service_on(&bus, &rig).await;
+    let core = service_on(&bus, &rig.machine).await;
     let gui5 = bus.connect().await;
     let gui6 = bus.connect().await;
     let mut v5_stream = signals(&gui5, INTERFACE_V5, "VpnStateChanged").await;
@@ -1456,7 +1474,7 @@ fn r9_v5_and_v6_clients_share_one_attempt() {
     drop(once);
     rig.step(Step::Succeed);
     receive(&mut v6_stream, &mut v6_seen, |json| json.contains("\"connecting\"")).await;
-    rig.tunnel(fake::up("tun0"));
+    tunnel(&rig, fake::up("tun0")).await;
     receive(&mut v5_stream, &mut v5_seen, |json| v5_kind(json) == "connected").await;
     let statistics = invoke(&gui6, INTERFACE_V6, "Statistics", &()).await.unwrap();
     assert_ne!(statistics.body().deserialize::<String>().unwrap(), "null");
@@ -1584,7 +1602,6 @@ fn tunnel_up() -> TunnelEvent {
   TunnelEvent::Up(Box::new(TunnelUp {
     tunnel,
     transport: TunnelTransport::Esp,
-    engine: TunnelEngine::Openconnect,
     advised_engine: Some(TunnelEngine::Native),
     session: Some(SessionInfo {
       expires_at: Some(1_700_000_000),
@@ -1608,7 +1625,7 @@ fn gp_client_1_6_1_shows_what_it_showed_with_the_1_6_1_backend() {
   block_on(async {
     let bus = PrivateBus::start();
     let rig = fake::rig(false);
-    let _core = service_on(&bus, &rig).await;
+    let _core = service_on(&bus, &rig.machine).await;
     let gui = bus.connect().await;
     let mut stream = signals(&gui, INTERFACE_V5, "VpnStateChanged").await;
     let mut seen = Vec::new();
@@ -1655,7 +1672,7 @@ fn gp_client_1_6_1_shows_what_it_showed_with_the_1_6_1_backend() {
       ),
       (tunnel_up(), "connected"),
     ] {
-      assert!(rig.tunnel(event));
+      tunnel(&rig, event).await;
       receive(&mut stream, &mut seen, |json| v5_kind(json) == kind).await;
     }
     invoke(&gui, INTERFACE_V5, "Disconnect", &()).await.unwrap();

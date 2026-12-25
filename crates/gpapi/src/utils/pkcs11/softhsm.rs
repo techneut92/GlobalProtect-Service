@@ -76,7 +76,7 @@ fn slot(label: &str) -> Slot {
   found.unwrap_or_else(|| panic!("no token {label}")).0
 }
 
-/// A context of its own on the SoftHSM module, as the tunnel's GnuTLS has.
+/// A context of its own on the SoftHSM module, as another library would have.
 fn other_context() -> Pkcs11 {
   let module = env::var("GP_PKCS11_MODULE").expect("GP_PKCS11_MODULE names the SoftHSM module");
   Pkcs11::new(module).unwrap()
@@ -471,30 +471,30 @@ fn a_reset_leaves_another_user_of_the_module_working() {
   let (other_label, _) = softhsm_token("5678");
   drop(sign_in(&label, "1234").unwrap());
 
-  // The tunnel's GnuTLS in this process: a context, a session and a login
-  // of its own.
-  let tunnel = other_context();
+  // Another library in this process: a context, a session and a login of its
+  // own.
+  let other = other_context();
   assert!(
     matches!(
-      tunnel.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)),
+      other.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)),
       Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _))
     ),
     "the module is not initialized"
   );
-  let session = tunnel.open_ro_session(slot(&label)).unwrap();
+  let session = other.open_ro_session(slot(&label)).unwrap();
   session.login(UserType::User, Some(&AuthPin::from("1234"))).unwrap();
   let private_key = session
     .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
     .unwrap()[0];
-  let tunnel_signs = || {
-    let Ok(signature) = session.sign(&Mechanism::Sha256RsaPkcs, private_key, b"tunnel") else {
+  let other_signs = || {
+    let Ok(signature) = session.sign(&Mechanism::Sha256RsaPkcs, private_key, b"other") else {
       return false;
     };
     let mut verifier = Verifier::new(MessageDigest::sha256(), &key).unwrap();
     verifier.set_rsa_padding(Padding::PKCS1).unwrap();
-    verifier.verify_oneshot(&signature, b"tunnel").unwrap()
+    verifier.verify_oneshot(&signature, b"other").unwrap()
   };
-  assert!(tunnel_signs());
+  assert!(other_signs());
 
   let refused = sign_in(&other_label, "0000").unwrap_err();
   assert_eq!(token_error(&refused), Some(TokenErrorKind::PinIncorrect), "{refused:?}");
@@ -502,7 +502,7 @@ fn a_reset_leaves_another_user_of_the_module_working() {
   let missing = sign_in("absent", "1234").unwrap_err();
   assert_eq!(token_error(&missing), Some(TokenErrorKind::TokenRemoved), "{missing:?}");
 
-  assert!(tunnel_signs(), "the resets ended the other user's session or login");
+  assert!(other_signs(), "the resets ended the other user's session or login");
   let config = sign_in(&label, "1234").unwrap();
   assert!(signs(&config, &key, b"handshake"), "the login this user made is kept");
   let other_pin = sign_in(&label, "9999").unwrap_err();
@@ -512,7 +512,7 @@ fn a_reset_leaves_another_user_of_the_module_working() {
     "{other_pin:?}"
   );
   drop(config);
-  assert!(tunnel_signs());
+  assert!(other_signs());
 }
 
 #[test]

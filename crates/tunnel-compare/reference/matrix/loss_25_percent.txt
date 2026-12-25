@@ -1,0 +1,153 @@
+# Row loss_25_percent of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers loss_25_percent seed 1: gap_rtt 0.30 s, gap_up 0.30 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 194 (0 outside the window), answers 702, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_25_percent seed 1
+until 45.000206
+ended none
+ended-after-the-run 45.061008 Cancelled
+connection 0.005120 handshake 0.036261 closed-by-client 0.078249
+request 0.036271 Getconfig text 1
+request 0.077961 HipCheck text 2
+connection 45.006589 handshake 45.010739 closed-by-client 45.060996
+request 45.010763 Logout text 3
+reported 0.078000 event ESP tunnel connected
+transport 0.078215 Negotiating
+transport 0.078253 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 58968 702 out 75516 899 device 702 899
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_25_percent seed 2: gap_rtt 0.25 s, gap_up 0.25 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 220 (0 outside the window), answers 673, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_25_percent seed 2
+until 45.000216
+ended none
+ended-after-the-run 45.062996 Cancelled
+connection 0.005119 handshake 0.037996 closed-by-client 0.079148
+request 0.038007 Getconfig text 1
+request 0.078929 HipCheck text 2
+connection 45.007397 handshake 45.010900 closed-by-client 45.062959
+request 45.010917 Logout text 3
+reported 0.079000 event ESP tunnel connected
+transport 0.079085 Negotiating
+transport 0.079131 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 56532 673 out 75516 899 device 673 899
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_25_percent seed 3: gap_rtt 0.35 s, gap_up 0.35 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 198 (0 outside the window), answers 697, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_25_percent seed 3
+until 45.000258
+ended none
+ended-after-the-run 45.063142 Cancelled
+connection 0.005121 handshake 0.038440 closed-by-client 0.079291
+request 0.038458 Getconfig text 1
+request 0.079069 HipCheck text 2
+connection 45.008643 handshake 45.012388 closed-by-client 45.063105
+request 45.012404 Logout text 3
+reported 0.079000 event ESP tunnel connected
+transport 0.079239 Negotiating
+transport 0.079287 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 58548 697 out 75516 899 device 697 899
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

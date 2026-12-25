@@ -1,0 +1,115 @@
+# Row nlb_outage_18_s of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers nlb_outage_18_s seed 7: gap_rtt 18.29 s, gap_up 18.29 s, first_answer 0.13 s, time_to_tls -, time_back_to_esp 0.28 s, lost 122 (0 outside the window), answers 676, rtt_p50 0.00 s, rtt_p99 11.85 s, switches 0, end running, load 3 connections 2 getconfig 2 hip checks 0 hip reports 1 logouts
+run nlb_outage_18_s seed 7
+until 40.000353
+ended none
+ended-after-the-run 40.064623 Cancelled
+connection 0.005116 handshake 0.080885 closed-by-client 0.122066
+request 0.080907 Getconfig text 1
+request 0.121554 HipCheck text 2
+connection 28.230655 handshake 28.234773 closed-by-client 28.278633
+request 28.234799 Getconfig text 3
+request 28.275423 HipCheck text 4
+connection 40.009578 handshake 40.013468 closed-by-client 40.064489
+request 40.013486 Logout text 5
+reported 0.122000 event ESP tunnel connected
+reported 16.131000 PROBLEM dead peer
+reported 16.131000 event ESP carried the tunnel
+reported 16.131000 event Since few packets
+reported 16.131000 PROBLEM Failed to connect, using HTTPS instead
+reported 26.141000 PROBLEM Failed to reconnect
+reported 28.275000 event Tunnel re-established
+reported 28.276000 event ESP tunnel connected
+transport 0.121744 Negotiating
+transport 0.122065 Esp
+transport 28.275489 Negotiating
+transport 28.275827 Esp
+reconnected 28.275492
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.107.0.108
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.107.0.108/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+dns 10.107.0.53
+dns 10.107.0.54
+included-route 10.107.0.1/32
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=split-include=10.107.0.1/32\nDNS=10.107.0.54\nDNS=10.107.0.53\nnetmask=255.255.255.255\nipaddr=10.107.0.108
+env CISCO_SPLIT_INC=1
+env CISCO_SPLIT_INC_0_ADDR=10.107.0.1
+env CISCO_SPLIT_INC_0_MASK=255.255.255.255
+env CISCO_SPLIT_INC_0_MASKLEN=32
+env INTERNAL_IP4_ADDRESS=10.107.0.108
+env INTERNAL_IP4_DNS=10.107.0.53 10.107.0.54
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.107.0.108
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 56784 676 out 67032 798 device 676 798
+last-error Failed to reconnect to host 127.0.0.1: Connection timed out
+nlb control requests 0.12 s for configuration 1 answered, 28.28 s for configuration 2 answered; 110 lines -; address 10.107.0.108, IPv6 address -, DNS 10.107.0.53 10.107.0.54, routes 10.107.0.1/32
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 412\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.107.0.108&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+
+text 4
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 300\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.107.0.108&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 5
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

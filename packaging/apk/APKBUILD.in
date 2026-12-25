@@ -4,45 +4,24 @@ pkgname=@PKG_NAME@
 pkgver=@APK_VERSION@
 _srcver=@VERSION@
 pkgrel=@REVISION@
-pkgdesc="GlobalProtect VPN backend, based on OpenConnect. Smart-card / SSO / certificate auth."
+pkgdesc="GlobalProtect VPN backend. Smart-card / SSO / certificate auth."
 url="https://github.com/techneut92/GlobalProtect-Service"
 arch="x86_64 aarch64"
-license="GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later"
+license="GPL-3.0-only AND MIT AND GPL-2.0-or-later"
 depends="
 	dbus
-	gmp
-	gnutls
+	iproute2
 	libsecret
-	libxml2
-	lz4
-	nettle
-	openconnect
 	opensc
 	openssl
-	p11-kit
 	pcsc-lite
 	polkit
-	zlib
 	"
 makedepends="
-	autoconf
-	automake
 	cargo
-	file
-	gettext-dev
-	gmp-dev
-	gnutls-dev
-	libtool
-	libxml2-dev
-	linux-headers
-	lz4-dev
 	make
-	nettle-dev
 	openssl-dev
-	p11-kit-dev
-	patch
 	pkgconf
-	zlib-dev
 	"
 source="$pkgname-$_srcver.tar.gz"
 builddir="$srcdir/$pkgname-$_srcver"
@@ -55,7 +34,7 @@ build() {
 	unset CFLAGS
 	unset RUSTFLAGS
 
-	make build LIBXML2_STATIC="${LIBXML2_STATIC:-1}"
+	make build
 }
 
 package() {

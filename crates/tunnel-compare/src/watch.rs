@@ -7,24 +7,24 @@ use regex::Regex;
 
 use crate::run::Run;
 
-/// The events of the script, those of the engine included.
-const EVENT: &str = r"HIP check (due|done)|HIP report submitted|rekey due|ESP tunnel connected|Attempt \d+ (started|ended)|Tunnel re-established|mainloop returned 0|remaining timeout|ESP carried the tunnel|Since few packets|Few ESP packets|until the next (login|reconnect)|trying again in|ESP keys .* retired|tunnel engine|rekey policy|fetching new keys|Resuming after a pause";
+/// The events of the script.
+const EVENT: &str = r"HIP check (due|done)|HIP report submitted|rekey due|ESP tunnel connected|Attempt \d+ (started|ended)|Tunnel re-established|remaining timeout|ESP carried the tunnel|Since few packets|Few ESP packets|until the next (login|reconnect)|trying again in|ESP keys .* retired|tunnel engine|rekey policy|fetching new keys|Resuming after a pause";
 /// The problems, which go before the events, without the two that only gpservice
 /// logs.
-const PROBLEM: &str = r"dead peer|loses most packets|using HTTPS instead|HIP check (or report )?failed|Reconnect failed|connect failed|Failed select|Logout failed|Failed to (re)?connect|no longer valid|panicked|did not answer .* within|cannot serve this gateway|ESP receive error|Rejecting the server certificate|NLB tunnel.control (failed|did not complete)|The proxy .* (refused|asks for|did not connect)";
+const PROBLEM: &str = r"dead peer|loses most packets|using HTTPS instead|HIP check (or report )?failed|Reconnect failed|connect failed|Logout failed|Failed to (re)?connect|no longer valid|panicked|did not answer .* within|cannot serve this gateway|ESP receive error|Rejecting the server certificate|NLB tunnel.control (failed|did not complete)|The proxy .* (refused|asks for|did not connect)";
 
-/// What only the engine says (§6.4).
+/// What the reference engine has no line for (§6.4).
 const NEW: [&str; 4] = [
   r"^ESP keys .* retired",
   "rekey policy",
   "fetching new keys",
   "until the next reconnect",
 ];
-/// The engine's words for a line of openconnect (§6.5), and the name that
-/// stands for both.
-const REWORDED: [(&str, &str, &str); 2] = [
-  ("mainloop returned 0", "Resuming after a pause", "resumed after a pause"),
-  ("Failed select", r"did not answer .* within", "no answer in time"),
+/// What the engine words in its own way (§6.5), and the name that the recorded
+/// runs have for it.
+const REWORDED: [(&str, &str); 2] = [
+  ("Resuming after a pause", "resumed after a pause"),
+  (r"did not answer .* within", "no answer in time"),
 ];
 
 struct Patterns {
@@ -40,16 +40,13 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     event: regex(EVENT),
     problem: regex(PROBLEM),
     new: NEW.iter().map(|new| regex(new)).collect(),
-    reworded: REWORDED
-      .iter()
-      .map(|(theirs, ours, both)| (regex(&format!("{theirs}|{ours}")), *both))
-      .collect(),
+    reworded: REWORDED.iter().map(|(words, name)| (regex(words), *name)).collect(),
   }
 });
 
 /// What the script reports of a line: all the words that matched, with the
-/// same name for both engines, or nothing. `None` also for what only the
-/// engine says.
+/// name that a recorded run has for them, or nothing. `None` also for what the
+/// reference engine has no line for.
 pub fn reported(line: &str) -> Option<String> {
   let patterns = &*PATTERNS;
   let words = |pattern: &Regex| pattern.find_iter(line).map(|found| found.as_str()).collect::<Vec<_>>();
@@ -61,7 +58,7 @@ pub fn reported(line: &str) -> Option<String> {
     return None;
   }
   let reworded = patterns.reworded.iter().find(|(words, _)| words.is_match(line));
-  let words = reworded.map_or_else(|| matched.join(", "), |(_, both)| (*both).to_owned());
+  let words = reworded.map_or_else(|| matched.join(", "), |(_, name)| (*name).to_owned());
   Some(format!("{kind} {words}"))
 }
 
@@ -81,41 +78,29 @@ pub fn events(run: &Run) -> Vec<(f64, String)> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::run::{Client, tests::empty};
+  use crate::run::tests::empty;
 
-  /// Lines of each engine, as the journal has them.
+  /// Lines as the journal has them.
   #[test]
-  fn the_lines_of_both_engines_have_one_name() {
-    for (theirs, ours, name) in [
+  fn a_line_has_the_name_of_the_recorded_runs() {
+    for (line, name) in [
+      ("Resuming after a pause; reconnecting", "event resumed after a pause"),
       (
-        "openconnect_mainloop returned 0, reconnecting",
-        "Resuming after a pause; reconnecting",
-        "event resumed after a pause",
-      ),
-      (
-        "Failed select() for socket recv: Connection timed out",
         "The gateway did not answer the HIP check within 30 s",
         "PROBLEM no answer in time",
       ),
       (
         "GlobalProtect HIP check due; doing it beside the tunnel",
-        "GlobalProtect HIP check due; doing it beside the tunnel",
         "event HIP check due",
       ),
       (
         "Failed to connect ESP tunnel; using HTTPS instead.",
-        "Failed to connect ESP tunnel; using HTTPS instead.",
         "PROBLEM Failed to connect, using HTTPS instead",
       ),
-      ("ESP detected dead peer", "ESP detected dead peer", "PROBLEM dead peer"),
-      (
-        "ESP loses most packets",
-        "ESP loses most packets",
-        "PROBLEM loses most packets",
-      ),
+      ("ESP detected dead peer", "PROBLEM dead peer"),
+      ("ESP loses most packets", "PROBLEM loses most packets"),
     ] {
-      assert_eq!(reported(theirs).as_deref(), Some(name), "{theirs}");
-      assert_eq!(reported(ours).as_deref(), Some(name), "{ours}");
+      assert_eq!(reported(line).as_deref(), Some(name), "{line}");
     }
   }
 
@@ -134,7 +119,7 @@ mod tests {
 
   #[test]
   fn events_come_in_order_without_the_lines_the_journal_does_not_get() {
-    let mut run = empty("a_run", Client::Engine);
+    let mut run = empty("a_run");
     run.log = [
       "    1.250 INFO  GlobalProtect rekey due; preparing it beside the tunnel",
       "    1.500 DEBUG GlobalProtect rekey due",

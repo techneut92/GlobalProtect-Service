@@ -23,97 +23,55 @@ ESP_KEYS = (
     "0 send errors, 0 receive errors"
 )
 
-# One scenario per entry: what openconnect logs, what the engine logs, and what
-# the watch makes of it. None is a line that it passes over.
+# What the engine logs in each case, and what the watch makes of it. None is a
+# line that it passes over.
 SCENARIOS = {
-    "an ESP tunnel that loses most packets": (
-        [
-            ("ESP tunnel connected; exiting HTTPS mainloop.", "event"),
-            ("ESP loses most packets", "PROBLEM"),
-            ("ESP carried the tunnel for 912 s and received 88 packets, the last 300 ms ago", "event"),
-            ("Since few packets came in: 1 of 2 probes answered, 2 other packets", "event"),
-            ("Failed to connect ESP tunnel; using HTTPS instead.", "PROBLEM"),
-        ],
-        [
-            ("ESP tunnel connected; exiting HTTPS mainloop.", "event"),
-            ("ESP loses most packets", "PROBLEM"),
-            ("ESP carried the tunnel for 912 s and received 88 packets, the last 300 ms ago", "event"),
-            ("Since few packets came in: 1 of 2 probes answered, 2 other packets", "event"),
-            (ESP_KEYS, "own"),
-            ("Failed to connect ESP tunnel; using HTTPS instead.", "PROBLEM"),
-            ("ESP was lost; fetching new keys in 120 seconds", "own"),
-        ],
-    ),
-    "a rekey": (
-        [
-            ("Tunnel timeout (rekey interval) is 180 minutes.", None),
-            ("GlobalProtect rekey due; preparing it beside the tunnel", "event"),
-            ("GlobalProtect rekey due", "event"),
-            ("Tunnel re-established", "event"),
-        ],
-        [
-            ("Tunnel timeout (rekey interval) is 180 minutes.", None),
-            ("Session lifetime is 1440 minutes; rekey policy gateway: next rekey in 10740 s", "own"),
-            ("GlobalProtect rekey due; preparing it beside the tunnel", "event"),
-            ("GlobalProtect rekey due", "event"),
-            ("Tunnel re-established", "event"),
-        ],
-    ),
-    "a HIP check": (
-        [
-            ("GlobalProtect HIP check due; doing it beside the tunnel", "event"),
-            ("HIP report submitted successfully.", "event"),
-            ("GlobalProtect HIP check done", "event"),
-            ("GlobalProtect HIP check due; doing it beside the tunnel", "event"),
-            ("HIP check or report failed", "PROBLEM"),
-            ("GlobalProtect HIP check failed; trying again in 60 seconds", "PROBLEM"),
-        ],
-    )
-    * 2,
-    "a pause": (
-        [
-            ("Caller paused the connection", None),
-            ("openconnect_mainloop returned 0, reconnecting", "event"),
-        ],
-        [
-            ("Caller paused the connection", None),
-            ("Resuming after a pause; reconnecting", "event"),
-        ],
-    ),
-    "a gateway that is gone": (
-        [
-            ("GPST Dead Peer Detection detected dead peer!", "PROBLEM"),
-            ("sleep 10s, remaining timeout 300s", "event"),
-            ("Failed select()", "PROBLEM"),
-            ("Reconnect failed", "PROBLEM"),
-        ],
-        [
-            ("GPST Dead Peer Detection detected dead peer!", "PROBLEM"),
-            ("sleep 10s, remaining timeout 300s", "event"),
-            ("The gateway did not answer the getconfig request within 30 s", "PROBLEM"),
-            ("Reconnect failed", "PROBLEM"),
-        ],
-    ),
-    "a session that is over": (
-        [
-            ("Cookie is no longer valid, ending session", "PROBLEM"),
-            ("Logout failed.", "PROBLEM"),
-        ],
-    )
-    * 2,
+    "an ESP tunnel that loses most packets": [
+        ("ESP tunnel connected; exiting HTTPS mainloop.", "event"),
+        ("ESP loses most packets", "PROBLEM"),
+        ("ESP carried the tunnel for 912 s and received 88 packets, the last 300 ms ago", "event"),
+        ("Since few packets came in: 1 of 2 probes answered, 2 other packets", "event"),
+        (ESP_KEYS, "event"),
+        ("Failed to connect ESP tunnel; using HTTPS instead.", "PROBLEM"),
+        ("ESP was lost; fetching new keys in 120 seconds", "event"),
+    ],
+    "a rekey": [
+        ("Tunnel timeout (rekey interval) is 180 minutes.", None),
+        ("Session lifetime is 1440 minutes; rekey policy gateway: next rekey in 10740 s", "event"),
+        ("GlobalProtect rekey due; preparing it beside the tunnel", "event"),
+        ("GlobalProtect rekey due", "event"),
+        ("Tunnel re-established", "event"),
+    ],
+    "a HIP check": [
+        ("GlobalProtect HIP check due; doing it beside the tunnel", "event"),
+        ("HIP report submitted successfully.", "event"),
+        ("GlobalProtect HIP check done", "event"),
+        ("HIP check or report failed", "PROBLEM"),
+        ("GlobalProtect HIP check failed; trying again in 60 seconds", "PROBLEM"),
+    ],
+    "a pause": [
+        ("Caller paused the connection", None),
+        ("Resuming after a pause; reconnecting", "event"),
+    ],
+    "a gateway that is gone": [
+        ("GPST Dead Peer Detection detected dead peer!", "PROBLEM"),
+        ("sleep 10s, remaining timeout 300s", "event"),
+        ("The gateway did not answer the getconfig request within 30 s", "PROBLEM"),
+        ("Reconnect failed", "PROBLEM"),
+    ],
+    "a session that is over": [
+        ("Cookie is no longer valid, ending session", "PROBLEM"),
+        ("Logout failed.", "PROBLEM"),
+    ],
 }
 
-# gpservice's own lines, for either engine, and the ends of the native one.
+# gpservice's own lines, and the engine's outside those cases.
 OTHERS = [
     ("Attempt 3 started for vpn.example.com", "event"),
-    ("Attempt 3: tunnel engine openconnect (from the request)", "event"),
+    ("Attempt 3: tunnel engine native, rekey lifetime (from tunnel.conf)", "event"),
     (
-        "Attempt 3: openconnect will be removed soon as a tunnel engine. To change to the native engine, choose it "
-        "in the app. If the native engine does not work, report it at https://example.com/issues",
-        "event",
-    ),
-    (
-        "Attempt 3: tunnel engine native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
+        "Attempt 3: the request asks for openconnect, which is no longer a tunnel engine; using the native engine. "
+        "If that does not work, report it at https://example.com/issues",
         "event",
     ),
     ("Attempt 3: the native tunnel started for vpn.example.com", None),
@@ -122,7 +80,7 @@ OTHERS = [
     ("Attempt 3 ended: SmartCardRemoved", "PROBLEM"),
     (
         "Ignoring /etc/gpservice/tunnel.conf: it is writable by group or others. None of its settings count, "
-        "native = off included",
+        "a proxy included",
         "PROBLEM",
     ),
     ("ESP receive error: Connection refused", "PROBLEM"),
@@ -134,9 +92,8 @@ OTHERS = [
     ("The proxy proxy.example.com:3128 refused the connection to the gateway", "PROBLEM"),
     ("The proxy proxy.example.com:3128 did not connect to the gateway", "PROBLEM"),
     (
-        "The native tunnel engine cannot serve this gateway: no cipher suite in common. To connect, choose the "
-        "openconnect engine in the app. If the app makes no choice, set engine = openconnect in "
-        "/etc/gpservice/tunnel.conf, with this gateway in its gateways line if there is one",
+        "The tunnel engine cannot serve this gateway: no cipher suite in common. Report it at "
+        "https://example.com/issues, without the name of your gateway",
         "PROBLEM",
     ),
     ("thread 'tunnel-3' panicked at crates/x.rs:1:2:", "PROBLEM"),
@@ -144,27 +101,30 @@ OTHERS = [
     ("", None),
 ]
 
-# What the patterns look for in the lines of either engine, as the sources
-# have it.
-WORDS = {
-    "HIP check due": 2,
-    "HIP report submitted": 2,
-    "rekey due": 2,
-    "ESP tunnel connected": 2,
-    "Tunnel re-established": 2,
-    "remaining timeout": 2,
-    "dead peer": 2,
-    "using HTTPS instead": 2,
-    "Reconnect failed": 2,
-    "Logout failed": 2,
-    "no longer valid": 2,
-    "ESP receive error": 2,
-    "Rejecting the server certificate": 2,
-    "NLB tunnel-control failed": 2,
-    "did not complete": 2,
-    "mainloop returned 0": 1,
-    "Failed select": 1,
-}
+# What the patterns look for in the engine's lines, as its sources have it.
+WORDS = (
+    "HIP check due",
+    "HIP report submitted",
+    "rekey due",
+    "ESP tunnel connected",
+    "Tunnel re-established",
+    "remaining timeout",
+    "dead peer",
+    "using HTTPS instead",
+    "Reconnect failed",
+    "Logout failed",
+    "no longer valid",
+    "ESP receive error",
+    "Rejecting the server certificate",
+    "NLB tunnel-control failed",
+    "did not complete",
+    "retired after",
+    "rekey policy",
+    "fetching new keys",
+    "until the next reconnect",
+    "Resuming after a pause",
+    "did not answer {what} within",
+)
 
 
 def journal(*messages):
@@ -177,16 +137,10 @@ def seen(*messages):
 
 
 class Lines(unittest.TestCase):
-    def test_both_engines_give_the_same_events_in_the_same_order(self):
-        for name, (openconnect, engine) in SCENARIOS.items():
-            kinds = []
-            for lines in (openconnect, engine):
-                for line, kind in lines:
-                    expected = "event" if kind == "own" else kind
-                    self.assertEqual(watch.classify(line), expected, line)
-                # The engine's own lines have no counterpart.
-                kinds.append([kind for _, kind in lines if kind not in (None, "own")])
-            self.assertEqual(kinds[0], kinds[1], name)
+    def test_each_line_of_the_engine_is_what_it_says(self):
+        for name, lines in SCENARIOS.items():
+            for line, kind in lines:
+                self.assertEqual(watch.classify(line), kind, f"{name}: {line}")
 
     def test_each_other_line_is_what_it_says(self):
         for line, kind in OTHERS:
@@ -199,17 +153,11 @@ class Lines(unittest.TestCase):
             return "".join(file.read_text(encoding="utf-8", errors="replace") for file in files)
 
         engine = text("crates/gpst-core/src/**/*.rs")
-        openconnect = text("crates/openconnect/deps/openconnect/*.c", "crates/openconnect/src/ffi/*.c")
-        for word, engines in WORDS.items():
-            self.assertIn(word, openconnect)
-            if engines == 2:
-                self.assertIn(word, engine)
-        service = text("apps/gpservice/src/*.rs", "crates/tunnel-types/src/*.rs")
-        for word in ("tunnel engine {choice}", 'Attempt {} started for', "Ignoring {PATH}: "):
-            self.assertIn(word, service)
-        own = ("retired after", "rekey policy", "fetching new keys", "until the next reconnect")
-        for word in (*own, "Resuming after a pause", "did not answer {what} within"):
+        for word in WORDS:
             self.assertIn(word, engine)
+        service = text("apps/gpservice/src/*.rs", "crates/tunnel-types/src/*.rs")
+        for word in ("tunnel engine native, {rekey}", 'Attempt {} started for', "Ignoring {PATH}: "):
+            self.assertIn(word, service)
 
     def test_the_journal_is_read_as_gpservice_writes_it(self):
         line = "ESP tunnel connected; exiting HTTPS mainloop."

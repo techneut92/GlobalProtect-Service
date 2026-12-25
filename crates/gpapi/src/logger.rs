@@ -46,8 +46,7 @@ pub fn set_max_level(level: Level) -> anyhow::Result<()> {
 }
 
 /// An env_logger builder whose lines have the sign-in secrets and a pkcs11
-/// PIN masked, for a process that can log a cookie, a token, a pkcs11 URI or
-/// openconnect's getconfig answer.
+/// PIN masked, for a process that can log a cookie, a token or a pkcs11 URI.
 pub fn redacting_builder() -> env_logger::Builder {
   let mut builder = env_logger::builder();
   builder.format(|buf, record| {

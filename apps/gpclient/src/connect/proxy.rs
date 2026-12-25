@@ -1,32 +1,16 @@
 //! The proxy of a connect (design 3.19), for every request and the tunnel: of
 //! `--proxy`, or else of `tunnel.conf`.
 
-use std::{env, ffi::OsString, fmt};
+use std::{env, ffi::OsString};
 
 use log::{info, warn};
-use tunnel_types::{
-  Proxy, WITHOUT_A_PIN, proxy_credentials,
-  settings_file::{AttemptProxy, Choice},
-};
+use tunnel_types::{Proxy, WITHOUT_A_PIN, proxy_credentials, settings_file::ChosenProxy};
 
 use super::{ConnectHandler, get_uid};
 
-/// The engine of the gateway cannot use the proxy, and this is the line about
-/// it. Neither another sign-in nor the server as a gateway would help.
-#[derive(Debug)]
-pub(super) struct ProxyRefused(pub(super) String);
-
-impl fmt::Display for ProxyRefused {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-
-impl std::error::Error for ProxyRefused {}
-
 impl ConnectHandler<'_> {
-  /// Settles on the proxy. Fails when it cannot be used or no engine that the
-  /// connect can get takes one, since nothing may go past it.
+  /// Settles on the proxy. Fails when it cannot be used, since nothing may go
+  /// past it.
   pub(super) fn settle_proxy(&self) -> anyhow::Result<()> {
     let given = self.args.proxy.as_deref().map(|url| {
       let caller = caller(uzers::get_effective_uid(), || get_uid(&None))?;
@@ -34,15 +18,14 @@ impl ConnectHandler<'_> {
       proxy_credentials::from_options(url, credentials, caller).map_err(anyhow::Error::msg)
     });
     let (proxy, warnings) =
-      AttemptProxy::choose(&self.files.settings, given.transpose()?, self.requested()).map_err(anyhow::Error::msg)?;
+      ChosenProxy::choose(&self.files.settings, given.transpose()?, true).map_err(anyhow::Error::msg)?;
     for warning in warnings {
       warn!("{warning}");
     }
     match &proxy {
-      Some(AttemptProxy { chosen, .. }) => info!(
-        "The sign-in and the tunnel go through the proxy {} (from {})",
-        chosen.proxy, chosen.from
-      ),
+      Some(ChosenProxy { proxy, from }) => {
+        info!("The sign-in and the tunnel go through the proxy {proxy} (from {from})")
+      }
       None => {
         if let Some(variable) = proxy_variable(|name| env::var_os(name)) {
           info!("{variable} applies to the sign-in only; use --proxy for the tunnel as well");
@@ -50,27 +33,11 @@ impl ConnectHandler<'_> {
       }
     }
     self.proxy.replace(proxy);
-    self.proxy_allowed(self.args.as_gateway.then_some(&self.args.server))
+    Ok(())
   }
 
   pub(super) fn proxy(&self) -> Option<Proxy> {
-    self.proxy.borrow().as_ref().map(|proxy| proxy.chosen.proxy.clone())
-  }
-
-  /// Fails when the engine for `gateway` cannot use the proxy, or without a
-  /// gateway, when none of them can.
-  pub(super) fn proxy_allowed(&self, gateway: Option<&str>) -> anyhow::Result<()> {
-    self.refused(|proxy| proxy.refusal(gateway))
-  }
-
-  /// The same for the engine that the tunnel is about to start on.
-  pub(super) fn proxy_fits(&self, choice: &Choice) -> anyhow::Result<()> {
-    self.refused(|proxy| choice.refusal(&proxy.chosen))
-  }
-
-  fn refused(&self, by: impl FnOnce(&AttemptProxy) -> Option<String>) -> anyhow::Result<()> {
-    let refusal = self.proxy.borrow().as_ref().and_then(by);
-    refusal.map_or(Ok(()), |refusal| Err(ProxyRefused(refusal).into()))
+    self.proxy.borrow().as_ref().map(|chosen| chosen.proxy.clone())
   }
 
   /// What to say when the tunnel, with this pin of the sign-in, refuses the

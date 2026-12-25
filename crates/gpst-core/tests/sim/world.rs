@@ -518,8 +518,7 @@ fn greeting(number: u16) -> Echo {
   }
 }
 
-/// When the tunnel moved between ESP and TLS, as the comparison of the engines
-/// counts it.
+/// When the tunnel moved between ESP and TLS, as tunnel-compare counts it.
 fn switches(transports: &[(Duration, Transport)]) -> Vec<Duration> {
   let carriers = transports.iter().filter(|(_, on)| *on != Transport::Negotiating);
   let carriers: Vec<_> = carriers.collect();

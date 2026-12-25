@@ -457,9 +457,9 @@ impl ServerCertVerifier for NoVerifier {
 }
 
 /// The module, loaded on first use and then kept for the whole process. The
-/// tunnel's GnuTLS drives the same module in this process, and `C_Finalize` is
-/// process-wide: it would end the tunnel's sessions and its login too, so the
-/// context is never finalized or dropped. Every use reads the slot list afresh
+/// sign-in and the tunnel share it, and `C_Finalize` is process-wide: it would
+/// end the tunnel's sessions and its login too, so the context is never
+/// finalized or dropped. Every use reads the slot list afresh
 /// and opens a session of its own, which finds a card that was put back.
 static MODULE: Mutex<Option<&'static Pkcs11>> = Mutex::new(None);
 
@@ -509,8 +509,8 @@ fn reset_after(error: &TokenError) {
 /// no slot, and every prelogin fails with "no PKCS#11 token matching" while
 /// the card is there (GPS-15). Scanning the readers again takes `C_Finalize`
 /// and `C_Initialize`. That is done only when this call initialized the
-/// module and before the context is used: then no other user in this
-/// process, such as the tunnel's GnuTLS, had it initialized.
+/// module and before the context is used: then no other library in this
+/// process had it initialized.
 fn load_module() -> Result<Pkcs11, TokenError> {
   let (pkcs11, we_initialized) = build_pkcs11_context()?;
   if !we_initialized || pkcs11.get_slots_with_token().is_ok_and(|slots| !slots.is_empty()) {
@@ -524,8 +524,8 @@ fn load_module() -> Result<Pkcs11, TokenError> {
 }
 
 /// Load and initialize the module. Returns whether this call performed the
-/// `C_Initialize` (`true`), or found the module initialized already, by the
-/// tunnel's GnuTLS or an earlier context (`false`).
+/// `C_Initialize` (`true`), or found the module initialized already, by
+/// another library or an earlier context (`false`).
 fn build_pkcs11_context() -> Result<(Pkcs11, bool), TokenError> {
   let module = module_path().map_err(|e| TokenError::new(TokenErrorKind::TokenError, e.to_string()))?;
   info!("Loading PKCS#11 module: {module}");
@@ -559,9 +559,9 @@ impl TokenId {
 
 /// The token logins this process made, each as a digest of the user it was
 /// made for and its PIN, under a key of this process. A token keeps one
-/// login for the whole process, which every session shares, the tunnel's
-/// GnuTLS ones included, so a login counts again only for the user and PIN
-/// that made it.
+/// login for the whole process, which every session shares, those of the
+/// tunnel included, so a login counts again only for the user and PIN that
+/// made it.
 struct Logins {
   key: [u8; 32],
   made: HashMap<TokenId, [u8; 32]>,

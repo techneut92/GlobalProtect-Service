@@ -62,17 +62,13 @@ jobs:
       uses: actions/checkout@v7
       with:
         path: gp
-        submodules: recursive
         persist-credentials: false
 
     - name: Install build and test packages
       run: |
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends \
-          autoconf automake autopoint gettext libtool make patch pkg-config \
-          libgmp-dev libgnutls28-dev liblz4-dev libp11-kit-dev libssl-dev \
-          libxml2-dev nettle-dev zlib1g-dev \
-          dbus-daemon iproute2 iputils-ping
+          make pkg-config libssl-dev dbus-daemon iproute2 iputils-ping
 
     - name: Install the toolchain of rust-toolchain.toml
       working-directory: gp
@@ -98,7 +94,7 @@ jobs:
 
     # This test makes a tunnel interface, in a network namespace of its own; it
     # refuses to run in the machine's.
-    - name: gpclient over a tunnel interface, on both engines
+    - name: gpclient over a tunnel interface
       working-directory: gp
       run: |
         set -o pipefail
@@ -137,7 +133,6 @@ jobs:
         repository: techneut92/GlobalProtect-Service
         ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
         path: source/gp
-        submodules: recursive
         persist-credentials: false
 
     - name: Create tarball
@@ -262,7 +257,7 @@ jobs:
       run: gp/scripts/build-package.sh "$PACKAGE" "build-gp-$PACKAGE"
     # The in-container "install.sh" smoke-test is dropped: it runs `dpkg -i`/`rpm -i`
     # without dependency resolution in a minimal builder image that lacks our
-    # runtime deps (openconnect/opensc/pcsc-lite/...), so it fails even
+    # runtime deps (iproute/opensc/pcsc-lite/...), so it fails even
     # though the packages are correct. Real apt/dnf installs resolve them (verified
     # locally in a clean Fedora container).
     # Don't upload package for ubuntu-rolling because it's duplicate of deb package
@@ -277,7 +272,7 @@ jobs:
           build-gp-${{ matrix.package }}/artifacts/*
 
   # Install the freshly built x86_64 RPM in a clean Fedora image, where dnf
-  # resolves the real runtime deps (openconnect/opensc/pcsc-lite/...), the
+  # resolves the real runtime deps (iproute/opensc/pcsc-lite/...), the
   # dependency resolution the dropped in-builder smoke test couldn't do.
   # Also asserts what keeps it layerable on rpm-ostree: files only under /usr
   # and no install script but the `--stop-idle` call in %posttrans.
@@ -312,6 +307,10 @@ jobs:
         test -f /usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
         test -f /usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
+        command -v ip
+        test -x /usr/libexec/gpclient/vpnc-script
+        test -x /usr/libexec/gpclient/hipreport.sh
+        if rpm -q openconnect; then exit 1; fi
         if rpm -ql globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
         gp/packaging/tests/gpservice.sh /usr/bin/gpservice
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
@@ -363,6 +362,10 @@ jobs:
         test -f /usr/share/dbus-1/system-services/io.github.techneut92.GPService.service
         test -f /usr/share/dbus-1/system.d/io.github.techneut92.GPService.conf
         test -f /usr/share/polkit-1/actions/io.github.techneut92.gpservice.policy
+        command -v ip
+        test -x /usr/libexec/gpclient/vpnc-script
+        test -x /usr/libexec/gpclient/hipreport.sh
+        if dpkg -s openconnect; then exit 1; fi
         if dpkg -L globalprotect-openconnect-dw | grep NetworkManager; then exit 1; fi
         gp/packaging/tests/gpservice.sh /usr/bin/gpservice
         gp/packaging/tests/needed.sh /usr/bin/gpservice /usr/bin/gpclient
@@ -442,10 +445,9 @@ jobs:
       run: |
         dnf -y install --setopt=install_weak_deps=False \
           git rpm-build rpmdevtools cargo make xz tar gzip findutils copr-cli
-    - name: Checkout (with submodules)
+    - name: Checkout
       uses: actions/checkout@v7
       with:
-        submodules: recursive
         persist-credentials: false
     - name: Trust the workspace (container checkout)
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -495,7 +497,6 @@ jobs:
         token: ${{ github.token }}
         repository: techneut92/GlobalProtect-Service
         ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
-        submodules: recursive
         persist-credentials: false
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
@@ -559,7 +560,6 @@ jobs:
         repository: techneut92/GlobalProtect-Service
         ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
         path: gh-release/gp
-        submodules: recursive
         persist-credentials: false
 
     - name: Download all artifacts

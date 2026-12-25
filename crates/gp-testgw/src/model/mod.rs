@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
   esp::{EspCodec, OpenError, OpensslEsp, ReplayWindow, Sa, Suite},
-  frame::{Frame, FrameDecoder},
+  frame::{self, Frame, FrameDecoder},
   http::{self, HttpRequest},
   icmp::Echo,
   nlb::{self, Expected, Families, Line, ResponseFault},
@@ -908,9 +908,6 @@ impl GatewayModel {
   }
 
   fn on_tunnel(&mut self, conn: usize, data: &[u8]) {
-    if self.setup.capture_tunnel {
-      self.records.connections[conn].tunnel_bytes.extend_from_slice(data);
-    }
     let state = &mut self.conns[conn];
     let continued = !state.decoder.is_empty();
     state.decoder.push(data);
@@ -970,8 +967,8 @@ impl GatewayModel {
             probe: false,
             echo: Some((echo.id, echo.seq)),
           });
-          let frame = self.codec.frame(&echo.reply().packet());
-          self.send(conn, frame);
+          let reply = frame::data(&echo.reply().packet());
+          self.send(conn, reply);
         }
       }
     }

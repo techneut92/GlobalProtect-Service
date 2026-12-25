@@ -1,7 +1,7 @@
-# NLB control requests, or the negative errno openconnect gives instead.
+# NLB control requests, or the negative errno the reference engine gives instead.
 # A line `difference` names the points of design §3.18 where the engine does otherwise.
-# Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-111-g5ea7e9fc2736, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
 
 case ipv4
 hs-key 404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f

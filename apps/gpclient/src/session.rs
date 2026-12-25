@@ -10,8 +10,8 @@ use gpapi::{
   session::{SessionInfo, SessionRequestArgs, SessionWarning},
 };
 use log::{info, warn};
-use openconnect::VpnSessionInfo;
 use tokio::{runtime::Handle, task::JoinHandle};
+use tunnel_types::VpnSessionInfo;
 
 use crate::tunnel::Tunnel;
 
@@ -224,12 +224,12 @@ mod tests {
   }
 
   #[test]
-  fn maps_openconnect_session_metadata_to_runtime_session_info() {
+  fn maps_the_session_metadata_of_the_tunnel_to_runtime_session_info() {
     let info = session_info_from_vpn(
       VpnSessionInfo {
         lifetime_secs: Some(43_200),
         user_expires: Some(1_776_828_409),
-        lifetime_warning: Some(openconnect::VpnSessionWarning {
+        lifetime_warning: Some(tunnel_types::VpnSessionWarning {
           prior_secs: 1_800,
           message: "Session expires soon".to_string(),
         }),
@@ -252,7 +252,7 @@ mod tests {
       VpnSessionInfo {
         lifetime_secs: Some(43_200),
         user_expires: Some(1_776_828_409),
-        lifetime_warning: Some(openconnect::VpnSessionWarning {
+        lifetime_warning: Some(tunnel_types::VpnSessionWarning {
           prior_secs: 1_800,
           message: "Session expires soon".to_string(),
         }),

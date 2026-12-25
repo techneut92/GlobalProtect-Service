@@ -14,7 +14,8 @@
       nixpkgs,
       rust-overlay,
     }:
-    flake-utils.lib.eachDefaultSystem (
+    # The tunnel engine is for Linux only.
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
       let
         pkgs = (import nixpkgs) {
@@ -38,57 +39,32 @@
         # the gpclient CLI, gpauth) straight from source. The graphical client
         # is a separate project (gp-client) and is not built here.
         #
-        # The openconnect/libxml2 git submodules are compiled by
-        # crates/openconnect/build.rs, so the flake source must include them.
-        # The `github:` shorthand fetches a submodule-less tarball and fails the
-        # patch step, so use the git fetcher with submodules enabled:
-        #   nix build 'git+https://github.com/techneut92/GlobalProtect-Service?submodules=1#default'
-        #   nix build 'git+file://'"$PWD"'?submodules=1#default'   # local checkout
+        #   nix build github:techneut92/GlobalProtect-Service
+        #   nix build   # local checkout
         packages.default = naersk'.buildPackage {
           inherit pname version;
           src = self;
 
           singleStep = true;
 
-          buildInputs =
-            with pkgs;
-            [
-              libxml2
-              zlib
-              lz4
-              gnutls
-              p11-kit
-              nettle
-              gmp
-            ]
-            ++ lib.optionals stdenv.isLinux [
-              openssl
-            ];
+          buildInputs = [ pkgs.openssl ];
 
-          nativeBuildInputs =
-            with pkgs;
-            [
-              autoconf
-              automake
-              libtool
-              pkg-config
-            ]
-            ++ lib.optionals stdenv.isLinux [
-              autoPatchelfHook
-            ];
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            autoPatchelfHook
+          ];
 
           overrideMain =
             { ... }:
             {
               postPatch = ''
-                substituteInPlace crates/openconnect/src/vpn_utils.rs \
+                substituteInPlace crates/gpst/src/programs.rs \
                   --replace-fail /usr/libexec/gpclient/vpnc-script $out/libexec/gpclient/vpnc-script \
                   --replace-fail /usr/libexec/gpclient/hipreport.sh $out/libexec/gpclient/hipreport.sh
 
                 substituteInPlace crates/common/src/constants.rs \
                   --replace-fail /usr/bin/gpclient $out/bin/gpclient \
-                  --replace-fail /usr/bin/gpauth $out/bin/gpauth \
-                  --replace-fail /opt/homebrew/ $out/
+                  --replace-fail /usr/bin/gpauth $out/bin/gpauth
               '';
             };
 

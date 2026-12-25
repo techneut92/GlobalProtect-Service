@@ -1372,6 +1372,36 @@ on openconnect is refused, and nothing goes past the proxy:
   for a proxy on this machine. `Features` has `proxy`.
 - **`apps/gpclient`, `apps/gpauth`:** `--proxy` and `--proxy-credentials`.
 
+## 2026-12-24 - The openconnect engine is gone (#115)
+
+gpservice and `gpclient connect` run every tunnel on `native`. Whatever still
+asks for openconnect gets it too, with a warning:
+
+- **`crates/openconnect` is removed,** with its patches and the submodules of
+  openconnect and libxml2, and the dependencies that only it had. The packages
+  no longer carry the licence texts of these two, and `make install` removes the
+  ones of an earlier release.
+- **`crates/tunnel-types`:** the choice of an engine and the advice to leave
+  openconnect are gone. `engine`, `gateways` and `native` in `tunnel.conf` give a
+  warning with their line and do nothing else. `cannot_serve` is the one text for
+  a gateway that the engine cannot serve.
+- **`crates/gpst`:** `programs.rs` (new) finds the vpnc-script and the HIP
+  wrapper, no longer in the directories of the distribution's openconnect.
+- **`apps/gpservice`:** the binding to openconnect is gone. A request for it gives
+  a warning, the state then has `native` as the advised engine, and the reason of
+  a gateway that cannot be served says that openconnect is gone, for GP Client
+  2.1.0. The client OS of a tunnel is a type instead of a word of openconnect's
+  `--os`. The service takes its name on D-Bus only once it listens for calls:
+  zbus starts that in the background, and loses a call that comes in before.
+- **`apps/gpclient`:** `--engine` is gone. `connect` and `disconnect` are built for
+  Linux only, so macOS has neither any more.
+- **`crates/tunnel-compare`:** holds the engine to recorded runs of the one that
+  1.8.0 had beside it, instead of running both.
+- **`crates/gpapi`:** `ClientOs::to_openconnect_os` is gone.
+- **Packaging:** the packages depend on iproute instead of openconnect, and no
+  longer on p11-kit and the C libraries of openconnect. The builds, the images,
+  the workflows and `flake.nix` lose what only openconnect and libxml2 needed.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

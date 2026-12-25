@@ -29,6 +29,7 @@ use rustls::{
   pki_types::PrivatePkcs8KeyDer,
   sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
 };
+use tunnel_types::cannot_serve;
 
 use crate::support::{CODE_INVALID, CODE_IO, Run, Script, Seen, limits, quick, wait};
 
@@ -218,11 +219,7 @@ fn a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason() {
     let ended = run.ended();
     assert_eq!(ended.end, ConnectEnd::Exited(-libc::EOPNOTSUPP));
     let reason = ended.tunnel.unsupported().unwrap();
-    let line = format!(
-      "The native tunnel engine cannot serve this gateway: {reason}. To connect, choose the openconnect engine in \
-       the app. If the app makes no choice, set engine = openconnect in /etc/gpservice/tunnel.conf, with this \
-       gateway in its gateways line if there is one"
-    );
+    let line = cannot_serve("this gateway", &reason);
     assert!(ended.has(Level::Warn, &line), "{:#?}", ended.lines);
     assert_eq!(ended.tunnel.last_error_line(), Some(line));
     assert_eq!(gateway.records().connections.len(), 1);
@@ -230,20 +227,18 @@ fn a_gateway_the_library_cannot_serve_ends_the_first_setup_with_the_reason() {
   }
 }
 
-/// The line of the core, and the one of the driver.
+/// The line of the driver is the one of the core.
 #[test]
-fn the_advice_of_the_caller_ends_the_line_of_an_unsupported_gateway() {
+fn an_unsupported_gateway_has_the_same_line_before_any_connection() {
   for before_any_connection in [false, true] {
     let gateway = gateway(Setup::tls_only(), |certificates, _| nothing_in_common(certificates));
-    let run = Run::start(&gateway, |spec, hooks| {
-      spec.advice = "Take the other one";
+    let run = Run::start(&gateway, |_, hooks| {
       hooks.client_cert = before_any_connection.then(|| Token::with(false, |_| Ok(())).0);
     });
     let ended = run.ended();
     let reason = ended.tunnel.unsupported().unwrap();
-    let line = format!("The native tunnel engine cannot serve this gateway: {reason}. Take the other one");
+    let line = cannot_serve("this gateway", &reason);
     assert!(ended.has(Level::Warn, &line), "{:#?}", ended.lines);
-    assert!(!ended.lines.iter().any(|line| line.text.contains("in the app")));
     assert_eq!(ended.tunnel.last_error_line(), Some(line));
     assert_eq!(gateway.records().connections.is_empty(), before_any_connection);
   }

@@ -5,6 +5,14 @@ use common::constants::GP_CALLBACK_PORT_FILENAME;
 use log::info;
 use tokio::io::AsyncWriteExt;
 
+/// What `launch-gui` says without a callback. `connect` is there on Linux only.
+const NO_CALLBACK: &str = if cfg!(target_os = "linux") {
+  "`launch-gui` handles the browser SSO callback; it does not start a session. \
+   Run `gpclient connect <server>` to connect."
+} else {
+  "`launch-gui` handles the browser SSO callback; it does not start a session."
+};
+
 /// `launch-gui` is the registered handler for the `globalprotectcallback:`
 /// URL scheme (see the gpclient.desktop entry). When the browser finishes an
 /// SSO sign-in it redirects to that scheme; the desktop system invokes this
@@ -37,10 +45,7 @@ impl<'a> LaunchGuiHandler<'a> {
 
     let auth_data = self.args.auth_data.as_deref().unwrap_or_default();
     if auth_data.is_empty() {
-      anyhow::bail!(
-        "`launch-gui` handles the browser SSO callback; it does not start a session. \
-         Run `gpclient connect <server>` to connect."
-      );
+      anyhow::bail!("{NO_CALLBACK}");
     }
 
     info!("Received auth callback data");

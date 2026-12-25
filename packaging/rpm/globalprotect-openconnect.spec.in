@@ -4,36 +4,22 @@
 Name:           globalprotect-openconnect-dw
 Version:        @RPM_VERSION@
 Release:        @REVISION@
-Summary:        GlobalProtect VPN backend powered by OpenConnect
+Summary:        GlobalProtect VPN backend
 Group:          Productivity/Networking/PPP
 
-License:        GPL-3.0-only AND MIT AND LGPL-2.1-only AND GPL-2.0-or-later
+License:        GPL-3.0-only AND MIT AND GPL-2.0-or-later
 URL:            https://github.com/techneut92/GlobalProtect-Service
 Source:         @SOURCE@
 
 BuildRequires:  make
-BuildRequires:  libtool
-BuildRequires:  autoconf
-BuildRequires:  automake
-BuildRequires:  gettext
-BuildRequires:  gcc-c++
+BuildRequires:  gcc
 BuildRequires:  cargo
 BuildRequires:  rust >= @RUST_VERSION@
 BuildRequires:  pkg-config
 BuildRequires:  (openssl-devel or libopenssl-devel)
-BuildRequires:  libxml2-devel
-BuildRequires:  zlib-devel
-BuildRequires:  (lz4-devel or liblz4-devel)
-BuildRequires:  gnutls-devel
-BuildRequires:  p11-kit-devel
-BuildRequires:  (nettle-devel or libnettle-devel)
-BuildRequires:  gmp-devel
-BuildRequires:  wget
-BuildRequires:  file
-BuildRequires:  perl
 
-# Runtime: openconnect tunnel + PKCS#11 / smart-card (YubiKey PIV) + polkit/D-Bus.
-Requires:       openconnect
+# Runtime: ip for the routes + PKCS#11 / smart-card (YubiKey PIV) + polkit/D-Bus.
+Requires:       (iproute or iproute2)
 Requires:       opensc
 Requires:       pcsc-lite
 Requires:       polkit
@@ -48,9 +34,9 @@ Conflicts:      globalprotect-openconnect-snapshot
 
 %description
 The GlobalProtect VPN backend: the gpservice root daemon, gpauth
-SAML helper, and gpclient CLI, based on OpenConnect. Supports SSO, smart-card /
-PKCS#11 (YubiKey PIV), certificate, and password authentication. The graphical
-client is packaged separately (a Flatpak).
+SAML helper, and gpclient CLI. Supports SSO, smart-card / PKCS#11 (YubiKey PIV),
+certificate, and password authentication. The graphical client is packaged
+separately (a Flatpak).
 
 %prep
 %setup -n %{name}-%{srcversion}
@@ -84,7 +70,7 @@ make build
 
 %dir %{_libexecdir}/gpclient
 
-# The backend's licence and those of gpapi, OpenConnect and libxml2.
+# The backend's licence and the one of gpapi.
 %license %{_licensedir}/%{name}
 
 %changelog

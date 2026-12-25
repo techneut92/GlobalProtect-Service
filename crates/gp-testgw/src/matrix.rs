@@ -1,7 +1,7 @@
 //! The scenario matrix of design §8.5 on gp-testgw: each row as the scenarios
 //! it runs. The times are compressed: DPD 2 to 3 s, rekeys of 12 to 18 s, HIP
-//! 15 s. The core runs them in virtual time and the engines on loopback, so
-//! all of them meet the same gateway.
+//! 15 s. The core runs them in virtual time and the engine on loopback, so
+//! both meet the same gateway.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use crate::{
   scenario::ClientAction,
 };
 
-/// The rows of §8.5 that both engines run.
+/// The rows of §8.5 that have a recorded run of the reference engine.
 pub const ROWS: &[&str] = &[
   "hip_check_beside_esp",
   "hip_check_beside_tls",

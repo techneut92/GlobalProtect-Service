@@ -1,0 +1,164 @@
+# Row loss_answered_with_an_unknown_spi of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers loss_answered_with_an_unknown_spi seed 1: gap_rtt 2.65 s, gap_up 0.08 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 382 (0 outside the window), answers 198, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_answered_with_an_unknown_spi seed 1
+until 30.000246
+ended none
+ended-after-the-run 30.063389 Cancelled
+connection 0.005106 handshake 0.041754 closed-by-client 0.082941
+request 0.041768 Getconfig text 1
+request 0.082251 HipCheck text 2
+connection 30.008710 handshake 30.012389 closed-by-client 30.063350
+request 30.012413 Logout text 3
+reported 0.082000 event ESP tunnel connected
+transport 0.082444 Negotiating
+transport 0.082489 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 16632 198 out 50316 599 device 198 599
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_answered_with_an_unknown_spi seed 2: gap_rtt 1.90 s, gap_up 0.05 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 373 (0 outside the window), answers 206, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_answered_with_an_unknown_spi seed 2
+until 30.000248
+ended none
+ended-after-the-run 30.066191 Cancelled
+connection 0.005126 handshake 0.043432 closed-by-client 0.084992
+request 0.043445 Getconfig text 1
+request 0.084115 HipCheck text 2
+connection 30.010961 handshake 30.015430 closed-by-client 30.066157
+request 30.015447 Logout text 3
+reported 0.084000 event ESP tunnel connected
+transport 0.084277 Negotiating
+transport 0.084331 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 17304 206 out 50232 598 device 206 598
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_answered_with_an_unknown_spi seed 3: gap_rtt 2.00 s, gap_up 0.10 s, first_answer 0.09 s, time_to_tls 10.15 s, time_back_to_esp -, lost 179 (0 outside the window), answers 420, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 1, end running, load 3 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_answered_with_an_unknown_spi seed 3
+until 30.000201
+ended none
+ended-after-the-run 30.059188 Cancelled
+connection 0.005138 handshake 0.041345 closed-by-client 0.083269
+request 0.041356 Getconfig text 1
+request 0.083044 HipCheck text 2
+connection 18.143139 handshake 18.147129 closed-by-client 30.004023
+request 18.147144 TunnelGet text 4
+connection 30.004199 handshake 30.008207 closed-by-client 30.059158
+request 30.008222 Logout text 3
+reported 0.083000 event ESP tunnel connected
+reported 18.140000 PROBLEM loses most packets
+reported 18.140000 event ESP carried the tunnel
+reported 18.140000 event Since few packets
+reported 18.140000 PROBLEM Failed to connect, using HTTPS instead
+transport 0.083210 Negotiating
+transport 0.083266 Esp
+transport 18.188967 Tls
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 35280 420 out 50316 599 device 420 599
+last-error Failed to connect ESP tunnel; using HTTPS instead.
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 4
+GET /ssl-tunnel-connect.sslvpn?authcookie=0123456789abcdef0123456789abcdef&user=jdoe HTTP/1.1\r\n
+\r\n

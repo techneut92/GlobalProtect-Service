@@ -1,0 +1,387 @@
+# Row loss_60_percent of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers loss_60_percent seed 1: gap_rtt 0.65 s, gap_up 0.65 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 292 (0 outside the window), answers 333, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_60_percent seed 1
+until 32.000218
+ended none
+ended-after-the-run 32.062765 Cancelled
+connection 0.005116 handshake 0.045996 closed-by-client 0.087844
+request 0.046008 Getconfig text 1
+request 0.087588 HipCheck text 2
+connection 32.007366 handshake 32.011023 closed-by-client 32.062703
+request 32.011036 Logout text 3
+reported 0.088000 event ESP tunnel connected
+reported 17.101000 event Few ESP packets
+transport 0.087790 Negotiating
+transport 0.087830 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 27972 333 out 53592 638 device 333 638
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_60_percent seed 2: gap_rtt 0.50 s, gap_up 0.50 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 271 (0 outside the window), answers 358, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_60_percent seed 2
+until 32.000203
+ended none
+ended-after-the-run 32.061347 Cancelled
+connection 0.005158 handshake 0.040515 closed-by-client 0.082525
+request 0.040527 Getconfig text 1
+request 0.082301 HipCheck text 2
+connection 32.006327 handshake 32.010142 closed-by-client 32.061319
+request 32.010161 Logout text 3
+reported 0.083000 event ESP tunnel connected
+reported 20.141000 event Few ESP packets
+transport 0.082465 Negotiating
+transport 0.082518 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 30072 358 out 53676 639 device 358 639
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_60_percent seed 3: gap_rtt 0.70 s, gap_up 0.70 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 273 (0 outside the window), answers 353, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 2 connections 1 getconfig 1 hip checks 0 hip reports 1 logouts
+run loss_60_percent seed 3
+until 32.000220
+ended none
+ended-after-the-run 32.063377 Cancelled
+connection 0.005107 handshake 0.039090 closed-by-client 0.080586
+request 0.039102 Getconfig text 1
+request 0.080293 HipCheck text 2
+connection 32.007288 handshake 32.011417 closed-by-client 32.063357
+request 32.011440 Logout text 3
+reported 0.081000 event ESP tunnel connected
+reported 18.141000 event Few ESP packets
+transport 0.080542 Negotiating
+transport 0.080585 Esp
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 29652 353 out 53676 639 device 353 639
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_60_percent_after_a_rekey seed 1: gap_rtt 0.50 s, gap_up 0.50 s, first_answer 0.10 s, time_to_tls -, time_back_to_esp -, lost 302 (0 outside the window), answers 796, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 5 connections 4 getconfig 7 hip checks 0 hip reports 1 logouts
+run loss_60_percent_after_a_rekey seed 1
+until 55.000298
+ended none
+ended-after-the-run 55.064422 Cancelled
+connection 0.005116 handshake 0.044545 closed-by-client 0.086329
+request 0.044564 Getconfig text 1
+request 0.086068 HipCheck text 2
+connection 17.652138 handshake 17.656331 closed-by-client 17.701474
+request 17.656348 HipCheck text 2
+request 17.700965 Getconfig text 4
+request 17.701217 HipCheck text 2
+connection 35.654722 handshake 35.658541 closed-by-client 35.701268
+request 35.658554 HipCheck text 2
+request 35.700907 Getconfig text 4
+request 35.701062 HipCheck text 2
+connection 53.652957 handshake 53.657134 closed-by-client 53.701322
+request 53.657147 HipCheck text 2
+request 53.700929 Getconfig text 4
+request 53.701095 HipCheck text 2
+connection 55.004586 handshake 55.012111 closed-by-client 55.064532
+request 55.012184 Logout text 3
+reported 0.086000 event ESP tunnel connected
+reported 17.651000 event rekey due
+reported 17.701000 event rekey due
+reported 17.701000 event Tunnel re-established
+reported 17.701000 event ESP tunnel connected
+reported 32.750000 event Few ESP packets
+reported 35.651000 event rekey due
+reported 35.701000 event rekey due
+reported 35.701000 event Tunnel re-established
+reported 35.701000 event ESP tunnel connected
+reported 53.651000 event rekey due
+reported 53.701000 event rekey due
+reported 53.701000 event Tunnel re-established
+reported 53.701000 event ESP tunnel connected
+transport 0.086291 Negotiating
+transport 0.086324 Esp
+transport 17.701265 Negotiating
+transport 17.701455 Esp
+transport 35.701100 Negotiating
+transport 35.701266 Esp
+transport 53.701125 Negotiating
+transport 53.701287 Esp
+reconnected 17.701270
+reconnected 35.701106
+reconnected 53.701129
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 66864 796 out 92232 1098 device 796 1098
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_60_percent_after_a_rekey seed 2: gap_rtt 0.60 s, gap_up 0.60 s, first_answer 0.14 s, time_to_tls -, time_back_to_esp -, lost 273 (0 outside the window), answers 825, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 5 connections 4 getconfig 7 hip checks 0 hip reports 1 logouts
+run loss_60_percent_after_a_rekey seed 2
+until 55.000210
+ended none
+ended-after-the-run 55.064254 Cancelled
+connection 0.005300 handshake 0.090778 closed-by-client 0.132406
+request 0.091345 Getconfig text 1
+request 0.131208 HipCheck text 2
+connection 17.593974 handshake 17.597564 closed-by-client 17.644349
+request 17.597584 HipCheck text 2
+request 17.643857 Getconfig text 4
+request 17.644075 HipCheck text 2
+connection 35.594316 handshake 35.598773 closed-by-client 35.644480
+request 35.598788 HipCheck text 2
+request 35.643877 Getconfig text 4
+request 35.644141 HipCheck text 2
+connection 53.598639 handshake 53.602397 closed-by-client 53.694490
+request 53.602416 HipCheck text 2
+request 53.693869 Getconfig text 4
+request 53.694073 HipCheck text 2
+connection 55.010031 handshake 55.013481 closed-by-client 55.064202
+request 55.013497 Logout text 3
+reported 0.132000 event ESP tunnel connected
+reported 17.594000 event rekey due
+reported 17.644000 event rekey due
+reported 17.644000 event Tunnel re-established
+reported 17.644000 event ESP tunnel connected
+reported 35.594000 event rekey due
+reported 35.644000 event rekey due
+reported 35.644000 event Tunnel re-established
+reported 35.644000 event ESP tunnel connected
+reported 53.594000 event rekey due
+reported 53.694000 event rekey due
+reported 53.694000 event Tunnel re-established
+reported 53.694000 event ESP tunnel connected
+transport 0.131476 Negotiating
+transport 0.131614 Esp
+transport 17.644137 Negotiating
+transport 17.644349 Esp
+transport 35.644196 Negotiating
+transport 35.644452 Esp
+transport 53.694205 Negotiating
+transport 53.694492 Esp
+reconnected 17.644142
+reconnected 35.644201
+reconnected 53.694209
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 69300 825 out 92232 1098 device 825 1098
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+numbers loss_60_percent_after_a_rekey seed 3: gap_rtt 0.60 s, gap_up 0.60 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 277 (0 outside the window), answers 822, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 5 connections 4 getconfig 7 hip checks 0 hip reports 1 logouts
+run loss_60_percent_after_a_rekey seed 3
+until 55.000194
+ended none
+ended-after-the-run 55.059801 Cancelled
+connection 0.005111 handshake 0.037848 closed-by-client 0.078922
+request 0.037859 Getconfig text 1
+request 0.078664 HipCheck text 2
+connection 17.545285 handshake 17.549267 closed-by-client 17.591657
+request 17.549283 HipCheck text 2
+request 17.591051 Getconfig text 4
+request 17.591307 HipCheck text 2
+connection 35.542506 handshake 35.547189 closed-by-client 35.591289
+request 35.547200 HipCheck text 2
+request 35.590904 Getconfig text 4
+request 35.591062 HipCheck text 2
+connection 53.544432 handshake 53.548342 closed-by-client 53.591311
+request 53.548366 HipCheck text 2
+request 53.590943 Getconfig text 4
+request 53.591113 HipCheck text 2
+connection 55.005698 handshake 55.009365 closed-by-client 55.059745
+request 55.009385 Logout text 3
+reported 0.079000 event ESP tunnel connected
+reported 17.541000 event rekey due
+reported 17.591000 event rekey due
+reported 17.591000 event Tunnel re-established
+reported 17.592000 event ESP tunnel connected
+reported 33.641000 event Few ESP packets
+reported 35.541000 event rekey due
+reported 35.591000 event rekey due
+reported 35.591000 event Tunnel re-established
+reported 35.591000 event ESP tunnel connected
+reported 53.541000 event rekey due
+reported 53.591000 event rekey due
+reported 53.591000 event Tunnel re-established
+reported 53.591000 event ESP tunnel connected
+transport 0.078827 Negotiating
+transport 0.078899 Esp
+transport 17.591360 Negotiating
+transport 17.591625 Esp
+transport 35.591115 Negotiating
+transport 35.591277 Esp
+transport 53.591143 Negotiating
+transport 53.591309 Esp
+reconnected 17.591365
+reconnected 35.591120
+reconnected 53.591147
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 69048 822 out 92316 1099 device 822 1099
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 4
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 0000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 408\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.0.0.2&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host

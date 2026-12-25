@@ -114,7 +114,7 @@ install:
 	install -Dm755 target/release/gpauth $(DESTDIR)/usr/bin/gpauth
 	install -Dm755 target/release/gpservice $(DESTDIR)/usr/bin/gpservice
 
-	# openconnect helper scripts
+	# The scripts that a tunnel runs: network setup and the HIP report
 	install -Dm755 packaging/files/usr/libexec/gpclient/vpnc-script $(DESTDIR)/usr/libexec/gpclient/vpnc-script
 	install -Dm755 packaging/files/usr/libexec/gpclient/hipreport.sh $(DESTDIR)/usr/libexec/gpclient/hipreport.sh
 
@@ -132,8 +132,8 @@ install:
 
 	install -Dm644 LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE
 	install -Dm644 crates/gpapi/LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE-gpapi
-	install -Dm644 crates/openconnect/deps/openconnect/COPYING.LGPL $(DESTDIR)$(LICENSEDIR)/LICENSE-openconnect
-	install -Dm644 crates/openconnect/deps/libxml2/Copyright $(DESTDIR)$(LICENSEDIR)/LICENSE-libxml2
+	# Earlier releases had OpenConnect and libxml2 built in; remove their texts.
+	rm -f $(DESTDIR)$(LICENSEDIR)/LICENSE-openconnect $(DESTDIR)$(LICENSEDIR)/LICENSE-libxml2
 
 	# A running gpservice keeps the binary it started from; stop it while no VPN
 	# connection is up, so the next connection starts this version. Package

@@ -1,86 +1,44 @@
-//! The native engine for a connect: which engine it gets, and what its
-//! arguments are for gpst (design 4.11).
+//! The native engine for a connect: what its arguments are for gpst
+//! (design 4.11).
 
 use std::{fs, time::Duration};
 
 use anyhow::{Context, bail};
-use clap::ValueEnum;
 use gpapi::{
   clap::args::Os,
   utils::{pkcs11::is_pkcs11_uri, winsign::is_winsign_uri},
 };
-use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec};
-use log::warn;
-use openconnect::{csd_wrapper, vpnc_script};
-use tunnel_types::{
-  Engine,
-  settings_file::{self, Advice, Choice, Requested, TO_USE_OPENCONNECT_WITHOUT_PROXY},
-};
+use gpst::{ClientCert, ClientOs, HipWrapper, Network, RekeyPolicy, Spec, csd_wrapper, vpnc_script};
+use log::{info, warn};
+use tunnel_types::settings_file::{self, ChosenRekey};
 
 use super::{ConnectArgs, ConnectHandler, get_uid};
-
-/// The words for gpclient of what `settings_file::TO_USE_OPENCONNECT` says of
-/// the app.
-const TO_USE_OPENCONNECT: &str = "To connect, use --engine openconnect, or leave out --engine and set engine = \
-                                  openconnect in /etc/gpservice/tunnel.conf, with this gateway in its gateways line \
-                                  if there is one";
-
-/// `--engine`.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum EngineArg {
-  Openconnect,
-  Native,
-}
-
-impl From<EngineArg> for Engine {
-  fn from(engine: EngineArg) -> Self {
-    match engine {
-      EngineArg::Openconnect => Engine::Openconnect,
-      EngineArg::Native => Engine::Native,
-    }
-  }
-}
+use crate::tunnel::Tunnel;
 
 impl ConnectHandler<'_> {
-  /// What the arguments ask for.
-  pub(super) fn requested(&self) -> Requested {
-    Requested {
-      engine: self.args.engine.map(Engine::from),
-      rekey: None,
-      command_line: true,
-    }
-  }
-
-  /// The engine for `gateway`: of `--engine`, else of `tunnel.conf`, else the
-  /// default, with the file's `native = off` above all.
-  pub(super) fn choose_engine(&self, gateway: &str) -> Choice {
-    let (settings, warnings) = settings_file::read(&self.files.settings);
-    for warning in warnings {
-      warn!("{warning}");
-    }
-    settings.choose(gateway, self.requested())
-  }
-
-  /// The advice for `choice`, once: a connect whose cached cookie gives no
-  /// tunnel makes a second one.
-  pub(super) fn new_advice(&self, choice: &Choice) -> Option<Advice> {
-    let advice = choice.advice()?;
-    (!self.advised.replace(true)).then_some(advice)
-  }
-
-  pub(super) fn native_tunnel(
+  /// The tunnel of a session. The arguments have no rekey policy, so only
+  /// `tunnel.conf` sets one.
+  pub(super) fn tunnel(
     &self,
     gateway: &str,
     cookie: &str,
     peer_cert_pin: Option<String>,
     client_version: &str,
-    rekey: RekeyPolicy,
-  ) -> anyhow::Result<gpst::Tunnel> {
+  ) -> anyhow::Result<Tunnel> {
+    let rekey = self.choose_rekey();
+    info!("Tunnel engine native, {rekey}");
     for warning in self.argument_warnings() {
       warn!("{warning}");
     }
-    let spec = self.native_spec(gateway, cookie, peer_cert_pin, client_version, rekey)?;
-    Ok(gpst::Tunnel::new(spec)?)
+    Tunnel::new(self.native_spec(gateway, cookie, peer_cert_pin, client_version, rekey.policy)?)
+  }
+
+  fn choose_rekey(&self) -> ChosenRekey {
+    let (settings, warnings) = settings_file::read(&self.files.settings);
+    for warning in warnings {
+      warn!("{warning}");
+    }
+    settings.choose_rekey(None)
   }
 
   /// Names every argument, so that a new one is not forgotten here.
@@ -106,9 +64,8 @@ impl ConnectHandler<'_> {
       as_gateway: _,
       browser: _,
       local_hostname: _,
-      // These two gave `client_version` and `rekey`.
+      // The argument has it.
       client_version: _,
-      engine: _,
       // These two gave `self.proxy`.
       proxy: _,
       proxy_credentials: _,
@@ -146,7 +103,6 @@ impl ConnectHandler<'_> {
         dns_domains: None,
       }
     };
-    let proxy = self.proxy();
     Ok(Spec {
       user_agent: self.user_agent().into_owned(),
       client_os: match os {
@@ -167,12 +123,7 @@ impl ConnectHandler<'_> {
       no_esp: *no_dtls,
       dpd: dpd_interval.unwrap_or(0),
       rekey,
-      advice: if proxy.is_some() {
-        TO_USE_OPENCONNECT_WITHOUT_PROXY
-      } else {
-        TO_USE_OPENCONNECT
-      },
-      proxy,
+      proxy: self.proxy(),
       ..Spec::new(gateway, cookie, network)
     })
   }
@@ -257,12 +208,12 @@ mod tests {
   use std::os::unix::fs::PermissionsExt;
 
   use gpapi::clap::InfoLevelVerbosity;
-  use gpst::IpFamily;
+  use gpst::{IpFamily, find_csd_wrapper, find_vpnc_script};
 
   use super::*;
   use crate::{
-    cli::SharedArgs,
-    connect::{Files, tests::connect_args},
+    cli::{Files, SharedArgs},
+    connect::tests::connect_args,
   };
 
   /// What `with` gives for a handler of `args`.
@@ -325,7 +276,7 @@ mod tests {
     assert!(spec.disable_ipv6 && spec.no_esp);
     assert_eq!(spec.ip_family, IpFamily::System);
     assert_eq!(spec.rekey, RekeyPolicy::Off);
-    assert_eq!((spec.proxy, spec.advice), (None, TO_USE_OPENCONNECT));
+    assert_eq!(spec.proxy, None);
     let Network::Device {
       interface,
       script,
@@ -374,32 +325,27 @@ mod tests {
     assert!(matches!(spec.network, Network::Script { program: given } if given == program));
   }
 
-  /// The scripts that neither engine is given are the installed ones, if any.
   #[test]
-  fn both_engines_refuse_the_same_arguments_with_the_same_words() {
+  fn a_script_or_a_wrapper_that_is_not_there_or_cannot_run_is_an_error() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("not-executable");
     fs::write(&file, "").unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     let file = file.to_str().unwrap();
     let not_executable = format!("{file} is not executable");
+    // What is not given is the installed one, if any.
+    let no_wrapper = find_csd_wrapper().is_none().then_some("Failed to find csd wrapper");
+    let no_script = find_vpnc_script().is_none().then_some("Failed to find vpnc-script");
     for (args, expected) in [
-      (&["--script=/opt/script"][..], Some(None)),
-      (&["--script", file], Some(Some(not_executable.as_str()))),
-      (&["--script-tun", "--script", file], Some(Some(&not_executable))),
-      (&["--script=/opt/script", "--hip", file], Some(Some(&not_executable))),
-      (&["--script=/opt/script", "--hip"], None),
-      (&[], None),
+      (&["--script=/opt/script"][..], None),
+      (&["--script", file], Some(not_executable.as_str())),
+      (&["--script-tun", "--script", file], Some(&not_executable)),
+      (&["--script=/opt/script", "--hip", file], Some(&not_executable)),
+      (&["--script=/opt/script", "--hip"], no_wrapper),
+      (&[], no_script),
     ] {
-      let native = spec(args).err().map(|err| err.to_string());
-      let openconnect = handle(args, |handler| {
-        let tunnel = handler.openconnect_tunnel("vpn.example.com", "authcookie=x", None, "6.3.0");
-        tunnel.err().map(|err| err.to_string())
-      });
-      assert_eq!(native, openconnect, "{args:?}");
-      if let Some(expected) = expected {
-        assert_eq!(native.as_deref(), expected, "{args:?}");
-      }
+      let refused = spec(args).err().map(|err| err.to_string());
+      assert_eq!(refused.as_deref(), expected, "{args:?}");
     }
   }
 

@@ -1,5 +1,62 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **The message about a gateway that `native` cannot serve** asks you to report
+  it, without the name of the gateway. It named openconnect as the way out.
+- **A connection with a proxy is never refused for its engine any more,** also when
+  the app or `/etc/gpservice/tunnel.conf` still asks for openconnect. It runs on
+  `native`, through the proxy.
+- **The help of `gpclient connect`** says itself what `--local-hostname` and
+  `--force-dpd` do, where it pointed to the options of openconnect, and is
+  clearer on `--mtu` and `--no-dtls`. It also says that `--no-xmlpost` has no
+  effect: leave that one out.
+- **Building from source needs less:** Rust, a C compiler, `make`, `pkg-config` and
+  the development package of OpenSSL. There are no submodules any more, so leave
+  out `git submodule update`. In an existing checkout `git pull` leaves their
+  files behind: remove them with `rm -rf crates/openconnect`. The Nix flake is
+  for Linux only now, and `nix build github:techneut92/GlobalProtect-Service`
+  works.
+
+### Removed
+
+- **The openconnect tunnel engine.** Every connection runs on `native`. If you never
+  chose openconnect, there is nothing to do. If you did, the connection runs on
+  `native` as well, and the journal has a warning about it: choose `native` in the
+  connection settings of the identity in GP Client, and see the next two entries
+  for the other places. If `native` cannot serve your gateway, stay on 1.8.0 for
+  now, which still has openconnect, and
+  [report it](https://github.com/techneut92/GlobalProtect-Service/issues), without
+  the name of the gateway.
+- **`engine`, `gateways` and `native` in `/etc/gpservice/tunnel.conf`.** They do
+  nothing any more, `native = off` included. The journal has a warning with the
+  number of each such line: remove these lines. `rekey` and `proxy` work as
+  before.
+- **`gpclient connect --engine`,** which only 1.8.0 had. It is an error now, also
+  with `native`: leave the option out, in scripts and systemd units too.
+- **`gpclient connect` and `gpclient disconnect` on macOS.** They ran on
+  openconnect, and `native` is for Linux only, so no other command takes their
+  place. If you built `gpclient` for a Mac, stay on 1.8.0 there.
+- **The dependency on the openconnect package.** The packages ask for `iproute`
+  (`iproute2` outside Fedora) in its place, for the `ip` command, and your package
+  manager installs it. Remove openconnect if nothing else of yours needs it. The
+  package of the Ubuntu 26.04 apt repository still depends on openconnect: leave
+  it installed there.
+- **The dependency on p11-kit,** which came with openconnect or was one of its own.
+  If your smart card works only through a module that p11-kit is set up with, keep
+  p11-kit installed: it is still the last one to be tried.
+- **On Arch, `xdg-utils` came with openconnect** and is an optional dependency now:
+  install it if `gpclient` has to open your default browser for the sign-in.
+
+### Fixed
+
+- **A call to the service while it starts always gets an answer.** gpservice took
+  its name on D-Bus just before it listened for calls. A call that came in
+  between was lost, and the program that made it waited in vain. This was rare,
+  and needs a busy computer.
+
 ## [1.8.0] - 2026-12-24
 
 ### Added

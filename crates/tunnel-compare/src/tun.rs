@@ -1,6 +1,7 @@
-//! The test's side of the tun recorder, the tun program openconnect runs in
-//! its script-tun mode (`src/bin/tun-recorder.rs`): the recorder writes its
-//! environment to a file and hands the tunnel's socket over a Unix socket.
+//! The test's side of the tun recorder, the program that the engine runs in the
+//! place of a vpnc-script and a tun device (`src/bin/tun-recorder.rs`): the
+//! recorder writes its environment to a file and hands the tunnel's socket over
+//! a Unix socket.
 
 use std::{
   ffi::OsString,
@@ -30,7 +31,7 @@ impl TunRecorder {
     Ok(TunRecorder { dir, listener })
   }
 
-  /// The script openconnect runs through `/bin/sh -c`.
+  /// The command line that the engine runs through `/bin/sh -c`.
   pub fn command(&self, program: &Path) -> String {
     let quoted = |path: &Path| {
       let path = path.to_str().expect("a UTF-8 path");

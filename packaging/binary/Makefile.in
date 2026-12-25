@@ -21,6 +21,8 @@ install:
 
 	install -d $(DESTDIR)/usr/share/licenses/globalprotect-openconnect-dw
 	install -m644 artifacts/usr/share/licenses/globalprotect-openconnect-dw/* $(DESTDIR)/usr/share/licenses/globalprotect-openconnect-dw/
+	# Earlier releases had OpenConnect and libxml2 built in; remove their texts.
+	rm -f $(DESTDIR)/usr/share/licenses/globalprotect-openconnect-dw/LICENSE-openconnect $(DESTDIR)/usr/share/licenses/globalprotect-openconnect-dw/LICENSE-libxml2
 
 	# A running gpservice keeps the binary it started from; stop it while no VPN
 	# connection is up, so the next connection starts this version.

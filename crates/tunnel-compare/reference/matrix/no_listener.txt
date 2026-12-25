@@ -1,0 +1,16 @@
+# Row no_listener of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers no_listener seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-5) at 0.00 s, load 0 connections 0 getconfig 0 hip checks 0 hip reports 0 logouts
+run no_listener seed 7
+until 0.000395
+ended 0.000311 Exited(-5)
+ended-after-the-run none
+reported 0.000000 PROBLEM Failed to connect
+reported 0.000000 PROBLEM Failed to connect
+session none
+settings none
+tun-program none
+counters none
+last-error Failed to open HTTPS connection to 127.0.0.1

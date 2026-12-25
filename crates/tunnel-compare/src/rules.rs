@@ -1,20 +1,21 @@
-//! The rules of design §8.6: whether a run of the engine is at least as good
-//! as openconnect's, by the numbers of both on the line of [`Run::summary`].
+//! The rules of design §8.6: whether a run of the engine is at least as good as
+//! the recorded one of the reference engine, by the numbers of both on the line
+//! of [`Run::summary`].
 //!
 //! [`Run::summary`]: crate::run::Run::summary
 
-use std::{fmt, fs, path::Path};
+use std::fmt;
 
-/// How much longer than openconnect's a gap may be: a share of it, and
+/// How much longer than the recorded one a gap may be: a share of it, and
 /// seconds.
 const GAP: (f64, f64) = (1.10, 0.25);
 /// The same for a round trip. That of a ping that waits for the end of an
 /// outage is a part of the gap.
 const ROUND_TRIP: (f64, f64) = (1.10, 0.05);
-/// The least share of openconnect's answers.
+/// The least share of the recorded answers.
 const ANSWERS: f64 = 0.95;
-/// How much later than openconnect the engine may do a thing: openconnect's
-/// timers can be a second early.
+/// How much later than the reference engine the engine may do a thing: the
+/// timers of the former could be a second early.
 const LATER: f64 = 1.0;
 const MORE_SWITCHES: u64 = 1;
 
@@ -50,7 +51,9 @@ fn seconds(text: &str) -> Option<Option<f64>> {
 }
 
 impl Numbers {
-  /// Reads a line of a baseline; `None` for another line.
+  /// Reads the line of [`Run::summary`]; `None` for another line.
+  ///
+  /// [`Run::summary`]: crate::run::Run::summary
   pub fn parse(line: &str) -> Option<Numbers> {
     let (scenario, rest) = line.split_once(" seed ")?;
     let (seed, rest) = rest.split_once(": ")?;
@@ -101,13 +104,6 @@ impl Numbers {
       load: counts.try_into().ok()?,
     })
   }
-
-  /// The runs of the baseline of `row`, in `dir`.
-  pub fn baseline(dir: &Path, row: &str) -> Vec<Numbers> {
-    let path = dir.join(format!("{row}.txt"));
-    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    text.lines().filter_map(Numbers::parse).collect()
-  }
 }
 
 /// What the rules have to know of a scenario.
@@ -115,8 +111,9 @@ impl Numbers {
 pub struct Terms {
   /// How long it runs, in seconds.
   pub duration: f64,
-  /// The client is paused before its tunnel is up, which ends openconnect with
-  /// -EIO or -EINTR by the stage and the engine with -EINTR (§3.13).
+  /// The client is paused before its tunnel is up, which ended the reference
+  /// engine with -EIO or -EINTR by the stage and ends the engine with -EINTR
+  /// (§3.13).
   pub paused_early: bool,
 }
 
@@ -136,7 +133,7 @@ pub struct Broken {
   pub what: &'static str,
   pub theirs: String,
   pub ours: String,
-  /// The most it may be, where that is not openconnect's own number.
+  /// The most it may be, where that is not the recorded number.
   limit: Option<String>,
   /// The rank or the seed it is about, of several.
   of: Option<String>,
@@ -166,7 +163,7 @@ impl fmt::Display for Broken {
     if let Some(of) = &self.of {
       write!(f, "{of}: ")?;
     }
-    write!(f, "{}: {}, openconnect {}", self.what, self.ours, self.theirs)?;
+    write!(f, "{}: {}, the reference {}", self.what, self.ours, self.theirs)?;
     self
       .limit
       .as_ref()
@@ -197,8 +194,8 @@ fn late_moves(theirs: &Numbers, ours: &Numbers) -> impl Iterator<Item = Broken> 
   to_tls.into_iter().chain(back)
 }
 
-/// The rules that `ours`, a run of the engine, breaks beside `theirs`,
-/// openconnect's run of the same scenario and seed.
+/// The rules that `ours`, a run of the engine, breaks beside `theirs`, the
+/// recorded run of the same scenario and seed.
 pub fn broken(theirs: &Numbers, ours: &Numbers, terms: Terms) -> Vec<Broken> {
   let mut broken = Vec::new();
   if let Some((our_end, our_time)) = &ours.end {
@@ -302,9 +299,9 @@ fn ranked(runs: &[Numbers], rank: Rank) -> Numbers {
 }
 
 /// [`broken`] for all seeds of a scenario: of one seed for itself, of several
-/// for the worst and the median of each number. Where openconnect left ESP or
-/// came back to it in too few seeds for a rank to have the time, only the seed
-/// itself tells whether the engine was in time.
+/// for the worst and the median of each number. Where the reference engine left
+/// ESP or came back to it in too few seeds for a rank to have the time, only the
+/// seed itself tells whether the engine was in time.
 pub fn broken_by_seeds(theirs: &[Numbers], ours: &[Numbers], terms: Terms) -> Vec<Broken> {
   let seeds = |runs: &[Numbers]| runs.iter().map(|run| run.seed).collect::<Vec<_>>();
   assert_eq!(seeds(theirs), seeds(ours), "other seeds");
@@ -349,7 +346,7 @@ mod tests {
   }
 
   #[test]
-  fn a_line_of_a_baseline_gives_its_numbers() {
+  fn a_summary_gives_its_numbers() {
     let numbers = numbers();
     assert_eq!((numbers.scenario.as_str(), numbers.seed), ("outage_18_s", 7));
     assert_eq!((numbers.gap_rtt, numbers.gap_up), (Some(18.33), Some(18.3)));
@@ -412,7 +409,7 @@ mod tests {
   }
 
   #[test]
-  fn what_openconnect_did_not_do_is_no_limit() {
+  fn what_the_reference_did_not_do_is_no_limit() {
     let theirs = changed(|n| (n.gap_rtt, n.time_to_tls, n.time_back_to_esp) = (None, None, None));
     assert_eq!(broken(&theirs, &numbers(), TERMS), []);
   }
@@ -425,11 +422,11 @@ mod tests {
     assert_eq!(
       found("Exited(-5)", 28.9, TERMS),
       1,
-      "sooner, which openconnect survived"
+      "sooner, which the reference survived"
     );
     assert_eq!(found("Exited(-5)", 31.1, TERMS), 1);
     assert_eq!(found("Exited(-1)", 30.0, TERMS), 1);
-    assert_eq!(broken(&theirs, &numbers(), TERMS), [], "openconnect alone ended");
+    assert_eq!(broken(&theirs, &numbers(), TERMS), [], "the reference alone ended");
     // The class of a pause before the first up.
     let paused = Terms {
       paused_early: true,
@@ -440,7 +437,7 @@ mod tests {
     assert_eq!(found("Exited(-1)", 30.0, paused), 1);
   }
 
-  /// An engine that goes on where openconnect ended costs more, per minute no
+  /// An engine that goes on where the reference ended costs more, per minute no
   /// more.
   #[test]
   fn the_load_counts_per_minute() {
@@ -476,7 +473,7 @@ mod tests {
     assert_eq!(worst.len(), 1, "{worst:?}");
     assert_eq!(
       worst[0].to_string(),
-      "Worst: gap_rtt: 5.80 s, openconnect 5.00 s, at most 5.75 s"
+      "Worst: gap_rtt: 5.80 s, the reference 5.00 s, at most 5.75 s"
     );
 
     let one_ended = |mut runs: Vec<Numbers>| {
@@ -488,11 +485,11 @@ mod tests {
     fewer[2].answers = 600;
     let found = broken_by_seeds(&theirs, &fewer, TERMS);
     let found: Vec<String> = found.iter().map(Broken::to_string).collect();
-    assert_eq!(found, ["Worst: answers: 600, openconnect 674"]);
+    assert_eq!(found, ["Worst: answers: 600, the reference 674"]);
   }
 
-  /// One verdict in three seeds, as openconnect has in two loss rows: neither
-  /// its worst nor its median time is one.
+  /// One verdict in three seeds, as two loss rows have on record: neither the
+  /// worst nor the median time is one.
   #[test]
   fn a_time_that_one_seed_has_binds_the_same_seed() {
     type Time = fn(&mut Numbers) -> &mut Option<f64>;
@@ -515,12 +512,12 @@ mod tests {
       for in_time in [Some(10.05), Some(11.05), Some(2.0)] {
         assert_eq!(broken_by_seeds(&theirs, &runs([None, None, in_time]), TERMS), []);
       }
-      // Where openconnect has none, the engine's is no fault.
+      // Where the reference has none, the engine's is no fault.
       assert_eq!(broken_by_seeds(&theirs, &runs([Some(20.0); 3]), TERMS).len(), 1);
       for (late, shown) in [(Some(20.05), "20.05 s"), (Some(11.06), "11.06 s"), (None, "never")] {
         let found = broken_by_seeds(&theirs, &runs([None, None, late]), TERMS);
         let found: Vec<String> = found.iter().map(Broken::to_string).collect();
-        let expected = format!("Seed 3: {what}: {shown}, openconnect 10.05 s, at most 11.05 s");
+        let expected = format!("Seed 3: {what}: {shown}, the reference 10.05 s, at most 11.05 s");
         assert_eq!(found, [expected]);
       }
     }

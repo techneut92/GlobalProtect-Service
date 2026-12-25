@@ -1,4 +1,0 @@
-# Design §8.5, row nlb_incomplete: openconnect through Vpn::connect with script_tun.
-# build: tree v1.5.0-111-g5ea7e9fc2736, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
-nlb_incomplete seed 7: gap_rtt -, gap_up -, first_answer -, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 0, rtt_p50 -, rtt_p99 -, switches 0, end Exited(-22) at 0.08 s, load 1 connections 1 getconfig 0 hip checks 0 hip reports 0 logouts
-  control requests -; 110 lines -; address -, IPv6 address -, DNS -, routes -

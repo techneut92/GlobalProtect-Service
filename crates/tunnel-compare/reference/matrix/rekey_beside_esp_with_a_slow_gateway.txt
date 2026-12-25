@@ -1,0 +1,119 @@
+# Row rekey_beside_esp_with_a_slow_gateway of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers rekey_beside_esp_with_a_slow_gateway seed 7: gap_rtt 0.05 s, gap_up 0.05 s, first_answer 0.09 s, time_to_tls -, time_back_to_esp -, lost 0 (0 outside the window), answers 299, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 0, end running, load 6 connections 4 getconfig 8 hip checks 0 hip reports 1 logouts
+run rekey_beside_esp_with_a_slow_gateway seed 7
+until 15.000287
+ended none
+ended-after-the-run 18.021617 Cancelled
+connection 0.005114 handshake 0.036759 closed-by-client 0.078767
+request 0.036769 Getconfig text 1
+request 0.078515 HipCheck text 2
+connection 0.293219 handshake 0.297127 closed-by-client 3.341331
+request 0.297145 HipCheck text 2
+request 3.340852 Getconfig text 3
+request 3.341081 HipCheck text 2
+connection 4.292301 handshake 4.296447 closed-by-client 7.341467
+request 4.296459 HipCheck text 2
+request 7.340847 Getconfig text 3
+request 7.341060 HipCheck text 2
+connection 8.291732 handshake 8.295373 closed-by-client 11.341158
+request 8.295396 HipCheck text 2
+request 11.340835 Getconfig text 3
+request 11.340973 HipCheck text 2
+connection 12.290949 handshake 12.294561 closed-by-client 15.004616
+request 12.294575 HipCheck text 2
+connection 15.006504 handshake 15.010024 closed-by-client 18.021578
+request 15.010032 Logout text 4
+reported 0.079000 event ESP tunnel connected
+reported 0.291000 event rekey due
+reported 3.341000 event rekey due
+reported 3.341000 event Tunnel re-established
+reported 3.341000 event ESP tunnel connected
+reported 4.291000 event rekey due
+reported 7.341000 event rekey due
+reported 7.341000 event Tunnel re-established
+reported 7.341000 event ESP tunnel connected
+reported 8.291000 event rekey due
+reported 11.341000 event rekey due
+reported 11.341000 event Tunnel re-established
+reported 11.341000 event ESP tunnel connected
+reported 12.291000 event rekey due
+transport 0.078699 Negotiating
+transport 0.078751 Esp
+transport 3.341122 Negotiating
+transport 3.341328 Esp
+transport 7.341102 Negotiating
+transport 7.341454 Esp
+transport 11.341002 Negotiating
+transport 11.341155 Esp
+reconnected 3.341126
+reconnected 7.341112
+reconnected 11.341006
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 25116 299 out 25116 299 device 299 299
+last-error No MTU received. Calculated 65454 for ESP tunnel
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 0000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 408\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.0.0.2&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+
+text 4
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

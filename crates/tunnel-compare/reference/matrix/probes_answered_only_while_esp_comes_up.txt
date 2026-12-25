@@ -1,0 +1,125 @@
+# Row probes_answered_only_while_esp_comes_up of the scenario matrix (design §8.5), as the reference engine ran it.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+
+numbers probes_answered_only_while_esp_comes_up seed 7: gap_rtt 2.50 s, gap_up 0.10 s, first_answer 0.09 s, time_to_tls 21.49 s, time_back_to_esp -, lost 418 (0 outside the window), answers 381, rtt_p50 0.00 s, rtt_p99 0.00 s, switches 1, end running, load 6 connections 4 getconfig 7 hip checks 0 hip reports 1 logouts
+run probes_answered_only_while_esp_comes_up seed 7
+until 40.000247
+ended none
+ended-after-the-run 40.060864 Cancelled
+connection 0.005114 handshake 0.036292 closed-by-client 0.077826
+request 0.036303 Getconfig text 1
+request 0.076897 HipCheck text 2
+connection 11.391776 handshake 11.395495 closed-by-client 11.441593
+request 11.395506 HipCheck text 2
+request 11.440988 Getconfig text 3
+request 11.441279 HipCheck text 2
+connection 21.444487 handshake 21.448451 closed-by-client 23.440909
+request 21.448466 TunnelGet text 4
+connection 23.391975 handshake 23.395100 closed-by-client 35.440876
+request 23.395109 HipCheck text 2
+request 23.440957 Getconfig text 3
+request 23.441187 HipCheck text 2
+request 23.441250 TunnelGet text 4
+connection 35.393723 handshake 35.397305 closed-by-client 40.004808
+request 35.397320 HipCheck text 2
+request 35.440898 Getconfig text 3
+request 35.441021 HipCheck text 2
+request 35.441051 TunnelGet text 4
+connection 40.005583 handshake 40.008972 closed-by-client 40.060835
+request 40.008983 Logout text 5
+reported 0.077000 event ESP tunnel connected
+reported 7.091000 event Few ESP packets
+reported 11.391000 event rekey due
+reported 11.441000 event rekey due
+reported 11.441000 event Tunnel re-established
+reported 11.442000 event ESP tunnel connected
+reported 21.441000 PROBLEM loses most packets
+reported 21.441000 event ESP carried the tunnel
+reported 21.441000 event Since few packets
+reported 21.441000 PROBLEM Failed to connect, using HTTPS instead
+reported 21.490000 event until the next login
+reported 23.391000 event rekey due
+reported 23.441000 event rekey due
+reported 23.441000 event Tunnel re-established
+reported 35.391000 event rekey due
+reported 35.441000 event rekey due
+reported 35.441000 event Tunnel re-established
+transport 0.077073 Negotiating
+transport 0.077168 Esp
+transport 11.441335 Negotiating
+transport 11.441594 Esp
+transport 21.489726 Tls
+reconnected 11.441342
+reconnected 23.441285
+reconnected 35.441072
+session given
+session-lifetime none
+session-warning none
+session-interface (script)
+session-ipv4 10.0.0.2
+session-ipv6 none
+session-login-end none
+settings given
+interface (script)
+ipv4 10.0.0.2/32
+ipv6 none
+gateway-ip 127.0.0.1
+mtu 65454
+truncated false
+tun-program given
+env CISCO_CSTP_OPTIONS=netmask=255.255.255.255\nipaddr=10.0.0.2
+env INTERNAL_IP4_ADDRESS=10.0.0.2
+env INTERNAL_IP4_MTU=65454
+env INTERNAL_IP4_NETADDR=10.0.0.2
+env INTERNAL_IP4_NETMASK=255.255.255.255
+env INTERNAL_IP4_NETMASKLEN=32
+env LOG_LEVEL=3
+env VPNGATEWAY=127.0.0.1
+env VPNPID=<pid>
+counters in 32004 381 out 67116 799 device 381 799
+last-error Failed to connect ESP tunnel; using HTTPS instead.
+
+text 1
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 00000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 419\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
+
+text 2
+POST /ssl-vpn/hipreportcheck.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 296\r\n
+\r\n
+client-role=global-protect-full&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host&client-ip=10.0.0.2&md5=6f8b10c9749add7bfbc7d3257bf7c17f
+
+text 3
+POST /ssl-vpn/getconfig.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 0000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 408\r\n
+\r\n
+client-type=1&protocol-version=p1&internal=no&app-version=6.3.0-33&ipv6-support=yes&clientos=Linux&os-version=linux&hmac-algo=sha1%2c&enc-algo=aes-256-gcm%2caes-128-gcm%2caes-128-cbc%2c&clientgpversion=6.3.0-33&preferred-ip=10.0.0.2&preferred-ipv6=&authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&computer=host
+
+text 4
+GET /ssl-tunnel-connect.sslvpn?authcookie=0123456789abcdef0123456789abcdef&user=jdoe HTTP/1.1\r\n
+\r\n
+
+text 5
+POST /ssl-vpn/logout.esp HTTP/1.1\r\n
+Host: 127.0.0.1:<port>\r\n
+User-Agent: PAN GlobalProtect\r\n
+X-Pad: 000000000000000000000000000000000000000000000000\r\n
+Content-Type: application/x-www-form-urlencoded\r\n
+Content-Length: 208\r\n
+\r\n
+authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host

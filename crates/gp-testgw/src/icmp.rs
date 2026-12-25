@@ -1,5 +1,5 @@
 //! ICMP echoes in IPv4 and IPv6 packets: what the device sends, the probes
-//! of the engines, and the gateway's answers.
+//! of the engine, and the gateway's answers.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

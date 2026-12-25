@@ -1,6 +1,6 @@
-# Requests from openconnect to the gateway: macOS, ESP; the run ends with a disconnect. The gateway's address reads {gateway}.
-# Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-36-g9f1e554a2160, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# Requests from the reference engine to the gateway: macOS, ESP; the run ends with a disconnect. The gateway's address reads {gateway}.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
 
 cookie authcookie=0123456789abcdef0123456789abcdef&persistent-cookie=fedcba9876543210fedcba9876543210&portal=portal.example.com&user=jdoe&domain=EXAMPLE&preferred-ip=10.0.0.7&preferred-ipv6=fd00%3A%3A7&computer=host
 

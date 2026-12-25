@@ -7,10 +7,6 @@ homepage.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# For the tests of other crates; never in a normal build.
-testing = []
-
 [dependencies]
 libc = "0.2"
 zeroize = "1"

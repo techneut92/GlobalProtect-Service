@@ -1,6 +1,6 @@
-# GPST frames from openconnect to the gateway over TLS, in the order sent: the device's packets, then dead peer detection.
-# Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# GPST frames from the reference engine to the gateway over TLS, in the order sent: the device's packets, then dead peer detection.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
 
 header 1a2b3c4d080000540100000000000000
 packet 45000054000140004001263b0a0000020a6300090800b0ad475000010000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000

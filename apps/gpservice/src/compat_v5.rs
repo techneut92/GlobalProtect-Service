@@ -16,7 +16,7 @@ use crate::attempt::AttemptFlags;
 use crate::guard::{self, Credential, Vetted};
 use crate::vpn_task::TunnelSpec;
 
-/// What openconnect starts from for a v5 `Connect`: the caller's cookie and
+/// What the engine starts from for a v5 `Connect`: the caller's cookie and
 /// the settings of its request, with programs, credentials, the CSD uid and
 /// the TLS policy from `vetted` only. Its cookie comes from a sign-in
 /// elsewhere, so no host ID goes with it.
@@ -24,7 +24,7 @@ pub(crate) fn tunnel_spec(request: &v5::ConnectRequest, vetted: Vetted) -> Tunne
   let args = request.args();
   let mut spec = TunnelSpec::new(request.gateway().server(), Secret::new(args.cookie()), vetted);
   spec.user_agent = args.user_agent();
-  spec.os = args.openconnect_os();
+  spec.os = args.os().as_ref().map_or(ClientOs::Linux, client_os);
   spec.os_version = args.os_version();
   spec.client_version = args.client_version();
   spec.key_password = args.key_password().map(Secret::new);
@@ -33,9 +33,7 @@ pub(crate) fn tunnel_spec(request: &v5::ConnectRequest, vetted: Vetted) -> Tunne
   spec.mtu = args.mtu();
   spec.disable_ipv6 = args.disable_ipv6();
   spec.no_dtls = args.no_dtls();
-  spec.local_hostname = args.local_hostname();
   spec.dpd_interval = args.force_dpd();
-  spec.no_xmlpost = args.no_xmlpost();
   spec.dns_domains = args.dns_domains();
   spec
 }
@@ -297,11 +295,9 @@ pub(crate) mod tests {
   use crate::guard::Caller;
 
   #[test]
-  fn client_os_keeps_its_portal_and_openconnect_names() {
+  fn client_os_keeps_its_portal_name() {
     for os in [v5::ClientOs::Linux, v5::ClientOs::Windows, v5::ClientOs::Mac] {
-      let domain = client_os(&os);
-      assert_eq!(domain.as_str(), os.as_str());
-      assert_eq!(domain.to_openconnect_os(), os.to_openconnect_os());
+      assert_eq!(client_os(&os).as_str(), os.as_str());
     }
   }
 
@@ -583,7 +579,7 @@ pub(crate) mod tests {
     assert!(super::request(&request, &vetted(Some(at_limit()), Some(at_limit()))).is_ok());
   }
 
-  /// The v5 `Connect`: openconnect starts from the request's cookie and
+  /// The v5 `Connect`: the engine starts from the request's cookie and
   /// settings, with the checked programs and credentials only.
   #[test]
   fn a_connect_runs_on_its_request_and_the_checked_programs() {
@@ -618,15 +614,19 @@ pub(crate) mod tests {
     assert_eq!(spec.vetted.uid, 4242);
     assert!(!spec.vetted.ignore_tls_errors);
     assert_eq!(spec.user_agent.as_deref(), Some("PAN GlobalProtect"));
-    assert_eq!(spec.os.as_deref(), Some("win"));
+    assert_eq!(spec.os, ClientOs::Windows);
     assert_eq!(spec.os_version.as_deref(), Some("Microsoft Windows 10 Pro, 64-bit"));
     assert_eq!(spec.client_version.as_deref(), Some("6.3.0"));
     assert_eq!(spec.key_password.as_ref().map(Secret::expose), Some("hunter2-pw"));
     assert_eq!((spec.mtu, spec.reconnect_timeout, spec.dpd_interval), (1300, 120, 30));
-    assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip && !spec.no_xmlpost);
+    assert!(spec.no_dtls && !spec.disable_ipv6 && !spec.hip);
     assert_eq!(spec.dns_domains, ["corp.example.com"]);
     assert_eq!(spec.gateway_ip_family, 0);
-    assert_eq!(spec.requested, Default::default(), "protocol 5 has no engine");
+    assert_eq!(
+      (spec.requested_engine, spec.requested_rekey),
+      (None, None),
+      "protocol 5 has neither"
+    );
     assert_eq!(spec.host_id, None, "the cookie comes from a sign-in elsewhere");
     assert_eq!(spec.peer_cert_pin, None);
     assert_eq!(spec.portal, Default::default(), "the service does not extend it");

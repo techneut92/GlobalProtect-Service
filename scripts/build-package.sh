@@ -22,6 +22,7 @@ run() {
     fi
     sleep $((try * 15))
   done
+  # LIBXML2_STATIC is for a rebuild of 1.8.0 or older; later versions ignore it.
   docker run --rm -e LIBXML2_STATIC=1 -v "$dir:/workspace" "$@"
 }
 

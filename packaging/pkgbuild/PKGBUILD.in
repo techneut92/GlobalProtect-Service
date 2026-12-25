@@ -6,16 +6,16 @@ pkgname="${_pkgname}"
 pkgver="@ARCH_VERSION@"
 _srcver="@VERSION@"
 pkgrel=@REVISION@
-pkgdesc="GlobalProtect VPN, based on OpenConnect. Smart-card / SSO / certificate auth."
+pkgdesc="GlobalProtect VPN. Smart-card / SSO / certificate auth."
 arch=('x86_64' 'aarch64')
 url="https://github.com/techneut92/GlobalProtect-Service"
-license=('GPL-3.0-only' 'MIT' 'LGPL-2.1-only' 'GPL-2.0-or-later')
-makedepends=('make' 'pkg-config' 'cargo' 'file' 'autoconf' 'automake' 'gettext' 'libtool' 'patch')
+license=('GPL-3.0-only' 'MIT' 'GPL-2.0-or-later')
+makedepends=('make' 'pkg-config' 'cargo')
 
 source=("${_pkgname}-${_srcver}.tar.gz")
 sha256sums=('SKIP')
 
-# GCC LTO objects of the bundled C libraries cannot be linked by rustc.
+# GCC LTO objects of the C code in ring cannot be linked by rustc.
 options=('!lto' '!strip')
 install=gpservice.install
 
@@ -26,8 +26,8 @@ build() {
 
 package() {
   pkgdesc="GlobalProtect VPN backend — gpservice/gpclient/gpauth. The graphical client (gp-client) ships separately as a Flatpak."
-  depends=('openconnect' 'opensc' 'pcsclite' 'polkit' 'dbus' 'libsecret'
-           'gnutls' 'libxml2' 'zlib' 'lz4' 'libp11-kit' 'nettle' 'gmp' 'openssl')
+  depends=('iproute2' 'opensc' 'pcsclite' 'polkit' 'dbus' 'libsecret' 'openssl')
+  optdepends=('xdg-utils: open the default browser for the sign-in')
   provides=('gpclient' 'gpservice' 'gpauth')
   conflicts=('globalprotect-openconnect')
 

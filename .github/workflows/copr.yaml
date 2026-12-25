@@ -43,10 +43,9 @@ jobs:
           dnf -y install --setopt=install_weak_deps=False \
             git rpm-build rpmdevtools cargo make xz tar gzip findutils copr-cli
 
-      - name: Checkout (with submodules)
+      - name: Checkout
         uses: actions/checkout@v7
         with:
-          submodules: recursive
           persist-credentials: false
 
       - name: Trust the workspace (container checkout)

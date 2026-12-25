@@ -23,9 +23,9 @@ pub(crate) struct Denied;
 /// How callers are admitted, fixed at startup by the bus the service is on.
 pub(crate) enum Gate {
   /// System bus: polkit authorises the caller.
-  Polkit(zbus::Connection),
+  Polkit,
   /// `GP_DBUS_SESSION` development mode: no polkit on the session bus.
-  Session(zbus::Connection),
+  Session,
   /// Tests: admit as this uid, or refuse.
   #[cfg(test)]
   Fixed(Arc<std::sync::Mutex<Option<u32>>>),
@@ -35,27 +35,27 @@ pub(crate) enum Gate {
 }
 
 impl Gate {
-  /// Admit the caller of a gated member, identified by the Unix uid the bus
-  /// reports for its connection, or refuse it.
-  pub(crate) async fn admit(&self, header: &Header<'_>) -> Result<Caller, Denied> {
+  /// Admit the caller of a gated member, identified by the Unix uid that the
+  /// bus on `conn` reports for its connection, or refuse it.
+  pub(crate) async fn admit(&self, conn: Option<&zbus::Connection>, header: &Header<'_>) -> Result<Caller, Denied> {
     #[cfg(test)]
     if let Gate::Prompt(answered, uid) = self {
       answered.notified().await;
       return uid.map(|uid| Caller { uid }).ok_or(Denied);
     }
-    if let Gate::Polkit(conn) = self
-      && !authorized(conn, header).await
+    if let Gate::Polkit = self
+      && !authorized(conn.ok_or(Denied)?, header).await
     {
       return Err(Denied);
     }
-    self.identify(header).await
+    self.identify(conn, header).await
   }
 
   /// The caller's uid, without polkit, for the ungated members that show
   /// only the caller's own connection.
-  pub(crate) async fn identify(&self, header: &Header<'_>) -> Result<Caller, Denied> {
+  pub(crate) async fn identify(&self, conn: Option<&zbus::Connection>, header: &Header<'_>) -> Result<Caller, Denied> {
     let conn = match self {
-      Gate::Polkit(conn) | Gate::Session(conn) => conn,
+      Gate::Polkit | Gate::Session => conn.ok_or(Denied)?,
       #[cfg(test)]
       Gate::Fixed(uid) => return uid.lock().unwrap().map(|uid| Caller { uid }).ok_or(Denied),
       #[cfg(test)]

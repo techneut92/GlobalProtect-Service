@@ -233,7 +233,12 @@ impl Service1 {
   /// now if nothing uses the service, and tell whether it does. Not a call
   /// of its own: it neither counts as activity nor receives state.
   pub(crate) async fn stop_if_idle(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<bool> {
-    let caller = self.core.gate.admit(&header).await.map_err(|_| denied())?;
+    let caller = self
+      .core
+      .gate
+      .admit(self.core.conn.get(), &header)
+      .await
+      .map_err(|_| denied())?;
     self
       .core
       .stop_if_idle(caller)

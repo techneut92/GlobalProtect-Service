@@ -7,6 +7,8 @@ members = [
   "apps/gpservice",
   "apps/gpauth",
 ]
+# Git leaves this directory in a checkout that had the submodules of 1.8.0.
+exclude = ["crates/openconnect"]
 # What a build without -p or --workspace builds, as the Nix package does: the
 # shipped crates only, so that no test-only crate or feature reaches a package.
 default-members = ["apps/gpclient", "apps/gpservice", "apps/gpauth"]
@@ -28,7 +30,6 @@ clap = { version = "4", features = ["derive"] }
 clap-verbosity-flag = "3"
 dns-lookup = "4"
 env_logger = "0.11"
-is_executable = "1.0"
 log = "0.4"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "rustls-no-provider", "json", "form", "charset", "http2", "socks", "system-proxy"] }

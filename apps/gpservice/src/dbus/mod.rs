@@ -13,7 +13,7 @@ mod v5;
 mod v6;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -290,6 +290,7 @@ pub(crate) struct Core {
   session: bool,
   /// Where `tunnel.conf` is, for the probes.
   settings: Anchor,
+  /// Set before the service takes its name.
   conn: OnceLock<zbus::Connection>,
 }
 
@@ -317,7 +318,11 @@ impl Core {
   /// returned guard drops. A service that is exiting refuses it.
   async fn admit(&self, header: &Header<'_>, interface: Interface) -> Result<(Caller, Active), Refused> {
     let checking = self.activity.check();
-    let caller = self.gate.admit(header).await.map_err(|_| Refused::Denied)?;
+    let caller = self
+      .gate
+      .admit(self.conn.get(), header)
+      .await
+      .map_err(|_| Refused::Denied)?;
     let active = self.activity.begin().ok_or(Refused::Closing)?;
     drop(checking);
     if let Some(sender) = header.sender() {
@@ -328,7 +333,7 @@ impl Core {
 
   /// The caller of an ungated member, added to the listeners of `interface`.
   async fn identify(&self, header: &Header<'_>, interface: Interface) -> Option<Caller> {
-    let caller = self.gate.identify(header).await.ok()?;
+    let caller = self.gate.identify(self.conn.get(), header).await.ok()?;
     if let Some(sender) = header.sender() {
       self.clients().listen(sender, caller.uid, interface);
     }
@@ -462,22 +467,17 @@ fn v5_json(state: &ServiceState) -> String {
   serde_json::to_string(&compat_v5::state(state)).unwrap_or_else(|_| "null".into())
 }
 
-/// Serve both interfaces on `conn` under [`BUS_NAME`], send the state to
+/// Serve both interfaces on the bus under [`BUS_NAME`], send the state to
 /// the owner's callers on every change, end the attempt of a controller
 /// that leaves the bus, and exit once idle. Runs until it closes.
 pub(crate) async fn run(machine: Machine, session: bool, shutdown: mpsc::Sender<()>) -> anyhow::Result<()> {
-  let conn = if session {
-    zbus::Connection::session().await?
+  let (bus, gate) = if session {
+    (zbus::connection::Builder::session(), Gate::Session)
   } else {
-    zbus::Connection::system().await?
-  };
-  let gate = if session {
-    Gate::Session(conn.clone())
-  } else {
-    Gate::Polkit(conn.clone())
+    (zbus::connection::Builder::system(), Gate::Polkit)
   };
   let core = Core::new(machine, gate, session, Anchor::system());
-  serve(&conn, &core).await?;
+  let conn = serve(bus, &core).await?;
   info!(
     "gpservice serves {INTERFACE_V5} and {INTERFACE_V6} on the {} bus as {BUS_NAME}",
     if session { "session" } else { "system" }
@@ -487,14 +487,18 @@ pub(crate) async fn run(machine: Machine, session: bool, shutdown: mpsc::Sender<
   broadcast(&conn, &core).await
 }
 
-/// Serve both interfaces, then take the name, so a call that starts the
-/// service finds them.
-async fn serve(conn: &zbus::Connection, core: &Arc<Core>) -> zbus::Result<()> {
+/// Connect to `bus` with both interfaces, then take the name, so a call that
+/// starts the service finds them. The builder waits until the connection takes
+/// calls. `ObjectServer::at` does not, and nobody answers a call before that.
+async fn serve(bus: zbus::connection::Builder<'_>, core: &Arc<Core>) -> zbus::Result<zbus::Connection> {
+  let conn = bus
+    .serve_at(OBJ_PATH, v5::Service1::new(Arc::clone(core)))
+    .serve_at(OBJ_PATH, v6::Service2::new(Arc::clone(core)))
+    .build()
+    .await?;
   let _ = core.conn.set(conn.clone());
-  let server = conn.object_server();
-  server.at(OBJ_PATH, v5::Service1::new(Arc::clone(core))).await?;
-  server.at(OBJ_PATH, v6::Service2::new(Arc::clone(core))).await?;
-  conn.request_name(BUS_NAME).await
+  conn.request_name(BUS_NAME).await?;
+  Ok(conn)
 }
 
 /// Send each state to the owner's callers: `StateChanged` to those of

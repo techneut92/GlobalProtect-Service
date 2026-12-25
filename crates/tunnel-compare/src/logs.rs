@@ -1,12 +1,9 @@
-//! The log lines of the clients' attempts, kept per attempt for the reports.
+//! The log lines of the client's attempts, kept per attempt for the reports.
 //!
-//! The names of an attempt's threads begin with one word of its own. The engine
-//! names its blocking threads after the attempt's. openconnect does its work
-//! beside the tunnel on a bare pthread, which Rust has no name for; it has the
-//! kernel's name of the thread that started it.
+//! The names of an attempt's threads begin with one word of its own: the engine
+//! names its blocking threads after the attempt's.
 
 use std::{
-  fs,
   sync::{
     Mutex,
     atomic::{AtomicU64, Ordering},
@@ -17,8 +14,7 @@ use std::{
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-/// The start of an attempt's word. With the number and the space it fits in
-/// the 15 bytes of a kernel name.
+/// The start of an attempt's word.
 const PREFIX: &str = "compare-";
 
 #[derive(Debug, Clone)]
@@ -56,11 +52,7 @@ fn attempt_of(thread: &str) -> Option<&str> {
 }
 
 fn current_attempt() -> Option<String> {
-  if let Some(name) = thread::current().name() {
-    return attempt_of(name).map(str::to_owned);
-  }
-  let name = fs::read_to_string("/proc/thread-self/comm").ok()?;
-  attempt_of(&name).map(str::to_owned)
+  attempt_of(thread::current().name()?).map(str::to_owned)
 }
 
 struct Capture;
@@ -125,8 +117,6 @@ mod tests {
           .unwrap()
           .join()
           .unwrap();
-        // Without a name for Rust, as openconnect's pthread.
-        thread::spawn(|| log::info!("beside the tunnel")).join().unwrap();
       };
       thread::Builder::new().name(name).spawn(log).unwrap()
     });
@@ -137,7 +127,7 @@ mod tests {
     thread::spawn(|| log::info!("another thread's")).join().unwrap();
     for name in &names {
       let lines: Vec<_> = take(name).into_iter().map(|line| line.text).collect();
-      assert_eq!(lines, ["the attempt's own", "blocking work", "beside the tunnel"]);
+      assert_eq!(lines, ["the attempt's own", "blocking work"]);
     }
   }
 }

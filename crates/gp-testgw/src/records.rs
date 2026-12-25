@@ -72,8 +72,6 @@ pub struct Connection {
   /// the connection within 1 s.
   pub renegotiation: Option<bool>,
   pub keepalives: usize,
-  /// What the client sent after the tunnel GET, when the setup captures it.
-  pub tunnel_bytes: Vec<u8>,
 }
 
 /// A packet from the client.

@@ -33,10 +33,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout (with submodules)
+      - name: Checkout
         uses: actions/checkout@v7
         with:
-          submodules: recursive
           persist-credentials: false
 
       - name: Install Nix
@@ -46,4 +45,4 @@ jobs:
             experimental-features = nix-command flakes
 
       - name: Build the flake from source
-        run: nix build "git+file://$PWD?submodules=1#default" -L
+        run: nix build .#default -L

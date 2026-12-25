@@ -351,7 +351,7 @@ pub struct Setup {
   pub esp: Option<Suite>,
   pub nlb: Option<Nlb>,
   pub faults: Vec<Fault>,
-  /// Record as a violation what neither engine does: a request or a frame that
+  /// Record as a violation what the engine never does: a request or a frame that
   /// does not come in a TLS record of its own, an ESP sequence number the
   /// replay window refuses, and an ESP next header or a GPST ethertype that
   /// does not match the IP version of the packet.
@@ -361,10 +361,6 @@ pub struct Setup {
   pub certificate: CertKind,
   /// A second listener with a certificate of its own, for redirects.
   pub second_listener: bool,
-  /// Keep what the client sends on each tunnel connection, byte for byte,
-  /// in [`Connection::tunnel_bytes`](crate::records::Connection), for golden
-  /// vectors.
-  pub capture_tunnel: bool,
 }
 
 impl Default for Setup {
@@ -378,7 +374,6 @@ impl Default for Setup {
       seed: 7,
       certificate: CertKind::Valid,
       second_listener: false,
-      capture_tunnel: false,
     }
   }
 }
@@ -432,11 +427,6 @@ impl Setup {
 
   pub fn second_listener(mut self) -> Setup {
     self.second_listener = true;
-    self
-  }
-
-  pub fn capture_tunnel(mut self) -> Setup {
-    self.capture_tunnel = true;
     self
   }
 }
@@ -513,7 +503,7 @@ impl Default for DeviceKnobs {
   }
 }
 
-/// One scenario, which both engines run against the same gateway.
+/// One scenario: a client against the gateway.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scenario {
   pub name: String,

@@ -15,7 +15,6 @@ RUN set -eux; \
   apt-get update; \
   apt-get install -y --no-install-recommends \
     # Common utilities
-    dh-autoreconf \
     sudo \
     ca-certificates \
     curl \
@@ -25,10 +24,9 @@ RUN set -eux; \
     wget \
     file \
     software-properties-common \
-    # libopenconnect-dev to install the related dependencies for building openconnect from source
-    # Otherwise, we have to install them manually one by one
-    libopenconnect-dev \
+    # To build the workspace
     build-essential \
+    pkg-config \
     libssl-dev; \
   # Clean up apt cache to reduce image size
   apt-get clean; \

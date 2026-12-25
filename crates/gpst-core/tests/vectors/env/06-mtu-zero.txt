@@ -1,6 +1,6 @@
-# The settings and the tun program's environment openconnect gives for getconfig/06-mtu-zero.xml.
-# Captured by tunnel-compare (tests/capture.rs) with test keys only.
-# build: tree v1.5.0-30-g2cacc6ff498a, openconnect d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
+# The settings and the tun program's environment the reference engine gives for getconfig/06-mtu-zero.xml.
+# The reference engine is the one that 1.8.0 had beside the native engine. Recorded before 1.9.0, with test keys only.
+# build: reference engine d5094312d26a with patches 5d74e94ecbc51d67, GnuTLS 3.8.13
 
 user-mtu 1300
 

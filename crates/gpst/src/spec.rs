@@ -1,25 +1,19 @@
 //! What a tunnel is made from, and its checks.
 
-use std::{
-  fmt, fs,
-  net::Ipv6Addr,
-  os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
-  path::{Path, PathBuf},
-  sync::Arc,
-  time::Duration,
-};
+use std::{fmt, net::Ipv6Addr, os::fd::OwnedFd, path::PathBuf, sync::Arc, time::Duration};
 
 use gpapi::utils::{
   pkcs11::{client_cert_resolver, token_present},
   redact::redact_pkcs11_pin,
 };
 use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, VerifyPolicy};
-use tunnel_types::{Proxy, RekeyPolicy, settings_file::TO_USE_OPENCONNECT};
+use tunnel_types::{Proxy, RekeyPolicy};
 use zeroize::Zeroizing;
 
 use crate::{
   hip::{Wrapper, shown},
   identity::Source,
+  programs::check_executable,
 };
 
 /// The version of the client when none is set.
@@ -29,8 +23,7 @@ const MTU_MIN: u32 = 576;
 /// The shortest interval of dead peer detection a user can set.
 const DPD_MIN: u32 = 2;
 
-/// The value of `os-version` when none is set: a short name of the system, the
-/// same with both engines.
+/// The value of `os-version` when none is set: a short name of the system.
 fn platform(client_os: ClientOs) -> &'static str {
   match client_os {
     ClientOs::Linux => "linux",
@@ -65,8 +58,7 @@ pub struct Spec {
   pub mtu: u32,
   pub disable_ipv6: bool,
   pub no_esp: bool,
-  /// The interval of dead peer detection in seconds, or zero for the
-  /// gateway's.
+  /// The interval of dead peer detection in seconds, or zero for the default.
   pub dpd: u32,
   /// The address family tried first.
   pub ip_family: IpFamily,
@@ -75,9 +67,6 @@ pub struct Spec {
   /// runs over TLS then, whatever `no_esp` says.
   pub proxy: Option<Proxy>,
   pub network: Network,
-  /// What the user can do about a gateway that the engine cannot serve. It
-  /// ends that line in the log and in `Tunnel::last_error_line`.
-  pub advice: &'static str,
 }
 
 pub enum ClientCert {
@@ -144,7 +133,6 @@ impl Spec {
       rekey: RekeyPolicy::default(),
       proxy: None,
       network,
-      advice: TO_USE_OPENCONNECT,
     }
   }
 }
@@ -190,7 +178,6 @@ pub struct Checked {
   pub target: Target,
   /// The settings as the log shows them.
   pub settings: Vec<String>,
-  pub advice: &'static str,
 }
 
 impl Checked {
@@ -218,7 +205,6 @@ impl Checked {
       rekey,
       proxy,
       network,
-      advice,
     } = spec;
     let has_nul = cookie.contains('\0');
     let cookie = Cookie::new(cookie);
@@ -279,7 +265,6 @@ impl Checked {
       identity: client_cert.map(source).transpose()?,
       hip,
       target,
-      advice,
     })
   }
 }
@@ -351,16 +336,6 @@ fn without_nul(setting: &str, value: Option<&str>) -> Result<(), SpecError> {
   }
 }
 
-/// A script that is there must be executable. One that is not fails when it
-/// runs, and may be a command line.
-fn check_executable(path: &Path) -> Result<(), SpecError> {
-  let refused = |meta: fs::Metadata| !meta.is_file() || meta.permissions().mode() & 0o111 == 0;
-  if fs::metadata(path).is_ok_and(refused) {
-    return Err(SpecError::new(format!("{} is not executable", path.display())));
-  }
-  Ok(())
-}
-
 /// A whole SHA-256, not a part of one.
 fn check_pin(pin: &str) -> Result<(), SpecError> {
   let hash = pin.strip_prefix("pin-sha256:").unwrap_or_default().as_bytes();
@@ -413,8 +388,7 @@ fn host_port(server: &str) -> Result<(String, u16), SpecError> {
   }
 }
 
-/// The settings under the keys of the log, which are the same for both
-/// engines.
+/// The settings under the keys that they have in the log.
 struct Settings(Vec<(&'static str, String)>);
 
 impl Settings {

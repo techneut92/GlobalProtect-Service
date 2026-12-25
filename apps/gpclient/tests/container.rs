@@ -1,5 +1,4 @@
-//! `gpclient connect` with a real tunnel interface, on both engines, against
-//! gp-testgw.
+//! `gpclient connect` with a real tunnel interface, against gp-testgw.
 //!
 //! That test makes an interface, an address and a route, so it runs in a
 //! network namespace of its own and nowhere else: [`refusal`] sees to it. It
@@ -186,7 +185,7 @@ struct Client {
 }
 
 impl Client {
-  fn start(gateway: &Gateway, engine: &str) -> Client {
+  fn start(gateway: &Gateway) -> Client {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("script");
     write_program(&script, SCRIPT);
@@ -195,7 +194,7 @@ impl Client {
     let mut child = Command::new(env!("CARGO_BIN_EXE_gpclient"))
       .args(["--ignore-tls-errors", "connect", &gateway.url(), "--as-gateway"])
       .args(["--user", "jdoe", "--passwd-on-stdin"])
-      .args(["--engine", engine, "--interface", INTERFACE, "--script"])
+      .args(["--interface", INTERFACE, "--script"])
       .arg(script)
       .process_group(0)
       .stdin(Stdio::piped())
@@ -260,48 +259,42 @@ fn connect_over_a_tunnel_interface() {
 
   run("ip", &["link", "set", "dev", "lo", "up"]);
   let without_a_tunnel = routes();
-  for engine in ["openconnect", "native"] {
-    let gateway = Gateway::start(Setup::default().sign_in());
-    assert!(!has_interface());
-    let mut client = Client::start(&gateway, engine);
-    client.wait("the connect script", |client| {
-      let ended = client.child.try_wait().unwrap();
-      assert_eq!(ended, None, "{engine}: {}", client.read("output"));
-      client.read("log").contains("connect\n").then_some(())
-    });
-    let address = run("ip", &["-oneline", "-4", "address", "show", "dev", INTERFACE]);
-    assert!(address.contains(" 10.0.0.2/32 "), "{engine}: {address}");
+  let gateway = Gateway::start(Setup::default().sign_in());
+  assert!(!has_interface());
+  let mut client = Client::start(&gateway);
+  client.wait("the connect script", |client| {
+    let ended = client.child.try_wait().unwrap();
+    assert_eq!(ended, None, "{}", client.read("output"));
+    client.read("log").contains("connect\n").then_some(())
+  });
+  let address = run("ip", &["-oneline", "-4", "address", "show", "dev", INTERFACE]);
+  assert!(address.contains(" 10.0.0.2/32 "), "{address}");
 
-    // To a host behind the gateway, which answers.
-    let ping = run("ping", &["-n", "-c", "5", "-i", "0.2", "-W", "10", "10.99.0.9"]);
-    assert!(ping.contains(" 5 received"), "{engine}: {ping}");
-    let records = gateway.records();
-    assert!(records.data().filter(|packet| packet.echo.is_some()).count() >= 5);
-    assert_eq!(records.count(RequestKind::Logout), 0);
-    let output = client.read("output");
-    assert!(
-      output.contains(&format!("Tunnel engine {engine} (from the command line)")),
-      "{output}"
-    );
+  // To a host behind the gateway, which answers.
+  let ping = run("ping", &["-n", "-c", "5", "-i", "0.2", "-W", "10", "10.99.0.9"]);
+  assert!(ping.contains(" 5 received"), "{ping}");
+  let records = gateway.records();
+  assert!(records.data().filter(|packet| packet.echo.is_some()).count() >= 5);
+  assert_eq!(records.count(RequestKind::Logout), 0);
+  let output = client.read("output");
+  assert!(
+    output.contains("Tunnel engine native, rekey on-loss (from the default)"),
+    "{output}"
+  );
 
-    client.interrupt();
-    client.wait("the disconnect script", |client| {
-      client.directory.path().join("disconnecting").exists().then_some(())
-    });
-    // Another one stops neither the script nor what comes after it.
-    client.interrupt();
-    fs::remove_file(client.directory.path().join("hold")).unwrap();
-    let status = client.wait("the end", |client| client.child.try_wait().unwrap());
-    let output = client.read("output");
-    assert!(status.success(), "{engine}: {output}");
-    assert_eq!(
-      client.read("log"),
-      "pre-init\nconnect\ndisconnect\n",
-      "{engine}: {output}"
-    );
-    assert_eq!(gateway.records().count(RequestKind::Logout), 1, "{engine}: {output}");
-    assert!(!has_interface(), "{engine} left the interface");
-    assert_eq!(routes(), without_a_tunnel, "{engine} left a route");
-    assert!(!Path::new(LOCK_FILE).exists(), "{engine} left its lock file");
-  }
+  client.interrupt();
+  client.wait("the disconnect script", |client| {
+    client.directory.path().join("disconnecting").exists().then_some(())
+  });
+  // Another one stops neither the script nor what comes after it.
+  client.interrupt();
+  fs::remove_file(client.directory.path().join("hold")).unwrap();
+  let status = client.wait("the end", |client| client.child.try_wait().unwrap());
+  let output = client.read("output");
+  assert!(status.success(), "{output}");
+  assert_eq!(client.read("log"), "pre-init\nconnect\ndisconnect\n", "{output}");
+  assert_eq!(gateway.records().count(RequestKind::Logout), 1, "{output}");
+  assert!(!has_interface(), "the interface is still there");
+  assert_eq!(routes(), without_a_tunnel, "a route is still there");
+  assert!(!Path::new(LOCK_FILE).exists(), "the lock file is still there");
 }

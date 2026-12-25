@@ -1,11 +1,8 @@
-//! The checks the default `cargo test` runs on the committed golden
-//! vectors of `crates/gpst-core/tests/vectors/`, which `tests/capture.rs`
-//! captured from openconnect.
+//! The checks the default `cargo test` runs on the committed golden vectors of
+//! `crates/gpst-core/tests/vectors/` and the recorded runs of `reference/`,
+//! which nothing can record again.
 
-use std::{
-  fs,
-  path::{Path, PathBuf},
-};
+use std::fs;
 
 use gp_testgw::{
   RequestKind, Suite,
@@ -13,51 +10,50 @@ use gp_testgw::{
   frame,
 };
 use tunnel_compare::{
-  build_id::{self, is_from_this_openconnect, openconnect_id},
-  matrix,
+  compare, matrix, reference,
   vectors::{self, ESP_PACKETS, USER_MTU, blocks, corpus, frame_packets, stem, suite_name, unescape, unhex, value},
 };
 
-/// Those of `recordings` that openconnect gave before its commit or patches
-/// changed.
-fn stale(recordings: Vec<PathBuf>) -> Vec<PathBuf> {
-  let current = |path: &Path| is_from_this_openconnect(&fs::read_to_string(path).unwrap());
-  recordings.into_iter().filter(|path| !current(path)).collect()
-}
-
-/// The engine is held to the vectors, so they have to come from the
-/// openconnect that ships.
+/// Each row has its recorded runs, one for each scenario and seed in the order
+/// of the matrix, and the numbers of each are of the same run.
 #[test]
-fn every_vector_is_from_the_openconnect_of_this_tree() {
-  let mut recordings = vec![vectors::dir().join("frames.txt")];
-  for kind in ["esp", "requests", "env", "nlb"] {
-    recordings.extend(vectors::files(&vectors::dir().join(kind), "txt"));
+fn every_row_has_its_recorded_runs() {
+  let files = vectors::files(&reference::dir().join("matrix"), "txt");
+  assert_eq!(files.len(), matrix::ROWS.len());
+  for row in matrix::ROWS {
+    let runs = reference::read(&reference::row(row));
+    let recorded: Vec<_> = runs
+      .iter()
+      .map(|run| (run.run.scenario.clone(), run.run.seed))
+      .collect();
+    let scenarios = matrix::scenarios(row).into_iter();
+    let expected = scenarios.flat_map(|scenario| {
+      scenario
+        .seeds
+        .into_iter()
+        .map(move |seed| (scenario.name.clone(), seed))
+    });
+    assert_eq!(recorded, expected.collect::<Vec<_>>(), "{row}");
+    for recorded in &runs {
+      let (numbers, run) = (recorded.numbers(), &recorded.run);
+      assert_eq!((&numbers.scenario, numbers.seed), (&run.scenario, run.seed));
+      let end = |end: &Option<(String, f64)>| end.as_ref().map(|(code, _)| code.clone());
+      assert_eq!(end(&numbers.end), run.end.as_ref().map(|end| end.code.clone()), "{row}");
+      let requests = |kind| {
+        let requests = run.connections.iter().flat_map(|connection| &connection.requests);
+        requests.filter(|request| request.kind == kind).count() as u64
+      };
+      let kinds = [
+        RequestKind::Getconfig,
+        RequestKind::HipCheck,
+        RequestKind::HipReport,
+        RequestKind::Logout,
+      ];
+      assert_eq!(kinds.map(requests), numbers.load[1..], "{row}");
+      // Whatever a run is compared in, it equals itself.
+      assert_eq!(compare::differences(run, run), [], "{row}");
+    }
   }
-  let stale = stale(recordings);
-  assert!(
-    stale.is_empty(),
-    "not from {}: {stale:#?}\ncapture them again: CAPTURE_VECTORS=1 cargo test -p tunnel-compare --test capture -- \
-     --ignored",
-    openconnect_id()
-  );
-}
-
-/// The same for the baselines, which take the whole matrix to record.
-#[test]
-#[ignore = "fails after a change to openconnect, until the matrix is recorded again"]
-fn every_baseline_is_from_the_openconnect_of_this_tree() {
-  let recordings = vectors::files(
-    &build_id::root().join("crates/tunnel-compare/baseline/openconnect"),
-    "txt",
-  );
-  assert_eq!(recordings.len(), matrix::ROWS.len());
-  let stale = stale(recordings);
-  assert!(
-    stale.is_empty(),
-    "not from {}: {stale:#?}\nrecord them again: RECORD_BASELINE=1 cargo test -p tunnel-compare --test matrix -- \
-     --ignored openconnect_",
-    openconnect_id()
-  );
 }
 
 /// Every committed ESP vector opens, with gp-testgw's independent ESP, to
@@ -120,20 +116,7 @@ fn the_frame_vectors_carry_the_packets_written() {
   );
 }
 
-/// The committed NLB vectors are what openconnect's code gives now.
-#[test]
-fn the_nlb_vectors_are_openconnects() {
-  for (file, current) in [
-    ("requests", vectors::nlb::request_blocks()),
-    ("responses", vectors::nlb::response_blocks()),
-    ("answers", vectors::nlb::answer_blocks()),
-  ] {
-    let text = fs::read_to_string(vectors::dir().join(format!("nlb/{file}.txt"))).unwrap();
-    assert_eq!(blocks(&text), blocks(&current), "{file}");
-  }
-}
-
-/// openconnect puts `install=yes` and the client's addresses behind the
+/// The client puts `install=yes` and its addresses behind the
 /// cookie of each tunnel GET, encoded: first those of the getconfig, and
 /// after a `110 ` line its VIPs.
 #[test]

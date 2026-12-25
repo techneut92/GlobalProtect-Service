@@ -1,17 +1,13 @@
 //! L4: every row of the scenario matrix of design §8.5 in real time, with a
-//! script tun, as gpservice runs both clients. Each run writes a report under
+//! script tun, as gpservice runs the engine. Each run writes a report under
 //! `target/tmp/tunnel-compare/`.
 //!
-//! - `openconnect_alone::<row>` asserts what is known of openconnect in the
-//!   row. With `RECORD_BASELINE=1`, a row whose assertions held writes its
-//!   baseline to `crates/tunnel-compare/baseline/openconnect/<row>.txt`.
-//! - `engine::<row>` runs each seed with openconnect and then with the engine.
-//!   It asserts what §8.5 expects of the row, the rules of §8.6 beside that run
-//!   and the baseline, and that nothing else differs but what [`INTENDED`]
-//!   lists.
-//! - `engine_alone::<row>` is for what the engine alone has: the other rekey
-//!   policies and a proxy. No other run stands beside it, so the rows with a
-//!   proxy assert all that the engine sends, reports and sets up.
+//! - `engine::<row>` holds each seed to what §8.5 expects of the row, and to the
+//!   recorded run of the reference engine in `reference/matrix/<row>.txt`: by the
+//!   rules of §8.6, and in all else but what [`INTENDED`] lists.
+//! - `engine_alone::<row>` is for what the reference engine did not have: the
+//!   other rekey policies and a proxy. Nothing is recorded of it, so the rows
+//!   with a proxy assert all that the engine sends, reports and sets up.
 //! - `broken_engine::<fault>` runs an engine with a fault, which the rows have to
 //!   find.
 //!
@@ -26,9 +22,8 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   ffi::OsString,
-  fs,
   net::{Ipv4Addr, TcpStream},
-  path::{Path, PathBuf},
+  path::Path,
   slice,
   sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::Duration,
@@ -44,16 +39,17 @@ use gp_testgw::{
   scenario::ClientAction,
 };
 use gpst::{Spec, TestHooks};
-use openconnect::Transport;
 use tunnel_compare::{
-  build_id::{self, build_id},
+  build_id::build_id,
   compare::{self, Difference},
   matrix,
+  observed::{self, Counters, Observed},
+  reference,
   rules::{self, Broken, Numbers, Terms},
-  run::{self, Client, ProxyRun, Run, Tools},
+  run::{self, ProxyRun, Run, Tools},
   vectors, watch,
 };
-use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, VpnSessionInfo};
+use tunnel_types::{Configuration, ConnectEnd, InterfaceAddress, Transport, VpnSessionInfo};
 
 use RequestKind::{
   Getconfig as GETCONFIG, HipCheck as HIP_CHECK, HipReport as HIP_REPORT, Logout as LOGOUT, TunnelGet as TUNNEL_GET,
@@ -78,65 +74,19 @@ fn tools_in(dir: &str) -> Tools {
   )
 }
 
-fn baselines() -> PathBuf {
-  build_id::root().join("crates/tunnel-compare/baseline/openconnect")
-}
-
-/// Runs `scenario` with `client` and writes the report.
-fn run(scenario: &Scenario, seed: u64, client: Client, tools: &Tools, build: &str) -> Run {
-  reported(run::run(scenario, seed, client, tools), tools, build)
+/// Runs `scenario` and writes the report.
+fn run(scenario: &Scenario, seed: u64, tools: &Tools, build: &str) -> Run {
+  reported(run::run(scenario, seed, tools), tools, build)
 }
 
 fn reported(run: Run, tools: &Tools, build: &str) -> Run {
   let report = run.write_report(&tools.reports, build);
-  println!(
-    "{} with {}\n  build: {build}\n  report: {}",
-    run.summary(),
-    run.client.name(),
-    report.display()
-  );
+  println!("{}\n  build: {build}\n  report: {}", run.summary(), report.display());
   run
 }
 
-/// Runs the scenarios of a row with openconnect and checks them. With
-/// `RECORD_BASELINE=1` the row then writes its baseline.
-fn openconnect_row(name: &'static str, check: fn(&[Run])) {
-  let _alone = alone();
-  let (tools, build) = (tools(), build_id());
-  let mut runs = Vec::new();
-  for scenario in matrix::scenarios(name) {
-    for seed in scenario.seeds.clone() {
-      runs.push(run(&scenario, seed, Client::Openconnect, &tools, &build));
-    }
-  }
-  for run in &runs {
-    assert_eq!(run.measures.lost_outside_window, 0, "{}", run.summary());
-  }
-  check(&runs);
-  if std::env::var_os("RECORD_BASELINE").is_some_and(|value| value == "1") {
-    record(name, &build, &runs);
-  }
-}
-
-fn record(name: &str, build: &str, runs: &[Run]) {
-  let dir = baselines();
-  fs::create_dir_all(&dir).unwrap();
-  let mut text = format!("# Design §8.5, row {name}: openconnect through Vpn::connect with script_tun.\n");
-  text.push_str(&format!("# build: {build}\n"));
-  for run in runs {
-    text.push_str(&run.summary());
-    text.push('\n');
-    if run.nlb {
-      text.push_str(&format!("  {}\n", run.nlb_summary()));
-    }
-  }
-  let path = dir.join(format!("{name}.txt"));
-  fs::write(&path, text).unwrap();
-  println!("recorded {}", path.display());
-}
-
-/// One thing in which the engine's run is not openconnect's, or a rule of §8.6
-/// that it breaks.
+/// One thing in which the engine's run is not as recorded, or a rule of §8.6 that
+/// it breaks.
 #[derive(Debug, Clone)]
 struct Finding {
   /// The name of a [`compare::Difference`] or of a rule.
@@ -156,9 +106,9 @@ impl Finding {
     }
   }
 
-  fn rule(beside: &str, rule: Broken) -> Finding {
+  fn rule(rule: Broken) -> Finding {
     Finding {
-      text: format!("beside {beside}: {rule}"),
+      text: rule.to_string(),
       what: rule.what.to_owned(),
       theirs: rule.theirs,
       ours: rule.ours,
@@ -166,8 +116,8 @@ impl Finding {
   }
 }
 
-/// A difference that is meant: its name, and what openconnect and the engine
-/// give there. openconnect's is [`ANY`] where it depends on its timers.
+/// A difference that is meant: its name, what is recorded there, and what the
+/// engine gives. The former is [`ANY`] where it depended on timers.
 type Listed = (&'static str, Option<&'static str>, &'static str);
 
 const ANY: Option<&str> = None;
@@ -218,12 +168,12 @@ macro_rules! hip_check_again {
   };
 }
 
-/// openconnect's error after a request it gave up.
+/// The reference engine's error after a request it gave up.
 const NOT_OPENED: Option<&str> = Some(r#"Some("Failed to open HTTPS connection to 127.0.0.1")"#);
 
 const INTENDED: &[Intended] = &[
   // §6.3: "The gateway did not answer {what} within 30 s" for "Failed
-  // select()" and what openconnect makes of it.
+  // select()" and what the reference made of it.
   Intended {
     scenarios: &["silent_at_handshake"],
     what: &[(
@@ -240,8 +190,8 @@ const INTENDED: &[Intended] = &[
       r#"Some("The gateway did not answer the configuration request within 30 s")"#,
     )],
   },
-  // openconnect tries the check again on a new connection, for which no time
-  // is left.
+  // The reference tried the check again on a new connection, for which no time
+  // was left.
   Intended {
     scenarios: &["silent_at_hip_check"],
     what: &[
@@ -257,7 +207,7 @@ const INTENDED: &[Intended] = &[
       ),
     ],
   },
-  // §3.4 and §3.17, row 26: the engine names the status. openconnect names
+  // §3.4 and §3.17, row 26: the engine names the status. The reference named
   // Basic authentication at a 401, whatever the gateway asked for.
   Intended {
     scenarios: &["unauthorized_at_a_reconnect"],
@@ -306,7 +256,7 @@ const INTENDED: &[Intended] = &[
       r#"Some("No MTU received. Calculated 65478 for SSL tunnel. No ESP keys received")"#,
     )],
   },
-  // openconnect tries the check again, which the pause or the stop fails at
+  // The reference tried the check again, which the pause or the stop failed at
   // once.
   Intended {
     scenarios: &["pause_at_hip_check", "disconnect_at_hip_check"],
@@ -399,8 +349,8 @@ const INTENDED: &[Intended] = &[
     )],
   },
   // §3.17, row 1: without ESP, one setup with TLS's MTU, here that of
-  // loopback. openconnect does a setup for ESP, takes its connection for a dead
-  // peer and does another.
+  // loopback. The reference did a setup for ESP, took its connection for a dead
+  // peer and did another.
   Intended {
     scenarios: &[
       "nlb_on_tls",
@@ -430,9 +380,9 @@ const INTENDED: &[Intended] = &[
       ),
     ],
   },
-  // The same row: the second getconfig of openconnect is still one of the
+  // The same row: the second getconfig of the reference is still one of the
   // connect, that of the engine one of the reconnect, with the VIP in it. The
-  // reconnect itself is that of N2 and N5: openconnect's fails.
+  // reconnect itself is that of N2 and N5: the reference's failed.
   Intended {
     scenarios: &["nlb_110_line_without_elements", "nlb_first_address_repeated"],
     what: &[
@@ -490,7 +440,7 @@ const INTENDED: &[Intended] = &[
       ),
     ],
   },
-  // N3: a setup over TLS, where openconnect ends.
+  // N3: a setup over TLS, where the reference ended.
   Intended {
     scenarios: &["nlb_incomplete"],
     what: &[
@@ -549,7 +499,7 @@ const INTENDED: &[Intended] = &[
       ),
     ],
   },
-  // N5: the rekey goes through, where openconnect ends.
+  // N5: the rekey goes through, where the reference ended.
   Intended {
     scenarios: &["nlb_first_address_repeated_at_a_rekey"],
     what: &[
@@ -604,7 +554,7 @@ fn unintended(scenario: &str, findings: Vec<Finding>) -> Vec<Finding> {
     }
     let theirs = theirs.unwrap_or("anything");
     let text = format!(
-      "{}\n  where INTENDED lists\n    openconnect {theirs}\n    engine      {ours}",
+      "{}\n  where INTENDED lists\n    reference {theirs}\n    engine    {ours}",
       finding.text
     );
     Some(Finding { text, ..finding })
@@ -677,7 +627,7 @@ fn a_listed_difference_has_to_show_and_covers_no_other() {
 /// unnoticed.
 #[test]
 fn the_design_lists_each_difference_of_a_scenario_once() {
-  let scenarios = RUN_BY_BOTH.iter().flat_map(|row| matrix::scenarios(row));
+  let scenarios = RECORDED.iter().flat_map(|row| matrix::scenarios(row));
   let scenarios: BTreeSet<String> = scenarios.map(|scenario| scenario.name).collect();
   for (scenario, _) in compare::BY_CHANCE {
     assert!(scenarios.contains(scenario), "{scenario}");
@@ -690,49 +640,44 @@ fn the_design_lists_each_difference_of_a_scenario_once() {
   }
 }
 
-/// What §8.6 has to say about the engine's runs of `scenario`, one for each
-/// seed: how they differ from openconnect's, and the rules they break beside
-/// those and beside `recorded`, the baseline of the row.
-fn judged(scenario: &Scenario, recorded: &[Numbers], theirs: &[Run], ours: &[Run]) -> Vec<Finding> {
-  let mut found = Vec::new();
-  for (theirs, ours) in theirs.iter().zip(ours) {
-    found.extend(bad_esp(ours));
-    let differences = compare::differences(theirs, ours).into_iter();
-    found.extend(differences.map(|difference| Finding::difference(ours.seed, difference)));
-  }
+fn numbers(runs: &[Run]) -> Vec<Numbers> {
+  let lines = runs.iter().map(Run::summary);
+  lines.map(|line| Numbers::parse(&line).unwrap()).collect()
+}
+
+/// What §8.6 has to say about the engine's runs of `scenario` in `row`, one for
+/// each seed: how they differ from the recorded ones, and the rules they break
+/// beside those.
+fn judged(row: &str, scenario: &Scenario, ours: &[Run]) -> Vec<Finding> {
+  let recorded = reference::read(&reference::row(row)).into_iter();
+  let recorded = recorded.filter(|recorded| recorded.run.scenario == scenario.name);
+  let (their_numbers, theirs): (Vec<Numbers>, Vec<Observed>) =
+    recorded.map(|recorded| (recorded.numbers(), recorded.run)).unzip();
   let terms = Terms {
     duration: scenario.duration.as_secs_f64(),
     paused_early: matches!(scenario.actions[..], [(at, ClientAction::Pause)] if at < secs(5.0)),
   };
-  let numbers = |runs: &[Run]| -> Vec<Numbers> {
-    let lines = runs.iter().map(Run::summary);
-    lines.map(|line| Numbers::parse(&line).unwrap()).collect()
-  };
-  let baseline = recorded.iter().filter(|run| run.scenario == scenario.name);
-  let baseline: Vec<Numbers> = baseline.cloned().collect();
-  let ours = numbers(ours);
-  for (beside, theirs) in [("the baseline", baseline), ("the run before it", numbers(theirs))] {
-    let rules = rules::broken_by_seeds(&theirs, &ours, terms).into_iter();
-    found.extend(rules.map(|rule| Finding::rule(beside, rule)));
+  let rules = rules::broken_by_seeds(&their_numbers, &numbers(ours), terms).into_iter();
+  let mut findings: Vec<Finding> = rules.map(Finding::rule).collect();
+  for (theirs, ours) in theirs.iter().zip(ours) {
+    let differences = compare::differences(theirs, &Observed::of(ours)).into_iter();
+    findings.extend(differences.map(|difference| Finding::difference(ours.seed, difference)));
   }
-  unintended(&scenario.name, found)
+  let mut found: Vec<Finding> = ours.iter().filter_map(bad_esp).collect();
+  found.extend(unintended(&scenario.name, findings));
+  found
 }
 
-/// Runs the scenarios of a row with the engine, each seed right after a run
-/// of openconnect, and holds it to that run and to the recorded baseline.
+/// Runs the scenarios of a row and holds them to the recorded runs.
 fn engine_row(name: &'static str, check: fn(&[Run])) {
   let _alone = alone();
   let (tools, build) = (tools(), build_id());
-  let recorded = Numbers::baseline(&baselines(), name);
   let mut runs = Vec::new();
   let mut findings = 0;
   for scenario in matrix::scenarios(name) {
-    let both = scenario.seeds.iter().map(|seed| {
-      let openconnect = run(&scenario, *seed, Client::Openconnect, &tools, &build);
-      (openconnect, run(&scenario, *seed, Client::Engine, &tools, &build))
-    });
-    let (theirs, ours): (Vec<Run>, Vec<Run>) = both.unzip();
-    for finding in judged(&scenario, &recorded, &theirs, &ours) {
+    let seeds = scenario.seeds.iter();
+    let ours: Vec<Run> = seeds.map(|seed| run(&scenario, *seed, &tools, &build)).collect();
+    for finding in judged(name, &scenario, &ours) {
       println!("{}: {}", scenario.name, finding.text);
       findings += 1;
     }
@@ -743,14 +688,14 @@ fn engine_row(name: &'static str, check: fn(&[Run])) {
   assert_eq!(findings, 0);
 }
 
-/// Runs a row of what the engine alone has.
+/// Runs a row of which nothing is recorded.
 fn engine_only_row(name: &'static str, check: fn(&[Run])) {
   let _alone = alone();
   let (tools, build) = (tools(), build_id());
   let mut runs = Vec::new();
   for scenario in matrix::scenarios(name) {
     for seed in scenario.seeds.clone() {
-      runs.push(run(&scenario, seed, Client::Engine, &tools, &build));
+      runs.push(run(&scenario, seed, &tools, &build));
     }
   }
   for run in &runs {
@@ -796,8 +741,8 @@ fn bad_esp(run: &Run) -> Option<Finding> {
 mod broken_engine {
   use super::*;
 
-  /// The first scenario of `row` with openconnect, and with an engine that
-  /// `prepare` changed, whose gateway has `codec`.
+  /// The first scenario of `row` with an engine that `prepare` changed, whose
+  /// gateway has `codec`.
   fn judged_with_a_fault(
     row: &str,
     codec: impl EspCodec + 'static,
@@ -807,32 +752,28 @@ mod broken_engine {
     let (tools, build) = (tools_in("tunnel-compare/broken-engine"), build_id());
     let scenario = matrix::scenarios(row).remove(0);
     let seed = scenario.seeds[0];
-    let openconnect = run(&scenario, seed, Client::Openconnect, &tools, &build);
     let setup = scenario.gateway_for(seed).strict();
     let gateway = Gateway::with_codec(setup, Arc::new(Certificates::issue()), Box::new(codec));
-    let engine = run::run_engine_on(gateway, &scenario, seed, &tools, prepare);
-    let engine = [reported(engine, &tools, &build)];
-    let recorded = Numbers::baseline(&baselines(), row);
-    let findings = judged(&scenario, &recorded, &[openconnect], &engine);
+    let engine = run::run_on(gateway, &scenario, seed, &tools, prepare);
+    let engine = reported(engine, &tools, &build);
+    let findings = judged(row, &scenario, slice::from_ref(&engine));
     for finding in &findings {
       println!("{}: {}", scenario.name, finding.text);
     }
-    let [engine] = engine;
     (findings, engine)
   }
 
   /// Dead peer detection at 10 s where the scenario has 3 s.
   #[test]
-  #[ignore = "L4, 2 x 30 s"]
+  #[ignore = "L4, 30 s"]
   fn that_leaves_a_dead_esp_late_is_found() {
     let (findings, engine) = judged_with_a_fault("total_silence", OpensslEsp, |spec, _| spec.dpd = 10);
     let to_tls = engine.measures.time_to_tls.expect("no TLS");
     assert!(within(to_tls, 15.0, 25.0), "{}", engine.summary());
     let found = names(&findings);
-    // Beside the baseline and beside the run before it.
     for rule in ["time_to_tls", "gap_rtt", "gap_up"] {
       let times = found.iter().filter(|what| **what == rule).count();
-      assert_eq!(times, 2, "{rule}: {found:?}");
+      assert_eq!(times, 1, "{rule}: {found:?}");
     }
   }
 
@@ -848,7 +789,7 @@ mod broken_engine {
     assert_eq!(given, [false, true], "{}", findings[0].text);
   }
 
-  /// The rows of the engine alone have the golden vectors beside them.
+  /// The rows of which nothing is recorded have the golden vectors beside them.
   #[test]
   #[ignore = "L4, 3 s"]
   fn that_sends_another_request_through_a_proxy_is_found() {
@@ -857,7 +798,7 @@ mod broken_engine {
     let scenario = matrix::scenarios("proxy_addresses").remove(0);
     let gateway = Gateway::start(scenario.gateway_for(7).strict());
     let another = "another-system";
-    let run = run::run_engine_on(gateway, &scenario, 7, &tools, |spec, _| {
+    let run = run::run_on(gateway, &scenario, 7, &tools, |spec, _| {
       spec.os_version = Some(another.to_owned());
     });
     let unlike = unlike_the_vectors(&reported(run, &tools, &build), "127.0.0.1");
@@ -877,7 +818,7 @@ mod broken_engine {
     let scenario = matrix::scenarios("proxy_closes").remove(0);
     let gateway = Gateway::start(scenario.gateway_for(7).strict());
     let address = (Ipv4Addr::LOCALHOST, gateway.port());
-    let run = run::run_engine_on(gateway, &scenario, 7, &tools, |_, _| {
+    let run = run::run_on(gateway, &scenario, 7, &tools, |_, _| {
       drop(TcpStream::connect(address).unwrap());
     });
     let run = reported(run, &tools, &build);
@@ -925,7 +866,7 @@ mod broken_engine {
   }
 
   #[test]
-  #[ignore = "L4, 2 x 20 s"]
+  #[ignore = "L4, 20 s"]
   fn that_cannot_take_some_datagrams_is_found() {
     let codec = Damaging::default();
     let damaged = Arc::clone(&codec.damaged);
@@ -945,12 +886,6 @@ mod broken_engine {
     let found = names(&findings);
     assert!(found.contains(&"lost outside the window"), "{found:?}");
   }
-}
-
-/// Whether the run is the engine's, for the rows in which openconnect does not
-/// do what §8.5 expects.
-fn is_ours(run: &Run) -> bool {
-  run.client == Client::Engine
 }
 
 fn secs(seconds: f64) -> Duration {
@@ -983,9 +918,8 @@ fn assert_no_gap(runs: &[Run]) {
   assert_gap_below(runs, 0.2);
 }
 
-/// What §8.5 expects, where openconnect's gap can be longer.
-fn assert_our_gap_at_most(runs: &[Run], limit: f64) {
-  for run in runs.iter().filter(|run| is_ours(run)) {
+fn assert_gap_at_most(runs: &[Run], limit: f64) {
+  for run in runs {
     assert!(gap(run) <= secs(limit), "{}", run.summary());
   }
 }
@@ -1029,7 +963,7 @@ fn logged(run: &Run, text: &str) -> bool {
   run.log.iter().any(|line| line.contains(text))
 }
 
-/// When openconnect logged `text`, in seconds from the gateway's start.
+/// When the client logged `text`, in seconds from the gateway's start.
 fn logged_at(run: &Run, text: &str) -> Vec<f64> {
   run
     .log
@@ -1094,26 +1028,23 @@ fn assert_hip_checks_beside_the_tunnel(runs: &[Run]) {
 }
 
 fn hip_check_beside_esp(runs: &[Run]) {
-  assert_no_gap(runs);
-  assert_our_gap_at_most(runs, 0.1);
+  assert_gap_at_most(runs, 0.1);
   assert_stays_on_esp(runs);
   assert_hip_checks_beside_the_tunnel(runs);
 }
 
 fn hip_check_beside_tls(runs: &[Run]) {
-  assert_no_gap(runs);
-  assert_our_gap_at_most(runs, 0.1);
+  assert_gap_at_most(runs, 0.1);
   assert_running(runs);
   assert_hip_checks_beside_the_tunnel(runs);
 }
 
 fn rekey_beside_tls(runs: &[Run]) {
-  assert_no_gap(runs);
+  assert_gap_at_most(runs, 0.1);
   assert_running(runs);
-  assert!(runs[0].configs().len() >= 2, "{}", runs[0].summary());
-  assert!(first_wait(&runs[0], 1) > secs(6.9), "{}", runs[0].summary());
-  assert_our_gap_at_most(runs, 0.1);
   for run in runs {
+    assert!(run.configs().len() >= 2, "{}", run.summary());
+    assert!(first_wait(run, 1) > secs(6.9), "{}", run.summary());
     let rekey = [HIP_CHECK, GETCONFIG, HIP_CHECK, TUNNEL_GET];
     assert_eq!(requests(run, 1), rekey, "{}", run.summary());
   }
@@ -1134,15 +1065,23 @@ fn total_silence(runs: &[Run]) {
   assert_gap_within(runs, 5.0, 9.5);
   for run in runs {
     let to_tls = run.measures.time_to_tls.expect("no TLS");
-    assert!(within(to_tls, 5.0, 9.0), "{}", run.summary());
-    // Twice the 3 s of dead peer detection, and 1 s.
-    assert!(!is_ours(run) || to_tls <= secs(7.0), "{}", run.summary());
+    // Twice the 3 s of dead peer detection, give or take 1 s.
+    assert!((secs(5.0)..=secs(7.0)).contains(&to_tls), "{}", run.summary());
+  }
+}
+
+/// The outage took one reconnect, with one getconfig.
+fn assert_one_reconnect(runs: &[Run]) {
+  for run in runs {
+    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
+    assert_eq!(run.measures.gateway_load.getconfigs, 2, "{}", run.summary());
   }
 }
 
 fn outage_18_s(runs: &[Run]) {
   assert_running(runs);
   assert_gap_within(runs, 18.0, 25.0);
+  assert_one_reconnect(runs);
   for run in runs {
     let back = run.measures.time_back_to_esp.expect("ESP not back");
     assert!(back < secs(1.5), "{}", run.summary());
@@ -1155,14 +1094,15 @@ fn outage_right_after_a_rekey(runs: &[Run]) {
   for run in runs {
     // The time to TLS is that of the kernel's SYN, so it does not show how soon
     // the client noticed: twice the 3 s of dead peer detection after the last
-    // packet, and with openconnect's clock up to 1 s more.
-    let latest = if is_ours(run) { 26.1 } else { 27.1 };
+    // packet.
     let dead = logged_at(run, "ESP detected dead peer");
-    assert!(
-      dead.len() == 1 && (25.9..latest).contains(&dead[0]),
-      "{dead:?}: {}",
-      run.summary()
-    );
+    assert_times(run, &dead, &[26.0], 0.1);
+    let to_tls = run.measures.time_to_tls.expect("no TLS");
+    assert!(within(to_tls, 12.5, 15.0), "{}", run.summary());
+    // With the rekey 18 s after the second configuration.
+    let back = run.measures.time_back_to_esp.expect("ESP not back");
+    assert!(within(back, 2.5, 5.0), "{}", run.summary());
+    assert_eq!(run.measures.switches, 2, "{}", run.summary());
   }
 }
 
@@ -1172,7 +1112,7 @@ fn loss_25_percent(runs: &[Run]) {
   assert_gap_below(runs, 1.0);
 }
 
-/// Both clients say once in ten minutes that ESP works after all, as the gateway
+/// The client says once in ten minutes that ESP works after all, as the gateway
 /// answers the fifth probe on one association while few packets come in (§3.8).
 /// Only a new association in the same moment keeps the line back.
 fn assert_five_answers_are_told(runs: &[Run]) {
@@ -1188,7 +1128,7 @@ fn assert_five_answers_are_told(runs: &[Run]) {
     let fifth = answered.values().filter_map(|at| at.get(4)).copied().reduce(f64::min);
     let told = logged_at(run, "Few ESP packets came in, but the gateway answered 5 of ");
     let shown = format!("told at {told:?}, the fifth answer at {fifth:?}");
-    println!("{} seed {} with {}: {shown}", run.scenario, run.seed, run.client.name());
+    println!("{} seed {}: {shown}", run.scenario, run.seed);
     assert_eq!(told.len(), logged_at(run, "Few ESP packets").len(), "{shown}");
     match (fifth, &told[..]) {
       (None, []) => {}
@@ -1278,8 +1218,7 @@ fn strays(run: &Run) -> usize {
 
 fn stray_packets_on_old_spis(runs: &[Run]) {
   assert_stays_on_esp(runs);
-  assert_no_gap(runs);
-  assert_our_gap_at_most(runs, 0.15);
+  assert_gap_at_most(runs, 0.15);
   for run in runs {
     assert!(run.configs().len() >= 2, "{}", run.summary());
     assert!(strays(run) > 0, "no stray: {}", run.summary());
@@ -1326,9 +1265,16 @@ fn probes_answered_only_while_esp_comes_up(runs: &[Run]) {
   }
 }
 
+/// The tunnel carried the pings until the session ended; the last gap has the
+/// logout in it.
+fn assert_no_gap_before_the_end(runs: &[Run]) {
+  assert_gap_below(runs, 0.3);
+}
+
 /// The background HIP check failed, its retry 60 s later failed too, and the
 /// session ended with a logout and -EINVAL at about 74.5 s.
 fn assert_hip_check_retried_then_given_up(runs: &[Run]) {
+  assert_no_gap_before_the_end(runs);
   for run in runs {
     assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
     assert_eq!(requests(run, 2), [HIP_CHECK], "{}", run.summary());
@@ -1354,6 +1300,7 @@ fn hip_check_redirected(runs: &[Run]) {
 }
 
 fn hip_check_refused(runs: &[Run]) {
+  assert_no_gap_before_the_end(runs);
   for run in runs {
     assert_eq!(requests(run, 1), [HIP_CHECK], "{}", run.summary());
     assert_eq!(requests(run, 2), [LOGOUT], "no retry: {}", run.summary());
@@ -1385,6 +1332,7 @@ fn gateway_gone_after_the_first_connection(runs: &[Run]) {
 fn assert_given_up_after_30_s(runs: &[Run]) {
   for run in runs {
     assert_end(run, &exited(libc::EIO), 30.0, 33.0);
+    assert_eq!(run.measures.gateway_load.logouts, 0, "{}", run.summary());
   }
 }
 
@@ -1436,15 +1384,12 @@ fn unanswered_logout(runs: &[Run]) {
 }
 
 fn pause_and_disconnect_at_each_stage(runs: &[Run]) {
-  let eio = exited(libc::EIO);
   let eintr = exited(libc::EINTR);
   for run in runs {
     // The client acts at 2 s in the setup, and at 5 s on a running tunnel.
     match run.scenario.as_str() {
       // Row 12 of design §3.17: the engine names the pause at each stage.
-      "pause_at_handshake" | "pause_at_hip_check" if !is_ours(run) => assert_end(run, &eio, 2.0, 3.0),
-      "pause_at_handshake" | "pause_at_hip_check" => assert_end(run, &eintr, 2.0, 3.0),
-      "pause_at_getconfig" => assert_end(run, &eintr, 2.0, 3.0),
+      "pause_at_handshake" | "pause_at_getconfig" | "pause_at_hip_check" => assert_end(run, &eintr, 2.0, 3.0),
       "pause_on_a_running_tunnel" => {
         assert_running(slice::from_ref(run));
         assert_no_gap(slice::from_ref(run));
@@ -1480,7 +1425,7 @@ fn pause_on_esp(runs: &[Run]) {
 }
 
 fn getconfig_redirected_to_another_host(runs: &[Run]) {
-  // openconnect asks for the configuration without following redirects.
+  // The client asks for the configuration without following redirects.
   for run in runs {
     assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
     assert!(
@@ -1498,13 +1443,13 @@ fn getconfig_redirected_to_another_host(runs: &[Run]) {
 fn outage_on_tls(runs: &[Run]) {
   assert_running(runs);
   assert_gap_within(runs, 25.0, 28.0);
+  assert_one_reconnect(runs);
   for run in runs {
     let dead_peer = logged_at(run, "GPST Dead Peer Detection detected dead peer!");
     assert_eq!(dead_peer.len(), 1, "{dead_peer:?}: {}", run.summary());
     assert!((15.0..17.5).contains(&dead_peer[0]), "{dead_peer:?}");
     let timed_out = logged_at(run, "Connection timed out");
     assert_times(run, &timed_out, &[dead_peer[0] + 10.0], 0.5);
-    assert_eq!(run.reconnects.len(), 1, "{}", run.summary());
     assert!(within(run.reconnects[0], 35.5, 37.5), "{}", run.summary());
   }
 }
@@ -1544,8 +1489,7 @@ fn bad_credentials_at_a_reconnect(runs: &[Run]) {
   tried_again(runs);
 }
 
-/// openconnect has nothing to authenticate with, and -EINVAL does not end its
-/// reconnect loop.
+/// A 401 does not end the reconnect loop.
 fn unauthorized_at_a_reconnect(runs: &[Run]) {
   tried_again(runs);
 }
@@ -1589,20 +1533,7 @@ fn pause_during_the_reconnect_loop(runs: &[Run]) {
 }
 
 fn rekey_policy_gateway(runs: &[Run]) {
-  assert_running(runs);
-  assert_no_gap(runs);
-  for run in runs {
-    let configs = run.configs();
-    let rekeys: Vec<f64> = configs[1..].iter().map(|at| (*at - configs[0]).as_secs_f64()).collect();
-    // openconnect keeps the rekey time in whole seconds.
-    assert_times(run, &rekeys, &[15.0, 30.0, 45.0], 1.2);
-    let connections = run.records.connections.len();
-    assert!(
-      (0..connections).all(|conn| requests(run, conn) != [HIP_CHECK]),
-      "no HIP check beside the tunnel: {}",
-      run.summary()
-    );
-  }
+  assert_rekeys_and_checks(runs, &[15.0, 30.0, 45.0], &[]);
 }
 
 /// The rekeys, and the HIP checks beside the tunnel, in seconds from the
@@ -1690,12 +1621,11 @@ fn assert_control_requests(run: &Run, config: u32, expected: &[f64], last_answer
   );
 }
 
-/// Over TLS from the start, openconnect asks for its configuration twice and
-/// the engine once (design §3.17, row 1), and neither for its addresses.
-fn assert_no_control_request_but_getconfigs(run: &Run) {
+/// Over TLS from the start, the client asks for its configuration once (design
+/// §3.17, row 1), and not for its addresses.
+fn assert_one_getconfig_and_no_control_request(run: &Run) {
   assert!(run.records.control_requests.is_empty(), "{}", run.summary());
-  let getconfigs = if is_ours(run) { 1 } else { 2 };
-  assert_eq!(run.measures.gateway_load.getconfigs, getconfigs, "{}", run.summary());
+  assert_eq!(run.measures.gateway_load.getconfigs, 1, "{}", run.summary());
 }
 
 /// When the gateway handed out each configuration from `from` on, in
@@ -1705,8 +1635,8 @@ fn configs_from(run: &Run, from: f64) -> Vec<f64> {
   configs.filter(|at| *at >= from).collect()
 }
 
-/// openconnect fell back to TLS 5 s after the configuration, for want of an
-/// answer to its three control requests; the tun came up a second later.
+/// The client fell back to TLS 5 s after the configuration, for want of an
+/// answer to its three control requests.
 fn assert_tls_after_an_unanswered_exchange(run: &Run) {
   assert_control_requests(run, 1, &[0.0, 1.0, 2.0], false);
   let failed = "NLB tunnel-control failed: no valid response after 3 requests";
@@ -1728,14 +1658,6 @@ fn assert_tls_after_an_unanswered_exchange(run: &Run) {
   );
 }
 
-/// openconnect's only access route on a full tunnel, to the private gateway;
-/// the engine has none (design §3.18, N6).
-fn private_route_alone(run: &Run) -> &'static [&'static str] {
-  if is_ours(run) { &[] } else { &[PRIVATE_ROUTE] }
-}
-
-const PRIVATE_ROUTE: &str = "10.107.0.1/32";
-const PRIVATE_ROUTE6: &str = "fd00:107::1/128";
 const CONTROL_DNS: Option<&str> = Some("10.107.0.53 10.107.0.54");
 const HS_KEY_NEEDED: &str = "NLB requires a 256-bit hs-key for the tunnel-control exchange";
 const ESTABLISHED: &str = "NLB tunnel-control established: vip=10.107.0.108 inner_gw=10.107.0.1";
@@ -1745,10 +1667,11 @@ fn nlb_on_esp(runs: &[Run]) {
   assert_stays_on_esp(runs);
   for run in runs {
     assert_control_requests(run, 1, &[0.0], true);
+    // A full tunnel has no route to the private gateway (design §3.18, N6).
     let routes: &[&str] = if run.scenario == "nlb_on_esp" {
-      &[PRIVATE_ROUTE, "10.1.0.0/16", "10.107.0.0/24"]
+      &["10.107.0.1/32", "10.1.0.0/16", "10.107.0.0/24"]
     } else {
-      private_route_alone(run)
+      &[]
     };
     assert_set_up_with(run, VIP, None, CONTROL_DNS, routes);
     assert!(logged(run, ESTABLISHED), "{}", run.summary());
@@ -1761,7 +1684,7 @@ fn nlb_answer_lost_twice(runs: &[Run]) {
   assert_stays_on_esp(runs);
   for run in runs {
     assert_control_requests(run, 1, &[0.0, 1.0, 2.0], true);
-    assert_set_up_with(run, VIP, None, CONTROL_DNS, private_route_alone(run));
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, &[]);
     let first_answer = run.measures.first_answer.unwrap();
     assert!(within(first_answer, 2.0, 2.5), "{}", run.summary());
   }
@@ -1773,7 +1696,7 @@ fn nlb_without_an_answer(runs: &[Run]) {
   for run in runs {
     assert_tls_after_an_unanswered_exchange(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
-    assert_set_up_with(run, VIP, None, None, private_route_alone(run));
+    assert_set_up_with(run, VIP, None, None, &[]);
   }
 }
 
@@ -1781,9 +1704,9 @@ fn nlb_on_tls(runs: &[Run]) {
   assert_no_gap(runs);
   assert_running(runs);
   for run in runs {
-    assert_no_control_request_but_getconfigs(run);
+    assert_one_getconfig_and_no_control_request(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
-    assert_set_up_with(run, VIP, None, None, private_route_alone(run));
+    assert_set_up_with(run, VIP, None, None, &[]);
   }
 }
 
@@ -1791,14 +1714,9 @@ fn nlb_on_tls_ipv6(runs: &[Run]) {
   assert_no_gap(runs);
   assert_running(runs);
   for run in runs {
-    assert_no_control_request_but_getconfigs(run);
+    assert_one_getconfig_and_no_control_request(run);
     assert_eq!(run.nlb_lines().len(), 1, "{}", run.summary());
-    let routes: &[&str] = if is_ours(run) {
-      &[]
-    } else {
-      &[PRIVATE_ROUTE, PRIVATE_ROUTE6]
-    };
-    assert_set_up_with(run, VIP, Some(VIP6), None, routes);
+    assert_set_up_with(run, VIP, Some(VIP6), None, &[]);
   }
 }
 
@@ -1810,7 +1728,7 @@ fn nlb_rekey(runs: &[Run]) {
     for config in 1..=3 {
       assert_control_requests(run, config, &[0.0], true);
     }
-    assert_set_up_with(run, VIP, None, CONTROL_DNS, private_route_alone(run));
+    assert_set_up_with(run, VIP, None, CONTROL_DNS, &[]);
   }
 }
 
@@ -1857,27 +1775,16 @@ fn nlb_110_line_without_elements(runs: &[Run]) {
   for run in runs {
     let lines = run.nlb_lines();
     assert!(lines[0] < secs(10.0), "{}", run.summary());
-    if is_ours(run) {
-      assert_set_up_with(run, VIP, None, None, private_route_alone(run));
-      assert!(run.records.control_requests.is_empty(), "{}", run.summary());
-      assert!(!logged(run, HS_KEY_NEEDED), "{}", run.summary());
-      assert_reconnects_at_once(run, 10.0);
-      assert_eq!(lines.len(), 2, "{}", run.summary());
-      continue;
-    }
-    assert_eq!(lines.len(), 1, "{}", run.summary());
-    assert_set_up_with(run, VIP, None, None, private_route_alone(run));
+    assert_set_up_with(run, VIP, None, None, &[]);
     assert!(run.records.control_requests.is_empty(), "{}", run.summary());
-    let tries = [10.0, 20.0, 40.0];
-    assert_times(run, &configs_from(run, 9.5), &tries, 0.5);
-    assert_times(run, &logged_at(run, HS_KEY_NEEDED), &tries, 0.5);
-    assert_times(run, &logged_at(run, "Reconnect failed"), &[40.0], 0.5);
-    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
-    assert_end(run, &exited(libc::EINVAL), 39.5, 42.0);
+    assert!(!logged(run, HS_KEY_NEEDED), "{}", run.summary());
+    assert_reconnects_at_once(run, 10.0);
+    assert_eq!(lines.len(), 2, "{}", run.summary());
   }
 }
 
-/// N4 of design §3.18: openconnect's address is the getconfig's `gw-address`.
+/// N4 of design §3.18: the client keeps the address of the getconfig, also with
+/// a `gw-address` in it.
 fn nlb_plain_start_tunnel(runs: &[Run]) {
   assert_no_gap(runs);
   assert_running(runs);
@@ -1885,60 +1792,33 @@ fn nlb_plain_start_tunnel(runs: &[Run]) {
     assert_tls_after_an_unanswered_exchange(run);
     assert!(run.nlb_lines().is_empty(), "{}", run.summary());
     assert_eq!(run.records.count(TUNNEL_GET), 1, "{}", run.summary());
-    let address = if is_ours(run) { "10.0.0.2" } else { "10.99.0.1" };
-    assert_set_up_with(run, address, None, None, &[]);
+    assert_set_up_with(run, "10.0.0.2", None, None, &[]);
   }
 }
 
 /// N3 of design §3.18.
 fn nlb_incomplete(runs: &[Run]) {
+  assert_running(runs);
+  assert_no_gap(runs);
   for run in runs {
     assert!(logged(run, HS_KEY_NEEDED), "{}", run.summary());
-    if is_ours(run) {
-      assert_running(slice::from_ref(run));
-      assert_no_gap(slice::from_ref(run));
-      assert_eq!(
-        requests(run, 0),
-        [GETCONFIG, HIP_CHECK, TUNNEL_GET],
-        "{}",
-        run.summary()
-      );
-      assert!(run.records.control_requests.is_empty(), "{}", run.summary());
-      assert_set_up_with(run, VIP, None, None, private_route_alone(run));
-      continue;
-    }
-    let all_requests = run.records.requests_per_connection();
-    assert_eq!(
-      all_requests,
-      [[GETCONFIG]],
-      "no HIP check, no logout: {}",
-      run.summary()
-    );
-    assert!(run.environment.is_none(), "a tun: {}", run.summary());
-    assert_eq!(run.measures.first_answer, None, "{}", run.summary());
-    assert_end(run, &exited(libc::EINVAL), 0.0, 1.0);
+    assert_eq!(requests(run, 0), SET_UP, "{}", run.summary());
+    assert!(run.records.control_requests.is_empty(), "{}", run.summary());
+    assert_set_up_with(run, VIP, None, None, &[]);
   }
 }
 
 /// N5 of design §3.18.
 fn nlb_first_address_repeated(runs: &[Run]) {
   for run in runs {
-    let (dns, from) = if run.scenario == "nlb_first_address_repeated" {
-      (None, 9.5)
+    let (dns, reconnect) = if run.scenario == "nlb_first_address_repeated" {
+      (None, 10.0)
     } else {
-      (CONTROL_DNS, 14.0)
+      (CONTROL_DNS, 14.5)
     };
-    assert_set_up_with(run, VIP, None, dns, private_route_alone(run));
-    if is_ours(run) {
-      assert!(!logged(run, "different Legacy IP"), "{}", run.summary());
-      assert_reconnects_at_once(run, from + 0.5);
-      continue;
-    }
-    let different = "Reconnect gave different Legacy IP address (10.0.0.2 != 10.107.0.108)";
-    assert!(logged(run, different), "{}", run.summary());
-    assert_eq!(configs_from(run, from).len(), 1, "one try: {}", run.summary());
-    assert_eq!(run.measures.gateway_load.logouts, 1, "{}", run.summary());
-    assert_end(run, &exited(libc::EPERM), from, from + 1.5);
+    assert_set_up_with(run, VIP, None, dns, &[]);
+    assert!(!logged(run, "different Legacy IP"), "{}", run.summary());
+    assert_reconnects_at_once(run, reconnect);
   }
 }
 
@@ -2091,10 +1971,11 @@ fn assert_set_up(run: &Run, host: &str) {
     ..VpnSessionInfo::default()
   };
   assert_eq!(run.session, Some(session), "{}", run.summary());
-  let given = compare::given(run.environment.as_ref().expect("the tun program did not run"));
+  let given = observed::given(run.environment.as_ref().expect("the tun program did not run"));
   let (mtu, process) = (mtu.to_string(), std::process::id().to_string());
   let expected = [
     ("CISCO_CSTP_OPTIONS", "netmask=255.255.255.255\nipaddr=10.0.0.2"),
+    ("GP_DNS_DOMAINS", ""),
     ("INTERNAL_IP4_ADDRESS", address),
     ("INTERNAL_IP4_MTU", &mtu),
     ("INTERNAL_IP4_NETADDR", address),
@@ -2123,7 +2004,8 @@ fn assert_works(run: &Run, host: &str, requests: &[&[RequestKind]]) {
     run.summary()
   );
   let counted = "in: 84.0 bytes a packet, the device's: true; out: 84.0 bytes a packet, the device's: true";
-  assert_eq!(compare::counted(run).as_deref(), Some(counted), "{}", run.summary());
+  let ours = Observed::of(run).counters.map(Counters::summary);
+  assert_eq!(ours.as_deref(), Some(counted), "{}", run.summary());
   let ended = run.end_after_run.as_ref().map(|(end, _)| *end);
   assert_eq!(ended, Some(ConnectEnd::Cancelled), "{}", run.summary());
 }
@@ -2564,20 +2446,17 @@ fn proxy_esp(runs: &[Run]) {
 
 macro_rules! rows {
   ($($name:ident: $time:literal,)*) => {
-    const RUN_BY_BOTH: &[&str] = &[$(stringify!($name)),*];
-    mod openconnect_alone {
-      $(#[test] #[ignore = $time] fn $name() { super::openconnect_row(stringify!($name), super::$name); })*
-    }
+    const RECORDED: &[&str] = &[$(stringify!($name)),*];
     mod engine {
       $(#[test] #[ignore = $time] fn $name() { super::engine_row(stringify!($name), super::$name); })*
     }
   };
 }
 
-/// The rows of what the engine alone has.
+/// The rows of which nothing is recorded.
 macro_rules! engine_rows {
   ($($name:ident: $time:literal,)*) => {
-    const RUN_BY_THE_ENGINE: &[&str] = &[$(stringify!($name)),*];
+    const NOT_RECORDED: &[&str] = &[$(stringify!($name)),*];
     mod engine_alone {
       $(#[test] #[ignore = $time] fn $name() { super::engine_only_row(stringify!($name), super::$name); })*
     }
@@ -2588,8 +2467,8 @@ macro_rules! engine_rows {
 #[test]
 fn every_row_is_run() {
   use gp_testgw::matrix::{ENGINE_ROWS, PROXY_ROWS, ROWS};
-  assert_eq!(RUN_BY_BOTH, ROWS);
-  assert_eq!(RUN_BY_THE_ENGINE, [ENGINE_ROWS, PROXY_ROWS].concat());
+  assert_eq!(RECORDED, ROWS);
+  assert_eq!(NOT_RECORDED, [ENGINE_ROWS, PROXY_ROWS].concat());
 }
 
 rows! {

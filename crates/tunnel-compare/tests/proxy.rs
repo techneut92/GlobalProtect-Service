@@ -4,7 +4,7 @@
 use std::{env, fs, path::Path, process::Command, time::Duration};
 
 use gp_testgw::{
-  Fault, Scenario, Setup,
+  Fault, Gateway, Scenario, Setup,
   proxy::{
     Credentials, PROXY_VARIABLES, ProxyKind, ProxySetup, connections_to_a_proxy_of_the_machine, is_proxy_variable,
   },
@@ -19,13 +19,15 @@ fn tools() -> Tools {
   )
 }
 
-/// A tunnel through a proxy up to its first answer, with a HIP report.
+/// A tunnel through a proxy up to its first answer, with a HIP report. A slow
+/// machine takes longer and fails nothing.
 fn short_run(tools: &Tools, prepare: impl FnOnce(&mut Spec, &mut TestHooks)) -> Run {
   let setup = Setup::tls_only().fault(Fault::HipReportNeeded);
   let mut scenario = Scenario::new("short", Duration::from_secs(60), setup);
   scenario.client.no_esp = true;
   scenario.proxy = Some(ProxySetup::new(ProxyKind::Http));
-  let run = run::run_to_the_first_answer(&scenario, tools, prepare);
+  let gateway = Gateway::start(scenario.gateway_for(7).strict());
+  let run = run::run_until_answered(gateway, &scenario, tools, prepare);
   assert!(run.measures.answers > 0, "{}", run.summary());
   run
 }

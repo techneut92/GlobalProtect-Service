@@ -1,7 +1,7 @@
 //! The client certificate of a request as the sign-in and the tunnel use it
 //! (design 3.6): the bytes for the TLS client of the prelogin and the logins,
-//! sealed in-memory files that openconnect opens through `/proc/self/fd`, and
-//! a PKCS#11 URI whose PIN travels apart until it is handed on in-process.
+//! sealed in-memory files that the tunnel reads, and a PKCS#11 URI whose PIN
+//! travels apart until it is handed on in-process.
 
 use std::fmt;
 use std::io;
@@ -70,9 +70,8 @@ impl ClientIdentity {
     })
   }
 
-  /// The certificate as openconnect and gpapi take it, in this process
-  /// only: the PKCS#11 URI with the PIN as `pin-value`, or the path of the
-  /// sealed file.
+  /// The certificate as gpapi takes it, in this process only: the PKCS#11 URI
+  /// with the PIN as `pin-value`, or the path of the sealed file.
   pub(crate) fn certificate_arg(&self) -> String {
     self.credential().arg()
   }
@@ -196,10 +195,10 @@ mod tests {
   use gp_protocol::SecretBytes;
 
   use super::*;
-  use crate::vpn_task::openconnect_fake::FakeLink;
+  use crate::vpn_task::fake_engine::FakeLink;
 
   #[test]
-  fn certificate_bytes_are_sealed_in_memory_for_openconnect() {
+  fn certificate_bytes_are_sealed_in_memory_for_the_tunnel() {
     let identity = ClientIdentity::new(&ClientCertificate::File {
       certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
       key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),

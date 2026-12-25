@@ -1,6 +1,6 @@
-//! The two engines behind the tunnel: the real native one against gp-testgw
-//! on loopback, with one end of a socketpair for its tun device, and the
-//! choice between them with fakes.
+//! The engine behind the tunnel: the real one against gp-testgw on loopback,
+//! with one end of a socketpair for its tun device, and with fakes what an
+//! attempt gets for its request and its `tunnel.conf`.
 
 use std::env;
 use std::fmt;
@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
@@ -16,26 +17,29 @@ use cryptoki::object::{Attribute, CertificateType, KeyType, ObjectClass};
 use cryptoki::session::UserType;
 use cryptoki::slot::Slot;
 use cryptoki::types::AuthPin;
-use gp_protocol::{ConnectAuthRequest, ConnectedInfo, DisconnectReason, VpnState};
+use gp_protocol::{ConnectAuthRequest, ConnectedInfo, DisconnectReason, ServiceState, VpnState, v5};
 use gp_testgw::certs::{HOST, pin};
 use gp_testgw::proxy::{Proxy, ProxyKind, ProxySetup};
 use gp_testgw::{Answer, CertKind, Certificates, Conns, Fault, Gateway, Nlb, Parts, RequestKind, Setup, nlb};
 use gpapi::testing::issue;
 use gpapi::utils::pkcs11::TokenError;
-use gpst::{ClientCert, ClientOs, HipWrapper, IpFamily, Network, Spec, TestHooks};
+use gpst::{ClientCert, HipWrapper, IpFamily, Network, Spec, TestHooks};
 use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{OtherError, SignatureAlgorithm, SignatureScheme};
-use tunnel_types::settings_file::{TO_USE_OPENCONNECT, TO_USE_OPENCONNECT_WITHOUT_PROXY};
-use tunnel_types::testing::ways;
+use tunnel_types::cannot_serve as cannot_serve_line;
 
-use super::openconnect_fake::*;
+use super::fake_engine::*;
 use super::tests::{Rig, rig_with, runtime, spec};
 use super::*;
+use crate::attempt::fake::Step;
 use crate::attempt::{Request, fake};
 use crate::client_identity::RefusedPin;
+use crate::compat_v5;
+use crate::dbus::INTERFACE_V6;
+use crate::dbus::tests::{PrivateBus, invoke, service_on};
 use crate::guard;
 use crate::proxy::fake::{chosen, options};
 
@@ -109,7 +113,7 @@ impl Native {
   }
 }
 
-impl Openconnect for Native {
+impl LinkBuilder for Native {
   fn build(&self, spec: &TunnelSpec) -> Result<Arc<dyn Link>, String> {
     *locked(&self.refused_pin) = spec.refused_pin.clone();
     self.builder.build(spec)
@@ -218,6 +222,15 @@ pub(crate) fn logged(key: &str) -> Vec<String> {
     .collect()
 }
 
+/// Runs the ignored test `name` in a process of its own, for the log that all
+/// tests of a process share.
+pub(crate) fn run_alone(name: &str) {
+  let mut alone = Command::new(env::current_exe().unwrap());
+  let output = alone.args(["--ignored", "--exact", name]).output().unwrap();
+  let output = String::from_utf8_lossy(&output.stdout);
+  assert!(output.contains("1 passed; 0 failed"), "{output}");
+}
+
 /// Keeps every line that is logged from now on.
 pub(crate) fn keep_log() {
   static KEPT: OnceLock<()> = OnceLock::new();
@@ -249,24 +262,6 @@ impl log::Log for Log {
   fn flush(&self) {}
 }
 
-fn choosing(engine: Engine) -> EngineSettings {
-  EngineSettings {
-    engine: Some(engine),
-    ..EngineSettings::default()
-  }
-}
-
-pub(crate) fn choose(host: &FakeHost, engine: Engine) {
-  *locked(&host.settings) = choosing(engine);
-}
-
-/// The attempt of a user whose file chooses the native engine.
-fn native_rig(native: Arc<dyn Openconnect>) -> Rig {
-  let rig = rig_with(native);
-  choose(&rig.host, Engine::Native);
-  rig
-}
-
 /// Ends as an attempt that the engine cannot serve.
 pub(crate) fn cannot_serve(link: &FakeLink) {
   cannot_serve_for(link, "no cipher suite in common");
@@ -274,9 +269,7 @@ pub(crate) fn cannot_serve(link: &FakeLink) {
 
 pub(crate) fn cannot_serve_for(link: &FakeLink, reason: &str) {
   *locked(&link.unsupported) = Some(reason.to_string());
-  *locked(&link.error_line) = Some(format!(
-    "The native tunnel engine cannot serve this gateway: {reason}. {TO_USE_OPENCONNECT}"
-  ));
+  *locked(&link.error_line) = Some(cannot_serve_line("this gateway", reason));
   link.act(Act::End(ConnectEnd::Exited(-libc::EOPNOTSUPP)));
 }
 
@@ -306,8 +299,8 @@ fn logouts(gateway: &Gateway) -> usize {
   gateway.records().count(RequestKind::Logout)
 }
 
-/// A spec for `gateway` that either engine connects with: the test CA is not
-/// in the system's store, so the pin of the sign-in lets it pass.
+/// A spec for `gateway` that the engine connects with: the test CA is not in
+/// the system's store, so the pin of the sign-in lets it pass.
 fn pinned(gateway: &Gateway) -> TunnelSpec {
   let mut spec = spec();
   spec.gateway = format!("127.0.0.1:{}", gateway.port());
@@ -317,14 +310,7 @@ fn pinned(gateway: &Gateway) -> TunnelSpec {
   spec
 }
 
-/// A real openconnect that hands its packets to a program, so that it needs
-/// no tun device.
-fn openconnect_link(spec: &TunnelSpec) -> Arc<dyn Link> {
-  let builder = vpn_builder(spec).script("exec sleep 600".to_string()).script_tun(true);
-  Arc::new(builder.build().unwrap())
-}
-
-/// The native engine for the same spec: the address and the pin decide.
+/// The native engine for `spec`: the address and the pin decide.
 fn native_link(gateway: &Gateway, spec: &TunnelSpec) -> Arc<dyn Link> {
   let server = spec.gateway.clone();
   let native = Native::to(gateway, move |spec, hooks| {
@@ -400,8 +386,10 @@ impl Drop for Attempted {
   }
 }
 
-/// What the service relies on (design 4.4), the same for both engines.
-fn link_contract(build: impl Fn(&Gateway) -> Arc<dyn Link>) {
+/// What the service relies on (design 4.4).
+#[test]
+fn link_contract_native() {
+  let build = |gateway: &Gateway| native_link(gateway, &pinned(gateway));
   let gateway = Gateway::start(Setup::tls_only());
   let link = build(&gateway);
   assert!(link.statistics().is_none(), "no attempt runs");
@@ -472,21 +460,11 @@ fn refused_session() -> Fault {
   }
 }
 
-#[test]
-fn link_contract_openconnect() {
-  link_contract(|gateway| openconnect_link(&pinned(gateway)));
-}
-
-#[test]
-fn link_contract_native() {
-  link_contract(|gateway| native_link(gateway, &pinned(gateway)));
-}
-
-/// What a spec says, written once for both engines.
+/// What a spec says, for the engine to be told.
 #[derive(Default)]
 struct Told {
   user_agent: Option<&'static str>,
-  os: Option<(&'static str, ClientOs)>,
+  os: ClientOs,
   os_version: Option<&'static str>,
   client_version: Option<&'static str>,
   host_id: Option<&'static str>,
@@ -509,9 +487,6 @@ struct Told {
   /// As the caller gives them, and as the script gets them.
   dns_domains: (&'static [&'static str], Option<&'static str>),
   rekey: RekeyPolicy,
-  /// These two have no meaning for the native engine.
-  local_hostname: Option<&'static str>,
-  no_xmlpost: bool,
 }
 
 impl Told {
@@ -520,7 +495,7 @@ impl Told {
     let on_token = |uri: &str| Credential::Pkcs11(uri.to_string());
     let mut spec = spec();
     spec.user_agent = own(self.user_agent);
-    spec.os = own(self.os.map(|(os, _)| os));
+    spec.os = self.os;
     spec.os_version = own(self.os_version);
     spec.client_version = own(self.client_version);
     spec.host_id = own(self.host_id);
@@ -540,44 +515,14 @@ impl Told {
     spec.gateway_ip_family = self.ip_family.map_or(0, |(family, _)| family);
     spec.dns_domains = self.dns_domains.0.iter().map(|domain| domain.to_string()).collect();
     spec.rekey = self.rekey;
-    spec.local_hostname = own(self.local_hostname);
-    spec.no_xmlpost = self.no_xmlpost;
     spec
   }
 
-  fn for_openconnect(&self) -> VpnBuilder {
-    let own = |text: Option<&str>| text.map(str::to_string);
-    Vpn::builder("gw.example.com", "authcookie=x&user=alice")
-      .user_agent(own(self.user_agent))
-      .os(own(self.os.map(|(os, _)| os)))
-      .os_version(own(self.os_version))
-      .client_version(own(self.client_version))
-      .host_id(own(self.host_id))
-      .peer_cert_pin(own(self.peer_cert_pin))
-      .ignore_tls_errors(self.ignore_tls_errors)
-      .certificate(own(self.token.map(|(cert, ..)| cert)))
-      .sslkey(own(self.token.map(|(_, key, _)| key)))
-      .key_password(own(self.token.map(|(.., pin)| pin)))
-      .script(own(self.script))
-      .hip(self.hip)
-      .csd_uid(4242)
-      .csd_wrapper(own(self.wrapper))
-      .reconnect_timeout(self.reconnect_timeout.unwrap_or(300))
-      .mtu(self.mtu)
-      .dpd_interval(self.dpd)
-      .disable_ipv6(self.disable_ipv6)
-      .no_dtls(self.no_dtls)
-      .gateway_ip_family(self.ip_family.map_or(0, |(family, _)| family))
-      .dns_domains(own(self.dns_domains.1))
-      .local_hostname(own(self.local_hostname))
-      .no_xmlpost(self.no_xmlpost)
-  }
-
-  /// The programs as the openconnect crate finds them, or its error.
+  /// The programs as gpst finds them, or its error.
   fn programs(&self) -> Result<(&'static str, Option<&'static str>), &'static str> {
-    let script = self.script.or_else(openconnect::find_vpnc_script);
+    let script = self.script.or_else(gpst::find_vpnc_script);
     let given = self.wrapper.filter(|wrapper| !wrapper.is_empty());
-    let wrapper = given.or_else(openconnect::find_csd_wrapper);
+    let wrapper = given.or_else(gpst::find_csd_wrapper);
     match (script, self.hip.then_some(wrapper)) {
       (None, _) => Err("Failed to find vpnc-script"),
       (_, Some(None)) => Err("Failed to find csd wrapper"),
@@ -585,11 +530,11 @@ impl Told {
     }
   }
 
-  fn check_native(&self, mapped: Spec, (script, wrapper): (&str, Option<&str>)) {
+  fn check(&self, mapped: Spec, (script, wrapper): (&str, Option<&str>)) {
     assert_eq!(mapped.server, "gw.example.com");
     assert_eq!(mapped.cookie, "authcookie=x&user=alice");
     assert_eq!(mapped.user_agent, self.user_agent.unwrap_or_default());
-    assert_eq!(mapped.client_os, self.os.map_or(ClientOs::Linux, |(_, os)| os));
+    assert_eq!(mapped.client_os.name(), self.os.as_str());
     assert_eq!(mapped.os_version.as_deref(), self.os_version);
     assert_eq!(mapped.client_version.as_deref(), self.client_version);
     assert_eq!(mapped.host_id.as_deref(), self.host_id);
@@ -607,7 +552,7 @@ impl Told {
     assert_eq!(token, self.token);
     let hip = mapped.hip.as_ref().map(|hip| (hip.program.as_path(), hip.uid));
     assert_eq!(hip, wrapper.map(|wrapper| (Path::new(wrapper), 4242)));
-    assert_eq!(mapped.hip_interval, Duration::ZERO, "the hour of openconnect");
+    assert_eq!(mapped.hip_interval, Duration::ZERO, "the default of the engine");
     let timeout = self.reconnect_timeout.unwrap_or(300);
     assert_eq!(mapped.reconnect_timeout, Duration::from_secs(timeout.into()));
     assert_eq!((mapped.mtu, mapped.dpd), (self.mtu, self.dpd));
@@ -630,9 +575,8 @@ impl Told {
   }
 }
 
-/// Everything an engine is told, the same for both.
 #[test]
-fn the_spec_reaches_the_chosen_engine() {
+fn the_spec_reaches_the_engine() {
   let sh = Some("/bin/sh");
   let native = Native::to(&Gateway::start(Setup::tls_only()), |_, _| ());
   for (name, told) in [
@@ -647,7 +591,7 @@ fn the_spec_reaches_the_chosen_engine() {
       "full",
       Told {
         user_agent: Some("PAN GlobalProtect"),
-        os: Some(("win", ClientOs::Windows)),
+        os: ClientOs::Windows,
         os_version: Some("Microsoft Windows 10 Pro, 64-bit"),
         client_version: Some("6.3.3-650"),
         host_id: Some("host-1"),
@@ -668,27 +612,19 @@ fn the_spec_reaches_the_chosen_engine() {
           Some("corp.example.com,lab.example.com"),
         ),
         rekey: RekeyPolicy::Interval(Duration::from_secs(600)),
-        local_hostname: Some("laptop"),
-        no_xmlpost: true,
       },
     ),
     (
       "any certificate, over IPv4",
       Told {
-        os: Some(("mac-intel", ClientOs::Mac)),
+        os: ClientOs::Mac,
         ignore_tls_errors: true,
         script: sh,
         ip_family: Some((4, IpFamily::V4)),
         ..Told::default()
       },
     ),
-    (
-      "the system's script",
-      Told {
-        os: Some(("linux", ClientOs::Linux)),
-        ..Told::default()
-      },
-    ),
+    ("the system's script", Told::default()),
     (
       "the system's wrapper",
       Told {
@@ -723,24 +659,47 @@ fn the_spec_reaches_the_chosen_engine() {
     ),
   ] {
     let mut spec = told.spec();
-    assert!(vpn_builder(&spec) == told.for_openconnect(), "{name}");
     match (native::gpst_spec(&spec), told.programs()) {
-      (Ok(mapped), Ok(programs)) => told.check_native(mapped, programs),
+      (Ok(mapped), Ok(programs)) => told.check(mapped, programs),
       (mapped, programs) => assert_eq!(mapped.err().as_deref(), programs.err(), "{name}"),
     }
-    // Both take the whole of it, bounds and all, or say the same.
+    // It takes the whole of it, bounds and all, or says the same.
     spec.vetted.uid = uzers::get_current_uid();
-    let refused = [Library.build(&spec), native.build(&spec)].map(Result::err);
-    assert_eq!(refused[0].as_deref(), told.programs().err(), "{name}");
-    assert_eq!(refused[0], refused[1], "{name}");
+    let refused = native.build(&spec).err();
+    assert_eq!(refused.as_deref(), told.programs().err(), "{name}");
   }
 }
 
-/// The last guard against a connection past it: `launch` refuses it before.
+/// What the gateway reads of the client's system, for each one that a request
+/// can name: `clientos`, and `os-version` when the request has none.
 #[test]
-fn a_proxy_reaches_the_native_engine_and_is_an_error_for_openconnect() {
+fn the_gateway_gets_the_client_os_in_the_same_words() {
+  for (os, words) in [
+    (None, "&clientos=Linux&os-version=linux&"),
+    (Some(v5::ClientOs::Linux), "&clientos=Linux&os-version=linux&"),
+    (Some(v5::ClientOs::Windows), "&clientos=Windows&os-version=win&"),
+    (Some(v5::ClientOs::Mac), "&clientos=Mac&os-version=mac-intel&"),
+  ] {
+    let gateway = Gateway::start(Setup::tls_only().fault(refused_session()));
+    let pinned = pinned(&gateway);
+    let address = v5::Gateway::new("gw".into(), pinned.gateway);
+    let info = v5::ConnectInfo::new("vpn.example.com".into(), address, Vec::new());
+    let request = v5::ConnectRequest::new(info, COOKIE.into()).with_os(os);
+    let mut spec = compat_v5::tunnel_spec(&request, pinned.vetted);
+    spec.peer_cert_pin = pinned.peer_cert_pin;
+    let end = Attempted::start(native_link(&gateway, &spec)).ended();
+    assert_eq!(end, ConnectEnd::Exited(-libc::EPERM));
+    let records = gateway.records();
+    let mut requests = records.connections.iter().flat_map(|connection| &connection.requests);
+    let getconfig = requests.find(|request| request.kind == RequestKind::Getconfig).unwrap();
+    let body = String::from_utf8_lossy(&getconfig.http.body);
+    assert!(body.contains(words), "{words}: {body}");
+  }
+}
+
+#[test]
+fn a_proxy_reaches_the_engine_with_its_login() {
   let login = options("socks5://proxy.example.com:1080", Some("alice"), Some("hunter2"));
-  let without = spec();
   let through = TunnelSpec {
     proxy: Some(chosen(&login)),
     ..spec()
@@ -750,17 +709,11 @@ fn a_proxy_reaches_the_native_engine_and_is_an_error_for_openconnect() {
   assert_eq!(proxy.to_string(), "socks5://proxy.example.com:1080");
   let given = proxy.login().map(|login| (login.username(), login.password()));
   assert_eq!(given, Some(("alice", "hunter2")));
-  assert_eq!(mapped.advice, TO_USE_OPENCONNECT_WITHOUT_PROXY);
-  let refused = Library.build(&through).err();
-  assert_eq!(refused.as_deref(), Some("openconnect cannot use a proxy"));
-
-  let mapped = native::gpst_spec(&without).unwrap();
-  assert_eq!((mapped.proxy, mapped.advice), (None, TO_USE_OPENCONNECT));
-  assert!(Library.build(&without).is_ok());
+  assert_eq!(native::gpst_spec(&spec()).unwrap().proxy, None);
 }
 
 #[test]
-fn a_spec_that_no_engine_can_take_is_refused() {
+fn a_spec_that_the_engine_cannot_take_is_refused() {
   let family = TunnelSpec {
     gateway_ip_family: 5,
     ..spec()
@@ -771,15 +724,9 @@ fn a_spec_that_no_engine_can_take_is_refused() {
   };
   let native = Native::to(&Gateway::start(Setup::tls_only()), |_, _| ());
   for (spec, said) in [(family, "IP family is 5"), (agent, "user agent")] {
-    for refused in [Library.build(&spec), native.build(&spec)].map(Result::err) {
-      assert!(refused.as_ref().is_some_and(|text| text.contains(said)), "{refused:?}");
-    }
+    let refused = native.build(&spec).err();
+    assert!(refused.as_ref().is_some_and(|text| text.contains(said)), "{refused:?}");
   }
-  let os = TunnelSpec {
-    os: Some("beos".into()),
-    ..spec()
-  };
-  assert!(native::gpst_spec(&os).is_err());
 }
 
 /// The PIN of a URI goes first, else the key password.
@@ -858,164 +805,100 @@ fn asking(engine: Option<TunnelEngine>, rekey: Option<TunnelRekey>) -> TunnelOpt
   }
 }
 
-/// The engine that an attempt with `settings` starts, and its rekey policy.
-fn started(settings: EngineSettings) -> (Engine, RekeyPolicy) {
+/// The rekey policy of an attempt with `settings`.
+fn started(settings: EngineSettings) -> RekeyPolicy {
   started_with(settings, &asking(None, None))
 }
 
-fn started_with(settings: EngineSettings, options: &TunnelOptions) -> (Engine, RekeyPolicy) {
-  let (openconnect, native) = (Arc::<FakeOpenconnect>::default(), Arc::<FakeOpenconnect>::default());
-  let engines = Engines {
-    openconnect: Arc::clone(&openconnect) as _,
-    native: Arc::clone(&native) as _,
-  };
+fn started_with(settings: EngineSettings, options: &TunnelOptions) -> RekeyPolicy {
+  let engine = Arc::<FakeEngine>::default();
   let host = Arc::new(FakeHost::new());
   *locked(&host.settings) = settings;
-  let tunnel = VpnTunnel::with(Arc::new(engines), host);
+  let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, host);
   let spec = spec().with_options(options);
   let run = tunnel.launch(1, spec, mpsc::unbounded_channel().0).unwrap();
-  if let Some(link) = &run.slot().link {
-    link.disconnect();
-  }
-  let chosen = [(Engine::Openconnect, openconnect), (Engine::Native, native)]
-    .into_iter()
-    .filter(|(_, built)| built.built() == 1);
-  let [(engine, built)] = chosen.collect::<Vec<_>>().try_into().ok().unwrap();
-  assert_eq!(built.spec(0).engine, engine);
-  (engine, built.spec(0).rekey)
+  run.request_stop();
+  assert_eq!(engine.built(), 1);
+  engine.spec(0).rekey
 }
 
 #[test]
-fn the_engine_follows_the_file() {
-  let every_hour = RekeyPolicy::Interval(Duration::from_secs(3600));
-  let default = (Engine::default(), RekeyPolicy::default());
+fn the_rekey_policy_follows_the_file() {
+  let default = RekeyPolicy::default();
   for (text, expected) in [
     (None, default),
     (Some(""), default),
-    (Some("# engine = openconnect\n"), default),
-    (Some("engine = native\n"), (Engine::Native, RekeyPolicy::default())),
-    (
-      Some("engine = openconnect\n"),
-      (Engine::Openconnect, RekeyPolicy::default()),
-    ),
-    (Some("engine = openconect\n"), default),
-    (Some("motor = openconnect\n"), default),
-    (
-      Some("engine = openconnect\ngateways = gw.example.com other.example.com\n"),
-      (Engine::Openconnect, RekeyPolicy::default()),
-    ),
-    (
-      Some("engine = native\ngateways = GW.Example.COM\nrekey = 3600\n"),
-      (Engine::Native, every_hour),
-    ),
-    (Some("engine = openconnect\ngateways = other.example.com\n"), default),
-    (Some("engine = openconnect\ngateways =\n"), default),
-    (
-      Some("engine = native\nrekey = soon\n"),
-      (Engine::Native, RekeyPolicy::default()),
-    ),
-    (
-      Some("engine = native\nrekey = off\nunknown = 1\n"),
-      (Engine::Native, RekeyPolicy::Off),
-    ),
-    (
-      Some("engine = native\nnative = off\n"),
-      (Engine::Openconnect, RekeyPolicy::default()),
-    ),
+    (Some("# rekey = off\n"), default),
+    (Some("rekey = 3600\n"), RekeyPolicy::Interval(Duration::from_secs(3600))),
+    (Some("rekey = soon\n"), default),
+    (Some("rekey = off\nunknown = 1\n"), RekeyPolicy::Off),
+    // Lines of the time with two engines.
+    (Some("engine = openconnect\nrekey = off\n"), RekeyPolicy::Off),
+    (Some("engine = native\ngateways =\nrekey = off\n"), RekeyPolicy::Off),
+    (Some("rekey = off\nnative = off\n"), RekeyPolicy::Off),
   ] {
     assert_eq!(started(settings_in(text, 0o644, false)), expected, "{text:?}");
   }
 }
 
 #[test]
-fn the_request_goes_before_the_file_but_not_before_the_kill_switch() {
-  let native = Some("engine = native\nrekey = lifetime\n");
-  let elsewhere = Some("engine = openconnect\ngateways = other.example.com\nrekey = lifetime\n");
-  let off = Some("engine = native\nrekey = lifetime\nnative = off\n");
-  let (openconnect_engine, native_engine) = (Some(TunnelEngine::Openconnect), Some(TunnelEngine::Native));
+fn the_request_goes_before_the_file() {
+  let lifetime = Some("rekey = lifetime\n");
   let seconds = |seconds| Some(TunnelRekey::Seconds(seconds));
   let every = |seconds| RekeyPolicy::Interval(Duration::from_secs(seconds));
-  for (text, engine, rekey, expected) in [
-    (None, None, None, (Engine::Native, RekeyPolicy::default())),
-    (
-      None,
-      openconnect_engine,
-      None,
-      (Engine::Openconnect, RekeyPolicy::default()),
-    ),
-    (None, native_engine, None, (Engine::Native, RekeyPolicy::default())),
-    (
-      None,
-      native_engine,
-      Some(TunnelRekey::Off),
-      (Engine::Native, RekeyPolicy::Off),
-    ),
-    (native, None, None, (Engine::Native, RekeyPolicy::Lifetime)),
-    (native, native_engine, None, (Engine::Native, RekeyPolicy::Lifetime)),
-    (native, None, seconds(3600), (Engine::Native, every(3600))),
-    (
-      native,
-      None,
-      Some(TunnelRekey::Gateway),
-      (Engine::Native, RekeyPolicy::Gateway),
-    ),
-    (
-      native,
-      openconnect_engine,
-      None,
-      (Engine::Openconnect, RekeyPolicy::Lifetime),
-    ),
-    (elsewhere, None, None, (Engine::Native, RekeyPolicy::Lifetime)),
-    (
-      elsewhere,
-      openconnect_engine,
-      Some(TunnelRekey::Lifetime),
-      (Engine::Openconnect, RekeyPolicy::Lifetime),
-    ),
-    (
-      off,
-      native_engine,
-      Some(TunnelRekey::Off),
-      (Engine::Openconnect, RekeyPolicy::Off),
-    ),
+  for (text, rekey, expected) in [
+    (None, None, RekeyPolicy::default()),
+    (None, Some(TunnelRekey::Off), RekeyPolicy::Off),
+    (lifetime, None, RekeyPolicy::Lifetime),
+    (lifetime, seconds(3600), every(3600)),
+    (lifetime, Some(TunnelRekey::Gateway), RekeyPolicy::Gateway),
     // The bounds of the file, and what is outside them does not go on to it.
-    (native, None, seconds(60), (Engine::Native, every(60))),
-    (native, None, seconds(86_400), (Engine::Native, every(86_400))),
-    (native, None, seconds(0), (Engine::Native, RekeyPolicy::Gateway)),
-    (native, None, seconds(59), (Engine::Native, RekeyPolicy::Gateway)),
-    (native, None, seconds(86_401), (Engine::Native, RekeyPolicy::Gateway)),
-    (native, None, seconds(u32::MAX), (Engine::Native, RekeyPolicy::Gateway)),
+    (lifetime, seconds(60), every(60)),
+    (lifetime, seconds(86_400), every(86_400)),
+    (lifetime, seconds(0), RekeyPolicy::Gateway),
+    (lifetime, seconds(59), RekeyPolicy::Gateway),
+    (lifetime, seconds(86_401), RekeyPolicy::Gateway),
+    (lifetime, seconds(u32::MAX), RekeyPolicy::Gateway),
   ] {
-    let started = started_with(settings_in(text, 0o644, false), &asking(engine, rekey));
-    assert_eq!(started, expected, "{text:?} {engine:?} {rekey:?}");
+    for engine in [None, Some(TunnelEngine::Openconnect), Some(TunnelEngine::Native)] {
+      let started = started_with(settings_in(text, 0o644, false), &asking(engine, rekey));
+      assert_eq!(started, expected, "{text:?} {engine:?} {rekey:?}");
+    }
   }
 }
 
-/// Such a client cannot ask for an engine, so it runs on the default like any
-/// other.
+/// Such a client cannot ask for a rekey policy either.
 #[test]
-fn a_request_of_a_1_7_client_leaves_the_engine_to_the_file() {
+fn a_request_of_a_1_7_client_leaves_the_rekey_policy_to_the_file() {
   let written = include_str!("../../testdata/v6_1_7_0.snapshot");
   let mut sections = written.split("\n## ");
   let request = sections.find_map(|section| section.strip_prefix("ConnectAuthRequest\n"));
   let request: ConnectAuthRequest = serde_json::from_str(request.unwrap()).unwrap();
   for (text, expected) in [
-    (None, (Engine::default(), RekeyPolicy::default())),
-    (
-      Some("engine = openconnect\n"),
-      (Engine::Openconnect, RekeyPolicy::default()),
-    ),
-    (
-      Some("engine = native\nrekey = lifetime\n"),
-      (Engine::Native, RekeyPolicy::Lifetime),
-    ),
-    (
-      Some("engine = native\nnative = off\n"),
-      (Engine::Openconnect, RekeyPolicy::default()),
-    ),
+    (None, RekeyPolicy::default()),
+    (Some("rekey = lifetime\n"), RekeyPolicy::Lifetime),
   ] {
     let started = started_with(settings_in(text, 0o644, false), &request.tunnel);
     assert_eq!(started, expected, "{text:?}");
+  }
+}
+
+/// The number of the line tells the warnings of this test from others.
+#[test]
+fn an_old_choice_in_the_file_is_warned_about_and_changes_nothing() {
+  keep_log();
+  for (number, (key, value)) in (3710..).zip([
+    ("engine", "openconnect"),
+    ("engine", "native"),
+    ("gateways", "gw.example.com"),
+    ("native", "off"),
+  ]) {
+    let text = format!("{}{key} = {value}\n", "\n".repeat(number - 1));
+    assert_eq!(started(settings_in(Some(&text), 0o644, false)), RekeyPolicy::default());
+    let line = format!("/etc/gpservice/tunnel.conf, line {number}: ");
+    let warning =
+      format!("WARN {line}{key} does nothing any more, as every tunnel runs on the native engine; remove the line");
+    assert_eq!(logged(&line), [warning]);
   }
 }
 
@@ -1038,116 +921,90 @@ fn a_rekey_interval_out_of_range_is_warned_about() {
 }
 
 #[test]
-fn the_default_engine_is_the_one_released() {
-  assert_eq!(started(EngineSettings::default()).0, Engine::Native);
-}
-
-#[test]
 fn a_tunnel_conf_not_owned_by_root_or_writable_by_others_is_ignored() {
-  for text in ["engine = openconnect\n", "native = off\n"] {
-    assert_eq!(
-      started(settings_in(Some(text), 0o644, false)).0,
-      Engine::Openconnect,
-      "{text}"
-    );
-    for (mode, owner_differs) in [(0o664, false), (0o646, false), (0o644, true)] {
-      let settings = settings_in(Some(text), mode, owner_differs);
-      assert_eq!(settings, EngineSettings::default(), "{text}");
-      assert_eq!(started(settings).0, Engine::default(), "{text}");
-    }
+  let text = Some("rekey = lifetime\nnative = off\n");
+  assert_eq!(started(settings_in(text, 0o644, false)), RekeyPolicy::Lifetime);
+  for (mode, owner_differs) in [(0o664, false), (0o646, false), (0o644, true)] {
+    let settings = settings_in(text, mode, owner_differs);
+    assert_eq!(settings, EngineSettings::default());
+    assert_eq!(started(settings), RekeyPolicy::default());
   }
 }
 
 #[test]
-fn the_log_names_the_engine_and_where_it_comes_from() {
+fn the_log_names_the_engine_and_where_its_rekey_policy_comes_from() {
   keep_log();
-  let native = Some(TunnelEngine::Native);
-  for (attempt, text, options, expected) in [
-    (
-      990_001,
-      None,
-      asking(None, None),
-      "native (from the default), rekey on-loss (from the default)",
-    ),
-    (
-      990_002,
-      Some("engine = native\nrekey = lifetime\n"),
-      asking(None, None),
-      "native (from tunnel.conf), rekey lifetime (from tunnel.conf)",
-    ),
+  let lifetime = Some("rekey = lifetime\n");
+  for (attempt, text, rekey, expected) in [
+    (990_001, None, None, "on-loss (from the default)"),
+    (990_002, lifetime, None, "lifetime (from tunnel.conf)"),
     (
       990_003,
-      Some("rekey = lifetime\n"),
-      asking(native, None),
-      "native (from the request), rekey lifetime (from tunnel.conf)",
-    ),
-    (
-      990_004,
-      Some("engine = native\n"),
-      asking(None, Some(TunnelRekey::Seconds(3600))),
-      "native (from tunnel.conf), rekey 3600 (from the request)",
-    ),
-    (
-      990_005,
-      Some("native = off\n"),
-      asking(native, Some(TunnelRekey::Off)),
-      "openconnect (from native = off in tunnel.conf)",
-    ),
-    (
-      990_006,
-      Some("engine = native\n"),
-      asking(Some(TunnelEngine::Openconnect), None),
-      "openconnect (from the request)",
+      lifetime,
+      Some(TunnelRekey::Seconds(3600)),
+      "3600 (from the request)",
     ),
   ] {
-    let engine = Arc::new(FakeOpenconnect::default());
+    let engine = Arc::new(FakeEngine::default());
     let host = FakeHost::new();
     *locked(&host.settings) = settings_in(text, 0o644, false);
     let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
-    let spec = spec().with_options(&options);
+    let spec = spec().with_options(&asking(None, rekey));
     let run = tunnel.launch(attempt, spec, mpsc::unbounded_channel().0).unwrap();
-    if let Some(link) = &run.slot().link {
-      link.disconnect();
-    }
-    let name = expected.split_once(' ').unwrap().0;
+    run.request_stop();
     assert_eq!(
       logged(&format!("Attempt {attempt}: t"))[..2],
       [
-        format!("INFO Attempt {attempt}: tunnel engine {expected}"),
-        format!("INFO Attempt {attempt}: the {name} tunnel started for gw.example.com"),
+        format!("INFO Attempt {attempt}: tunnel engine native, rekey {expected}"),
+        format!("INFO Attempt {attempt}: the native tunnel started for gw.example.com"),
       ]
     );
   }
 }
 
 #[test]
-fn a_reconnect_keeps_the_engine_of_its_attempt() {
+fn a_reconnect_keeps_the_rekey_policy_of_its_attempt() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
-    let rig = native_rig(Arc::clone(&native) as _);
+    let native = Arc::new(FakeEngine::default());
+    let rig = rig_with(Arc::clone(&native));
+    let in_file = |text| *locked(&rig.host.settings) = settings_in(Some(text), 0o644, false);
+    in_file("rekey = lifetime\n");
     rig.begin(fake::input(false));
     let first = native.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
-    choose(&rig.host, Engine::Openconnect);
+    in_file("rekey = off\n");
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = native.link(1).await;
-    second.act(Act::Up(session_from_openconnect("tun0")));
+    second.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
-    assert_eq!(rig.openconnect.built(), 0);
     rig.end().await;
 
     // The next attempt asks the file again.
     rig.begin(fake::input(false));
-    let _ = rig.openconnect.link(0).await;
-    assert_eq!(native.built(), 2);
+    let _ = native.link(2).await;
+    let policies = [0, 1, 2].map(|at| native.spec(at).rekey);
+    assert_eq!(
+      policies,
+      [RekeyPolicy::Lifetime, RekeyPolicy::Lifetime, RekeyPolicy::Off]
+    );
     rig.end().await;
   });
 }
 
+/// A sign-in whose request asks for `engine`.
+fn input_asking(engine: Option<TunnelEngine>) -> AttemptInput {
+  let mut input = fake::input(false);
+  let Request::SignIn(request) = &mut input.request else {
+    unreachable!();
+  };
+  request.tunnel.engine = engine;
+  input
+}
+
 /// The name of every state of attempt 1 that has an engine, with that engine
 /// and the one it advises.
-fn engines_shown(rig: &Rig) -> Vec<(String, [Option<TunnelEngine>; 2])> {
+fn engines_shown<E>(rig: &Rig<E>) -> Vec<(String, [Option<TunnelEngine>; 2])> {
   let states = rig.machine.history().into_iter();
   states
     .filter(|state| state.attempt == 1)
@@ -1163,29 +1020,54 @@ fn engines_shown(rig: &Rig) -> Vec<(String, [Option<TunnelEngine>; 2])> {
     .collect()
 }
 
+/// Whoever ran on openconnect is told that it is gone, and nobody else.
 #[test]
-fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
+fn an_attempt_that_asks_for_openconnect_is_known_as_one() {
+  let (native, openconnect) = (Some(TunnelEngine::Native), Some(TunnelEngine::Openconnect));
+  for (text, engine, asks) in [
+    ("", None, false),
+    ("", native, false),
+    ("", openconnect, true),
+    ("engine = native", None, false),
+    ("engine = native", openconnect, true),
+    ("engine = openconnect", None, true),
+    ("engine = openconnect", native, false),
+    ("engine = openconnect", openconnect, true),
+    ("native = off", None, true),
+    ("native = off", native, true),
+    ("native = off", openconnect, true),
+  ] {
+    let settings = settings_in(Some(text), 0o644, false);
+    assert_eq!(asks_for_openconnect(engine, &settings), asks, "{text:?} {engine:?}");
+  }
+}
+
+/// The native engine as the advice makes GP Client 2.1.0 show its notice that
+/// openconnect goes away.
+#[test]
+fn every_state_of_a_connection_says_whether_it_asked_for_openconnect() {
+  let (openconnect, native_engine) = (Some(TunnelEngine::Openconnect), Some(TunnelEngine::Native));
   runtime().block_on(async {
-    for way in ways("gw1.example.com") {
-      let native = Arc::new(FakeOpenconnect::default());
-      let rig = rig_with(Arc::clone(&native) as _);
-      *locked(&rig.host.settings) = settings_in(way.file.as_deref(), 0o644, false);
-      let mut input = fake::input(false);
-      let Request::SignIn(sign_in) = &mut input.request else {
-        unreachable!();
-      };
-      sign_in.tunnel.engine = way.asked.map(tunnel_engine);
-      rig.begin(input);
-      let engine = match way.engine {
-        Engine::Openconnect => &rig.openconnect,
-        Engine::Native => &native,
-      };
-      let first = engine.link(0).await;
-      first.act(Act::Up(session_from_openconnect("tun0")));
+    for (text, asked, advised) in [
+      ("", None, None),
+      ("", native_engine, None),
+      ("", openconnect, native_engine),
+      ("engine = openconnect\n", None, native_engine),
+      ("engine = openconnect\n", native_engine, None),
+      ("gateways = gw1.example.com\n", None, None),
+      ("native = off\n", native_engine, native_engine),
+    ] {
+      let native = Arc::new(FakeEngine::default());
+      let rig = rig_with(Arc::clone(&native));
+      *locked(&rig.host.settings) = settings_in(Some(text), 0o644, false);
+      rig.begin(input_asking(asked));
+      let first = native.link(0).await;
+      first.act(Act::Up(session_from_engine("tun0")));
       rig.reaches("connected").await;
       // An in-place reconnect, another transport, then a rebuild, all with
-      // another engine in the file.
-      choose(&rig.host, Engine::Native);
+      // another file.
+      let other = if advised.is_some() { "" } else { "native = off\n" };
+      *locked(&rig.host.settings) = settings_in(Some(other), 0o644, false);
       rig.resumer.resume().await;
       rig.reaches("reconnecting").await;
       first.act(Act::Reconnected);
@@ -1195,21 +1077,17 @@ fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
         rig.info().transport == TunnelTransport::Esp
       })
       .await;
-      choose(&rig.host, Engine::Openconnect);
       first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
-      let second = engine.link(1).await;
+      let second = native.link(1).await;
       rig.reaches("reconnecting").await;
-      second.act(Act::Up(session_from_openconnect("tun0")));
+      second.act(Act::Up(session_from_engine("tun0")));
       rig.reaches("connected").await;
       rig.end().await;
 
       let shown = engines_shown(&rig);
-      let expected = [Some(way.engine), way.advised].map(|engine| engine.map(tunnel_engine));
       assert!(
-        shown.iter().all(|(_, engines)| *engines == expected),
-        "{:?} {:?}: {shown:?}",
-        way.file,
-        way.asked
+        shown.iter().all(|(_, engines)| *engines == [native_engine, advised]),
+        "{text:?} {asked:?}: {shown:?}"
       );
       let kinds: Vec<&str> = shown.iter().map(|(kind, _)| kind.as_str()).collect();
       assert_eq!(
@@ -1228,60 +1106,47 @@ fn every_state_of_a_connection_names_its_engine_and_the_one_to_change_to() {
 }
 
 #[test]
-fn an_attempt_on_openconnect_gets_its_advice_in_the_log() {
-  keep_log();
-  for (attempt, way) in (990_100..).zip(ways("gw.example.com")) {
-    let engine = Arc::new(FakeOpenconnect::default());
-    let host = FakeHost::new();
-    *locked(&host.settings) = settings_in(way.file.as_deref(), 0o644, false);
-    let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
-    let spec = spec().with_options(&asking(way.asked.map(tunnel_engine), None));
-    let run = tunnel.launch(attempt, spec, mpsc::unbounded_channel().0).unwrap();
-    let lines = logged(&format!("Attempt {attempt}: "));
-    run.request_stop();
-    assert_eq!(engine.spec(0).engine, way.engine, "{:?} {:?}", way.file, way.asked);
-    let warnings: Vec<_> = lines.iter().filter_map(|line| line.strip_prefix("WARN ")).collect();
-    let expected: Vec<_> = way
-      .in_gpservice
-      .iter()
-      .map(|line| format!("Attempt {attempt}: {line}"))
-      .collect();
-    assert_eq!(warnings, expected, "{:?} {:?}", way.file, way.asked);
-  }
+fn a_request_for_openconnect_over_d_bus_gets_the_native_engine() {
+  run_alone("vpn_task::engine_tests::a_request_for_openconnect_over_d_bus");
 }
 
-/// The sign-in refuses it before; here the file changed since.
 #[test]
-fn a_tunnel_through_a_proxy_starts_on_the_native_engine_alone() {
+#[ignore = "started by a_request_for_openconnect_over_d_bus_gets_the_native_engine"]
+fn a_request_for_openconnect_over_d_bus() {
   keep_log();
-  let proxy = options("http://proxy.example.com:3128", Some("alice"), Some("hunter2"));
-  for (attempt, way) in (990_300..).zip(ways("gw.example.com")) {
-    let engine = Arc::new(FakeOpenconnect::default());
-    let host = FakeHost::new();
-    *locked(&host.settings) = settings_in(way.file.as_deref(), 0o644, false);
-    let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(host));
-    let mut spec = spec().with_options(&asking(way.asked.map(tunnel_engine), None));
-    spec.proxy = Some(chosen(&proxy));
-    let run = tunnel.launch(attempt, spec, mpsc::unbounded_channel().0);
-    let lines = logged(&format!("Attempt {attempt}: "));
-    match way.proxy_refused {
-      Some([refusal, _]) => {
-        let failure = run.err().unwrap();
-        assert_eq!(
-          (failure.kind, failure.detail.as_str()),
-          (FailureKind::TunnelFailed, refusal.as_str())
-        );
-        assert_eq!(engine.built(), 0, "{:?} {:?}", way.file, way.asked);
-        assert!(lines[0].starts_with(&format!("INFO Attempt {attempt}: tunnel engine openconnect")));
-        assert_eq!(lines[1..], [format!("WARN Attempt {attempt}: {refusal}")]);
-      }
-      None => {
-        run.unwrap().request_stop();
-        let spec = engine.spec(0);
-        assert_eq!((way.engine, spec.engine), (Engine::Native, Engine::Native));
-        assert!(spec.proxy.is_some());
-      }
-    }
+  for (attempts, url) in [(1, None), (2, Some("socks5://proxy.example.com:1080"))] {
+    runtime().block_on(async {
+      let bus = PrivateBus::start();
+      let native = Arc::new(FakeEngine::default());
+      let rig = rig_with(Arc::clone(&native));
+      let _core = service_on(&bus, &rig.machine).await;
+      let app = bus.connect().await;
+      let mut request = fake::request();
+      request.tunnel.engine = Some(TunnelEngine::Openconnect);
+      request.target.proxy = url.map(|url| options(url, None, None));
+      let request = serde_json::to_string(&request).unwrap();
+      invoke(&app, INTERFACE_V6, "ConnectAuth", &(request,)).await.unwrap();
+      rig.steps.send(Step::Succeed).unwrap();
+      let link = native.link(0).await;
+      let proxy = native.spec(0).proxy.map(|chosen| chosen.proxy.to_string());
+      assert_eq!(proxy.as_deref(), url);
+      link.act(Act::Up(session_from_engine("tun0")));
+      rig.reaches("connected").await;
+
+      let state = invoke(&app, INTERFACE_V6, "State", &()).await.unwrap();
+      let state: String = state.body().deserialize().unwrap();
+      let state: ServiceState = serde_json::from_str(&state).unwrap();
+      let VpnState::Connected { info } = state.state else {
+        panic!("{state:?}");
+      };
+      let engine = Some(TunnelEngine::Native);
+      assert_eq!((info.engine, info.advised_engine), (engine, engine));
+      rig.end().await;
+    });
+    let warning = "WARN Attempt 1: the request asks for openconnect, which is no longer a tunnel engine; using the \
+                   native engine. If that does not work, report it at \
+                   https://github.com/techneut92/GlobalProtect-Service/issues";
+    assert_eq!(logged("WARN"), vec![warning; attempts]);
   }
 }
 
@@ -1329,18 +1194,18 @@ fn a_certificate_refused_through_a_proxy_without_a_pin_is_explained() {
 
 /// Not for a reconnect, nor for the next gateway of automatic mode.
 #[test]
-fn the_log_has_the_advice_once_in_an_attempt() {
+fn the_log_says_once_in_an_attempt_that_openconnect_is_gone() {
   keep_log();
   runtime().block_on(async {
-    let engine = Arc::new(FakeOpenconnect::default());
-    let host = Arc::new(FakeHost::new());
-    choose(&host, Engine::Openconnect);
-    let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::clone(&host) as _);
+    let engine = Arc::new(FakeEngine::default());
+    let tunnel = VpnTunnel::with(Arc::clone(&engine) as _, Arc::new(FakeHost::new()) as _);
     let (events, _received) = mpsc::unbounded_channel();
-    let advice = |attempt: u64| {
+    let asking = |engine| spec().with_options(&asking(Some(engine), None));
+    let openconnect = || asking(TunnelEngine::Openconnect);
+    let said = |attempt: u64| {
       let lines = logged(&format!("Attempt {attempt}: "));
       let count = |what: &str| lines.iter().filter(|line| line.contains(what)).count();
-      (count("tunnel engine openconnect"), count("will be removed soon"))
+      (count("tunnel engine native"), count("no longer a tunnel engine"))
     };
     let ended = async |run: Arc<Run>| {
       run.request_stop();
@@ -1348,33 +1213,28 @@ fn the_log_has_the_advice_once_in_an_attempt() {
     };
 
     // One gateway, with an in-place reconnect and a rebuild.
-    let run = tunnel.launch(990_201, spec(), events.clone()).unwrap();
+    let run = tunnel.launch(990_201, openconnect(), events.clone()).unwrap();
     let first = engine.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     first.act(Act::Reconnected);
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = engine.link(1).await;
-    second.act(Act::Up(session_from_openconnect("tun0")));
+    second.act(Act::Up(session_from_engine("tun0")));
     until("the second tunnel is not up", || run.up.load(Ordering::SeqCst)).await;
-    assert_eq!(advice(990_201), (1, 1));
+    assert_eq!(said(990_201), (1, 1));
     ended(run).await;
 
     // The next gateway of the same attempt, then the next attempt.
-    let run = tunnel.launch(990_201, spec(), events.clone()).unwrap();
-    assert_eq!(advice(990_201), (2, 1));
+    let run = tunnel.launch(990_201, openconnect(), events.clone()).unwrap();
+    assert_eq!(said(990_201), (2, 1));
     ended(run).await;
-    let run = tunnel.launch(990_202, spec(), events.clone()).unwrap();
-    assert_eq!(advice(990_202), (1, 1));
+    let run = tunnel.launch(990_202, openconnect(), events.clone()).unwrap();
+    assert_eq!(said(990_202), (1, 1));
     ended(run).await;
 
-    // A first gateway on the native engine does not use up the advice.
-    choose(&host, Engine::Native);
-    let run = tunnel.launch(990_203, spec(), events.clone()).unwrap();
-    ended(run).await;
-    assert_eq!(advice(990_203), (0, 0));
-    choose(&host, Engine::Openconnect);
-    let run = tunnel.launch(990_203, spec(), events).unwrap();
-    assert_eq!(advice(990_203), (1, 1));
+    // The control: a request for the native engine.
+    let run = tunnel.launch(990_203, asking(TunnelEngine::Native), events).unwrap();
+    assert_eq!(said(990_203), (1, 0));
     ended(run).await;
   });
 }
@@ -1382,11 +1242,11 @@ fn the_log_has_the_advice_once_in_an_attempt() {
 #[test]
 fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
-    let rig = native_rig(Arc::clone(&native) as _);
+    let native = Arc::new(FakeEngine::default());
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     let first = native.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = native.link(1).await;
@@ -1404,7 +1264,32 @@ fn a_reconnect_the_engine_cannot_serve_ends_at_once() {
       "{}",
       failure.detail
     );
-    assert_eq!((native.built(), rig.openconnect.built()), (2, 0));
+    assert_eq!(native.built(), 2);
+  });
+}
+
+/// GP Client 2.1.0 tells whoever gets this failure to choose openconnect.
+#[test]
+fn a_user_who_asked_for_openconnect_reads_that_it_does_not_help() {
+  let reason = "no cipher suite in common";
+  let gone = "no cipher suite in common (openconnect is gone, so choosing it does not help)";
+  runtime().block_on(async {
+    for (text, asked, told) in [
+      ("", Some(TunnelEngine::Openconnect), gone),
+      ("native = off\n", Some(TunnelEngine::Native), gone),
+      ("", Some(TunnelEngine::Native), reason),
+      ("", None, reason),
+    ] {
+      let native = Arc::new(FakeEngine::default());
+      let rig = rig_with(Arc::clone(&native));
+      *locked(&rig.host.settings) = settings_in(Some(text), 0o644, false);
+      rig.begin(input_asking(asked));
+      let link = native.link(0).await;
+      cannot_serve(&link);
+      let failure = failure_of(rig.disconnected().await);
+      assert_eq!(failure.unsupported.as_deref(), Some(told), "{text:?} {asked:?}");
+      assert_eq!(failure.detail, cannot_serve_line("this gateway", told));
+    }
   });
 }
 
@@ -1440,7 +1325,7 @@ fn the_native_engine_names_what_it_cannot_serve() {
       let card = Card::refusing_after(usize::MAX, TokenErrorKind::PinIncorrect);
       let resolver = on_a_card.then(|| card.resolver());
       let native = Native::to(&gateway, move |_, hooks| hooks.client_cert = resolver.clone());
-      let rig = native_rig(Arc::clone(&native) as _);
+      let rig = rig_with(Arc::clone(&native));
       rig.begin(fake::input(false));
       let ended = rig.disconnected().await;
       assert!(matches!(ended, DisconnectReason::Failed { .. }), "{ended:?}");
@@ -1450,32 +1335,31 @@ fn the_native_engine_names_what_it_cannot_serve() {
         Some(reason) => {
           let told = failure.unsupported.expect(reason);
           assert!(told.contains(reason), "{told}");
-          let line = format!("The native tunnel engine cannot serve this gateway: {told}. {TO_USE_OPENCONNECT}");
-          assert_eq!(failure.detail, line);
+          assert_eq!(failure.detail, cannot_serve_line("this gateway", &told));
         }
         None => {
           assert_eq!(failure.unsupported, None);
-          assert!(!failure.detail.contains(TO_USE_OPENCONNECT), "{}", failure.detail);
+          assert!(!failure.detail.contains("cannot serve"), "{}", failure.detail);
         }
       }
-      assert_eq!((native.built(), rig.openconnect.built()), (1, 0));
+      assert_eq!(native.built(), 1);
       assert_eq!(locked(&rig.sessions).logged_out, [1], "the service ends the session");
     });
   }
 }
 
-/// openconnect ends with the same code for other reasons, which can pass.
+/// Without a reason that says so, the code can be of something that passes.
 #[test]
 fn the_code_alone_ends_no_reconnect() {
   runtime().block_on(async {
-    let rig = rig_with(Arc::new(FakeOpenconnect::default()));
-    choose(&rig.host, Engine::Openconnect);
+    let native = Arc::new(FakeEngine::default());
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
-    let first = rig.openconnect.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    let first = native.link(0).await;
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     first.act(Act::End(ConnectEnd::Exited(-libc::EOPNOTSUPP)));
-    let _ = rig.openconnect.link(1).await;
+    let _ = native.link(1).await;
     rig.end().await;
   });
 }
@@ -1483,11 +1367,11 @@ fn the_code_alone_ends_no_reconnect() {
 #[test]
 fn a_refused_pin_ends_the_reconnects_of_any_link() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
-    let rig = native_rig(Arc::clone(&native) as _);
+    let native = Arc::new(FakeEngine::default());
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     let first = native.link(0).await;
-    first.act(Act::Up(session_from_openconnect("tun0")));
+    first.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     first.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
     let second = native.link(1).await;
@@ -1507,11 +1391,11 @@ fn a_refused_pin_ends_the_reconnects_of_any_link() {
 #[test]
 fn a_pin_refused_beside_the_link_ends_its_reconnects_too() {
   runtime().block_on(async {
-    let native = Arc::new(FakeOpenconnect::default());
-    let rig = native_rig(Arc::clone(&native) as _);
+    let native = Arc::new(FakeEngine::default());
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     let link = native.link(0).await;
-    link.act(Act::Up(session_from_openconnect("tun0")));
+    link.act(Act::Up(session_from_engine("tun0")));
     rig.reaches("connected").await;
     rig.host.hold.store(true, Ordering::SeqCst);
     link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
@@ -1544,7 +1428,7 @@ fn a_refused_pin_reaches_the_card_once_in_an_attempt() {
       let native = Native::to(&gateway, move |_, hooks| {
         hooks.client_cert = Some(Arc::clone(&resolver));
       });
-      let rig = native_rig(Arc::clone(&native) as _);
+      let rig = rig_with(Arc::clone(&native));
       rig.begin(fake::input(false));
       let reason = rig.disconnected().await;
       assert!(matches!(reason, DisconnectReason::Failed { .. }), "{reason:?}");
@@ -1568,7 +1452,7 @@ fn a_pin_refused_while_the_tunnel_is_up_is_not_given_again() {
     let native = Native::to(&gateway, move |_, hooks| {
       hooks.client_cert = Some(Arc::clone(&resolver));
     });
-    let rig = native_rig(Arc::clone(&native) as _);
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     assert_eq!(card.asked(), 1);
@@ -1596,7 +1480,7 @@ fn a_pin_refused_beside_the_tunnel_is_not_given_by_its_reconnect() {
     let native = Native::to(&gateway, move |_, hooks| {
       hooks.client_cert = Some(Arc::clone(&resolver));
     });
-    let rig = native_rig(Arc::clone(&native) as _);
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     let refused = TokenError::new(TokenErrorKind::PinIncorrect, "C_Login failed");
@@ -1622,7 +1506,7 @@ fn a_card_that_takes_the_pin_signs_every_connection() {
     let native = Native::to(&gateway, move |_, hooks| {
       hooks.client_cert = Some(Arc::clone(&resolver));
     });
-    let rig = native_rig(Arc::clone(&native) as _);
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     rig.resumer.resume().await;
@@ -1643,7 +1527,7 @@ fn a_removed_smart_card_ends_the_native_reconnects_at_once() {
       hooks.client_cert = Some(Arc::clone(&resolver));
       hooks.token_present = Some(Arc::new(move || asked.load(Ordering::SeqCst) < 2));
     });
-    let rig = native_rig(Arc::clone(&native) as _);
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     rig.host.token.store(false, Ordering::SeqCst);
@@ -1727,13 +1611,7 @@ fn a_token_signs_for_the_native_engine_and_gets_a_wrong_pin_once() {
   let uri = softhsm_token();
   let gateway = demanding(Setup::tls_only());
   let native = Native::with_identity(&gateway, |_, _| ());
-  let host = Arc::new(FakeHost::new());
-  choose(&host, Engine::Native);
-  let engines = Engines {
-    openconnect: Arc::new(FakeOpenconnect::default()),
-    native: Arc::clone(&native) as _,
-  };
-  let tunnel = VpnTunnel::with(Arc::new(engines), host);
+  let tunnel = VpnTunnel::with(Arc::clone(&native) as _, Arc::new(FakeHost::new()));
   runtime().block_on(async {
     let mut handshakes = 0;
     for (attempt, pin) in [(1, "4321"), (2, "1234")] {
@@ -1763,7 +1641,7 @@ fn a_token_signs_for_the_native_engine_and_gets_a_wrong_pin_once() {
   });
 }
 
-fn connected(rig: &Rig) -> ConnectedInfo {
+fn connected<E>(rig: &Rig<E>) -> ConnectedInfo {
   rig.info()
 }
 
@@ -1772,13 +1650,12 @@ fn an_nlb_gateway_connects_on_the_native_engine() {
   runtime().block_on(async {
     let gateway = Gateway::start(Setup::default().nlb(Nlb::default()));
     let native = Native::to(&gateway, |_, _| ());
-    let rig = native_rig(native);
+    let rig = rig_with(native);
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     let ipv4 = connected(&rig).tunnel.ipv4.unwrap();
     assert_eq!(ipv4.address, nlb::VIP);
     rig.end().await;
-    assert_eq!(rig.openconnect.built(), 0);
   });
 }
 
@@ -1817,7 +1694,7 @@ fn the_service_runs_the_native_engine_on_a_thread_of_its_own() {
         uid: uzers::get_current_uid(),
       });
     });
-    let rig = native_rig(Arc::clone(&native) as _);
+    let rig = rig_with(Arc::clone(&native));
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     until("no HIP report", || gateway.records().count(RequestKind::HipReport) == 1).await;
@@ -1849,7 +1726,7 @@ fn the_service_runs_the_native_engine_on_a_thread_of_its_own() {
 fn the_native_engine_logs_out_only_after_its_main_loop() {
   runtime().block_on(async {
     let silent = Gateway::start(Setup::tls_only().fault(Fault::silent_at(RequestKind::Getconfig)));
-    let rig = native_rig(Native::to(&silent, |_, _| ()));
+    let rig = rig_with(Native::to(&silent, |_, _| ()));
     rig.begin(fake::input(false));
     until("no setup", || silent.records().count(RequestKind::Getconfig) == 1).await;
     rig.end().await;
@@ -1857,7 +1734,7 @@ fn the_native_engine_logs_out_only_after_its_main_loop() {
     assert_eq!(locked(&rig.sessions).logged_out, [1], "the service ends the session");
 
     let gateway = Gateway::start(Setup::tls_only());
-    let rig = native_rig(Native::to(&gateway, |_, _| ()));
+    let rig = rig_with(Native::to(&gateway, |_, _| ()));
     rig.begin(fake::input(false));
     rig.reaches("connected").await;
     assert_eq!(logouts(&gateway), 0);
@@ -1876,7 +1753,7 @@ fn shown_for(link: Arc<dyn Link>) -> Failure {
 }
 
 #[test]
-fn a_failure_of_either_engine_maps_to_the_same_failure() {
+fn a_failure_of_the_engine_maps_to_its_kind() {
   let closed = Fault::ClosedAtAccept {
     connections: Conns::All,
   };
@@ -1905,13 +1782,11 @@ fn a_failure_of_either_engine_maps_to_the_same_failure() {
     if !pinned_key {
       spec.peer_cert_pin = None;
     }
-    let shown = [openconnect_link(&spec), native_link(&gateway, &spec)].map(shown_for);
-    for failure in &shown {
-      assert_eq!(failure.kind, kind, "{setup:?}: {shown:?}");
-      assert_eq!(failure.unsupported, None, "{setup:?}");
-      assert!(!failure.detail.is_empty(), "{setup:?}");
-    }
-    assert_eq!(shown[0].server, shown[1].server);
+    let failure = shown_for(native_link(&gateway, &spec));
+    assert_eq!(failure.kind, kind, "{setup:?}: {failure:?}");
+    assert_eq!(failure.unsupported, None, "{setup:?}");
+    assert!(!failure.detail.is_empty(), "{setup:?}");
+    assert_eq!(failure.server.as_deref(), Some("gw.example.com"));
   }
 }
 

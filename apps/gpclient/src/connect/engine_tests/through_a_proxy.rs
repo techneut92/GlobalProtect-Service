@@ -1,5 +1,5 @@
 //! Connects with a proxy, of `--proxy` or of `tunnel.conf`: nothing goes past
-//! it, and what cannot use it asks nothing.
+//! it.
 
 use gp_testgw::{
   Fault,
@@ -14,7 +14,7 @@ use gpapi::{
 };
 
 use super::*;
-use crate::{connect::proxy::ProxyRefused, session::extend};
+use crate::session::extend;
 
 const USER: &str = "corp\\proxy-user-0451";
 const PASSWORD: &str = "Pr0xy=#\u{e9}%41/-0451";
@@ -268,23 +268,6 @@ fn a_certificate_refused_without_a_pin_is_explained() {
   });
 }
 
-/// The other engine would need the proxy gone too.
-#[test]
-fn a_gateway_the_engine_cannot_serve_is_an_error_that_takes_the_proxy_into_account() {
-  let gateway = gateway_without_a_common_suite();
-  let through = proxy(ProxyKind::Http, Access::Open, &gateway);
-  let ended = Client::start(&named(&gateway), &["--proxy", &through.url()], None, None).ended();
-  assert_eq!(ended.status.code(), Some(1), "{}", ended.output);
-  let line = ended
-    .output
-    .split_once("The native tunnel engine cannot serve this gateway: ");
-  let advice = line.unwrap().1.lines().next().unwrap().split_once(". ").unwrap().1;
-  assert_eq!(
-    advice,
-    "To connect, take the proxy out and change to the openconnect engine, which cannot use one"
-  );
-}
-
 async fn failure(args: &[&str], settings: Option<&str>) -> anyhow::Error {
   connect(args, settings, async |handler, _| handler.handle().await.unwrap_err()).await
 }
@@ -295,39 +278,37 @@ fn nobody() -> String {
   format!("http://{}", closed.local_addr().unwrap())
 }
 
-/// Whatever chose openconnect. A connect that is not refused fails at the
-/// proxy.
-#[tokio::test]
-async fn a_connect_on_openconnect_with_a_proxy_ends_before_its_first_request() {
-  let url = nobody();
-  let server = ["vpn.example.com", "--as-gateway"];
-  for way in ways("vpn.example.com") {
-    let engine = way.asked.map(|engine| engine.to_string());
-    let engine = engine.as_deref().map_or(vec![], |engine| vec!["--engine", engine]);
-    let args = [&server[..], &["--proxy", &url], &engine].concat();
-    let error = failure(&args, way.file.as_deref()).await;
-    match &way.proxy_refused {
-      Some([_, refusal]) => assert_eq!(&error.to_string(), refusal),
-      None => assert!(ProxyError::from_error(&error).is_some(), "{:?}: {error:?}", way.file),
+/// openconnect could use no proxy, so these had none while it was there.
+#[test]
+fn a_connect_whose_file_asks_for_openconnect_goes_through_the_proxy() {
+  thread::scope(|scope| {
+    for old in [
+      "engine = openconnect\n",
+      "engine = openconnect\ngateways = 127.0.0.2\n",
+      "native = off\n",
+    ] {
+      for from in [From::Option, From::File] {
+        scope.spawn(move || {
+          let gateway = Gateway::start(Setup::tls_only().sign_in());
+          let proxy = proxy(ProxyKind::Http, Access::Open, &gateway);
+          let url = proxy.url();
+          let (args, settings) = match from {
+            From::Option => (vec!["--proxy", &url], old.to_owned()),
+            From::File => (vec![], format!("{old}proxy = {url}\n")),
+          };
+          let client = Client::start(&named(&gateway), &args, Some(&settings), None);
+          client.up();
+          signal(client.child.id().try_into().unwrap(), libc::SIGINT);
+          let ended = client.ended();
+          assert!(ended.status.success(), "{old:?} {from:?}: {}", ended.output);
+          assert!(ended.output.contains("Tunnel engine native, "), "{}", ended.output);
+          let seen = gateway.records();
+          assert_eq!((seen.configs.len(), seen.count(RequestKind::Logout)), (1, 1));
+          assert_eq!(proxy.records().opened.len(), seen.connections.len(), "{old:?} {from:?}");
+        });
+      }
     }
-    assert_eq!(error.is::<ProxyRefused>(), way.proxy_refused.is_some());
-
-    // The proxy of the file.
-    let file = format!("{}\nproxy = {url}\n", way.file.unwrap_or_default());
-    let args = [&server[..], &engine].concat();
-    let error = failure(&args, Some(&file)).await;
-    assert_eq!(
-      error.is::<ProxyRefused>(),
-      way.proxy_refused.is_some(),
-      "{file}: {error:?}"
-    );
-    let way_out = "To connect without a proxy, remove the proxy line from /etc/gpservice/tunnel.conf";
-    assert_eq!(
-      error.to_string().ends_with(way_out),
-      way.proxy_refused.is_some(),
-      "{error}"
-    );
-  }
+  });
 }
 
 const PORTAL: &str = "http://portal.gp-proxied.invalid";
@@ -342,70 +323,31 @@ fn portal_config(gateway: &str) -> String {
   )
 }
 
-/// The hosts that `proxy` was asked for.
-fn asked(proxy: &TestProxy) -> Vec<String> {
-  proxy.asked().into_iter().filter_map(|asked| asked.target).collect()
-}
-
-/// The gateway of a portal is known only after the portal answered, and the
-/// one of a cached cookie before anything.
+/// It asks its gateway before the portal, with the cookie.
 #[tokio::test]
-async fn a_gateway_whose_engine_cannot_use_the_proxy_gets_no_request() {
+async fn a_cached_sign_in_goes_through_the_proxy() {
   use tests::{answer, serve};
+  use tunnel_types::ProxyKind;
 
-  let config = portal_config(&format!("http://{GATEWAY}"));
-  let answers = || vec![answer("200 OK", PORTAL_PRELOGIN), answer("200 OK", &config)];
-  let start = |answers| {
-    let (address, requests) = serve(answers);
+  for from in [From::Option, From::File] {
+    let (address, _requests) = serve(vec![answer("512 Custom", "Invalid Credential")]);
     let address = address.strip_prefix("http://").unwrap().parse().unwrap();
-    let proxy = TestProxy::start(tunnel_types::ProxyKind::Http, None, address, ProxyDoes::Connects);
-    (proxy, requests)
-  };
-  let refused_at = |listed: &str| format!("engine = openconnect\ngateways = {listed}\n");
-
-  let (proxy, requests) = start(answers());
-  let url = proxy.setting(None).to_string();
-  let error = failure(&[PORTAL, "--proxy", &url], Some(&refused_at(GATEWAY))).await;
-  assert!(error.is::<ProxyRefused>(), "{error:?}");
-  assert_eq!(asked(&proxy), ["portal.gp-proxied.invalid"; 2]);
-  assert_eq!(requests.iter().count(), 2);
-
-  // The control: the portal's gateway may use it.
-  let mut all = answers();
-  all.extend([answer("512 Custom", "no"), answer("512 Custom", "no")]);
-  let (proxy, _requests) = start(all);
-  let url = proxy.setting(None).to_string();
-  let error = failure(&[PORTAL, "--proxy", &url], Some(&refused_at("other.invalid"))).await;
-  assert!(!error.is::<ProxyRefused>(), "{error:?}");
-  assert_eq!(asked(&proxy)[2..], [GATEWAY; 2]);
-
-  for (listed, refused) in [(GATEWAY, true), ("other.invalid", false)] {
-    let (proxy, _requests) = start(vec![answer("512 Custom", "Invalid Credential")]);
+    let proxy = TestProxy::start(ProxyKind::Http, None, address, ProxyDoes::Connects);
     let url = proxy.setting(None).to_string();
-    let directory = tempfile::tempdir().unwrap();
-    let cache = directory.path().join("cookie.json");
-    let option = format!("--cookie-cache={}", cache.display());
-    let args = [PORTAL, "--proxy", &url, &option];
-    connect(&args, Some(&refused_at(listed)), async |handler, _| {
+    let root = tempfile::tempdir().unwrap();
+    let cache = saved(&root, PORTAL, &format!("http://{GATEWAY}"));
+    let (args, settings) = match from {
+      From::Option => (vec![PORTAL, &cache, "--proxy", &url], None),
+      From::File => (vec![PORTAL, &cache], Some(format!("proxy = {url}\n"))),
+    };
+    connect(&args, settings.as_deref(), async |handler, _| {
       handler.settle_proxy().unwrap();
-      let stored = cookie_store::StoredCookie::new(
-        PORTAL.to_owned(),
-        "jdoe".to_owned(),
-        handler.build_gp_params().host_id().to_owned(),
-        format!("http://{GATEWAY}"),
-        AuthCookieCredential::new("jdoe", "user-auth", "prelogon-auth"),
-      );
-      cookie_store::save(&cache, &stored).unwrap();
       let result = handler.try_cached_cookie(PORTAL).await;
-      if refused {
-        let error = result.unwrap().unwrap_err();
-        assert!(error.is::<ProxyRefused>(), "{error:?}");
-        assert_eq!(asked(&proxy), [""; 0]);
-      } else {
-        assert!(result.is_none(), "{result:?}");
-        assert_eq!(asked(&proxy), [GATEWAY]);
-      }
-      assert_eq!(cache.exists(), refused);
+      let targets: Vec<_> = proxy.asked().into_iter().map(|asked| asked.target).collect();
+      assert_eq!(targets, [Some(GATEWAY.to_owned())], "{from:?}: {result:?}");
+      assert!(result.is_none(), "{from:?}: {result:?}");
+      let cache = handler.args.cookie_cache_path().unwrap();
+      assert!(!cache.exists(), "{from:?}: the gateway refused the cookie");
     })
     .await;
   }
@@ -507,39 +449,6 @@ async fn the_extension_goes_through_the_proxy() {
       assert!(asked.named && asked.target.unwrap().starts_with(GATEWAY));
       assert_eq!(asked.login.as_deref(), login);
     }
-  }
-}
-
-/// `tunnel.conf` is read again for the tunnel, and the session of the sign-in
-/// does not outlive a refusal.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_engine_changed_after_the_sign_in_gets_no_tunnel_past_the_proxy() {
-  for kind in KINDS {
-    let gateway = Gateway::start(Setup::tls_only().sign_in());
-    let proxy = proxy(kind, Access::Open, &gateway);
-    let (server, url) = (named(&gateway), proxy.url());
-    connect(&[&server, "--proxy", &url], None, async |handler, root| {
-      handler.settle_proxy().unwrap();
-      let params = handler.build_gp_params();
-      prelogin(&server, &params).await.unwrap();
-      let credential = PasswordCredential::new("jdoe", "secret").into();
-      let session = handler
-        .login_gateway(&server, &credential, &params, None)
-        .await
-        .unwrap();
-      write_settings(root, "engine = openconnect\n");
-      let connected = handler.connect_gateway(&server, &server, session, None, false).await;
-      let error = connected.unwrap_err();
-      assert!(error.is::<ProxyRefused>(), "{error:?}");
-    })
-    .await;
-    let seen = gateway.records();
-    assert_eq!((seen.configs.len(), seen.count(RequestKind::Logout)), (0, 1));
-    let records = proxy.records();
-    assert_eq!(
-      (records.opened.len(), records.violations),
-      (seen.connections.len(), vec![])
-    );
   }
 }
 

@@ -27,30 +27,21 @@ use gpapi::{
     auth_launcher::SamlAuthLauncher,
     users::{get_non_root_user, get_user_by_name},
   },
-  utils::{host_utils, pkcs11::is_pkcs11_uri, request::RequestIdentityError, shutdown_signal},
+  utils::{host_utils, request::RequestIdentityError, shutdown_signal},
 };
 use inquire::{Password, PasswordDisplayMode, Select, Text};
 use log::{info, warn};
-use openconnect::{ConnectEnd, Vpn};
 use tokio::{runtime::Handle, task::JoinHandle};
-#[cfg(target_os = "linux")]
-use tunnel_types::{
-  Engine,
-  settings_file::{Anchor, AttemptProxy},
-};
+use tunnel_types::{ConnectEnd, settings_file::ChosenProxy};
 
 use crate::{
-  GP_CLIENT_LOCK_FILE,
-  cli::SharedArgs,
+  cli::{Files, SharedArgs},
   session::{SessionContextInput, build_session_context, session_info_from_vpn, spawn_session_runtime_with_info},
-  tunnel::Tunnel,
 };
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod engine_tests;
-#[cfg(target_os = "linux")]
 mod native;
-#[cfg(target_os = "linux")]
 mod proxy;
 
 /// The exit code after a signal with no tunnel to stop, as a shell tells it.
@@ -115,22 +106,13 @@ pub(crate) struct ConnectArgs {
   #[arg(long, short = 'S', help = "Pass traffic to '--script' program, not tun")]
   script_tun: bool,
 
-  #[cfg(target_os = "linux")]
-  #[arg(
-    long,
-    value_enum,
-    help = "The tunnel engine to use. If not specified, /etc/gpservice/tunnel.conf decides, or else it is native. Deprecated: openconnect, which will be removed soon"
-  )]
-  engine: Option<native::EngineArg>,
-
   #[arg(
     long,
     value_name = "URL",
-    help = "Sign in and tunnel through this proxy, on Linux with the native tunnel engine: http://host:port or socks5://host:port, without a user name or password. If not specified, /etc/gpservice/tunnel.conf decides"
+    help = "Sign in and tunnel through this proxy: http://host:port or socks5://host:port, without a user name or password. If not specified, /etc/gpservice/tunnel.conf decides"
   )]
   proxy: Option<String>,
 
-  #[cfg(target_os = "linux")]
   #[arg(
     long,
     value_name = "PATH",
@@ -175,7 +157,11 @@ pub(crate) struct ConnectArgs {
   #[arg(long, default_value = "300", help = "Reconnection retry timeout in seconds")]
   reconnect_timeout: u32,
 
-  #[arg(short, long, help = "Request MTU from server (legacy servers only)")]
+  #[arg(
+    short,
+    long,
+    help = "The MTU of the path to the gateway, at least 576, for a gateway that names none for the tunnel. If not specified, it comes from the connection to the gateway"
+  )]
   mtu: Option<u32>,
 
   #[arg(long, help = "Do not ask for IPv6 connectivity")]
@@ -187,7 +173,7 @@ pub(crate) struct ConnectArgs {
   )]
   user_agent: Option<String>,
 
-  #[arg(long, value_enum, default_value_t = ConnectArgs::default_os())]
+  #[arg(long, value_enum, default_value_t = Os::Linux)]
   os: Os,
 
   #[arg(long, help = "If not specified, it will be computed based on the --os option")]
@@ -196,25 +182,22 @@ pub(crate) struct ConnectArgs {
   #[arg(long, help = "The GP client version to emulate, e.g., '6.2.4-49'")]
   client_version: Option<String>,
 
-  #[arg(long, help = "Disable DTLS and ESP")]
+  #[arg(long, help = "Run the tunnel over TLS only, without ESP")]
   no_dtls: bool,
 
   #[arg(
     long = "local-hostname",
-    help = "Same as the '--local-hostname' option in the openconnect command"
+    help = "The computer name to sign in with. If not specified, it is the host name of this computer"
   )]
   local_hostname: Option<String>,
 
   #[arg(
     long = "force-dpd",
-    help = "Same as the '--force-dpd' option in the openconnect command"
+    help = "Check every so many seconds, at least 2, whether the gateway still answers. If not specified, it is every 10 seconds"
   )]
   dpd_interval: Option<u32>,
 
-  #[arg(
-    long = "no-xmlpost",
-    help = "Same as the '--no-xmlpost' option in the openconnect command"
-  )]
+  #[arg(long = "no-xmlpost", help = "Has no effect: GlobalProtect has no XML POST")]
   no_xmlpost: bool,
 
   #[arg(
@@ -227,15 +210,6 @@ pub(crate) struct ConnectArgs {
 }
 
 impl ConnectArgs {
-  fn default_os() -> Os {
-    #[cfg(target_os = "macos")]
-    return Os::Mac;
-    #[cfg(target_os = "windows")]
-    return Os::Windows;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return Os::Linux;
-  }
-
   fn os_version(&self) -> &str {
     if let Some(os_version) = self.os_version.as_deref() {
       return os_version;
@@ -263,25 +237,6 @@ impl ConnectArgs {
   }
 }
 
-/// The files of the machine that a connect uses.
-pub(crate) struct Files {
-  /// Holds the PID while the tunnel is up.
-  pub(crate) lock: PathBuf,
-  /// Where `tunnel.conf` is.
-  #[cfg(target_os = "linux")]
-  pub(crate) settings: Anchor,
-}
-
-impl Default for Files {
-  fn default() -> Self {
-    Self {
-      lock: PathBuf::from(GP_CLIENT_LOCK_FILE),
-      #[cfg(target_os = "linux")]
-      settings: Anchor::system(),
-    }
-  }
-}
-
 pub(crate) struct ConnectHandler<'a> {
   args: &'a ConnectArgs,
   shared_args: &'a SharedArgs<'a>,
@@ -293,12 +248,8 @@ pub(crate) struct ConnectHandler<'a> {
   on_signal: Arc<Mutex<Option<OnSignal>>>,
   /// A task waits for these signals.
   listens: Cell<bool>,
-  /// The advice to change to another engine is in the log.
-  #[cfg(target_os = "linux")]
-  advised: Cell<bool>,
   /// What every request and the tunnel go through.
-  #[cfg(target_os = "linux")]
-  proxy: RefCell<Option<AttemptProxy>>,
+  proxy: RefCell<Option<ChosenProxy>>,
 }
 
 impl<'a> ConnectHandler<'a> {
@@ -312,9 +263,6 @@ impl<'a> ConnectHandler<'a> {
       cookie_from_stdin: Default::default(),
       on_signal: Default::default(),
       listens: Default::default(),
-      #[cfg(target_os = "linux")]
-      advised: Default::default(),
-      #[cfg(target_os = "linux")]
       proxy: Default::default(),
     }
   }
@@ -357,7 +305,6 @@ impl<'a> ConnectHandler<'a> {
     if let Some(local_hostname) = self.args.local_hostname.as_deref() {
       builder.computer(local_hostname);
     }
-    #[cfg(target_os = "linux")]
     builder.proxy(self.proxy());
 
     builder.build()
@@ -383,12 +330,7 @@ impl<'a> ConnectHandler<'a> {
       );
     }
 
-    #[cfg(target_os = "linux")]
     self.settle_proxy()?;
-    #[cfg(not(target_os = "linux"))]
-    if self.args.proxy.is_some() {
-      bail!("--proxy needs the native tunnel engine, which this system does not have. Connect without it");
-    }
 
     self.latest_key_password.replace(self.args.key_password.clone());
 
@@ -655,8 +597,6 @@ impl<'a> ConnectHandler<'a> {
     allow_extend_session: bool,
     context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    self.proxy_allowed(Some(gateway))?;
     info!("Performing the gateway authentication...");
 
     let mut gp_params = self.build_gp_params();
@@ -707,8 +647,6 @@ impl<'a> ConnectHandler<'a> {
     gp_params: &GpParams,
     context: Option<&GatewayLoginContext>,
   ) -> anyhow::Result<GatewayLoginSession> {
-    #[cfg(target_os = "linux")]
-    self.proxy_allowed(Some(gateway))?;
     let mut gp_params = gp_params.clone();
 
     loop {
@@ -782,10 +720,7 @@ impl<'a> ConnectHandler<'a> {
       .unwrap_or_else(|| client_os.default_client_version())
       .to_owned();
     let pin = authentication.peer_cert_pin();
-    #[cfg(target_os = "linux")]
     let hint = self.certificate_hint(pin.as_deref());
-    #[cfg(not(target_os = "linux"))]
-    let hint = None;
     let tunnel = match self.tunnel(gateway, cookie, pin, &client_version) {
       Ok(tunnel) => tunnel,
       Err(err) => {
@@ -852,7 +787,7 @@ impl<'a> ConnectHandler<'a> {
       return Ok(());
     }
 
-    let pin_in_doubt = self.pin_in_doubt(&tunnel);
+    let pin_refused = tunnel.refused_pin().is_some();
     let error = if end == ConnectEnd::PeerCertRejected {
       tunnel_cert_refused(gateway, hint)
     } else if let Some(line) = tunnel.cannot_serve() {
@@ -860,7 +795,7 @@ impl<'a> ConnectHandler<'a> {
     } else {
       let reason = tunnel.last_error_line();
       let reason = reason.unwrap_or_else(|| format!("The tunnel ended before it was up: {end:?}"));
-      let sign_in_can_help = !pin_in_doubt && !end.local_setup_failed();
+      let sign_in_can_help = !pin_refused && !end.local_setup_failed();
       TunnelFailed {
         reason,
         sign_in_can_help,
@@ -868,7 +803,7 @@ impl<'a> ConnectHandler<'a> {
       .into()
     };
     if !tunnel.logged_out() && !end.session_ended() {
-      let params = if pin_in_doubt {
+      let params = if pin_refused {
         self.gp_params_with(None, None)
       } else {
         self.build_gp_params()
@@ -876,90 +811,6 @@ impl<'a> ConnectHandler<'a> {
       self.logout_gateway(gateway, cookie, &params).await;
     }
     Err(error)
-  }
-
-  /// Whether the smart card refused the PIN to `tunnel`, or can have where the
-  /// engine does not tell. It gets no other try then: a card locks after a few
-  /// wrong ones.
-  fn pin_in_doubt(&self, tunnel: &Tunnel) -> bool {
-    let ConnectArgs {
-      certificate, sslkey, ..
-    } = self.args;
-    let on_a_card = [certificate, sslkey]
-      .into_iter()
-      .flatten()
-      .any(|uri| is_pkcs11_uri(uri));
-    on_a_card && (matches!(tunnel, Tunnel::Openconnect(_)) || tunnel.refused_pin().is_some())
-  }
-
-  fn tunnel(
-    &self,
-    gateway: &str,
-    cookie: &str,
-    peer_cert_pin: Option<String>,
-    client_version: &str,
-  ) -> anyhow::Result<Tunnel> {
-    #[cfg(target_os = "linux")]
-    {
-      let choice = self.choose_engine(gateway);
-      info!("Tunnel engine {choice}");
-      self.proxy_fits(&choice)?;
-      if let Some(advice) = self.new_advice(&choice) {
-        warn!("{advice}");
-      }
-      if choice.engine == Engine::Native {
-        let tunnel = self.native_tunnel(gateway, cookie, peer_cert_pin, client_version, choice.rekey)?;
-        return Ok(Tunnel::Native(tunnel.into()));
-      }
-    }
-    let vpn = self.openconnect_tunnel(gateway, cookie, peer_cert_pin, client_version)?;
-    Ok(Tunnel::Openconnect(vpn.into()))
-  }
-
-  fn openconnect_tunnel(
-    &self,
-    gateway: &str,
-    cookie: &str,
-    peer_cert_pin: Option<String>,
-    client_version: &str,
-  ) -> anyhow::Result<Vpn> {
-    let (hip, csd_wrapper) = self.determine_hip_script();
-    let csd_uid = get_uid(&self.determine_hip_user())?;
-    let vpn = Vpn::builder(gateway, cookie)
-      .script(self.args.script.clone())
-      .interface(self.args.interface.clone())
-      .script_tun(self.args.script_tun)
-      .user_agent(self.user_agent().into_owned())
-      .os(ClientOs::from(&self.args.os).to_openconnect_os().to_owned())
-      .os_version(self.args.os_version().to_owned())
-      .client_version(client_version.to_owned())
-      // openconnect can't use our custom `winsign:` scheme (it'd try to open it as
-      // a file). Drop it so the tunnel attempts cookie-only mTLS — works if the
-      // gateway doesn't require the client cert for the tunnel itself.
-      .certificate(
-        self
-          .args
-          .certificate
-          .clone()
-          .filter(|c| !gpapi::utils::winsign::is_winsign_uri(c)),
-      )
-      .sslkey(self.args.sslkey.clone())
-      .key_password(self.latest_key_password.borrow().clone())
-      .hip(hip)
-      .csd_uid(csd_uid)
-      .csd_wrapper(csd_wrapper)
-      .reconnect_timeout(self.args.reconnect_timeout)
-      .mtu(self.args.mtu.unwrap_or(0))
-      .disable_ipv6(self.args.disable_ipv6)
-      .no_dtls(self.args.no_dtls)
-      .local_hostname(self.args.local_hostname.clone())
-      .dpd_interval(self.args.dpd_interval.unwrap_or(0))
-      .no_xmlpost(self.args.no_xmlpost)
-      .ignore_tls_errors(self.shared_args.ignore_tls_errors)
-      .host_id(self.build_gp_params().host_id().to_owned())
-      .peer_cert_pin(peer_cert_pin)
-      .build()?;
-    Ok(vpn)
   }
 
   async fn obtain_credential(&self, prelogin: &Prelogin, server: &str) -> anyhow::Result<Credential> {
@@ -1126,7 +977,7 @@ impl std::fmt::Display for TunnelCertRefused {
 
 impl std::error::Error for TunnelCertRefused {}
 
-/// The native engine cannot serve the gateway, and this is its line about it.
+/// The engine cannot serve the gateway, and this is its line about it.
 /// Another sign-in would end the same way.
 #[derive(Debug)]
 struct CannotServe(String);
@@ -1139,12 +990,12 @@ impl std::fmt::Display for CannotServe {
 
 impl std::error::Error for CannotServe {}
 
-/// The tunnel never came up. The reason is the last error line of its engine.
+/// The tunnel never came up. The reason is the last error line of the engine.
 #[derive(Debug)]
 struct TunnelFailed {
   reason: String,
-  /// Not when the smart card refused the PIN, or can have, nor when this
-  /// machine is what failed.
+  /// Not when the smart card refused the PIN, nor when this machine is what
+  /// failed.
   sign_in_can_help: bool,
 }
 
@@ -1167,13 +1018,8 @@ fn tunnel_cert_refused(gateway: &str, hint: Option<&'static str>) -> anyhow::Err
 /// after a proxy that refused its login, with which an account does the same,
 /// or that cannot be reached. Not after a protocol error or a failure of this
 /// machine, on a gateway without a tunnel or on one that the engine cannot
-/// serve or connect to through the proxy either: another sign-in ends the same
-/// way.
+/// serve either: another sign-in ends the same way.
 fn may_fall_back(err: &anyhow::Error) -> bool {
-  #[cfg(target_os = "linux")]
-  if err.is::<proxy::ProxyRefused>() {
-    return false;
-  }
   TokenError::from_error(err).is_none()
     && !ProxyError::from_error(err).is_some_and(ProxyError::is_for_every_server)
     && !err.is::<ProtocolError>()
@@ -1230,28 +1076,6 @@ mod tests {
   pub(super) fn connect_args(args: &[&str]) -> Result<ConnectArgs, clap::Error> {
     use clap::Parser;
     TestCli::try_parse_from([&["gpclient"], args].concat()).map(|cli| cli.args)
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[test]
-  fn there_is_no_engine_to_choose_on_other_systems() {
-    assert!(connect_args(&["vpn.example.com"]).is_ok());
-    assert!(connect_args(&["--engine", "openconnect", "vpn.example.com"]).is_err());
-  }
-
-  #[cfg(not(target_os = "linux"))]
-  #[tokio::test]
-  async fn a_proxy_is_an_error_on_other_systems() {
-    let args = connect_args(&["--proxy", "http://127.0.0.1:9", "vpn.example.com"]).unwrap();
-    let verbose = InfoLevelVerbosity::new(0, 0);
-    let shared_args = SharedArgs {
-      fix_openssl: false,
-      ignore_tls_errors: false,
-      verbose: &verbose,
-    };
-    let files = Files::default();
-    let error = ConnectHandler::new(&args, &shared_args, &files).handle().await;
-    assert!(error.unwrap_err().to_string().starts_with("--proxy needs "));
   }
 
   #[test]
@@ -1328,7 +1152,6 @@ mod tests {
     assert!(!is_network_error(&anyhow::Error::new(PortalError::TlsError)));
   }
 
-  #[cfg(target_os = "linux")]
   #[test]
   fn no_test_uses_the_proxy_of_this_machine() {
     let tests = ["connect::tests::only_a_request_without_an_answer_is_a_network_error"];

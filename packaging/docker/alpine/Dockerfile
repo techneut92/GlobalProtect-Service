@@ -8,30 +8,15 @@ FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder
 WORKDIR /src
 
 RUN apk add --no-cache \
-    autoconf \
-    automake \
     build-base \
-    file \
-    gettext-dev \
-    gmp-dev \
-    gnutls-dev \
-    libtool \
-    libxml2-dev \
-    linux-headers \
-    lz4-dev \
     make \
-    nettle-dev \
     openssl-dev \
-    p11-kit-dev \
-    patch \
-    pkgconf \
-    zlib-dev
+    pkgconf
 
 COPY . .
 
 RUN RUSTFLAGS="-C target-feature=-crt-static" \
-    make build \
-    LIBXML2_STATIC=1
+    make build
 
 RUN install -Dm755 target/release/gpclient /out/usr/bin/gpclient \
     && install -Dm755 target/release/gpauth /out/usr/bin/gpauth \
@@ -45,17 +30,10 @@ ENV SUDO_UID=1000 \
 
 RUN apk add --no-cache \
     ca-certificates \
-    gmp \
-    gnutls \
     iproute2 \
     iputils \
     libgcc \
-    libxml2 \
-    lz4-libs \
-    nettle \
     openssl \
-    p11-kit \
-    zlib \
     && addgroup -g 1000 gp \
     && adduser -D -u 1000 -G gp gp \
     && update-ca-certificates

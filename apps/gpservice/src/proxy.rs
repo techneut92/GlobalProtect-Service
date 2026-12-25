@@ -2,34 +2,20 @@
 
 use gp_protocol::{Failure, FailureKind, ProxyOptions, Secret};
 use log::warn;
-use tunnel_types::settings_file::{Anchor, AttemptProxy, Requested};
+use tunnel_types::settings_file::{Anchor, ChosenProxy};
 use tunnel_types::{InvalidProxy, Proxy, ProxyLogin};
 
 use crate::failure;
 
-/// The proxy that a request gives, or else that of `tunnel.conf`. `requested`
-/// is what the request says about the engine.
-pub(crate) fn choose(
-  settings: &Anchor,
-  given: Option<&ProxyOptions>,
-  requested: Requested,
-) -> Result<Option<AttemptProxy>, Failure> {
+/// The proxy that a request gives, or else that of `tunnel.conf`.
+pub(crate) fn choose(settings: &Anchor, given: Option<&ProxyOptions>) -> Result<Option<ChosenProxy>, Failure> {
   let given = given.map(of_request).transpose();
-  let chosen = given.and_then(|given| AttemptProxy::choose(settings, given, requested));
+  let chosen = given.and_then(|given| ChosenProxy::choose(settings, given, false));
   let (proxy, warnings) = chosen.map_err(|why| failure::of(FailureKind::Internal, &why, None))?;
   for warning in warnings {
     warn!("{warning}");
   }
   Ok(proxy)
-}
-
-/// Fails when the engine for `gateway` cannot use the proxy, or without a
-/// gateway, when none of them can.
-pub(crate) fn allowed(proxy: &AttemptProxy, gateway: Option<&str>) -> Result<(), Failure> {
-  match proxy.refusal(gateway) {
-    Some(refusal) => Err(failure::of(FailureKind::TunnelFailed, &refusal, gateway)),
-    None => Ok(()),
-  }
 }
 
 /// The proxy of a request. The text of an `Err` repeats nothing of it.
@@ -53,8 +39,6 @@ pub(crate) fn of_request(options: &ProxyOptions) -> Result<Proxy, String> {
 
 #[cfg(test)]
 pub(crate) mod fake {
-  use tunnel_types::settings_file::ChosenProxy;
-
   use super::*;
   use crate::attempt::fake::no_settings;
 
@@ -68,8 +52,7 @@ pub(crate) mod fake {
 
   /// What a request with `options` gives its tunnel.
   pub(crate) fn chosen(options: &ProxyOptions) -> ChosenProxy {
-    let proxy = choose(&no_settings(), Some(options), Requested::default());
-    proxy.unwrap().unwrap().chosen
+    choose(&no_settings(), Some(options)).unwrap().unwrap()
   }
 }
 
