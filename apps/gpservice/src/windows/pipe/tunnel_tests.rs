@@ -363,26 +363,29 @@ fn a_card_that_refuses_the_pin_gets_it_once_and_one_that_is_gone_never() {
 fn no_look_goes_by_the_pin_of_an_earlier_one() {
   block_on(async {
     let front = faked(&Arc::default());
-    let gateway = demanding(Setup::tls_only().sign_in());
+    // Each answers one look. A refused PIN ends one before the gateway is asked.
+    let gateways = [(); 4].map(|()| demanding(Setup::tls_only().sign_in()));
     let card = FakeCard::new();
-    let request = with_card(&gateway, &card, "the-card-whose-pin-changes");
-    let with_pin = |pin: &str| {
-      let mut target = request["target"].clone();
-      target["clientCertificate"]["pin"] = pin.into();
-      target
+    let with_pin = |gateway: &Gateway, pin: &str| {
+      let mut request = with_card(gateway, &card, "the-card-whose-pin-changes");
+      request["target"]["clientCertificate"]["pin"] = pin.into();
+      request["target"].take()
     };
-    let mut app = app_asking(&front, &request).await;
+    let mut app = app_asking(&front, &json!({ "target": with_pin(&gateways[0], FakeCard::PIN) })).await;
     let mut other = front.app(another()).await;
-    for (app, wrong) in [(&mut app, "guess-1"), (&mut other, "guess-2")] {
-      let answer = look(app, &with_pin(wrong)).await;
+    for (app, gateway, wrong) in [
+      (&mut app, &gateways[1], "guess-1"),
+      (&mut other, &gateways[2], "guess-2"),
+    ] {
+      let answer = look(app, &with_pin(gateway, wrong)).await;
       assert_eq!(answer["failure"]["kind"]["code"], "pinIncorrect", "{answer}");
-      let answer = look(app, &with_pin(FakeCard::PIN)).await;
+      let answer = look(app, &with_pin(gateway, FakeCard::PIN)).await;
       assert_eq!(answer["prompt"]["kind"], "password", "{answer}");
     }
     assert_eq!(card.card().wrong_tries, 2);
 
     card.card().pin = "a-new-pin".into();
-    let answer = look(&mut app, &with_pin("a-new-pin")).await;
+    let answer = look(&mut app, &with_pin(&gateways[3], "a-new-pin")).await;
     assert_eq!(answer["prompt"]["kind"], "password", "{answer}");
     assert_eq!(card.card().wrong_tries, 2);
   });
