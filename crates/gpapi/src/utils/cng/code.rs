@@ -61,6 +61,11 @@ codes! {
   BAD_ALGID = 0x8009_0008 "NTE_BAD_ALGID",
   INVALID_HANDLE = 0x8009_0026 "NTE_INVALID_HANDLE",
   INTERNAL_ERROR = 0x8009_002D "NTE_INTERNAL_ERROR",
+  // Not of Windows, which gives no code that begins with an A.
+  PROCESS_NOT_STARTED = 0xA000_0001 "its process did not start",
+  PROCESS_ENDED = 0xA000_0002 "its process ended",
+  PROCESS_NO_ANSWER = 0xA000_0003 "its process did not answer in time",
+  PROCESS_BAD_ANSWER = 0xA000_0004 "its process gave an answer that does not fit",
 }
 
 impl Code {
@@ -78,6 +83,16 @@ impl Code {
         | Self::NO_SERVICE
         | Self::SERVICE_STOPPED
     )
+  }
+
+  /// What went wrong with the process for the calls, which says nothing of the card.
+  pub(super) fn of_the_process(self) -> Option<&'static str> {
+    match self {
+      Self::PROCESS_NOT_STARTED | Self::PROCESS_ENDED | Self::PROCESS_NO_ANSWER | Self::PROCESS_BAD_ANSWER => {
+        self.name()
+      }
+      _ => None,
+    }
   }
 }
 

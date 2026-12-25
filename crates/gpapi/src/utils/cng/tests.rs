@@ -1,18 +1,21 @@
 //! The rule about a refused PIN, on a card in memory, and on Windows signatures
 //! by keys of CNG that are not stored. No test reaches a card, a reader or the
-//! certificates of the user.
+//! certificates of the user. The process for the calls is a thread here, and a real
+//! one in `tests/card_process.rs`.
 
-use std::sync::{
-  Barrier,
-  atomic::{AtomicUsize, Ordering},
+use std::{
+  io::{self, PipeReader, PipeWriter, Write},
+  sync::mpsc,
+  thread,
+  time::{Duration, Instant},
 };
 
 use rustls::DEFAULT_VERSIONS;
 
-use super::{fake::Card, *};
+use super::{fake::played, wire::Question, *};
 use crate::{
   test_support::{logged, only, sign_in_with},
-  testing::{certify, issue_for, verifies},
+  testing::{certify, verifies},
   utils::pkcs11::{client_config, protocol_versions},
 };
 use openssl::{
@@ -23,21 +26,11 @@ use openssl::{
 };
 
 const SCHEME: SignatureScheme = SignatureScheme::ECDSA_NISTP256_SHA256;
-/// Numbers that no text has by accident.
-const USER: u32 = 424_242;
-const ANOTHER: u32 = 535_353;
 
 fn open(card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
-  open_for(USER, card, pin)
-}
-
-fn open_for(user: u32, card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
-  open_with(&card.chain()[0], user, card, pin)
-}
-
-/// `leaf` is the certificate as the request has it.
-fn open_with(leaf: &[u8], user: u32, card: &FakeCard, pin: &str) -> Result<CardKey<FakeCard>, TokenError> {
-  CardKey::open(card.clone(), leaf, pin, user)
+  let key = CardKey::new(card.clone(), &card.chain()[0], pin)?;
+  key.0.run(None)?;
+  Ok(key)
 }
 
 fn ready(card: &FakeCard) -> CardKey<FakeCard> {
@@ -51,7 +44,33 @@ fn sign(key: &CardKey<FakeCard>) -> Result<(), TokenError> {
 }
 
 fn resolver(card: &FakeCard) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
-  client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN, USER)
+  ready(card).resolver(card.chain())
+}
+
+/// What an identity says of a signature for a handshake, as rustls asks for it.
+fn sign_with(identity: &CardIdentity) -> Result<(), TokenErrorKind> {
+  sign_as(&identity.client_cert_resolver().map_err(|error| error.kind)?)
+}
+
+fn sign_as(resolver: &Arc<dyn ResolvesClientCert>) -> Result<(), TokenErrorKind> {
+  let certified = resolver.resolve(&[], &[SCHEME]).unwrap();
+  let signer = certified.key.choose_scheme(&[SCHEME]).unwrap();
+  let signature = signer.sign(b"handshake").map_err(|error| match error {
+    rustls::Error::Other(error) => error.0.downcast_ref::<TokenError>().unwrap().kind,
+    error => panic!("not an error of another crate: {error}"),
+  })?;
+  let certificate = X509::from_der(&certified.cert[0]).unwrap();
+  assert!(verifies(&certificate, SCHEME, b"handshake", &signature));
+  Ok(())
+}
+
+/// Waits for what another thread does.
+fn soon(what: &str, done: impl Fn() -> bool) {
+  let end = Instant::now() + Duration::from_secs(30);
+  while !done() {
+    assert!(Instant::now() < end, "{what}");
+    thread::sleep(Duration::from_millis(5));
+  }
 }
 
 /// Windows holds on to a card for a moment only. A PIN from before that is gone
@@ -104,19 +123,224 @@ fn a_refused_pin_reaches_the_card_once() {
 }
 
 #[test]
-fn a_pin_that_was_changed_meanwhile_is_tried_once_by_every_key_together() {
+fn a_pin_that_became_wrong_is_tried_once_by_all_that_share_it() {
   let card = FakeCard::new();
-  let keys = [ready(&card), ready(&card), ready(&card)];
+  let key = ready(&card);
+  let keys = [key.clone(), key.clone(), key];
   keys.iter().for_each(|key| sign(key).unwrap());
   card.card().pin = "another".into();
-  for key in keys.iter().chain(&keys) {
-    assert_eq!(sign(key).unwrap_err().kind, TokenErrorKind::PinIncorrect);
+  thread::scope(|scope| {
+    for key in keys.iter().chain(&keys) {
+      scope.spawn(|| assert_eq!(sign(key).unwrap_err().kind, TokenErrorKind::PinIncorrect));
+    }
+  });
+  assert_eq!(card.card().wrong_tries, 1);
+}
+
+#[test]
+fn a_changed_pin_works_at_the_next_connection_and_a_wrong_one_goes_to_the_card() {
+  let card = FakeCard::new();
+  let identity = |pin| card.identity("the-card-whose-pin-changes", pin);
+  let first = identity(FakeCard::PIN);
+  sign_with(&first).unwrap();
+  // Another user, or the same one with a mistake, while the first is connected.
+  let wrong = identity("wrong");
+  for _ in 0..3 {
+    assert_eq!(sign_with(&wrong), Err(TokenErrorKind::PinIncorrect));
+    assert_eq!(sign_with(&wrong.clone()), Err(TokenErrorKind::PinIncorrect));
   }
   assert_eq!(card.card().wrong_tries, 1);
-  // A PIN that came after the refusal is another one.
-  sign(&open(&card, "another").unwrap()).unwrap();
-  assert!(sign(&keys[0]).is_err());
-  assert_eq!(card.card().wrong_tries, 1);
+  sign_with(&first).unwrap();
+
+  card.card().pin = "a-new-pin".into();
+  sign_with(&identity("a-new-pin")).unwrap();
+  assert_eq!(sign_with(&first), Err(TokenErrorKind::PinIncorrect));
+  assert_eq!(sign_with(&first), Err(TokenErrorKind::PinIncorrect));
+  sign_with(&identity("a-new-pin")).unwrap();
+  let card = card.card();
+  assert_eq!((card.wrong_tries, card.pins_given), (2, 4));
+}
+
+/// The PIN that Windows keeps for a process goes with it.
+#[test]
+fn all_that_signs_for_an_identity_has_one_process_which_ends_with_the_last_of_it() {
+  let card = FakeCard::new();
+  let processes = || {
+    let card = card.card();
+    // Without that of this test.
+    (card.processes - 1, card.running - 1)
+  };
+  let identity = card.identity("the-card-with-one-process", FakeCard::PIN);
+  let clone = identity.clone();
+  assert_eq!(processes(), (0, 0), "nothing was asked of it yet");
+  thread::scope(|scope| {
+    for identity in [&identity, &clone, &identity, &clone] {
+      scope.spawn(|| (0..5).for_each(|_| sign_with(identity).unwrap()));
+    }
+  });
+  assert!(identity.present());
+  let resolver = identity.client_cert_resolver().unwrap();
+  let signer = resolver.resolve(&[], &[SCHEME]).unwrap().key.choose_scheme(&[SCHEME]);
+  {
+    let card = card.card();
+    assert_eq!((card.signed_for.len(), card.pins_given), (20, 1));
+    assert_eq!((card.most_at_once, card.threads.len()), (1, 1));
+  }
+  drop((identity, clone));
+  sign_as(&resolver).unwrap();
+  drop(resolver);
+  signer.as_ref().unwrap().sign(b"handshake").unwrap();
+  assert_eq!(processes(), (1, 1));
+  drop(signer);
+  soon("the process goes on", || processes() == (1, 0));
+  let card = card.card();
+  assert_eq!(card.opened, card.closed);
+  assert!(!card.threads.contains(&thread::current().id()));
+}
+
+/// Such as a driver that hangs with the card of another user.
+#[test]
+fn a_call_that_hangs_holds_up_nobody_else_and_ends_at_its_limit() {
+  let card = FakeCard::new();
+  let (hung, hangs) = mpsc::channel();
+  let hanging = identity_of(&card, Duration::from_secs(3), move |_from, _to| {
+    let _ = hung.send(());
+    thread::sleep(Duration::from_secs(3600));
+  });
+  let start = Instant::now();
+  thread::scope(|scope| {
+    let call = scope.spawn(|| hanging.client_cert_resolver().map(|_| ()).unwrap_err());
+    hangs.recv().unwrap();
+    sign_with(&card.identity("the-card-beside-the-one-that-hangs", FakeCard::PIN)).unwrap();
+    assert!(!call.is_finished(), "the other one waited for it");
+    let error = call.join().unwrap();
+    assert_eq!(error.kind, TokenErrorKind::TokenError);
+    assert!(error.to_string().contains("did not answer in time"), "{error}");
+  });
+  assert!(start.elapsed() >= Duration::from_secs(3));
+}
+
+/// The certificate of `card`, with `process` in the place of each process for it.
+fn identity_of(
+  card: &FakeCard,
+  limit: Duration,
+  process: impl Fn(PipeReader, PipeWriter) + Clone + Send + Sync + 'static,
+) -> CardIdentity {
+  let chain = card.chain().iter().map(|certificate| certificate.to_vec()).collect();
+  CardIdentity::with(|_| remote_of(limit, process), chain, FakeCard::PIN)
+}
+
+fn remote_of(limit: Duration, process: impl Fn(PipeReader, PipeWriter) + Clone + Send + Sync + 'static) -> Remote {
+  let start = move || {
+    let process = process.clone();
+    played(process)
+  };
+  Remote::new(start, limit, "a key", b"a certificate")
+}
+
+#[test]
+fn a_process_that_does_not_start_is_no_refusal_and_no_missing_card() {
+  let card = FakeCard::new();
+  let start = || Err(io::Error::other("there is no program"));
+  let remote = Remote::new(start, Duration::from_secs(60), "a key", b"a certificate");
+  let key = CardKey::new(remote, &card.chain()[0], FakeCard::PIN).unwrap();
+  let error = key.sign(SCHEME, b"handshake").unwrap_err();
+  assert_eq!(error.kind, TokenErrorKind::TokenError);
+  assert!(error.to_string().contains("did not start"), "{error}");
+  assert!(key.present());
+}
+
+/// Each process opens the key, and gives an `odd` answer when it gets the PIN.
+#[test]
+fn an_answer_that_does_not_fit_ends_the_process_and_is_no_answer() {
+  type Odd = fn(u32) -> Vec<u8>;
+  let odd: [(&str, Odd); 7] = [
+    ("of another question", |number| {
+      wire::answer(number + 1, Ok(&[])).unwrap().to_vec()
+    }),
+    ("more than there is to say", |number| {
+      wire::answer(number, Ok(b"more")).unwrap().to_vec()
+    }),
+    ("of no kind", |number| {
+      [&5u32.to_le_bytes()[..], &number.to_le_bytes(), &[9]].concat()
+    }),
+    ("a code that is cut", |number| {
+      [&6u32.to_le_bytes()[..], &number.to_le_bytes(), &[1, 0]].concat()
+    }),
+    ("too long", |_| u32::MAX.to_le_bytes().to_vec()),
+    ("the words of a driver", |_| b"The driver says hello\r\n".to_vec()),
+    ("nothing at all", |_| Vec::new()),
+  ];
+  for (what, odd) in odd {
+    let card = FakeCard::new();
+    let (told, processes) = mpsc::channel();
+    let identity = identity_of(&card, Duration::from_secs(60), move |mut from, mut to| {
+      let mut pins = 0;
+      while let Ok(Some(message)) = wire::read(&mut from) {
+        let (number, question) = Question::read(&message).unwrap();
+        let answer = match question {
+          Question::Card { .. } | Question::Close { .. } => continue,
+          Question::Open => wire::answer(number, Ok(&wire::cache(None))).unwrap().to_vec(),
+          Question::GivePin { .. } => {
+            pins += 1;
+            odd(number)
+          }
+          Question::Sign { .. } => panic!("it goes on, {what}"),
+        };
+        if answer.is_empty() || to.write_all(&answer).is_err() {
+          break;
+        }
+      }
+      let _ = told.send(pins);
+    });
+    let resolver = identity.client_cert_resolver().unwrap();
+    let kinds = [sign_as(&resolver), sign_as(&resolver), sign_with(&identity)];
+    // Nobody knows what became of the PIN, so the card does not get it again.
+    assert_eq!(kinds, [Err(TokenErrorKind::TokenError); 3], "{what}");
+    let error = identity.client_cert_resolver().map(|_| ()).unwrap_err().to_string();
+    let said = if odd(1).is_empty() {
+      "ended"
+    } else {
+      "that does not fit"
+    };
+    assert!(error.contains(said), "{what}: {error}");
+    assert!(identity.present(), "a look goes on, in a process that gets no PIN");
+    drop((resolver, identity));
+    let pins: Vec<_> = processes.iter().collect();
+    assert_eq!(pins.iter().sum::<i32>(), 1, "{what}");
+  }
+}
+
+/// Without the right first message, as when a user starts it by hand.
+#[test]
+fn a_process_that_the_service_did_not_start_does_nothing() {
+  let card = FakeCard::new();
+  let leaf = card.chain()[0].to_vec();
+  let right = Question::Card {
+    container: "a key",
+    leaf: &leaf,
+  }
+  .write(0)
+  .unwrap();
+  let serve = |input: &[u8], known: bool| {
+    let mut output = Vec::new();
+    let served = serve::serve_over(input, &mut output, |_, _| known.then(|| card.clone()));
+    assert!(output.is_empty());
+    served
+  };
+  let open = Question::Open.write(1).unwrap();
+  for (what, input) in [
+    ("nothing", &[][..]),
+    ("the words of a user", b"hello\r\n"),
+    ("a question", &open),
+    ("the first message twice", &[&right[..], &right].concat()),
+    ("half a message", &right[..right.len() - 1]),
+  ] {
+    assert!(serve(input, true).is_err(), "{what}");
+  }
+  assert!(serve(&right, false).is_err(), "a key that is none");
+  serve(&right, true).unwrap();
+  assert_eq!(card.card().opened, 0);
 }
 
 /// What Windows can say of a wrong PIN when it does not say that it is one.
@@ -134,269 +358,6 @@ const OTHER_WORDS: [Code; 12] = [
   Code::CANCELLED_BY_USER,
   Code(0x1234),
 ];
-
-/// How `user` is refused with `pin`, by this process and not by the card.
-fn refused(user: u32, card: &FakeCard, pin: &str) -> TokenError {
-  refused_with(&card.chain()[0], user, card, pin)
-}
-
-fn refused_with(leaf: &[u8], user: u32, card: &FakeCard, pin: &str) -> TokenError {
-  let counted = || {
-    let card = card.card();
-    (card.pins_given, card.asked)
-  };
-  let before = counted();
-  let error = open_with(leaf, user, card, pin).map(|_| ()).unwrap_err();
-  assert_eq!(counted(), before, "the card had a part in it");
-  error
-}
-
-/// Windows has the right PIN for this process by then, so a signature would say
-/// nothing of the one that came with this request, perhaps of another user.
-#[test]
-fn another_pin_than_the_one_that_signed_is_refused_without_the_card() {
-  let card = FakeCard::new();
-  let first = ready(&card);
-  let unknown = open(&card, "another-pin").map(|_| ());
-  assert!(unknown.is_ok(), "nothing signed yet");
-  sign(&first).unwrap();
-  let error = refused(USER, &card, "another-pin");
-  assert_eq!(error.kind, TokenErrorKind::TokenError);
-  assert!(!error.to_string().contains("another-pin"), "{error}");
-  sign(&ready(&card)).unwrap();
-}
-
-/// The card did not refuse it, so whoever keeps the PIN has to go on keeping it.
-#[test]
-fn a_changed_pin_is_no_refused_one_and_the_user_hears_what_to_do() {
-  let card = FakeCard::new();
-  let first = ready(&card);
-  sign(&first).unwrap();
-  card.card().pin = "a-new-pin".into();
-  let error = refused(USER, &card, "a-new-pin");
-  assert!(!error.kind.is_pin(), "{error}");
-  assert!(error.to_string().ends_with("restart the computer"), "{error}");
-
-  // Once the card refused the old one, the new one may go to it.
-  assert!(sign(&first).unwrap_err().kind.is_pin());
-  sign(&open(&card, "a-new-pin").unwrap()).unwrap();
-}
-
-/// Else a program finds the PIN here, with as many guesses as it likes.
-#[test]
-fn after_three_guesses_the_right_pin_gets_the_answer_of_a_wrong_one() {
-  let card = FakeCard::new();
-  let first = ready(&card);
-  sign(&first).unwrap();
-  let answers: Vec<_> = (0..50)
-    .map(|guess| refused(USER, &card, &format!("guess-{guess}")))
-    .collect();
-  let right = refused(USER, &card, FakeCard::PIN);
-  assert!(answers.iter().all(|answer| *answer == right), "{answers:?}");
-  // What signs already goes on, and that opens nothing for a guess.
-  sign(&first).unwrap();
-  assert_eq!(refused(USER, &card, FakeCard::PIN), right);
-  assert_eq!(refused(USER, &card, "guess"), right);
-  assert_eq!(card.card().wrong_tries, 0);
-}
-
-#[test]
-fn the_guesses_of_one_user_are_not_those_of_another() {
-  let card = FakeCard::new();
-  let name = "the-card-that-two-users-guess-at";
-  card.insert(name);
-  let sign_for = |user, pin| {
-    let chain = card.chain().iter().map(|certificate| certificate.to_vec()).collect();
-    let resolver = CardIdentity::new(name.into(), chain, pin, user).client_cert_resolver()?;
-    let signer = resolver.resolve(&[], &[SCHEME]).unwrap().key.choose_scheme(&[SCHEME]);
-    signer.unwrap().sign(b"handshake").unwrap();
-    Ok::<_, TokenError>(())
-  };
-  sign_for(USER, FakeCard::PIN).unwrap();
-  for _ in 0..5 {
-    sign_for(ANOTHER, "guess").unwrap_err();
-    sign_for(USER, FakeCard::PIN).unwrap();
-  }
-  let right = sign_for(ANOTHER, FakeCard::PIN).unwrap_err();
-  assert_eq!(right, sign_for(ANOTHER, "guess").unwrap_err());
-  sign_for(USER, FakeCard::PIN).unwrap();
-}
-
-/// The caller sends the certificate, so it can be any that fits the key.
-#[test]
-fn another_form_of_the_certificate_gets_no_new_guesses() {
-  for named in [true, false] {
-    let card = FakeCard::new();
-    if !named {
-      card.card().names = None;
-    }
-    let own = card.chain()[0].to_vec();
-    let longer = [&own[..], &[0]].concat();
-    let another = issue_for(card.client.key.clone(), "another", (-1, 1), None, false);
-    let another = another.cert.to_der().unwrap();
-    let first = ready(&card);
-    sign(&first).unwrap();
-    let answers = [&longer, &another, &longer, &another, &own].map(|leaf| refused_with(leaf, USER, &card, "guess"));
-    for leaf in [&longer, &another, &own] {
-      let right = refused_with(leaf, USER, &card, FakeCard::PIN);
-      assert!(answers.iter().all(|answer| *answer == right), "{answers:?}");
-      sign(&open_with(leaf, ANOTHER, &card, FakeCard::PIN).unwrap()).unwrap();
-    }
-    sign(&first).unwrap();
-    assert_eq!(card.card().wrong_tries, 0);
-  }
-}
-
-#[test]
-fn all_keys_with_one_pin_share_its_guesses_and_other_pins_have_their_own() {
-  let card = FakeCard::new();
-  let second = card.with_another_key();
-  sign(&ready(&card)).unwrap();
-  let answer = refused(USER, &second, "guess");
-  refused(USER, &card, "guess");
-  refused(USER, &second, "guess");
-  assert_eq!(refused(USER, &second, FakeCard::PIN), answer);
-  assert_eq!(refused(USER, &card, FakeCard::PIN), answer);
-
-  // Another PIN of this card, which that key has.
-  let third = card.with_another_key();
-  if let Some(names) = &mut third.card().names {
-    names.id += 1;
-  }
-  third.card().pin = "the PIN for signatures".into();
-  sign(&open(&third, "the PIN for signatures").unwrap()).unwrap();
-}
-
-/// Else such a moment would be good for new guesses.
-#[test]
-fn a_card_that_does_not_always_name_its_pin_keeps_the_guesses() {
-  for named_first in [true, false] {
-    let card = FakeCard::new();
-    let names = card.card().names.clone();
-    let name = |named: bool| card.card().names = names.clone().filter(|_| named);
-    name(named_first);
-    sign(&ready(&card)).unwrap();
-    for named in [!named_first, named_first, !named_first] {
-      name(named);
-      refused(USER, &card, "guess");
-    }
-    refused(USER, &card, FakeCard::PIN);
-  }
-}
-
-/// Such as when both wait for the card. Windows has the wrong PIN then.
-#[test]
-fn a_pin_that_came_before_a_refusal_does_not_go_to_the_card_after_it() {
-  /// Before it opens the key, the other one signs.
-  struct Behind(FakeCard, CardKey<FakeCard>);
-
-  impl Calls for Behind {
-    type Key = <FakeCard as Calls>::Key;
-
-    fn open(&self) -> Result<Self::Key, Code> {
-      let digest = Hash::Sha256.digest(b"handshake").unwrap();
-      assert!(self.1.0.run(Some((SCHEME, &digest))).is_err());
-      self.0.open()
-    }
-
-    fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
-      self.0.pin_cache(key)
-    }
-
-    fn card_pin(&self, key: &Self::Key) -> Option<CardPin> {
-      self.0.card_pin(key)
-    }
-
-    fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code> {
-      self.0.give_pin(key, pin)
-    }
-
-    fn sign(&self, key: &Self::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
-      self.0.sign(key, scheme, digest)
-    }
-  }
-
-  let card = FakeCard::new();
-  let behind = Behind(card.clone(), open(&card, "wrong").unwrap());
-  let error = CardKey::open(behind, &card.chain()[0], "wrong", USER)
-    .map(|_| ())
-    .unwrap_err();
-  assert_eq!(error.kind, TokenErrorKind::PinIncorrect);
-  let tries = |card: &Card| (card.pins_given, card.wrong_tries);
-  assert_eq!(tries(&card.card()), (1, 1));
-  sign(&ready(&card)).unwrap();
-}
-
-#[test]
-fn a_signature_sets_the_guesses_of_its_user_back() {
-  let card = FakeCard::new();
-  sign(&ready(&card)).unwrap();
-  let guess = |times| (0..times).for_each(|_| drop(refused(USER, &card, "guess")));
-  for _ in 0..4 {
-    guess(2);
-    sign(&ready(&card)).unwrap();
-  }
-  // To open the key is no signature, and that of another user is none of this one.
-  guess(2);
-  drop(ready(&card));
-  sign(&open_for(ANOTHER, &card, FakeCard::PIN).unwrap()).unwrap();
-  guess(1);
-  refused(USER, &card, FakeCard::PIN);
-}
-
-#[test]
-fn guesses_at_the_same_time_count_as_those_one_after_another() {
-  for _ in 0..50 {
-    let card = FakeCard::new();
-    sign(&ready(&card)).unwrap();
-    let (start, answered) = (Barrier::new(8), AtomicUsize::new(0));
-    thread::scope(|scope| {
-      for _ in 0..8 {
-        scope.spawn(|| {
-          start.wait();
-          assert!(open(&card, "guess").is_err());
-          let before = answered.fetch_add(1, Ordering::SeqCst) + 1;
-          let right = open(&card, FakeCard::PIN);
-          assert!(before < 3 || right.is_err(), "{before} guesses were answered by then");
-        });
-      }
-    });
-    refused(USER, &card, FakeCard::PIN);
-  }
-}
-
-/// Windows could sign for it with the PIN that it has by then. That one would be
-/// taken for the right one from then on.
-#[test]
-fn a_guess_from_before_the_first_signature_does_not_go_on_after_it() {
-  let card = FakeCard::new();
-  let guesses = ["guess-1", "guess-2"].map(|pin| open(&card, pin).unwrap());
-  let first = ready(&card);
-  sign(&first).unwrap();
-  let answer = refused(ANOTHER, &card, "guess");
-  for guess in guesses.iter().cycle().take(6) {
-    assert_eq!(sign(guess).unwrap_err(), answer);
-  }
-  assert_eq!(card.card().pins_given, 1);
-  sign(&ready(&card)).unwrap();
-}
-
-/// Windows has the guess, and the card refused only that way to sign. After the
-/// first signature Windows would sign for it with the other PIN.
-#[test]
-fn a_guess_that_no_signature_came_of_does_not_go_on_after_one() {
-  let card = FakeCard::new();
-  card.card().late = true;
-  card.card().sign_gives = [Code::UNSUPPORTED_FEATURE].into();
-  let guess = open(&card, "guess").unwrap();
-  assert!(sign(&guess).unwrap_err().unsupported_algorithm().is_some());
-
-  sign(&ready(&card)).unwrap();
-  let answer = refused(ANOTHER, &card, "another guess");
-  assert_eq!(sign(&guess).unwrap_err(), answer);
-  sign(&ready(&card)).unwrap();
-  assert_eq!(card.card().wrong_tries, 0);
-}
 
 #[test]
 fn a_wrong_pin_costs_one_try_whatever_windows_says_of_it() {
@@ -592,7 +553,7 @@ fn an_unknown_code_for_a_later_pin_is_a_refusal_too() {
 fn a_card_that_only_a_window_can_unlock_gets_no_pin() {
   let card = FakeCard::new();
   card.card().cache = Some(PinCache::AlwaysPrompt);
-  let error = open(&card, FakeCard::PIN).err().unwrap();
+  let error = open(&card, FakeCard::PIN).map(|_| ()).unwrap_err();
   assert_eq!(error.kind, TokenErrorKind::TokenError);
   assert!(error.to_string().contains("in a window of its own"), "{error}");
   assert_eq!(card.card().pins_given, 0);
@@ -604,13 +565,13 @@ fn a_pulled_card_is_missed_and_signs_again_when_it_is_back() {
   let key = ready(&card);
   sign(&key).unwrap();
   card.pull();
-  assert!(!card_present(card.clone()));
+  assert!(!key.present());
   for _ in 0..3 {
     assert_eq!(sign(&key).unwrap_err().kind, TokenErrorKind::TokenRemoved);
   }
   assert_eq!(card.card().pins_given, 1);
   card.card().present = true;
-  assert!(card_present(card.clone()));
+  assert!(key.present());
   sign(&key).unwrap();
   assert_eq!(card.card().pins_given, 2);
   // Another card has no key by that name.
@@ -658,7 +619,7 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
   ] {
     let card = FakeCard::new();
     card.card().open_gives.push_back(code);
-    let error = open(&card, FakeCard::PIN).err().unwrap();
+    let error = open(&card, FakeCard::PIN).map(|_| ()).unwrap_err();
     assert_eq!(error.kind, kind, "{code}");
     let other_card = error.to_string().ends_with("is not on the card that is in");
     assert_eq!(other_card, code == Code::BAD_KEYSET, "{error}");
@@ -729,27 +690,6 @@ fn the_public_key_on_the_card_is_the_whole_one_of_the_certificate() {
   assert_eq!(PublicKey::read(&[0xff; 100], false), None);
 }
 
-#[test]
-fn every_call_is_made_one_at_a_time_on_one_thread() {
-  let card = FakeCard::new();
-  let keys = [ready(&card), ready(&card)];
-  thread::scope(|scope| {
-    for key in keys.iter().cycle().take(8) {
-      scope.spawn(|| (0..5).for_each(|_| sign(key).unwrap()));
-    }
-  });
-  // To close a key is a call too. Nobody waits for it, but the next call does.
-  drop(keys);
-  assert!(card_present(card.clone()));
-  let card = card.card();
-  assert_eq!(
-    (card.signed_for.len(), card.most_at_once, card.threads.len()),
-    (40, 1, 1)
-  );
-  assert_eq!((card.opened, card.closed), (3, 3));
-  assert!(!card.threads.contains(&thread::current().id()));
-}
-
 /// The rules of the engine and the service look for this type, or a refused PIN
 /// goes to the card again without a sign.
 #[test]
@@ -809,37 +749,44 @@ fn the_trial_of_pss_is_made_once_and_decides_the_version_of_tls() {
 #[test]
 fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
   let card = FakeCard::new();
-  // The lines of the thread of the card are not caught, so this runs it here.
   let (shown, lines) = logged(|| {
-    let resolver = resolver(&card).unwrap();
-    let mut shown = vec![format!("{resolver:?}")];
+    let identity = card.identity("the-card-in-the-log", FakeCard::PIN);
+    let resolver = identity.client_cert_resolver().unwrap();
+    let mut shown = vec![format!("{identity:?} {resolver:?}")];
     let certified = resolver.resolve(&[], &[SCHEME]).unwrap();
     let signer = certified.key.choose_scheme(&[SCHEME]).unwrap();
     shown.push(format!("{:?} {signer:?}", certified.key));
     let key = ready(&card);
-    let others = [(); 4].map(|()| open(&card, "another-pin").unwrap());
     sign(&key).unwrap();
-    for other in others {
-      shown.push(format!("{:?}", other.0.run(None).unwrap_err()));
-    }
     for code in [Code::NOT_AUTHENTICATED, Code::SILENT_CONTEXT, Code::WRONG_CHV] {
       card.card().sign_gives.push_back(code);
-      let digest = Hash::Sha256.digest(b"handshake").unwrap();
-      if let Err(error) = key.0.run(Some((SCHEME, &digest))) {
+      if let Err(error) = key.sign(SCHEME, b"handshake") {
         shown.push(format!("{error} {error:?}"));
       }
     }
+    // Its process ends when it gets the PIN.
+    let ends = remote_of(Duration::from_secs(60), |mut from, mut to| {
+      for answer in [None, Some(wire::cache(None))] {
+        let message = wire::read(&mut from).unwrap().unwrap();
+        let (number, _) = Question::read(&message).unwrap();
+        if let Some(cache) = answer {
+          to.write_all(&wire::answer(number, Ok(&cache)).unwrap()).unwrap();
+        }
+      }
+      let _ = wire::read(&mut from);
+    });
+    let ends = CardKey::new(ends, &card.chain()[0], FakeCard::PIN).unwrap();
+    let error = ends.sign(SCHEME, b"handshake").unwrap_err();
+    shown.push(format!("{error} {error:?}"));
     shown
   });
   assert!(
     lines.iter().any(|line| line.contains("SCARD_W_CARD_NOT_AUTHENTICATED")),
     "{lines:?}"
   );
-  assert!(lines.iter().any(|line| line.contains("3 other PINs")), "{lines:?}");
+  assert!(lines.iter().any(|line| line.contains("its process ended")), "{lines:?}");
   for text in shown.iter().chain(&lines) {
-    for secret in [FakeCard::PIN, "another-pin", &USER.to_string()] {
-      assert!(!text.contains(secret), "{text}");
-    }
+    assert!(!text.contains(FakeCard::PIN), "{text}");
   }
 }
 
@@ -853,6 +800,13 @@ mod windows {
     let key = SoftwareKey::new(algorithm).unwrap();
     let certificate = certify(&key.public_key(), "client", (-1, 1), &ca);
     (key, certificate, ca)
+  }
+
+  /// The calls for `key` at the other end of two pipes.
+  fn remote(key: SoftwareKey) -> Remote {
+    remote_of(Duration::from_secs(60), move |from, to| {
+      serve::serve_over(from, to, |_, _| Some(key.clone())).unwrap();
+    })
   }
 
   #[test]
@@ -877,7 +831,7 @@ mod windows {
       (Algorithm::P384, &ecdsa),
     ] {
       let (key, certificate, _) = client(algorithm);
-      let key = CardKey::open(key, &certificate.to_der().unwrap(), "any", USER).unwrap();
+      let key = CardKey::new(remote(key), &certificate.to_der().unwrap(), "any").unwrap();
       for scheme in schemes {
         let signature = key.sign(*scheme, b"handshake").unwrap();
         let what = format!("{algorithm:?}, {scheme:?}");
@@ -893,7 +847,8 @@ mod windows {
     for algorithm in [Algorithm::Rsa, Algorithm::P256, Algorithm::P384] {
       let (key, certificate, ca) = client(algorithm);
       let der = certificate.to_der().unwrap();
-      let resolver = client_cert_resolver(key, vec![der.clone().into()], "any", USER).unwrap();
+      let key = CardKey::new(remote(key), &der, "any").unwrap();
+      let resolver = key.resolver(vec![der.clone().into()]).unwrap();
       for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
         let config = client_config(Arc::clone(&resolver), true).unwrap();
         let seen = sign_in_with(config, &ca, only(version))

@@ -51,13 +51,9 @@ impl fmt::Debug for ClientIdentity {
 }
 
 impl ClientIdentity {
-  /// The identity of a checked certificate from the user `uid`; certificate and
-  /// key bytes go into sealed in-memory files.
-  #[cfg_attr(
-    not(windows),
-    expect(unused_variables, reason = "only a smart card of Windows keeps it")
-  )]
-  pub(crate) fn new(certificate: &ClientCertificate, uid: u32) -> io::Result<Self> {
+  /// The identity of a checked certificate; certificate and key bytes go into
+  /// sealed in-memory files.
+  pub(crate) fn new(certificate: &ClientCertificate) -> io::Result<Self> {
     Ok(match certificate {
       ClientCertificate::Pkcs11 { uri, pin } => Self::Pkcs11 {
         uri: uri.trim().to_string(),
@@ -65,10 +61,9 @@ impl ClientIdentity {
       },
       #[cfg(windows)]
       ClientCertificate::SmartCard { container, chain, pin } => Self::Card(CardIdentity::new(
-        container.clone(),
+        container,
         chain.iter().map(|certificate| certificate.expose().to_vec()).collect(),
         pin.as_ref().map_or("", Secret::expose),
-        uid,
       )),
       #[cfg(not(windows))]
       ClientCertificate::SmartCard { .. } => return Err(io::ErrorKind::Unsupported.into()),
@@ -222,14 +217,11 @@ mod tests {
 
   #[test]
   fn certificate_bytes_are_sealed_in_memory_for_the_tunnel() {
-    let identity = ClientIdentity::new(
-      &ClientCertificate::File {
-        certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
-        key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
-        key_password: Some(Secret::new("hunter2-pw")),
-      },
-      4242,
-    )
+    let identity = ClientIdentity::new(&ClientCertificate::File {
+      certificate: SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap(),
+      key: Some(SecretBytes::new(b"KEY".to_vec()).unwrap()),
+      key_password: Some(Secret::new("hunter2-pw")),
+    })
     .unwrap();
     let (Credential::File(certificate), Some(Credential::File(key))) =
       (identity.credential(), identity.key_credential())
@@ -263,13 +255,10 @@ mod tests {
 
   #[test]
   fn a_pin_is_handed_on_only_inside_the_uri() {
-    let identity = ClientIdentity::new(
-      &ClientCertificate::Pkcs11 {
-        uri: "pkcs11:token=PIV;id=%01".to_string(),
-        pin: Some(Secret::new("S3cr3t-PIN-4711&x")),
-      },
-      4242,
-    )
+    let identity = ClientIdentity::new(&ClientCertificate::Pkcs11 {
+      uri: "pkcs11:token=PIV;id=%01".to_string(),
+      pin: Some(Secret::new("S3cr3t-PIN-4711&x")),
+    })
     .unwrap();
     let uri = |identity: &ClientIdentity| match identity.credential() {
       Credential::Pkcs11(uri) => uri,
@@ -278,13 +267,10 @@ mod tests {
     assert_eq!(uri(&identity), "pkcs11:token=PIV;id=%01?pin-value=S3cr3t-PIN-4711%26x");
     assert!(identity.key_credential().is_none());
     assert!(!format!("{identity:?}").contains("S3cr3t"));
-    let without = ClientIdentity::new(
-      &ClientCertificate::Pkcs11 {
-        uri: "pkcs11:id=%01".to_string(),
-        pin: None,
-      },
-      4242,
-    )
+    let without = ClientIdentity::new(&ClientCertificate::Pkcs11 {
+      uri: "pkcs11:id=%01".to_string(),
+      pin: None,
+    })
     .unwrap();
     assert_eq!(uri(&without), "pkcs11:id=%01");
   }
@@ -292,14 +278,11 @@ mod tests {
   #[cfg(windows)]
   #[test]
   fn a_smart_card_of_windows_goes_on_as_one_and_shows_no_pin() {
-    let identity = ClientIdentity::new(
-      &ClientCertificate::SmartCard {
-        container: "the-key-of-the-card".to_string(),
-        chain: vec![SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap()],
-        pin: Some(Secret::new("S3cr3t-PIN-4711")),
-      },
-      4242,
-    )
+    let identity = ClientIdentity::new(&ClientCertificate::SmartCard {
+      container: "the-key-of-the-card".to_string(),
+      chain: vec![SecretBytes::new(b"CERTIFICATE".to_vec()).unwrap()],
+      pin: Some(Secret::new("S3cr3t-PIN-4711")),
+    })
     .unwrap();
     assert!(matches!(identity.credential(), Credential::Card(_)));
     assert!(identity.key_credential().is_none() && identity.key_password().is_none());

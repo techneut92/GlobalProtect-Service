@@ -331,6 +331,20 @@ async fn two_tunnels_come_up_on_a_real_adapter_and_leave_nothing() {
   }
 }
 
+/// It opens no key before the service has named one.
+#[test]
+fn the_command_for_a_smart_card_does_nothing_for_a_user() {
+  for typed in ["", "hello\r\n"] {
+    let mut child = gpservice(&["smart-card"]).stdin(Stdio::piped()).spawn().unwrap();
+    // It can have ended by then.
+    let _ = child.stdin.take().unwrap().write_all(typed.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    let said = said(&output);
+    assert!(!output.status.success() && output.stdout.is_empty(), "{said}");
+    assert!(said.starts_with("gpservice error: "), "{said}");
+  }
+}
+
 #[test]
 fn without_a_console_it_says_what_it_is() {
   for (args, expected) in [

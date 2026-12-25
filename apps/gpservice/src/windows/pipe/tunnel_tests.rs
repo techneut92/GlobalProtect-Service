@@ -357,36 +357,34 @@ fn a_card_that_refuses_the_pin_gets_it_once_and_one_that_is_gone_never() {
   });
 }
 
-/// The service knows the PIN after a signature, and the card counts no guess
-/// that is held against that one.
+/// Windows keeps a PIN for a process, and each look and each connection has one of
+/// its own. So the card counts each wrong PIN, and a changed one works at once.
 #[test]
-fn a_look_at_a_gateway_does_not_tell_whether_a_guessed_pin_is_right() {
+fn no_look_goes_by_the_pin_of_an_earlier_one() {
   block_on(async {
     let front = faked(&Arc::default());
     let gateway = demanding(Setup::tls_only().sign_in());
     let card = FakeCard::new();
-    let request = with_card(&gateway, &card, "the-card-of-the-guesses");
+    let request = with_card(&gateway, &card, "the-card-whose-pin-changes");
     let with_pin = |pin: &str| {
       let mut target = request["target"].clone();
       target["clientCertificate"]["pin"] = pin.into();
       target
     };
     let mut app = app_asking(&front, &request).await;
-    let signed = card.card().signed_for.len();
-    assert!(signed > 0);
-    let mut answers = Vec::new();
-    for pin in ["guess-1", "guess-2", "guess-3", "guess-4", FakeCard::PIN, "guess-5"] {
-      answers.push(look(&mut app, &with_pin(pin)).await);
+    let mut other = front.app(another()).await;
+    for (app, wrong) in [(&mut app, "guess-1"), (&mut other, "guess-2")] {
+      let answer = look(app, &with_pin(wrong)).await;
+      assert_eq!(answer["failure"]["kind"], "pinIncorrect", "{answer}");
+      let answer = look(app, &with_pin(FakeCard::PIN)).await;
+      assert_eq!(answer["prompt"]["kind"], "password", "{answer}");
     }
-    assert_eq!(answers[0]["failure"]["kind"], "tokenError", "{answers:?}");
-    assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
-    assert_eq!(card.card().signed_for.len(), signed);
+    assert_eq!(card.card().wrong_tries, 2);
 
-    // They are the guesses of that user, and no other one's.
-    let mut app = front.app(another()).await;
-    let answer = look(&mut app, &with_pin(FakeCard::PIN)).await;
-    assert_ne!(answer["failure"]["kind"], "tokenError", "{answer}");
-    assert!(card.card().signed_for.len() > signed);
+    card.card().pin = "a-new-pin".into();
+    let answer = look(&mut app, &with_pin("a-new-pin")).await;
+    assert_eq!(answer["prompt"]["kind"], "password", "{answer}");
+    assert_eq!(card.card().wrong_tries, 2);
   });
 }
 

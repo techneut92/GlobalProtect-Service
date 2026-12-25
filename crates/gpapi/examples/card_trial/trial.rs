@@ -343,7 +343,7 @@ impl Trial {
       log: log.clone(),
       most_pins: 0,
     };
-    let looked = within(self.limits.user, move || look_at(look));
+    let looked = within(self.limits.user, move || look_at(&look));
     (log.part(looked.is_some()).steps, looked)
   }
 

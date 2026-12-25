@@ -5,24 +5,24 @@ use std::{fmt, sync::Arc};
 
 use openssl::x509::X509;
 use rustls::{client::ResolvesClientCert, pki_types::CertificateDer};
-use secrecy::{ExposeSecret, SecretString};
 
-#[cfg(not(any(test, feature = "test-support")))]
-use super::calls::SmartCard;
-use super::{TokenError, unusable};
+use super::{CardKey, TokenError, remote::Remote, unusable};
 
 /// More than the names of keys that Windows takes.
 pub(super) const LONGEST_NAME: usize = 512;
 /// No real chain is longer.
 const LONGEST_CHAIN: usize = 16;
 
-/// Its clones are the same certificate and PIN.
+/// The argument that makes the service the process for the calls to a card.
+pub const COMMAND: &str = "smart-card";
+
+/// Its clones and all that signs for them are the same certificate and PIN, and
+/// have one process for the calls. It starts at the first call and ends with the
+/// last of them, and with it goes the PIN that Windows keeps for a process.
 #[derive(Clone)]
 pub struct CardIdentity {
-  container: String,
   chain: Vec<CertificateDer<'static>>,
-  pin: SecretString,
-  user: u32,
+  key: Result<CardKey<Remote>, TokenError>,
 }
 
 impl fmt::Debug for CardIdentity {
@@ -33,14 +33,30 @@ impl fmt::Debug for CardIdentity {
 
 impl CardIdentity {
   /// `container` is the name of the key at the provider of Windows for smart
-  /// cards. `chain` is in DER, the leaf first and without the root. `user` gave
-  /// the PIN, see [`super::client_cert_resolver`].
-  pub fn new(container: String, chain: Vec<Vec<u8>>, pin: &str, user: u32) -> Self {
+  /// cards. `chain` is in DER, the leaf first and without the root. What is wrong
+  /// with them, or with the PIN, comes with the first use.
+  pub fn new(container: &str, chain: Vec<Vec<u8>>, pin: &str) -> Self {
+    #[cfg(not(any(test, feature = "test-support")))]
+    let calls = |leaf: &[u8]| Remote::of_this_program(COMMAND, container, leaf);
+    // No test reaches a real card: only the ones that it inserted.
+    #[cfg(any(test, feature = "test-support"))]
+    let calls = |leaf: &[u8]| super::FakeCard::remote(container, leaf);
+    Self::with(calls, chain, pin)
+  }
+
+  /// With a process as the service has it. This program has to be one for
+  /// [`COMMAND`]. A call takes no longer than `limit`.
+  #[cfg(any(test, feature = "test-support"))]
+  pub fn in_a_process(container: &str, chain: Vec<Vec<u8>>, pin: &str, limit: std::time::Duration) -> Self {
+    let start = || super::process::Started::this_program(COMMAND);
+    Self::with(|leaf| Remote::new(start, limit, container, leaf), chain, pin)
+  }
+
+  pub(super) fn with(calls: impl FnOnce(&[u8]) -> Remote, chain: Vec<Vec<u8>>, pin: &str) -> Self {
+    let leaf = chain.first().ok_or_else(|| unusable("no client certificate"));
     Self {
-      container,
+      key: leaf.and_then(|leaf| CardKey::new(calls(leaf), leaf, pin)),
       chain: chain.into_iter().map(CertificateDer::from).collect(),
-      pin: pin.into(),
-      user,
     }
   }
 
@@ -51,25 +67,13 @@ impl CardIdentity {
     named && long && chain.all(|certificate| X509::from_der(certificate).is_ok())
   }
 
-  /// As [`super::client_cert_resolver`].
+  /// As [`CardKey::resolver`].
   pub fn client_cert_resolver(&self) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
-    super::client_cert_resolver(self.calls()?, self.chain.clone(), self.pin.expose_secret(), self.user)
+    self.key.as_ref().map_err(Clone::clone)?.resolver(self.chain.clone())
   }
 
-  /// Whether the card with the key is there.
+  /// Whether the card with the key is there, see [`CardKey::present`].
   pub fn present(&self) -> bool {
-    self.calls().is_ok_and(super::card_present)
-  }
-
-  #[cfg(not(any(test, feature = "test-support")))]
-  fn calls(&self) -> Result<SmartCard, TokenError> {
-    let leaf = self.chain.first().ok_or_else(|| unusable("no client certificate"))?;
-    SmartCard::new(&self.container, leaf)
-  }
-
-  /// No test reaches a real card: only the ones that it inserted.
-  #[cfg(any(test, feature = "test-support"))]
-  fn calls(&self) -> Result<super::FakeCard, TokenError> {
-    super::FakeCard::inserted(&self.container).ok_or_else(|| unusable("no such card in this test"))
+    self.key.as_ref().is_ok_and(CardKey::present)
   }
 }

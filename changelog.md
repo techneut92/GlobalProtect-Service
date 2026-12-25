@@ -83,22 +83,18 @@
 - **Signing in with a smart card on Windows.** The service signs with it through the
   driver of the card, from the first look at the server to the logout, with a
   certificate that Windows lists and the PIN of the user. It needs a client with
-  the newest protocol. The rules for the PIN are those of Linux: one that the card
-  refused is never given to it again. Nor is one that no signature came of, since
-  Windows does not always say that a PIN is wrong: then the user has to give it
-  once more. **After a signature the service remembers the PIN until it ends,** also
-  when you disconnect, since Windows does so too. It takes no other PIN for that
-  card, unless the card refuses the first: when you change the PIN of your
-  card, restart the computer. After three other PINs it takes none from that user
-  any more, not even the right one, so that no program can guess the PIN. Restart
-  the computer then as well. **A trial for the owner of a card shows whether a
-  service can sign with it:**
-  `cargo build -p gpapi --example card_trial`, and then the program itself as
-  administrator. It asks for the PIN once, signs as the user and as a test service
-  that it removes again, each with a pause as before a reconnect, and is never
-  shipped. The error says so when the key of the chosen certificate is not on the
-  card that is in: Windows goes on listing the certificates of cards that were in
-  before.
+  the newest protocol. **The PIN is for one connection:** Windows forgets it when you
+  disconnect, and the next connection needs it again. When you changed the PIN of
+  your card, the new one works there. The rules for the PIN are those of Linux: a
+  connection never gives the card a PIN again that it refused. Nor one that no
+  signature came of, since Windows does not always say that a PIN is wrong: then
+  you have to give it once more. **A trial for the owner of a card shows whether a
+  service can sign with it:** `cargo build -p gpapi --example card_trial`, and then
+  the program itself as administrator. It asks for the PIN once, signs as you and as
+  a test service that it removes again, each with a pause as before a reconnect, and
+  is never shipped. The error says so when the key of the chosen certificate is not
+  on the card that is in: Windows goes on listing the certificates of cards that were
+  in before.
 - **On Windows the check for the internal network asks DNS only.** For an address
   without a name Windows also asked the computers nearby, which held up every
   connection from elsewhere for more than four seconds, and any of them could

@@ -2,25 +2,22 @@
 //! Windows for keys (CNG). It does there what `pkcs11` does with a module, and
 //! its failures are the same [`TokenError`]s.
 //!
-//! No call can show a window, so the PIN comes from the caller. A card locks
-//! after a few wrong PINs. Therefore a PIN that it refused is not given again,
-//! and the key signs nothing more: Windows keeps the PIN of a process by itself,
-//! and could offer the wrong one once more. Nobody knows whether a PIN is right
-//! until a signature came of it. Before that the card does not get it again, and
-//! a failure that does not explain itself counts as a refusal.
+//! Windows keeps the PIN of a card for a process, and has no call to forget it.
+//! So each [`CardIdentity`] has its calls made by a process of its own
+//! ([`serve`](mod@serve)), which ends with it. The next connection gives the card
+//! its PIN again, also when it is another one by then.
 //!
-//! After a signature its PIN stays known here until the process ends, as it does
-//! to Windows, and another one is refused without a PIN for the card. Each user can
-//! give three others, and then no PIN of that user is taken any more: this process
-//! must not be a way to guess the PIN that the card would lock after. All of this
-//! goes by the PIN as the card names it, or by the key on the card, and never by
-//! the certificate, which can be any that the caller sends.
+//! No call can show a window, so the PIN comes from the caller. A card locks
+//! after a few wrong PINs. Therefore a PIN that it refused is not given again by
+//! the same identity, whose key signs nothing more. Nobody knows whether a PIN is
+//! right until a signature came of it. Before that the card does not get it again,
+//! and a failure that does not explain itself counts as a refusal, such as the end
+//! of the process.
 
 use std::{
   collections::HashMap,
   fmt, mem,
-  sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, mpsc},
-  thread,
+  sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use cryptoki::object::KeyType;
@@ -35,12 +32,9 @@ use rustls::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
-use super::{
-  guesses::Guesses,
-  pkcs11::{
-    StaticClientCertResolver, TokenError, TokenErrorKind, identity,
-    signer::{Hash, KeyKind, KeySession, only_in_tls12},
-  },
+use super::pkcs11::{
+  StaticClientCertResolver, TokenError, TokenErrorKind, identity,
+  signer::{Hash, KeyKind, KeySession, only_in_tls12},
 };
 
 #[cfg(windows)]
@@ -49,20 +43,26 @@ mod card;
 mod code;
 #[cfg(any(test, feature = "test-support"))]
 mod fake;
+mod process;
 mod public;
+mod remote;
+mod serve;
 #[cfg(all(windows, any(test, feature = "test-support")))]
 mod software;
 #[cfg(windows)]
 pub mod store;
 #[cfg(test)]
 mod tests;
+mod wire;
 
 #[cfg(windows)]
 pub use calls::SmartCard;
-pub use card::CardIdentity;
+pub use card::{COMMAND, CardIdentity};
 pub use code::Code;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeCard;
+pub use remote::Remote;
+pub use serve::serve;
 #[cfg(all(windows, any(test, feature = "test-support")))]
 pub use software::{Algorithm, SoftwareKey};
 
@@ -79,17 +79,8 @@ pub enum PinCache {
   AlwaysPrompt,
 }
 
-/// A PIN of a card, which can be that of several keys.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CardPin {
-  /// What the card calls itself.
-  pub card: Vec<u8>,
-  /// Which of its PINs.
-  pub id: u32,
-}
-
-/// The calls for one key. None may show a window. They are made one at a time,
-/// all on one thread.
+/// The calls for one key. None may show a window. [`CardKey`] makes them one at a
+/// time.
 pub trait Calls: Send + Sync + 'static {
   type Key: Send + 'static;
 
@@ -97,9 +88,6 @@ pub trait Calls: Send + Sync + 'static {
   fn open(&self) -> Result<Self::Key, Code>;
 
   fn pin_cache(&self, key: &Self::Key) -> Option<PinCache>;
-
-  /// The PIN of `key`, when the card says which one that is.
-  fn card_pin(&self, key: &Self::Key) -> Option<CardPin>;
 
   fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code>;
 
@@ -128,150 +116,26 @@ impl fmt::Display for Call {
   }
 }
 
-/// What this process knows of the cards, whoever opened a key. Only a card that has
-/// the key adds to it.
-#[derive(Default)]
-struct Known {
-  keys: HashMap<PublicKey, KnownKey>,
-  pins: HashMap<PinOf, KnownPin>,
-  /// How often a card refused a PIN, whichever.
-  refusals: u64,
-}
-
-#[derive(Default)]
-struct KnownKey {
-  /// Whether it signs with RSA-PSS. Each trial can take a touch on the card.
-  pss: Option<bool>,
-  pin: Option<PinOf>,
-}
-
-/// Which PIN it is.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum PinOf {
-  Card(CardPin),
-  /// That of this key, for a card that does not say more.
-  Key(PublicKey),
-}
-
-#[derive(Default)]
-struct KnownPin {
-  /// The last refusal: how many there were by then, and what the card said.
-  refused: Option<(u64, TokenError)>,
-  /// The PIN that a key signed with last. Windows keeps that one for the process,
-  /// and nobody knows whether it would look at another.
-  signed_with: Option<SecretString>,
-  guesses: Guesses,
-}
-
-/// The same for every PIN that [`KnownPin::allow`] refuses, also for the right one
-/// after too many others.
-const OTHER_PIN: &str = "this is not the PIN that it took before, or there were too many others. If the PIN \
-                         was changed, or this one is right, restart the computer";
-
-impl Known {
-  /// Which PIN `key` has. When the card says it only now and then, the key keeps
-  /// the one that it had, as another one would come without its guesses.
-  fn pin_of(&mut self, key: &PublicKey, card: Option<CardPin>) -> PinOf {
-    let last = &mut self.keys.entry(key.clone()).or_default().pin;
-    let pin = match (last.take(), card) {
-      (Some(last @ PinOf::Key(_)), _) | (Some(last), None) => last,
-      (_, Some(card)) => PinOf::Card(card),
-      (None, None) => PinOf::Key(key.clone()),
-    };
-    last.insert(pin).clone()
-  }
-}
-
-impl KnownPin {
-  /// Refuses another PIN than the one that signed. The card has no part in it, so
-  /// this is no refusal of the PIN by the card.
-  fn allow(&mut self, user: u32, pin: &SecretString) -> Result<(), TokenError> {
-    let first = self.signed_with.as_ref().unwrap_or(pin);
-    if self.guesses.allow(user, first.expose_secret() == pin.expose_secret()) {
-      Ok(())
-    } else {
-      Err(unusable(OTHER_PIN))
-    }
-  }
-}
-
-static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+/// Whether a key signs with RSA-PSS. Each trial can take a touch on the card, so this
+/// is known for as long as this process runs. Only a card that has the key says it.
+static SIGNS_PSS: LazyLock<Mutex<HashMap<PublicKey, bool>>> = LazyLock::new(Mutex::default);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// Has `job` done by the thread that makes every call to a card, after the ones
-/// before it: drivers keep things for each thread. It does not wait for it.
-fn queue(job: Job) -> Result<(), TokenError> {
-  static JOBS: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
-    let (sender, jobs) = mpsc::channel::<Job>();
-    let run = move || jobs.into_iter().for_each(|job| job());
-    if let Err(error) = thread::Builder::new().name("smart-card".into()).spawn(run) {
-      warn!("No thread for the smart card: {error}");
-    }
-    sender
-  });
-  JOBS.send(job).map_err(|_| ended())
-}
-
-fn ended() -> TokenError {
-  unusable("the thread for the smart card has ended")
-}
-
-/// [`queue`], and waits for what `job` gives.
-fn on_card_thread<T: Send + 'static>(
-  job: impl FnOnce() -> Result<T, TokenError> + Send + 'static,
-) -> Result<T, TokenError> {
-  let (sender, result) = mpsc::sync_channel(1);
-  let job = move || {
-    let _ = sender.send(job());
-  };
-  queue(Box::new(job))?;
-  result.recv().map_err(|_| ended())?
-}
-
 /// Opens the key and closes it again, without a PIN, and tells how long Windows
-/// keeps its PIN. It waits for a signature that is being made.
-pub fn look_at(calls: impl Calls) -> Result<Option<PinCache>, Code> {
-  let look = move || Ok(calls.open().map(|key| calls.pin_cache(&key)));
-  on_card_thread(look).unwrap_or(Err(Code::FAIL))
-}
-
-/// Whether the card with the key is there.
-pub fn card_present(calls: impl Calls) -> bool {
-  look_at(calls).is_ok()
-}
-
-/// The client certificate `chain`, the leaf first and without the root, whose
-/// key `calls` reaches. It opens the key, and finds out whether an RSA key signs
-/// with PSS, once for each process. The card gets `pin` with the first signature,
-/// so that can be the one of a handshake. `user` is who gave it: a number that no
-/// other user of this process has.
-///
-/// As with `pkcs11::client_cert_resolver`, a signature blocks its thread for as
-/// long as the card or a touch on it takes, and only one is made at a time. When
-/// it fails, its `rustls::Error` carries a [`TokenError`].
-pub fn client_cert_resolver(
-  calls: impl Calls,
-  chain: Vec<CertificateDer<'static>>,
-  pin: &str,
-  user: u32,
-) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
-  let leaf = chain.first().ok_or_else(|| unusable("no client certificate"))?;
-  let key = CardKey::open(calls, leaf, pin, user)?;
-  let pss = key.signs_pss()?;
-  let certified = Arc::new(CertifiedKey::new(chain, Arc::new(CngKey { key, pss })));
-  Ok(Arc::new(StaticClientCertResolver { certified }))
+/// keeps its PIN.
+pub fn look_at(calls: &impl Calls) -> Result<Option<PinCache>, Code> {
+  Ok(calls.pin_cache(&calls.open()?))
 }
 
 fn unusable(detail: impl Into<String>) -> TokenError {
   TokenError::new(TokenErrorKind::TokenError, detail)
 }
 
-/// A key on a card, with its PIN.
+/// A key on a card, with its PIN. Its clones are the same key: when the card refuses
+/// the PIN to one, none gives it again.
 pub struct CardKey<C: Calls>(Arc<Inner<C>>);
 
 impl<C: Calls> Clone for CardKey<C> {
@@ -283,12 +147,8 @@ impl<C: Calls> Clone for CardKey<C> {
 struct Inner<C: Calls> {
   calls: C,
   pin: SecretString,
-  /// Who gave it. It goes into no log and no error.
-  user: u32,
   kind: KeyKind,
   public: PublicKey,
-  /// How many refusals there were when this PIN came, see [`Known::refusals`].
-  refusals: u64,
   state: Mutex<State<C::Key>>,
 }
 
@@ -303,14 +163,10 @@ enum Failed {
   At(Call, Code),
   /// The card would get the PIN again while it is unproven.
   Unproven,
-  /// Before the card got the PIN: another one signed, see [`KnownPin::allow`], or
-  /// the card refused one since this one came.
-  Refused(TokenError),
 }
 
 struct Open<K> {
   key: K,
-  pin: PinOf,
   /// Windows has the PIN for the next signature.
   given: bool,
   /// The card gets the PIN for each signature.
@@ -318,29 +174,49 @@ struct Open<K> {
 }
 
 impl<C: Calls> CardKey<C> {
-  /// Opens the key of the certificate `leaf`, in DER, for `user`, see
-  /// [`client_cert_resolver`]. The card gets `pin` with the first signature:
-  /// Windows holds on to the card for a moment only.
-  pub fn open(calls: C, leaf: &[u8], pin: &str, user: u32) -> Result<Self, TokenError> {
+  /// The key of the certificate `leaf`, in DER. It makes no call: the key opens when
+  /// it is needed, and the card gets `pin` with the first signature, since Windows
+  /// holds on to the card for a moment only.
+  pub fn new(calls: C, leaf: &[u8], pin: &str) -> Result<Self, TokenError> {
     if pin.is_empty() || pin.contains('\0') {
       return Err(unusable("a PIN is required for the smart card"));
     }
     let parsed = X509::from_der(leaf).map_err(|_| unusable("the client certificate cannot be read"))?;
-    let key = Self(Arc::new(Inner {
+    Ok(Self(Arc::new(Inner {
       calls,
       pin: pin.into(),
-      user,
       kind: kind(&parsed)?,
       public: PublicKey::of(&parsed).ok_or_else(|| unusable("the client certificate has no key to sign with"))?,
-      refusals: lock(&KNOWN).refusals,
       state: Mutex::new(State {
         session: KeySession::Lost,
         unproven: false,
       }),
-    }));
-    let inner = Arc::clone(&key.0);
-    on_card_thread(move || inner.run(None))?;
-    Ok(key)
+    })))
+  }
+
+  /// The client certificate `chain`, the leaf first and without the root, with this
+  /// key. It opens the key, and finds out whether an RSA key signs with PSS, once for
+  /// each process. Without that the first signature is the one of a handshake.
+  ///
+  /// As with `pkcs11::client_cert_resolver`, a signature blocks its thread for as
+  /// long as the card or a touch on it takes, and only one is made at a time. When
+  /// it fails, its `rustls::Error` carries a [`TokenError`].
+  pub fn resolver(&self, chain: Vec<CertificateDer<'static>>) -> Result<Arc<dyn ResolvesClientCert>, TokenError> {
+    self.0.run(None)?;
+    let (key, pss) = (self.clone(), self.signs_pss()?);
+    let certified = Arc::new(CertifiedKey::new(chain, Arc::new(CngKey { key, pss })));
+    Ok(Arc::new(StaticClientCertResolver { certified }))
+  }
+
+  /// Whether the card with the key is there. It gets no PIN for this, and a signature
+  /// that is being made goes first. When the look at it fails for another reason than
+  /// the card, nobody knows, and it counts as there.
+  pub fn present(&self) -> bool {
+    let _state = lock(&self.0.state);
+    match look_at(&self.0.calls) {
+      Ok(_) => true,
+      Err(code) => code.of_the_process().is_some(),
+    }
   }
 
   /// Signs `message` for `scheme`, as TLS wants it.
@@ -351,19 +227,17 @@ impl<C: Calls> CardKey<C> {
     if let KeyKind::Ecdsa(curve) = kind {
       digest.truncate(curve.bytes());
     }
-    let inner = Arc::clone(&self.0);
-    kind.signature(on_card_thread(move || inner.run(Some((scheme, &digest))))?)
+    kind.signature(self.0.run(Some((scheme, &digest)))?)
   }
 
   /// Whether the key signs in TLS 1.3, which takes only PSS from an RSA key. A
   /// trial signature finds out, once for each process.
   pub fn signs_pss(&self) -> Result<bool, TokenError> {
-    let known = || lock(&KNOWN).keys.get(&self.0.public).and_then(|key| key.pss);
     if !matches!(self.0.kind, KeyKind::Rsa(_)) {
       return Ok(true);
     }
-    if let Some(pss) = known() {
-      return Ok(pss);
+    if let Some(pss) = lock(&SIGNS_PSS).get(&self.0.public) {
+      return Ok(*pss);
     }
     let pss = match self.sign(SignatureScheme::RSA_PSS_SHA256, b"trial") {
       Ok(_) => true,
@@ -373,18 +247,8 @@ impl<C: Calls> CardKey<C> {
     if !pss {
       debug!("The smart card does not sign with RSA-PSS");
     }
-    lock(&KNOWN).keys.entry(self.0.public.clone()).or_default().pss = Some(pss);
+    lock(&SIGNS_PSS).insert(self.0.public.clone(), pss);
     Ok(pss)
-  }
-}
-
-impl<C: Calls> Drop for Inner<C> {
-  /// To close the key is a call to the card as well, and nobody waits for it.
-  fn drop(&mut self) {
-    let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-    if let KeySession::Open(open) = mem::replace(&mut state.session, KeySession::Lost) {
-      let _ = queue(Box::new(move || drop(open)));
-    }
   }
 }
 
@@ -424,17 +288,13 @@ impl<C: Calls> Inner<C> {
         Err(Failed::At(call, code)) => (call, code),
         Err(Failed::Unproven) => {
           let why = "no signature came of it, so the card does not get it again";
-          return Err(self.refuse(state, open, TokenError::new(TokenErrorKind::PinRejected, why)));
-        }
-        Err(Failed::Refused(error)) => {
-          state.session = KeySession::Refused(error.clone());
-          return Err(error);
+          return Err(state.refuse(TokenError::new(TokenErrorKind::PinRejected, why)));
         }
       };
       warn!("{call} failed: {code}");
       let error = |kind| TokenError::new(kind, detail(call, code));
       if let Some(kind) = refusal(call, code, state.unproven) {
-        return Err(self.refuse(state, open, error(kind)));
+        return Err(state.refuse(error(kind)));
       }
       let once_more = mem::take(&mut first_try);
       match code {
@@ -454,11 +314,7 @@ impl<C: Calls> Inner<C> {
           }
         }
         code if code.is_removed() => return Err(error(TokenErrorKind::TokenRemoved)),
-        Code::CANCELLED_BY_USER => {
-          let error = error(TokenErrorKind::TokenError);
-          state.session = KeySession::Refused(error.clone());
-          return Err(error);
-        }
+        Code::CANCELLED_BY_USER => return Err(state.refuse(error(TokenErrorKind::TokenError))),
         Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED if call == Call::Sign => {
           // A card that gets the PIN each time has looked at it, and refused no
           // more than this way to sign.
@@ -484,18 +340,6 @@ impl<C: Calls> Inner<C> {
   ) -> Result<Vec<u8>, Failed> {
     let open = slot.take().map_or_else(|| self.open_key(), Ok)?;
     let open = slot.insert(open);
-    {
-      let mut known = lock(&KNOWN);
-      let known = known.pins.entry(open.pin.clone()).or_default();
-      // Windows can have a wrong one now in the place of this.
-      if let Some((_, error)) = known.refused.as_ref().filter(|(number, _)| *number > self.refusals) {
-        return Err(Failed::Refused(error.clone()));
-      }
-      // Without a signature of its own, Windows may sign with the PIN of another key.
-      if !open.given || *unproven {
-        known.allow(self.user, &self.pin).map_err(Failed::Refused)?;
-      }
-    }
     let Some((scheme, digest)) = what else {
       return Ok(Vec::new());
     };
@@ -515,41 +359,29 @@ impl<C: Calls> Inner<C> {
       .sign(&open.key, scheme, digest)
       .map_err(|code| Failed::At(Call::Sign, code))?;
     *unproven = false;
-    let mut known = lock(&KNOWN);
-    let known = known.pins.entry(open.pin.clone()).or_default();
-    known.signed_with = Some(self.pin.clone());
-    known.guesses.proved(self.user);
     Ok(signature)
   }
 
   fn open_key(&self) -> Result<Open<C::Key>, Failed> {
     let key = self.calls.open().map_err(|code| Failed::At(Call::Open, code))?;
-    let (cache, pin) = (self.calls.pin_cache(&key), self.calls.card_pin(&key));
-    let says = if pin.is_some() { "it says" } else { "it does not say" };
-    debug!("The PIN policy of the smart card: {cache:?}, and {says} which PIN the key has");
+    let cache = self.calls.pin_cache(&key);
+    debug!("The PIN policy of the smart card: {cache:?}");
     if cache == Some(PinCache::AlwaysPrompt) {
       // Windows would take the PIN, ask nobody whether it is right, and fail.
       return Err(Failed::At(Call::PinCache, Code::SILENT_CONTEXT));
     }
-    let pin = lock(&KNOWN).pin_of(&self.public, pin);
     Ok(Open {
       key,
-      pin,
       given: false,
       each_time: cache == Some(PinCache::None),
     })
   }
+}
 
-  /// Nothing more goes to the card, from this key or another one with its PIN.
-  fn refuse(&self, state: &mut State<C::Key>, open: Option<Open<C::Key>>, error: TokenError) -> TokenError {
-    if let Some(open) = open {
-      let known = &mut *lock(&KNOWN);
-      known.refusals += 1;
-      let pin = known.pins.entry(open.pin).or_default();
-      pin.refused = Some((known.refusals, error.clone()));
-      pin.signed_with = None;
-    }
-    state.session = KeySession::Refused(error.clone());
+impl<K> State<K> {
+  /// Nothing more goes to the card with this PIN.
+  fn refuse(&mut self, error: TokenError) -> TokenError {
+    self.session = KeySession::Refused(error.clone());
     error
   }
 }
@@ -569,11 +401,18 @@ fn refusal(call: Call, code: Code, unproven: bool) -> Option<TokenErrorKind> {
     Call::GivePin => true,
     Call::Sign => unproven && !matches!(code, Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED),
   };
-  open_question.then_some(TokenErrorKind::PinRejected)
+  // When the process ended the card may have refused the PIN, and nothing says so.
+  let kind = code
+    .of_the_process()
+    .map_or(TokenErrorKind::PinRejected, |_| TokenErrorKind::TokenError);
+  open_question.then_some(kind)
 }
 
 /// The text of an error, which never has the PIN in it.
 fn detail(call: Call, code: Code) -> String {
+  if let Some(what) = code.of_the_process() {
+    return format!("{what}, at {call}");
+  }
   let why = match code {
     Code::SILENT_CONTEXT => ": Windows wants to ask for the PIN in a window of its own",
     Code::NO_SERVICE => ": the smart card service of Windows does not run, as when there is no reader",

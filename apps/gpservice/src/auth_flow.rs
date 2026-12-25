@@ -263,7 +263,7 @@ impl Client {
     let identity = target
       .client_certificate
       .as_ref()
-      .map(|certificate| ClientIdentity::new(certificate, caller.uid))
+      .map(ClientIdentity::new)
       .transpose()
       .map_err(|err| {
         failure::of(
@@ -1283,7 +1283,7 @@ mod tests {
   };
   use gpapi::error::TokenErrorKind;
   use gpapi::testing::{TestCard, TlsServer, connections_to_a_proxy_of_the_machine};
-  use gpapi::utils::cng::{Code, FakeCard, client_cert_resolver};
+  use gpapi::utils::cng::{Code, FakeCard};
   use rustls::client::ResolvesClientCert;
   use tokio::sync::mpsc;
   use tunnel_types::{ConnectEnd, RekeyPolicy};
@@ -3015,7 +3015,8 @@ mod tests {
     ] {
       let card = FakeCard::new();
       card.card().sign_gives.push_back(code);
-      let resolver = client_cert_resolver(card.clone(), card.chain(), FakeCard::PIN, 4242).unwrap();
+      let identity = card.identity("the-card-that-refuses-the-tunnel", FakeCard::PIN);
+      let resolver = identity.client_cert_resolver().unwrap();
       refused_in_automatic_mode(resolver, kind);
       let card = card.card();
       assert_eq!((card.pins_given, card.asked), (1, 1), "{code}");

@@ -12,6 +12,8 @@ use gp_protocol::PROTOCOL_MIN;
 use gp_protocol::v5::PROTOCOL_MIN;
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
+#[cfg(windows)]
+use gpapi::utils::cng::{self, SmartCard};
 use gpapi::utils::redact::Redaction;
 use gpapi::utils::shutdown_signal;
 use log::{Level, info, warn};
@@ -105,6 +107,9 @@ enum Command {
   /// What Windows starts.
   #[command(hide = true)]
   Service(Which),
+  /// What the service starts for the calls to a smart card, for each connection.
+  #[command(hide = true, name = cng::COMMAND)]
+  SmartCard,
 }
 
 #[cfg(windows)]
@@ -134,10 +139,20 @@ impl Cli {
     if self.stop_idle {
       return Ok(crate::upgrade::stop_idle().await);
     }
-    // It logs to its file. When Windows did not start it there is no log yet.
     #[cfg(windows)]
-    if let Some(Command::Service(which)) = self.command {
-      return Ok(match service::run(which.installation()) {
+    let without_a_log = match self.command {
+      // It logs to its file. When Windows did not start it there is no log yet.
+      Some(Command::Service(which)) => Some(service::run(which.installation()).map_err(|err| err.to_string())),
+      // What goes wrong is an answer to the service, which logs that.
+      Some(Command::SmartCard) => {
+        let served = cng::serve(|container, leaf| SmartCard::new(container, leaf).ok());
+        Some(served.map_err(|err| err.to_string()))
+      }
+      _ => None,
+    };
+    #[cfg(windows)]
+    if let Some(ended) = without_a_log {
+      return Ok(match ended {
         Ok(()) => 0,
         Err(err) => {
           eprintln!("gpservice error: {err}");
@@ -284,6 +299,8 @@ pub async fn run() -> u8 {
 
 #[cfg(all(test, windows))]
 mod tests {
+  use clap::CommandFactory as _;
+
   use super::*;
 
   fn read(args: &str) -> Result<Cli, clap::Error> {
@@ -296,8 +313,11 @@ mod tests {
     for installation in [&service::PRODUCT, &service::TESTS] {
       let test = if installation.for_tests { " --test" } else { "" };
       for name in ["install", "uninstall"] {
-        let (Command::Install(which) | Command::Uninstall(which) | Command::Service(which)) =
-          read(&format!("{name}{test}")).unwrap().command.unwrap();
+        let (Command::Install(which) | Command::Uninstall(which)) =
+          read(&format!("{name}{test}")).unwrap().command.unwrap()
+        else {
+          panic!("{name}");
+        };
         assert_eq!(which.installation().name, installation.name);
       }
       let line = service::service_info(installation, "gpservice.exe".into()).launch_arguments;
@@ -315,6 +335,17 @@ mod tests {
     ] {
       assert!(read(args).is_err(), "{args}");
     }
+  }
+
+  #[test]
+  fn the_command_for_a_smart_card_takes_nothing_and_no_user_is_told_of_it() {
+    let read_it = read(cng::COMMAND).unwrap().command;
+    assert!(matches!(read_it, Some(Command::SmartCard)));
+    for more in ["--test", "1234", "--console --pipe test"] {
+      assert!(read(&format!("{} {more}", cng::COMMAND)).is_err(), "{more}");
+    }
+    let help = Cli::command().render_long_help().to_string();
+    assert!(help.contains("uninstall") && !help.contains(cng::COMMAND), "{help}");
   }
 
   /// It only reads the options: with the real network the program itself would

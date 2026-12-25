@@ -11,13 +11,13 @@ use windows_sys::{
     AT_KEYEXCHANGE, AT_SIGNATURE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_PSS_PADDING_INFO,
     BCRYPT_RSAPUBLIC_BLOB, BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA384_ALGORITHM, BCRYPT_SHA512_ALGORITHM,
     MS_SMART_CARD_KEY_STORAGE_PROVIDER, NCRYPT_HANDLE, NCRYPT_PAD_PKCS1_FLAG, NCRYPT_PAD_PSS_FLAG, NCRYPT_PIN_PROPERTY,
-    NCRYPT_SCARD_PIN_ID, NCRYPT_SCARD_PIN_INFO, NCRYPT_SILENT_FLAG, NCRYPT_SMARTCARD_GUID_PROPERTY, NCryptExportKey,
-    NCryptFreeObject, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash,
+    NCRYPT_SCARD_PIN_INFO, NCRYPT_SILENT_FLAG, NCryptExportKey, NCryptFreeObject, NCryptGetProperty, NCryptOpenKey,
+    NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash,
   },
   core::PCWSTR,
 };
 
-use super::{Calls, CardPin, Code, PinCache, PublicKey, TokenError, TokenErrorKind, card::LONGEST_NAME};
+use super::{Calls, Code, PinCache, PublicKey, TokenError, TokenErrorKind, card::LONGEST_NAME};
 use crate::utils::pkcs11::signer::Hash;
 
 pub(super) fn wide(text: &str) -> Vec<u16> {
@@ -142,47 +142,27 @@ impl Key {
     Ok(signature)
   }
 
-  /// What the driver says of the key without a PIN, when it has `LONGEST` bytes at
-  /// most.
+  /// The driver says it, without a PIN.
   #[expect(unsafe_code, reason = "calls CNG")]
-  fn property(&self, name: PCWSTR) -> Option<Vec<u8>> {
-    const LONGEST: usize = 256;
-    let mut data = vec![0; LONGEST];
+  fn pin_cache(&self) -> Option<PinCache> {
+    // PIN_INFO of cardmod.h: nine numbers of 32 bits. The seventh is the kind
+    // of its policy, and the eighth the seconds of that.
+    let mut info = [0u32; 9];
     let mut length = 0;
-    // SAFETY: `name` is a constant text with a zero at its end, and the buffer has
-    // the length that it says.
+    // SAFETY: the buffer has the length that it says.
     let got = done(unsafe {
       NCryptGetProperty(
         self.key.0,
-        name,
-        data.as_mut_ptr(),
-        data.len() as u32,
+        NCRYPT_SCARD_PIN_INFO,
+        info.as_mut_ptr().cast(),
+        size_of_val(&info) as u32,
         &raw mut length,
         NCRYPT_SILENT_FLAG,
       )
     });
-    data.truncate(length as usize);
-    (got.is_ok() && !data.is_empty()).then_some(data)
-  }
-
-  /// Numbers of 32 bits, when there are `N`.
-  fn numbers<const N: usize>(&self, name: PCWSTR) -> Option<[u32; N]> {
-    let data = self.property(name)?;
-    let (numbers, rest) = data.as_chunks();
-    let numbers: Vec<_> = numbers.iter().map(|number| u32::from_le_bytes(*number)).collect();
-    numbers.try_into().ok().filter(|_| rest.is_empty())
-  }
-
-  fn card_pin(&self) -> Option<CardPin> {
-    let [id] = self.numbers(NCRYPT_SCARD_PIN_ID)?;
-    let card = self.property(NCRYPT_SMARTCARD_GUID_PROPERTY)?;
-    Some(CardPin { card, id })
-  }
-
-  fn pin_cache(&self) -> Option<PinCache> {
-    // PIN_INFO of cardmod.h: nine numbers. The seventh is the kind of its policy,
-    // and the eighth the seconds of that.
-    let info: [u32; 9] = self.numbers(NCRYPT_SCARD_PIN_INFO)?;
+    if got.is_err() || length as usize != size_of_val(&info) {
+      return None;
+    }
     match info[6] {
       0 => Some(PinCache::Normal),
       1 => Some(PinCache::Timed(info[7])),
@@ -264,10 +244,6 @@ impl Calls for SmartCard {
 
   fn pin_cache(&self, key: &Key) -> Option<PinCache> {
     key.pin_cache()
-  }
-
-  fn card_pin(&self, key: &Key) -> Option<CardPin> {
-    key.card_pin()
   }
 
   fn give_pin(&self, key: &Key, pin: &str) -> Result<(), Code> {

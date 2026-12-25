@@ -62,7 +62,10 @@ openssl = { workspace = true, features = ["vendored"] }
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_Dns",
+  "Win32_Security",
   "Win32_Security_Cryptography",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
@@ -81,13 +84,17 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_Memory",
   "Win32_System_Pipes",
   "Win32_System_RemoteDesktop",
-  "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
 [[example]]
 name = "card_trial"
 test = true
+
+# Its program is also the process that it tests, whose output is a pipe.
+[[test]]
+name = "card_process"
+harness = false
 
 [features]
 clap = ["dep:clap", "dep:clap-verbosity-flag"]

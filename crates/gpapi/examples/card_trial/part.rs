@@ -9,7 +9,7 @@ use std::{
 use gpapi::{
   testing::{certify, issue, verifies},
   utils::{
-    cng::{Algorithm, Calls, CardKey, CardPin, Code, PinCache, SoftwareKey},
+    cng::{Algorithm, Calls, CardKey, Code, PinCache, SoftwareKey},
     pkcs11::{TokenError, TokenErrorKind},
   },
 };
@@ -132,7 +132,7 @@ pub fn sign_all(calls: impl Calls, work: Work, limit: Duration, shown: bool) -> 
 fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenError> {
   let other = |error: ErrorStack| TokenError::new(TokenErrorKind::TokenError, error.to_string());
   let certificate = X509::from_der(&work.leaf).map_err(other)?;
-  let key = CardKey::open(calls, &work.leaf, &work.pin, 0)?;
+  let key = CardKey::new(calls, &work.leaf, &work.pin)?;
   let schemes = schemes(&certificate);
   for (index, scheme) in schemes.iter().copied().enumerate() {
     if index + 1 == schemes.len() {
@@ -287,10 +287,6 @@ impl<C: Calls> Calls for Recorded<C> {
     self.calls.pin_cache(key)
   }
 
-  fn card_pin(&self, key: &C::Key) -> Option<CardPin> {
-    self.calls.card_pin(key)
-  }
-
   fn give_pin(&self, key: &C::Key, pin: &str) -> Result<(), Code> {
     self.goes_on()?;
     // A wrong PIN costs one try, whatever the driver says of it.
@@ -323,8 +319,8 @@ pub fn within<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Sen
   result.recv_timeout(limit).ok()
 }
 
-/// How long a call hangs in a dry run. The one thread for cards waits for it.
-const HANGS: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3600 });
+/// How long a call hangs in a dry run.
+const HANGS: Duration = Duration::from_secs(3600);
 
 /// What goes wrong in a dry run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,10 +356,6 @@ impl Calls for DryCard {
 
   fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
     self.key.pin_cache(key)
-  }
-
-  fn card_pin(&self, key: &Self::Key) -> Option<CardPin> {
-    self.key.card_pin(key)
   }
 
   /// The PIN stays here. For a key in software Windows sends it on to another
@@ -537,10 +529,6 @@ mod tests {
 
     fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
       self.0.pin_cache(key)
-    }
-
-    fn card_pin(&self, key: &Self::Key) -> Option<CardPin> {
-      self.0.card_pin(key)
     }
 
     fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code> {

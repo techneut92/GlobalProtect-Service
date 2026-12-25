@@ -3,10 +3,10 @@
 
 use std::{
   collections::{HashMap, HashSet, VecDeque},
-  mem,
+  io::{self, PipeReader, PipeWriter},
   sync::{
     Arc, LazyLock, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicUsize, Ordering},
   },
   thread::{self, ThreadId},
   time::{Duration, Instant},
@@ -22,7 +22,7 @@ use openssl::{
 };
 use rustls::{SignatureScheme, pki_types::CertificateDer};
 
-use super::{Calls, CardPin, Code, PinCache};
+use super::{Calls, CardIdentity, Code, PinCache, process::Started, remote::Remote, serve::serve_over};
 use crate::{
   testing::{Issued, issue, issue_for},
   utils::pkcs11::signer::Hash,
@@ -31,20 +31,33 @@ use crate::{
 /// The cards that a [`super::CardIdentity`] finds, by the name of their key.
 static INSERTED: LazyLock<Mutex<HashMap<String, FakeCard>>> = LazyLock::new(Mutex::default);
 
-/// Its clones are the same card.
+/// Its clones are the same card, as one process has it.
 #[derive(Clone)]
 pub struct FakeCard {
   pub client: Arc<Issued>,
   pub ca: Arc<Issued>,
   card: Arc<Mutex<Card>>,
+  process: Arc<FakeProcess>,
+}
+
+/// It counts itself among those of the card.
+struct FakeProcess {
+  number: usize,
+  card: Arc<Mutex<Card>>,
+}
+
+/// What Windows keeps for one process.
+struct Kept {
+  pin: String,
+  used: Instant,
+  /// The PIN holds for one signature.
+  for_one: bool,
 }
 
 /// What a test sets and reads.
 pub struct Card {
   pub pin: String,
   pub cache: Option<PinCache>,
-  /// What the card says of its PIN: another one for each card.
-  pub names: Option<CardPin>,
   /// The PIN goes to the card with the first signature, not when it is given.
   pub late: bool,
   /// The words for a wrong PIN at a signature.
@@ -70,12 +83,11 @@ pub struct Card {
   pub signed_for: Vec<SignatureScheme>,
   pub threads: HashSet<ThreadId>,
   pub most_at_once: usize,
+  /// How many processes had the card, and how many of them have it now.
+  pub processes: usize,
+  pub running: usize,
   at_once: usize,
-  /// What Windows keeps for this process.
-  kept: Option<String>,
-  used: Instant,
-  /// The PIN holds for one signature.
-  for_one: bool,
+  kept: HashMap<usize, Kept>,
 }
 
 impl FakeCard {
@@ -102,37 +114,45 @@ impl FakeCard {
     }
   }
 
-  fn of(client: Issued, ca: Issued) -> Self {
-    static CARDS: AtomicU32 = AtomicU32::new(0);
-    let card = CARDS.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec();
+  /// A card with the key of `client`.
+  pub fn of(client: Issued, ca: Issued) -> Self {
+    let card = Arc::new(Mutex::new(Card {
+      pin: Self::PIN.into(),
+      cache: Some(PinCache::Normal),
+      late: false,
+      says: Code::WRONG_CHV,
+      loses_after: None,
+      present: true,
+      open_gives: VecDeque::new(),
+      pin_gives: VecDeque::new(),
+      sign_gives: VecDeque::new(),
+      pss_gives: None,
+      opened: 0,
+      closed: 0,
+      pins_given: 0,
+      wrong_tries: 0,
+      asked: 0,
+      signed_for: Vec::new(),
+      threads: HashSet::new(),
+      most_at_once: 0,
+      processes: 0,
+      running: 0,
+      at_once: 0,
+      kept: HashMap::new(),
+    }));
     Self {
       client: Arc::new(client),
       ca: Arc::new(ca),
-      card: Arc::new(Mutex::new(Card {
-        pin: Self::PIN.into(),
-        cache: Some(PinCache::Normal),
-        names: Some(CardPin { card, id: 1 }),
-        late: false,
-        says: Code::WRONG_CHV,
-        loses_after: None,
-        present: true,
-        open_gives: VecDeque::new(),
-        pin_gives: VecDeque::new(),
-        sign_gives: VecDeque::new(),
-        pss_gives: None,
-        opened: 0,
-        closed: 0,
-        pins_given: 0,
-        wrong_tries: 0,
-        asked: 0,
-        signed_for: Vec::new(),
-        threads: HashSet::new(),
-        most_at_once: 0,
-        at_once: 0,
-        kept: None,
-        used: Instant::now(),
-        for_one: false,
-      })),
+      process: FakeProcess::new(&card),
+      card,
+    }
+  }
+
+  /// The same card as another process has it.
+  pub fn in_another_process(&self) -> Self {
+    Self {
+      process: FakeProcess::new(&self.card),
+      ..self.clone()
     }
   }
 
@@ -147,9 +167,25 @@ impl FakeCard {
     inserted.insert(container.into(), self.clone());
   }
 
-  pub(super) fn inserted(container: &str) -> Option<Self> {
-    let inserted = INSERTED.lock().unwrap_or_else(PoisonError::into_inner);
-    inserted.get(container).cloned()
+  /// [`Self::insert`], and the certificate as a request names it.
+  pub fn identity(&self, container: &str, pin: &str) -> CardIdentity {
+    self.insert(container);
+    let chain = self.chain().iter().map(|certificate| certificate.to_vec()).collect();
+    CardIdentity::new(container, chain, pin)
+  }
+
+  /// The calls for the card that is inserted by then, each time as a process of its
+  /// own. A thread plays that at the end of the same pipes.
+  pub(super) fn remote(container: &str, leaf: &[u8]) -> Remote {
+    let start = || {
+      played(|from, to| {
+        let _ = serve_over(from, to, |container, _| {
+          let inserted = INSERTED.lock().unwrap_or_else(PoisonError::into_inner);
+          inserted.get(container).map(Self::in_another_process)
+        });
+      })
+    };
+    Remote::new(start, Duration::from_secs(120), container, leaf)
   }
 
   /// The certificate of the client, for a chain.
@@ -161,7 +197,42 @@ impl FakeCard {
   pub fn pull(&self) {
     let mut card = self.card();
     card.present = false;
-    card.kept = None;
+    card.kept.clear();
+  }
+}
+
+/// `process` on a thread, in the place of a real one.
+pub(super) fn played(process: impl FnOnce(PipeReader, PipeWriter) + Send + 'static) -> io::Result<Started> {
+  let (input, to) = io::pipe()?;
+  let (from, output) = io::pipe()?;
+  thread::Builder::new().spawn(move || process(input, output))?;
+  Ok(Started {
+    to,
+    from,
+    process: None,
+  })
+}
+
+impl FakeProcess {
+  fn new(card: &Arc<Mutex<Card>>) -> Arc<Self> {
+    static NUMBERS: AtomicUsize = AtomicUsize::new(0);
+    let process = Self {
+      number: NUMBERS.fetch_add(1, Ordering::Relaxed),
+      card: Arc::clone(card),
+    };
+    let mut card = card.lock().unwrap();
+    card.processes += 1;
+    card.running += 1;
+    Arc::new(process)
+  }
+}
+
+impl Drop for FakeProcess {
+  fn drop(&mut self) {
+    if let Ok(mut card) = self.card.lock() {
+      card.kept.remove(&self.number);
+      card.running -= 1;
+    }
   }
 }
 
@@ -215,10 +286,6 @@ impl Calls for FakeCard {
     self.card().cache
   }
 
-  fn card_pin(&self, _: &FakeKey) -> Option<CardPin> {
-    self.card().names.clone()
-  }
-
   fn give_pin(&self, _: &FakeKey, pin: &str) -> Result<(), Code> {
     let mut card = self.card();
     card.there()?;
@@ -226,15 +293,22 @@ impl Calls for FakeCard {
     if let Some(code) = card.pin_gives.pop_front() {
       return Err(code);
     }
-    if card.cache == Some(PinCache::None) {
+    let for_one = card.cache == Some(PinCache::None);
+    if for_one {
       card.try_pin(pin)?;
-      card.for_one = true;
-      return Ok(());
     }
     // Windows keeps it also when it is wrong.
-    card.kept = Some(pin.into());
-    card.used = Instant::now();
-    if card.late { Ok(()) } else { card.try_pin(pin) }
+    let kept = Kept {
+      pin: pin.into(),
+      used: Instant::now(),
+      for_one,
+    };
+    card.kept.insert(self.process.number, kept);
+    if card.late || for_one {
+      Ok(())
+    } else {
+      card.try_pin(pin)
+    }
   }
 
   fn sign(&self, _: &FakeKey, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
@@ -245,14 +319,15 @@ impl Calls for FakeCard {
       if let Some(code) = card.sign_gives.pop_front() {
         return Err(code);
       }
-      let used = mem::replace(&mut card.used, Instant::now());
-      if card.loses_after.is_some_and(|time| used.elapsed() > time) {
-        card.kept = None;
-      }
-      match card.kept.clone() {
-        Some(pin) => card.try_pin(&pin).map_err(|_| card.says)?,
-        None if mem::take(&mut card.for_one) => {}
-        None => return Err(Code::NOT_AUTHENTICATED),
+      let loses_after = card.loses_after;
+      let kept = card.kept.remove(&self.process.number);
+      let kept = kept.filter(|kept| loses_after.is_none_or(|time| kept.used.elapsed() <= time));
+      let mut kept = kept.ok_or(Code::NOT_AUTHENTICATED)?;
+      if !kept.for_one {
+        kept.used = Instant::now();
+        let pin = kept.pin.clone();
+        card.kept.insert(self.process.number, kept);
+        card.try_pin(&pin).map_err(|_| card.says)?;
       }
       let pss = !matches!(
         scheme,

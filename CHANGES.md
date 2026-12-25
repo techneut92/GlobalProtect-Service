@@ -1417,10 +1417,10 @@ asks for openconnect gets it too, with a warning:
   `utils/cng.rs` (new) signs with a key on a smart card through CNG of Windows,
   with the failures and the rule for the PIN that `utils/pkcs11` has. They share
   the choice of the scheme, the encoding of a signature and the trial of PSS.
-  Every call to a card, to close its key too, is made by one thread. A card that
-  went with its reader is a removed one. The PIN goes to the card with the first
-  signature, and not when the key is opened. Until a signature came of it the card
-  does not get it again, whatever Windows says went wrong.
+  Each certificate has its calls made by a process of its own (see below). A card
+  that went with its reader is a removed one. The PIN goes to the card with the
+  first signature, and not when the key is opened. Until a signature came of it the
+  card does not get it again, whatever Windows says went wrong.
   `examples/card_trial` (new) is a trial for the owner of a card. It is never
   part of a package.
 - **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
@@ -1613,15 +1613,17 @@ asks for openconnect gets it too, with a warning:
   certificate can be one on a smart card, as Windows lists it
   (`utils/cng/card.rs`, new). The request names its key and brings the
   certificates and the PIN. `guard.rs` checks them, and `gp_params.rs` and
-  `spec.rs` sign with the card. The signer keeps the PIN that signed until the
-  process ends, as Windows does, and refuses another one (`utils/cng.rs`), as a
-  `TokenError`, since the card did not refuse it. It counts these for each PIN of
-  a card and each user (`utils/guesses.rs`, new): after three of them every
-  PIN of that user gets the same answer. Which PIN that is says the card, or else
-  the whole public key does (`utils/cng/public.rs`, new), and never the certificate
-  of the request. A key whose public part Windows does not give, or that is not
-  the one in the certificate, is not used. The number of the user comes with the
-  certificate. On other systems such a certificate is refused.
+  `spec.rs` sign with the card. Which key is on it says its whole public key
+  (`utils/cng/public.rs`, new): one whose public part Windows does not give, or that
+  is not the one in the certificate, is not used. On other systems such a
+  certificate is refused.
+- **`crates/gpapi` and `apps/gpservice`, on Windows:** Windows keeps the PIN of a
+  card for a process and has no call to forget it. So the calls to a card are made by
+  `gpservice smart-card`, a hidden command, one process for each connection or look
+  at a server (`utils/cng/remote.rs`, `process.rs`, `serve.rs` and `wire.rs`, all
+  new). It starts at the first call, gets the PIN over a pipe, and ends with the last
+  use of the certificate or with the service. When it ends or fails while it has a
+  PIN that no signature came of, the PIN is not given again for that connection.
 - **`crates/gpapi`, on Windows:** `utils/reverse_dns.rs` (new) looks up the name of
   an address for the internal host detection (`portal/config.rs`), with DNS and the
   hosts file only. Other systems use the crate `dns-lookup` as before.
@@ -1636,9 +1638,9 @@ asks for openconnect gets it too, with a warning:
 ## 2026-12-24: An unlocked token does not tell its PIN
 
 - **`crates/gpapi`:** a login that a PKCS#11 token already has counts the other PINs
-  of each user (`utils/pkcs11.rs`, with `utils/guesses.rs` of the signer for
-  Windows). After three of them it serves that user no more, also not with the
-  right PIN, until the token has its next login.
+  of each user (`utils/pkcs11.rs`, and `utils/guesses.rs`, new). After three of them
+  it serves that user no more, also not with the right PIN, until the token has its
+  next login.
 
 ## 2026-12-24: The tests run on Windows too
 

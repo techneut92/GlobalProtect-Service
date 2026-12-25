@@ -448,7 +448,7 @@ mod tests {
 
   use gpapi::{
     testing::{Issued, issue, issue_for},
-    utils::cng::{FakeCard, card_present, client_cert_resolver},
+    utils::cng::FakeCard,
   };
   use gpst_core::Level;
   use openssl::{dsa::Dsa, pkey::PKey};
@@ -593,10 +593,13 @@ mod tests {
       let card = FakeCard::new();
       card.card().pin = "another".into();
       card.card().late = late;
-      let (calls, there) = (card.clone(), card.clone());
+      let there = card.clone();
+      // A new one each time, which knows nothing of the refusal.
+      let identity = move || there.identity("the-card-that-refuses-the-engine", FakeCard::PIN);
+      let look = identity.clone();
       let source = Source::Token {
-        open: Arc::new(move || Ok(client_cert_resolver(calls.clone(), calls.chain(), FakeCard::PIN, 1000)?)),
-        present: Arc::new(move || card_present(there.clone())),
+        open: Arc::new(move || Ok(identity().client_cert_resolver()?)),
+        present: Arc::new(move || look().present()),
       };
       let refused = Refused::default();
       let sign = || {

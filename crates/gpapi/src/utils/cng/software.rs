@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 use super::{
-  Calls, CardPin, Code, PinCache, PublicKey,
+  Calls, Code, PinCache, PublicKey,
   calls::{Handle, Key, done, provider},
 };
 
@@ -92,10 +92,6 @@ impl Calls for SoftwareKey {
 
   fn pin_cache(&self, _: &Arc<Key>) -> Option<PinCache> {
     Some(PinCache::Normal)
-  }
-
-  fn card_pin(&self, _: &Arc<Key>) -> Option<CardPin> {
-    None
   }
 
   fn give_pin(&self, key: &Arc<Key>, pin: &str) -> Result<(), Code> {

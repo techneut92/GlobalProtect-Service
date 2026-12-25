@@ -1,6 +1,6 @@
-//! The limit on guesses of a PIN that no card sees. Once a card took a PIN, the
-//! system can go by that one for a while. Another PIN is then refused without the
-//! card, which counts nothing, so this counts in its place.
+//! The limit on guesses of a PIN that no card sees. A token that has a login looks at
+//! no PIN, so another one is refused without the card. That counts nothing then, so
+//! this counts in its place.
 
 use std::collections::HashMap;
 
@@ -30,13 +30,6 @@ impl Guesses {
     }
     same
   }
-
-  /// The card took a PIN of `user`. That does not lift the limit, as it unlocks no
-  /// card either.
-  #[cfg(any(windows, test, feature = "test-support"))]
-  pub(super) fn proved(&mut self, user: u32) {
-    self.0.retain(|of, others| *of != user || *others >= LIMIT);
-  }
 }
 
 #[cfg(test)]
@@ -44,18 +37,12 @@ mod tests {
   use super::*;
 
   #[test]
-  fn three_other_pins_are_the_limit_for_one_user_and_a_proved_one_sets_it_back_before() {
+  fn three_other_pins_are_the_limit_for_one_user() {
     let mut guesses = Guesses::default();
-    for _ in 0..5 {
-      assert!(!guesses.allow(1, false));
-      assert!(!guesses.allow(1, false));
-      assert!(guesses.allow(1, true), "the right one counts for nothing");
-      guesses.proved(1);
-    }
-    for _ in 0..LIMIT {
-      assert!(!guesses.allow(1, false));
-    }
-    guesses.proved(1);
+    assert!(!guesses.allow(1, false));
+    assert!(!guesses.allow(1, false));
+    assert!(guesses.allow(1, true), "the right one counts for nothing");
+    assert!(!guesses.allow(1, false));
     assert!(!guesses.allow(1, true));
     assert!(guesses.allow(2, true));
   }
