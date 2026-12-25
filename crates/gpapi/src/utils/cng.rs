@@ -314,7 +314,7 @@ fn kind(certificate: &X509) -> Result<KeyKind, TokenError> {
 impl<C: Calls> Inner<C> {
   /// Opens the key, where that has to be, and gives the PIN and signs `what`.
   /// The card never gets the PIN after a refusal, nor twice without a signature
-  /// in between.
+  /// in between, or the word of its driver that it does not sign that way.
   fn run(&self, what: Option<(SignatureScheme, &[u8])>) -> Result<Vec<u8>, TokenError> {
     let state = &mut *lock(&self.state);
     let mut open = match mem::replace(&mut state.session, KeySession::Lost) {
@@ -364,9 +364,11 @@ impl<C: Calls> Inner<C> {
         }
         code if code.is_removed() => return Err(error(TokenErrorKind::TokenRemoved)),
         code if code.is_unsupported() && call == Call::Sign => {
-          // A card that gets the PIN each time has looked at it, and refused no
-          // more than this way to sign.
-          state.unproven &= open.as_ref().is_some_and(|open| open.given);
+          // A card that gets the PIN each time has looked at it, and refused no more
+          // than this way to sign.
+          if code.is_unsupported_by_card() {
+            state.unproven &= open.as_ref().is_some_and(|open| open.given);
+          }
           state.session = open.map_or(KeySession::Lost, KeySession::Open);
           let what = what.map_or("signing".to_string(), |(scheme, _)| {
             format!("{} with {scheme:?}", self.kind)

@@ -76,8 +76,9 @@ impl SessionRuntime {
       ));
     };
     if let Some(refused) = client.refused_pin.get() {
-      warn!("Not extending the session on {gateway}: the smart card refused the PIN");
-      return Err(failure::refused_pin(refused, gateway));
+      let failure = failure::refused_pin(refused, gateway);
+      warn!("Not extending the session on {gateway}: {}", failure.detail);
+      return Err(failure);
     }
     info!("Extending the session on {gateway}");
     match gateway_login_with_extend_lifetime(gateway, credential, &client.params(true)).await {

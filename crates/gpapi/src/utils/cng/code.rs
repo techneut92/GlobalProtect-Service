@@ -158,10 +158,13 @@ impl Code {
   /// The key is not one to sign with in that way, which says nothing of the PIN. A
   /// provider can know the padding by its flag or by its hash.
   pub(super) fn is_unsupported(self) -> bool {
-    matches!(
-      self,
-      Self::UNSUPPORTED_FEATURE | Self::NOT_SUPPORTED | Self::BAD_FLAGS | Self::BAD_ALGID
-    )
+    self.is_unsupported_by_card() || matches!(self, Self::BAD_FLAGS | Self::BAD_ALGID)
+  }
+
+  /// The same in the codes of a card's driver, which has the PIN by then. The others
+  /// are for the flags and the key, so Windows can give them before it asks a card.
+  pub(super) fn is_unsupported_by_card(self) -> bool {
+    matches!(self, Self::UNSUPPORTED_FEATURE | Self::NOT_SUPPORTED)
   }
 
   /// What went wrong, when no call of Windows gave a code for it.

@@ -552,6 +552,33 @@ fn a_card_that_keeps_no_pin_gets_it_for_each_signature_until_it_refuses_one() {
   assert_eq!((card.pins_given, card.wrong_tries, card.asked), (4, 1, 3));
 }
 
+/// Windows can refuse the padding before the card looked at the PIN.
+#[test]
+fn a_card_that_keeps_no_pin_gets_it_again_only_when_its_driver_had_it() {
+  use TokenErrorKind::{PinRejected, TokenError};
+  for (code, later, pins) in [
+    (Code::BAD_FLAGS, PinRejected, 1),
+    (Code::BAD_ALGID, PinRejected, 1),
+    (Code::UNSUPPORTED_FEATURE, TokenError, 4),
+    (Code::NOT_SUPPORTED, TokenError, 4),
+  ] {
+    for said_at_the_pin in [false, true] {
+      let card = FakeCard::new();
+      if said_at_the_pin {
+        card.card().pin_gives = [Code::NO_PIN_CACHE; 4].into();
+      } else {
+        card.card().cache = PinCache::None;
+      }
+      card.card().sign_gives = [code; 4].into();
+      let key = ready(&card);
+      let kinds = [(); 4].map(|()| sign(&key).unwrap_err().kind);
+      let what = format!("{code}, said at the PIN: {said_at_the_pin}");
+      assert_eq!(kinds, [TokenError, later, later, later], "{what}");
+      assert_eq!(card.card().pins_given, pins, "{what}");
+    }
+  }
+}
+
 #[test]
 fn an_unknown_code_for_a_later_pin_is_a_refusal_too() {
   let card = FakeCard::new();
@@ -908,6 +935,17 @@ fn the_trial_of_pss_is_made_once_and_decides_the_version_of_tls() {
   card.card().cache = PinCache::None;
   let config = client_config(resolver(&card).unwrap(), true).unwrap();
   sign_in_with(config, &card.ca, |_| {}).unwrap();
+  assert_eq!(card.card().pins_given, 2);
+
+  // Of this answer nobody knows whether the card looked at the PIN. The next connection
+  // needs no trial, and signs.
+  let card = FakeCard::with_rsa();
+  card.card().pss_gives = Some(Code::BAD_FLAGS);
+  card.card().cache = PinCache::None;
+  let sign_in = |resolver| sign_in_with(client_config(resolver, true).unwrap(), &card.ca, |_| {});
+  assert!(sign_in(resolver(&card).unwrap()).is_err());
+  assert_eq!(card.card().pins_given, 1);
+  sign_in(resolver(&card).unwrap()).unwrap();
   assert_eq!(card.card().pins_given, 2);
 
   // Nobody knows whether this PIN is right, so nothing more goes to the card.
