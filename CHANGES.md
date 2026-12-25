@@ -1671,6 +1671,21 @@ asks for openconnect gets it too, with a warning:
   what a build from a tarball gets, and the jobs that install the rpm and the deb
   compare what the programs say with the version of the package.
 
+## 2026-12-25: Every package at its newest version (#122)
+
+- **`Cargo.lock`:** all crates are as new as their dependents allow. `rust-version`
+  stays 1.95: sysinfo and specta need that much, and `cargo check --workspace
+  --all-targets --locked` passes with it. `windows` stays 0.62, the newest that wmi
+  works with.
+- **OpenSSL on Windows** goes from 3.6 to 4.1 with `openssl-src`. It no longer takes
+  the name of a server from the subject of a certificate that has no alternative
+  names. rustls, which the sign-in uses there, never did.
+- **The toolchain** is Rust 1.101, and `rust-toolchain.toml` is the one place that
+  says so: the dev container and the Alpine image install what it asks for. The PPA
+  workflow takes `rust-version` from the source of the tag.
+- **Packages:** Alpine 3.25 builds the apk and the container image, `flake.lock` has
+  a rust-overlay that knows Rust 1.101, and the arm64 jobs run on Ubuntu 26.04.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

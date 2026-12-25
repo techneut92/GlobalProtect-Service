@@ -130,6 +130,12 @@
 - **The service keeps the rules on who may use the VPN apart from D-Bus,** so
   that the version for Windows can follow the same ones. On Linux nothing
   changes.
+- **Every library is at its newest version, and Rust 1.101 builds the packages**
+  that do not take the Rust of a distribution. Building from source still needs
+  Rust 1.95 or newer. On Linux the programs use the OpenSSL of the system, as
+  before. On Windows they bring their own, which is now 4.1.
+- **The apk is built on Alpine 3.25** and still installs on Alpine 3.24. The
+  container image is on Alpine 3.25 too.
 
 ### Removed
 
