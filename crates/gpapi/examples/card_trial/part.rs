@@ -663,7 +663,8 @@ mod tests {
     let (part, says) = other(card.clone(), &leaf);
     assert_eq!(part.signatures, 2, "{part:?}");
     assert!(says.starts_with("THE PIN IS NOT OF ONE PROCESS"), "{says}");
-    assert_eq!((card.card().pins_given, card.card().wrong_tries), (1, 0));
+    assert_eq!(card.card().pins_given, 1);
+    assert_eq!(card.card().wrong_tries, 0);
 
     let (dry, leaf) = DryCard::new(Algorithm::Rsa, None).unwrap();
     let (_, says) = other(dry, &leaf);
