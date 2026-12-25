@@ -22,7 +22,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
-gp-protocol = "=1.8.0"
+gp-protocol = "=1.9.0"
 anyhow = "1.0"
 askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 base64 = "0.23"
