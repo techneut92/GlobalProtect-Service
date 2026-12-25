@@ -250,11 +250,15 @@ fn a_process_that_does_not_start_is_no_refusal_and_no_missing_card() {
   assert!(key.present());
 }
 
-/// Each process opens the key, and gives an `odd` answer when it gets the PIN.
+/// Each process opens the key, and gives an `odd` answer when it gets the PIN, or to
+/// the first signature after that.
 #[test]
 fn an_answer_that_does_not_fit_ends_the_process_and_is_no_answer() {
   type Odd = fn(u32) -> Vec<u8>;
-  let odd: [(&str, Odd); 7] = [
+  const NO_SIGNATURE: &str = "an empty signature";
+  let nothing: Odd = |number| wire::answer(number, Ok(&[])).unwrap().to_vec();
+  let odd: [(&str, Odd); 8] = [
+    (NO_SIGNATURE, nothing),
     ("of another question", |number| {
       wire::answer(number + 1, Ok(&[])).unwrap().to_vec()
     }),
@@ -283,9 +287,16 @@ fn an_answer_that_does_not_fit_ends_the_process_and_is_no_answer() {
           Question::Open => wire::answer(number, Ok(&wire::cache(None))).unwrap().to_vec(),
           Question::GivePin { .. } => {
             pins += 1;
+            if what == NO_SIGNATURE {
+              nothing(number)
+            } else {
+              odd(number)
+            }
+          }
+          Question::Sign { .. } => {
+            assert_eq!(what, NO_SIGNATURE, "it goes on");
             odd(number)
           }
-          Question::Sign { .. } => panic!("it goes on, {what}"),
         };
         if answer.is_empty() || to.write_all(&answer).is_err() {
           break;

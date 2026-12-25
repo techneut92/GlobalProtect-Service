@@ -18,8 +18,9 @@ const HEAD: usize = 5;
 
 pub(super) type Message = Zeroizing<Vec<u8>>;
 
-/// Of the service. A key has the number of the message that opened it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Of the service. A key has the number of the message that opened it. Outside of
+/// tests it has no `Debug`, which would show the PIN.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Question<'a> {
   /// The key that all the others are about. It is the first message, and only
   /// that, and has no answer.
@@ -213,9 +214,10 @@ mod tests {
       },
       Question::Close { key: u32::MAX },
     ];
-    for question in questions {
+    for question in &questions {
       let message = sent(&question.write(3).unwrap());
-      assert_eq!(Question::read(&message), Some((3, question)));
+      let (number, read) = Question::read(&message).unwrap();
+      assert_eq!((number, &read), (3, question));
     }
     for exact in [Question::Open, Question::Close { key: 1 }] {
       let message = sent(&exact.write(3).unwrap());

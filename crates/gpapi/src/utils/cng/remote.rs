@@ -134,11 +134,14 @@ impl Child {
     let (sender, answer) = mpsc::channel();
     // When this fails the sender goes with it, and there is no answer below.
     let _ = self.questions.send((question, Some(sender)));
+    let fits = |answer: &[u8]| match wire::read_answer(answer, number)? {
+      Ok(given) => read(given).map(|given| Ok((number, given))),
+      Err(code) => Some(Err(code)),
+    };
     let code = match answer.recv_timeout(self.limit) {
-      Ok(Ok(Some(answer))) => match wire::read_answer(&answer, number) {
-        Some(Err(code)) => return Err(code),
-        Some(Ok(given)) if let Some(given) = read(given) => return Ok((number, given)),
-        _ => Code::PROCESS_BAD_ANSWER,
+      Ok(Ok(Some(answer))) => match fits(&answer) {
+        Some(answer) => return answer,
+        None => Code::PROCESS_BAD_ANSWER,
       },
       Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => Code::PROCESS_BAD_ANSWER,
       Ok(_) | Err(RecvTimeoutError::Disconnected) => Code::PROCESS_ENDED,
@@ -190,7 +193,8 @@ impl Calls for Remote {
   fn sign(&self, key: &RemoteKey, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
     let RemoteKey { child, number, .. } = key;
     let key = *number;
-    let (_, signature) = child.ask(&Question::Sign { key, scheme, digest }, |given| Some(given.to_vec()))?;
+    let signature = |given: &[u8]| (!given.is_empty()).then(|| given.to_vec());
+    let (_, signature) = child.ask(&Question::Sign { key, scheme, digest }, signature)?;
     Ok(signature)
   }
 }
