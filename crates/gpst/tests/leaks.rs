@@ -8,7 +8,12 @@ mod logs;
 #[path = "l3/support.rs"]
 mod support;
 
-use std::{fs, sync::Arc, thread};
+use std::{
+  fs,
+  sync::Arc,
+  thread,
+  time::{Duration, Instant},
+};
 #[cfg(unix)]
 use std::{io::ErrorKind, process::Command};
 
@@ -246,20 +251,38 @@ fn counts() {
   support::wait("the same as before", || (held() == before).then_some(()));
 }
 
+/// Whether nothing is left beyond `before`. What ends with an attempt may take a
+/// moment to go.
+fn nothing_beyond(before: Held) -> bool {
+  let deadline = Instant::now() + Duration::from_secs(5);
+  loop {
+    let now = held();
+    if now.descriptors <= before.descriptors && now.threads <= before.threads && now.children == 0 {
+      return true;
+    }
+    if Instant::now() > deadline {
+      eprintln!("{before:?} became {now:?}");
+      return false;
+    }
+    thread::sleep(Duration::from_millis(1));
+  }
+}
+
 #[test]
 fn an_attempt_leaves_nothing_behind() {
   counts();
   let certificates = Arc::new(Certificates::issue());
-  // What is set up once for the process stays.
   attempts(&certificates, 0);
-  let before = held();
-  assert_eq!(before.children, 0);
-  for how in 0..6 {
-    attempts(&certificates, how);
-  }
-  wait("the same as before", || {
-    let now = held();
-    let more = now.descriptors > before.descriptors || now.threads > before.threads || now.children > 0;
-    (!more).then_some(())
+  // What is set up once for the process stays, and some of it comes late: on
+  // Windows with OpenSSL 4.1 one handle in the sixth round, and none in the
+  // thirty after it. What an attempt leaves behind comes again each time.
+  let clean = (0..3).any(|_| {
+    let before = held();
+    assert_eq!(before.children, 0);
+    for how in 0..6 {
+      attempts(&certificates, how);
+    }
+    nothing_beyond(before)
   });
+  assert!(clean, "each time six rounds left something behind");
 }
