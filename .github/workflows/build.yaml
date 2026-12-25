@@ -123,7 +123,7 @@ jobs:
   # adapter, change the network, or install a service are ignored ones, also here.
   test-windows:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
