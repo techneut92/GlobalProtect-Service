@@ -375,7 +375,7 @@ fn no_look_goes_by_the_pin_of_an_earlier_one() {
     let mut other = front.app(another()).await;
     for (app, wrong) in [(&mut app, "guess-1"), (&mut other, "guess-2")] {
       let answer = look(app, &with_pin(wrong)).await;
-      assert_eq!(answer["failure"]["kind"], "pinIncorrect", "{answer}");
+      assert_eq!(answer["failure"]["kind"]["code"], "pinIncorrect", "{answer}");
       let answer = look(app, &with_pin(FakeCard::PIN)).await;
       assert_eq!(answer["prompt"]["kind"], "password", "{answer}");
     }

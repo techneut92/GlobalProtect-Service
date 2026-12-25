@@ -406,10 +406,15 @@ fn administers(sid: PSID) -> bool {
 mod tests {
   use std::fs;
   use std::io::Write;
+  use std::os::windows::io::{FromRawHandle, OwnedHandle};
   use std::process::Command;
 
   use gpst_windows::folder::turn_into_a_link;
+  use windows_sys::Win32::Security::{
+    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser, RevertToSelf, TOKEN_DUPLICATE, TOKEN_QUERY,
+  };
   use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+  use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
   use super::*;
   use crate::identity;
@@ -672,6 +677,37 @@ mod tests {
     assert!(!folder.join("state").exists());
   }
 
+  /// Does `work` as an administrator without the privilege to make backups. Where
+  /// that is switched on, as in the jobs of GitHub, Windows opens every folder.
+  #[expect(unsafe_code, reason = "the standard library knows no tokens")]
+  fn without_privileges(work: impl FnOnce()) {
+    let (mut process, mut token) = (null_mut(), null_mut());
+    // SAFETY: each call sets the handle that it gets, which has one owner then, and
+    // only the token of this thread changes.
+    unsafe {
+      let opened = OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &raw mut process);
+      assert_ne!(opened, 0, "{}", io::Error::last_os_error());
+      let process = OwnedHandle::from_raw_handle(process);
+      let made = CreateRestrictedToken(
+        process.as_raw_handle(),
+        DISABLE_MAX_PRIVILEGE,
+        0,
+        null_mut(),
+        0,
+        null_mut(),
+        0,
+        null_mut(),
+        &raw mut token,
+      );
+      assert_ne!(made, 0, "{}", io::Error::last_os_error());
+      let token = OwnedHandle::from_raw_handle(token);
+      let acts = ImpersonateLoggedOnUser(token.as_raw_handle());
+      assert_ne!(acts, 0, "{}", io::Error::last_os_error());
+      work();
+      assert_ne!(RevertToSelf(), 0, "{}", io::Error::last_os_error());
+    }
+  }
+
   /// Every user can put one of these there before the first installation, and
   /// that may not keep an administrator from removing the program.
   #[test]
@@ -691,8 +727,11 @@ mod tests {
     // A service of Windows is no part of who runs this, and an owner may always look.
     run("icacls", &[closed_path, "/setowner", "*S-1-5-19"]);
     run("icacls", &[closed_path, "/inheritance:r"]);
-    let denied = super::open(&closed, TAKE).err().unwrap();
-    assert_eq!(denied.raw_os_error(), Some(5), "{denied}");
+    without_privileges(|| {
+      let denied = super::open(&closed, TAKE).err().unwrap();
+      assert_eq!(denied.raw_os_error(), Some(5), "{denied}");
+      assert!(!is_ours(&closed).unwrap());
+    });
     for path in [&open, &closed, &file, &link] {
       assert!(!is_ours(path).unwrap(), "{path:?}");
     }
