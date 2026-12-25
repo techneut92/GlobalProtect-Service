@@ -65,6 +65,8 @@ impl Key {
     };
     let mut data = vec![0; 2048];
     let mut length = 0;
+    // Without NCRYPT_SILENT_FLAG: the provider for smart cards refuses it here with
+    // NTE_BAD_FLAGS, and a public key never needs a window.
     // SAFETY: the buffer has the length that it says.
     done(unsafe {
       NCryptExportKey(
@@ -75,7 +77,7 @@ impl Key {
         data.as_mut_ptr(),
         data.len() as u32,
         &raw mut length,
-        NCRYPT_SILENT_FLAG,
+        0,
       )
     })?;
     data.truncate(length as usize);

@@ -1615,8 +1615,9 @@ asks for openconnect gets it too, with a warning:
   certificates and the PIN. `guard.rs` checks them, and `gp_params.rs` and
   `spec.rs` sign with the card. Which key is on it says its whole public key
   (`utils/cng/public.rs`, new): one whose public part Windows does not give, or that
-  is not the one in the certificate, is not used. On other systems such a
-  certificate is refused.
+  is not the one in the certificate, is not used. Windows is asked for it without
+  `NCRYPT_SILENT_FLAG`, which its provider for smart cards refuses there. On other
+  systems such a certificate is refused.
 - **`crates/gpapi` and `apps/gpservice`, on Windows:** Windows keeps the PIN of a
   card for a process and has no call to forget it. So the calls to a card are made by
   `gpservice smart-card`, a hidden command, one process for each connection or look
