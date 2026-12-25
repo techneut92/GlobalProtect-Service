@@ -6,8 +6,11 @@
 //!   card and that can sign in, with a number. It opens no key.
 //! - `card_trial try <number> --out <file>` asks for the PIN once and signs, as
 //!   the user and then as a service under LocalSystem that it makes and removes.
+//!   In between another process of the user signs without the PIN. That shows whether
+//!   Windows keeps a PIN for one process, on which the process of the service for the
+//!   calls to a card counts. It should fail, and costs no try of the PIN.
 //! - `card_trial try --dry --out <file>` does the same without a card and without
-//!   a service: a key in software that is not stored, and a second process.
+//!   a service: a key in software that is not stored, and two more processes.
 //!   `--fault <refuse|hang>-<user|service>` lets one of the two fail.
 //! - `card_trial undo` removes the service, if anything left it.
 //!

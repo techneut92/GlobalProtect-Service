@@ -10,7 +10,7 @@ use std::{
 };
 
 use gpapi::utils::cng::{
-  Algorithm, Calls, Code, PinCache, SmartCard, look_at,
+  Algorithm, Calls, Code, PinCache, Remote, SmartCard, look_at, serve,
   store::{Certificate, Store, Unfit},
 };
 use openssl::{nid::Nid, x509::X509};
@@ -20,7 +20,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESES
 use crate::{
   console::ask,
   memory::Masked,
-  part::{DryCard, Fault, Log, PAUSE, Part, Recorded, Step, Work, most_pins, schemes, sign_all, within},
+  part::{
+    DryCard, Fault, Log, PAUSE, Part, Recorded, Step, Work, most_pins, schemes, sign_all, sign_without_a_pin, within,
+  },
   pipe::{self, Request},
   report::Report,
   service,
@@ -32,6 +34,10 @@ card_trial try <number> --out <file>    the trial with one of them, as administr
 card_trial try --dry --out <file>       the same without a card and without a service
            [--fault <refuse|hang>-<user|service>]
 card_trial undo                         removes the test service, if it is still there";
+
+/// What the trial calls itself with.
+const WITHOUT_PIN: &str = "without-pin";
+const DRY_WITHOUT_PIN: &str = "dry-without-pin";
 
 /// How long each step may take.
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +79,9 @@ enum Task {
     service: Option<Fault>,
   },
   Undo,
+  /// The second process of the user, which gets no PIN.
+  WithoutPin,
+  DryWithoutPin,
   Service(OsString),
   DryService(String, Option<Fault>),
   Watchdog(u32, bool),
@@ -83,6 +92,8 @@ fn parse(given: &[OsString]) -> Option<Task> {
   Some(match words[..] {
     ["list"] => Task::List,
     ["undo"] => Task::Undo,
+    [WITHOUT_PIN] => Task::WithoutPin,
+    [DRY_WITHOUT_PIN] => Task::DryWithoutPin,
     ["service", pipe] => Task::Service(pipe.into()),
     ["dry-service", pipe, fault] => Task::DryService(pipe.into(), fault_of(fault)?),
     ["watchdog", process, what] => Task::Watchdog(process.parse().ok()?, what == "nothing"),
@@ -133,6 +144,15 @@ pub fn main() -> ExitCode {
   let result = match command {
     Task::List => list(),
     Task::Undo => undo(),
+    // It writes its answers where the others write for the user.
+    Task::WithoutPin => {
+      serve(|container, leaf| SmartCard::new(container, leaf).ok()).map_err(|error| error.to_string())
+    }
+    Task::DryWithoutPin => serve(|_, _| {
+      let card = DryCard::new(Algorithm::Rsa, None);
+      card.ok().map(|(card, _)| card)
+    })
+    .map_err(|error| error.to_string()),
     Task::Service(pipe) => service::run(pipe),
     Task::DryService(pipe, fault) => service::serve_dry(&pipe, fault),
     Task::Watchdog(trial, dry) => service::watchdog(trial, dry),
@@ -144,7 +164,7 @@ pub fn main() -> ExitCode {
     } => {
       // Each step has a limit of its own. This one is for a mistake in them.
       thread::spawn(|| {
-        thread::sleep(Duration::from_secs(900));
+        thread::sleep(Duration::from_secs(1200));
         eprintln!("It hangs. The watchdog removes the test service.");
         exit(3);
       });
@@ -405,8 +425,15 @@ impl Trial {
       exit(1);
     }
 
+    println!("\n3. Another process of you opens the key and signs without a PIN. It should fail.");
+    println!("   If Windows asks for the PIN in a window, close that window and send the file.");
+    let word = if self.report.dry { DRY_WITHOUT_PIN } else { WITHOUT_PIN };
+    let remote = Remote::of_this_program(word, &self.container, &self.leaf);
+    self.report.other = Some(sign_without_a_pin(remote, &self.leaf, self.limits.user, true));
+    self.save()?;
+
     println!(
-      "\n3. The same as a service. This makes the test service {},",
+      "\n4. The same as a service. This makes the test service {},",
       service::NAME
     );
     println!("   which runs as LocalSystem, gets the PIN over a pipe, signs and is removed.");
@@ -576,6 +603,8 @@ mod tests {
         "try --dry --out file.txt --fault hang-service",
         run(None, None, Some(Fault::Hang)),
       ),
+      ("without-pin", Task::WithoutPin),
+      ("dry-without-pin", Task::DryWithoutPin),
       ("dry-service name none", Task::DryService("name".into(), None)),
       ("watchdog 12 service", Task::Watchdog(12, false)),
     ] {
@@ -590,6 +619,7 @@ mod tests {
       "try 1 --out file.txt --fault refuse-user",
       "try --dry --out file.txt --fault none-user",
       "list 1",
+      "without-pin 1",
     ] {
       assert_eq!(parsed(wrong), None, "{wrong}");
     }

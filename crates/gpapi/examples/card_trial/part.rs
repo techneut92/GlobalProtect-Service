@@ -1,7 +1,11 @@
 //! What each of the two, the user and the service, does with the key.
 
 use std::{
-  sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+  sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+  },
   thread,
   time::{Duration, Instant},
 };
@@ -138,9 +142,7 @@ fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenErro
     if index + 1 == schemes.len() {
       log.pause();
     }
-    let mut random = [0; 32];
-    openssl::rand::rand_bytes(&mut random).map_err(other)?;
-    let message = [b"GP Client, trial of a smart card: ".as_slice(), &random].concat();
+    let message = message().map_err(other)?;
     let signature = match key.sign(scheme, &message) {
       Ok(signature) => signature,
       Err(error) if scheme == SignatureScheme::RSA_PSS_SHA256 && error.kind == TokenErrorKind::TokenError => {
@@ -160,6 +162,50 @@ fn signatures(calls: impl Calls, work: &Work, log: &Log) -> Result<(), TokenErro
     part.code = None;
   }
   Ok(())
+}
+
+fn message() -> Result<Vec<u8>, ErrorStack> {
+  let mut random = [0; 32];
+  openssl::rand::rand_bytes(&mut random)?;
+  Ok([b"GP Client, trial of a smart card: ".as_slice(), &random].concat())
+}
+
+/// Opens the key and signs without a PIN, at once and after [`PAUSE`], for `limit`
+/// at most. `calls` are those of a process that got no PIN, while another one of the
+/// same user has it. No call here can cost a try of the PIN.
+pub fn sign_without_a_pin(calls: impl Calls, leaf: &[u8], limit: Duration, shown: bool) -> Part {
+  let log = Log::new(shown);
+  let recorded = Recorded {
+    calls,
+    log: log.clone(),
+    most_pins: 0,
+  };
+  let certificate = X509::from_der(leaf).ok();
+  let scheme = certificate.as_ref().and_then(|leaf| schemes(leaf).first().copied());
+  let own = log.clone();
+  let ended = within(limit, move || {
+    let Ok(key) = recorded.open() else {
+      return;
+    };
+    for pause in [false, true] {
+      if pause {
+        own.pause();
+      }
+      let (Some(scheme), Ok(message)) = (scheme, message()) else {
+        return;
+      };
+      // The kinds of key in `schemes` have one hash for each of their schemes.
+      let digest = match scheme {
+        SignatureScheme::ECDSA_NISTP384_SHA384 => openssl::sha::sha384(&message).to_vec(),
+        SignatureScheme::ECDSA_NISTP521_SHA512 => openssl::sha::sha512(&message).to_vec(),
+        _ => openssl::sha::sha256(&message).to_vec(),
+      };
+      if recorded.sign(&key, scheme, &digest).is_ok() {
+        own.lock().part.signatures += 1;
+      }
+    }
+  });
+  log.part(ended.is_some())
 }
 
 #[expect(unsafe_code, reason = "asks for the session of the process")]
@@ -334,6 +380,8 @@ pub enum Fault {
 pub struct DryCard {
   key: SoftwareKey,
   pub fault: Option<Fault>,
+  /// It signs only then, as a card does.
+  given: Arc<AtomicBool>,
 }
 
 impl DryCard {
@@ -343,7 +391,8 @@ impl DryCard {
     let authority = issue("dry run", (-1, 1), None, true);
     let certificate = certify(&key.public_key(), "dry run", (-1, 1), &authority);
     let der = certificate.to_der().map_err(|error| error.to_string())?;
-    Ok((Self { key, fault }, der))
+    let given = Arc::default();
+    Ok((Self { key, fault, given }, der))
   }
 }
 
@@ -367,11 +416,17 @@ impl Calls for DryCard {
         thread::sleep(HANGS);
         Ok(())
       }
-      None => Ok(()),
+      None => {
+        self.given.store(true, Ordering::Relaxed);
+        Ok(())
+      }
     }
   }
 
   fn sign(&self, key: &Self::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
+    if !self.given.load(Ordering::Relaxed) {
+      return Err(Code::SILENT_CONTEXT);
+    }
     self.key.sign(key, scheme, digest)
   }
 }
@@ -581,6 +636,43 @@ mod tests {
       assert!(verdict.starts_with("DESIGN B"), "{code}: {verdict}");
       assert!(verdict.contains(&code.to_string()), "{code}: {verdict}");
     }
+  }
+
+  /// The second process of the user, for which `calls` stand.
+  fn other(calls: impl Calls, leaf: &[u8]) -> (Part, String) {
+    let part = sign_without_a_pin(calls, leaf, Duration::from_secs(60), false);
+    assert_eq!(part.pins, 0, "{part:?}");
+    let report = Report {
+      other: Some(part.clone()),
+      ..Report::default()
+    };
+    (part, report.pin_of_a_process())
+  }
+
+  #[test]
+  fn a_process_without_a_pin_shows_whose_the_pin_is() {
+    let card = FakeCard::new();
+    let leaf = card.chain()[0].to_vec();
+    assert!(sign_all(card.clone(), work(&card), Duration::from_secs(60), false).worked());
+    let (part, says) = other(card.in_another_process(), &leaf);
+    assert_eq!(part.signatures, 0, "{part:?}");
+    // To open the key, a signature, the pause and one more.
+    assert_eq!(part.steps.len(), 4, "{part:?}");
+    assert!(says.starts_with("THE PIN IS OF ONE PROCESS"), "{says}");
+    // As if Windows kept it for all of them.
+    let (part, says) = other(card.clone(), &leaf);
+    assert_eq!(part.signatures, 2, "{part:?}");
+    assert!(says.starts_with("THE PIN IS NOT OF ONE PROCESS"), "{says}");
+    assert_eq!((card.card().pins_given, card.card().wrong_tries), (1, 0));
+
+    let (dry, leaf) = DryCard::new(Algorithm::Rsa, None).unwrap();
+    let (_, says) = other(dry, &leaf);
+    assert!(says.starts_with("THE PIN IS OF ONE PROCESS"), "{says}");
+
+    card.pull();
+    let (_, says) = other(card.in_another_process(), &card.chain()[0]);
+    assert!(says.starts_with("NOT KNOWN"), "{says}");
+    assert!(says.contains("SCARD_E_NO_SMARTCARD"), "{says}");
   }
 
   #[test]

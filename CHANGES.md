@@ -1421,8 +1421,8 @@ asks for openconnect gets it too, with a warning:
   that went with its reader is a removed one. The PIN goes to the card with the
   first signature, and not when the key is opened. Until a signature came of it the
   card does not get it again, whatever Windows says went wrong.
-  `examples/card_trial` (new) is a trial for the owner of a card. It is never
-  part of a package.
+  `examples/card_trial` (new) is a trial for the owner of a card. It also shows
+  whether another process can sign without the PIN. It is never part of a package.
 - **`crates/gp-testgw`:** its sockets go through `socket2` in place of `libc`, and
   it runs on Windows too, as do the tests of `crates/gpst-core`. `timed.rs` (new):
   there it looks before it reads, since Windows can lose what comes just as the

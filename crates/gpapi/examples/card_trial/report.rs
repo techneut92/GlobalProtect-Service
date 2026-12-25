@@ -20,6 +20,8 @@ pub struct Report {
   /// The key opened without a PIN.
   pub opened: Vec<Step>,
   pub user: Option<Part>,
+  /// Another process of the user, which signs without a PIN.
+  pub other: Option<Part>,
   pub service: Option<Part>,
   /// The same as `opened` by the user, after the service failed.
   pub after: Vec<Step>,
@@ -120,6 +122,29 @@ impl Report {
     unknown(&format!("The service failed with {code}.\n{why}"))
   }
 
+  /// Whether another process of the user can go by the PIN that the first one gave.
+  pub fn pin_of_a_process(&self) -> String {
+    let unknown = |why: &str| format!("NOT KNOWN whether the PIN is of one process. {why}");
+    let Some(other) = &self.other else {
+      return unknown("No other process tried to sign without it.");
+    };
+    if other.signatures > 0 {
+      return format!(
+        "THE PIN IS NOT OF ONE PROCESS. Another one signed {} of 2 times without a PIN.\n\
+         GP Client counts on the opposite: send the file.",
+        other.signatures
+      );
+    }
+    match other.code.map(Code) {
+      Some(code @ (Code::SILENT_CONTEXT | Code::NOT_AUTHENTICATED | Code::NO_PIN_CACHE)) => format!(
+        "THE PIN IS OF ONE PROCESS. Another one got {code}: Windows wanted to ask for the PIN.\n\
+         So GP Client is rid of a PIN when its process for the card ends."
+      ),
+      Some(code) => unknown(&format!("The other process failed with {code}.")),
+      None => unknown("The other process came to no answer of the card."),
+    }
+  }
+
   pub fn text(&self) -> String {
     let mut text = String::new();
     let mut add = |line: &str| {
@@ -127,7 +152,7 @@ impl Report {
     };
     add("GP Client: trial of a smart card on Windows");
     if self.dry {
-      add("DRY RUN: a key in software, a second process in place of the service");
+      add("DRY RUN: a key in software, and a process in place of the service");
     }
     add(&format!("Version {}, {}", env!("CARGO_PKG_VERSION"), os()));
     add(&format!("Key: {}", self.key));
@@ -142,11 +167,15 @@ impl Report {
       self.opened.iter().for_each(|step| add(&format!("  {}", line(step))));
     }
     let service = if self.dry {
-      "The second process"
+      "The process in place of the service"
     } else {
       "The service, as LocalSystem"
     };
-    for (name, part) in [("The user", &self.user), (service, &self.service)] {
+    for (name, part) in [
+      ("The user", &self.user),
+      ("The user in another process, without a PIN", &self.other),
+      (service, &self.service),
+    ] {
       let Some(part) = part else {
         add(&format!("\n{name}: not run"));
         continue;
@@ -173,6 +202,7 @@ impl Report {
       add("\nThe user again, after the service and without a PIN");
       self.after.iter().for_each(|step| add(&format!("  {}", line(step))));
     }
+    add(&format!("\n{}", self.pin_of_a_process()));
     add(&format!("\n{}", self.conclusion()));
     text
   }
@@ -257,6 +287,7 @@ mod tests {
       "User: at the machine itself",
       "open the key           ok       12 ms",
       "STOPPED: 0x8010001D",
+      "in another process, without a PIN: not run",
       "after the service and without a PIN",
       "NOT KNOWN",
     ] {
