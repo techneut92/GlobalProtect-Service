@@ -107,7 +107,7 @@ async fn parse_gp_error(res: Response) -> (String, String) {
   let reason = res
     .headers()
     .get("x-private-pan-globalprotect")
-    .map_or_else(|| "<none>", |v| v.to_str().unwrap_or("<invalid header>"))
+    .map_or("<none>", |v| v.to_str().unwrap_or("<invalid header>"))
     .to_string();
 
   let res = res.text().await.map_or_else(
