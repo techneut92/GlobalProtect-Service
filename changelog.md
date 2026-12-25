@@ -89,7 +89,9 @@
   your card, the new one works there. The rules for the PIN are those of Linux: a
   connection never gives the card a PIN again that it refused. Nor one that no
   signature came of, since Windows does not always say that a PIN is wrong: then
-  the connection ends, and you have to give it once more. **A trial for the owner of
+  the connection ends, and you have to give it once more. A tunnel ends when the
+  card is taken out and the connection to the gateway has to be made again. After a
+  sleep the card gets some seconds to come back first. **A trial for the owner of
   a card shows whether a service can sign with it:**
   `cargo build -p gpapi --example card_trial`, and then the program itself as
   administrator. It asks for the PIN once and signs as you. Then another process of

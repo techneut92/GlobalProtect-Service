@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-  Calls, Code,
+  Call, Calls, Code,
   wire::{self, Question},
 };
 
@@ -58,8 +58,13 @@ pub(super) fn serve_over<C: Calls>(
         keys.insert(number, key);
         cache.to_vec()
       }),
-      Question::GivePin { key, pin } => open(&key).and_then(|key| calls.give_pin(key, pin)).map(|()| Vec::new()),
-      Question::Sign { key, scheme, digest } => open(&key).and_then(|key| calls.sign(key, scheme, digest)),
+      Question::GivePin { key, pin } => open(&key)
+        .and_then(|key| calls.give_pin(key, pin))
+        .map(|()| Vec::new())
+        .map_err(|code| Call::GivePin.failed(code)),
+      Question::Sign { key, scheme, digest } => open(&key)
+        .and_then(|key| calls.sign(key, scheme, digest))
+        .map_err(|code| Call::Sign.failed(code)),
       Question::Close { key } => {
         keys.remove(&key);
         continue;
@@ -67,7 +72,7 @@ pub(super) fn serve_over<C: Calls>(
     };
     // The PIN goes before anybody can wait for the next message.
     drop(message);
-    let result = result.as_deref().map_err(|code| *code);
+    let result = result.as_deref().map_err(|failure| *failure);
     to.write_all(&wire::answer(number, result).ok_or_else(wrong)?)?;
   }
   Ok(())

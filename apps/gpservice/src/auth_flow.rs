@@ -3012,7 +3012,7 @@ mod tests {
       (Code::WRONG_CHV, FailureKind::PinIncorrect),
       (Code::CHV_BLOCKED, FailureKind::PinLocked),
       (Code::SILENT_CONTEXT, FailureKind::PinRejected),
-      (Code::PROCESS_ENDED, FailureKind::TokenError),
+      (Code::PROCESS_ENDED, FailureKind::PinRejected),
     ] {
       let card = FakeCard::new();
       card.card().sign_gives.push_back(code);

@@ -138,10 +138,9 @@ fn uri_with(uri: &str, pin: Option<&Secret>) -> String {
   }
 }
 
-/// How the smart card refused the PIN of an attempt, or failed for good with it,
-/// once it has. All that would give the card that PIN again shares it, since a card
-/// locks after a few wrong ones: the tunnel and its rebuilds, the logout and the
-/// extension.
+/// How the smart card refused the PIN of an attempt, once it has. All that
+/// would give the card that PIN again shares it, since a card locks after a
+/// few wrong ones: the tunnel and its rebuilds, the logout and the extension.
 #[derive(Clone, Default)]
 pub(crate) struct RefusedPin(Arc<Mutex<Refusal>>);
 
@@ -164,7 +163,7 @@ impl RefusedPin {
     let mut refusal = self.refusal();
     let known = refusal
       .known
-      .get_or_insert_with(|| TokenError::new(met, "not tried again").into_final());
+      .get_or_insert_with(|| TokenError::new(met, "refused before"));
     Some(known.kind)
   }
 
@@ -181,9 +180,9 @@ impl RefusedPin {
     }
   }
 
-  /// Keeps `error` when the card may not get the PIN again after it.
+  /// Keeps it when `error` is the card's refusal.
   pub(crate) fn note(&self, error: &anyhow::Error) {
-    let Some(error) = TokenError::from_error(error).filter(|error| error.is_final()) else {
+    let Some(error) = TokenError::from_error(error).filter(|error| error.kind.is_pin()) else {
       return;
     };
     let link = {
@@ -313,15 +312,6 @@ mod tests {
     }
     pin.clone().note(&refused(TokenErrorKind::PinLocked));
     assert_eq!(pin.get(), Some(TokenErrorKind::PinLocked));
-
-    // The card can have refused it without a word.
-    let pin = RefusedPin::default();
-    pin.note(
-      &TokenError::new(TokenErrorKind::TokenError, "its process ended")
-        .into_final()
-        .into(),
-    );
-    assert_eq!(pin.get(), Some(TokenErrorKind::TokenError));
 
     let pin = RefusedPin::default();
     let followed = |pin: &RefusedPin| {

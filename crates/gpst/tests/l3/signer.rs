@@ -441,7 +441,7 @@ fn a_refused_pin_is_never_tried_again() {
 fn a_card_whose_process_ends_with_the_pin_ends_the_reconnect_at_once() {
   let gateway = demanding(Setup::tls_only());
   let card = FakeCard::new();
-  card.card().cache = Some(PinCache::None);
+  card.card().cache = PinCache::None;
   let identity = card.identity("the-card-whose-process-ends-at-a-reconnect", FakeCard::PIN);
   let look = identity.clone();
   let run = Run::start(&gateway, |_, hooks| {
@@ -455,7 +455,7 @@ fn a_card_whose_process_ends_with_the_pin_ends_the_reconnect_at_once() {
   run.tunnel.pause();
   let ended = run.ended();
   assert_eq!(ended.end, CODE_PIN_REFUSED, "{:#?}", ended.lines);
-  assert_eq!(ended.tunnel.refused_pin(), Some(TokenErrorKind::TokenError));
+  assert_eq!(ended.tunnel.refused_pin(), Some(TokenErrorKind::PinRejected));
   let line = ended.tunnel.last_error_line().unwrap();
   assert!(line.contains("its process ended"), "{line}");
   assert_eq!(card.card().pins_given, 2, "the logout gives it no more either");

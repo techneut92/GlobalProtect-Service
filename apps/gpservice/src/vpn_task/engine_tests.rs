@@ -1569,7 +1569,7 @@ fn a_card_that_fails_with_the_pin_while_the_tunnel_is_up_ends_it_at_once() {
   runtime().block_on(async {
     let gateway = demanding(Setup::tls_only());
     let card = FakeCard::new();
-    card.card().cache = Some(PinCache::None);
+    card.card().cache = PinCache::None;
     let identity = card.identity("the-card-that-fails-while-the-tunnel-is-up", FakeCard::PIN);
     let native = Native::to(&gateway, move |_, hooks| {
       hooks.client_cert = Some(identity.client_cert_resolver().unwrap());
@@ -1585,7 +1585,8 @@ fn a_card_that_fails_with_the_pin_while_the_tunnel_is_up_ends_it_at_once() {
       "{reason:?}"
     );
     let failure = failure_of(reason);
-    assert_eq!(failure.kind, FailureKind::TokenError);
+    // GP Client keeps a PIN back only after such a kind.
+    assert_eq!(failure.kind, FailureKind::PinRejected);
     assert!(failure.detail.contains("its process ended"), "{}", failure.detail);
     until("the tunnel thread still runs", || !rig.machine.busy()).await;
     assert_eq!((card.card().pins_given, native.built()), (2, 1));

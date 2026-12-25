@@ -1,5 +1,5 @@
-//! The calls themselves, for a key on a card. Each is silent: where Windows
-//! needs a window, it fails.
+//! The calls themselves, for a key on a card. Those that could need a window are
+//! silent, and fail there. [`takes`] has what the provider for smart cards allows.
 
 use std::{ffi::c_void, ptr::null};
 
@@ -17,7 +17,10 @@ use windows_sys::{
   core::PCWSTR,
 };
 
-use super::{Calls, Code, PinCache, PublicKey, TokenError, TokenErrorKind, card::LONGEST_NAME};
+use super::{
+  Call, Calls, Code, Failure, PinCache, PinPolicy, PublicKey, TokenError, TokenErrorKind, card::LONGEST_NAME,
+  open_as_one_of,
+};
 use crate::utils::pkcs11::signer::Hash;
 
 pub(super) fn wide(text: &str) -> Vec<u16> {
@@ -26,6 +29,31 @@ pub(super) fn wide(text: &str) -> Vec<u16> {
 
 pub(super) fn done(result: i32) -> Result<(), Code> {
   if result == 0 { Ok(()) } else { Err(Code(result)) }
+}
+
+/// Whether the provider for smart cards takes `flags` at `call`, as a real card showed.
+/// What none showed yet is left out.
+fn takes(call: Call, flags: u32) -> bool {
+  let known = match call {
+    // It answers NCRYPT_SILENT_FLAG at the export with NTE_BAD_FLAGS, though the
+    // documentation has it for all providers.
+    Call::Open | Call::Provider | Call::ExportKey | Call::PinCache => 0,
+    Call::OpenKey | Call::GivePin => NCRYPT_SILENT_FLAG,
+    Call::Sign => NCRYPT_SILENT_FLAG | NCRYPT_PAD_PKCS1_FLAG | NCRYPT_PAD_PSS_FLAG,
+  };
+  flags & !known == 0
+}
+
+/// `flags`, for `call`. The tests have a key in software only, whose provider takes
+/// more than that for smart cards.
+fn flags(call: Call, flags: u32) -> u32 {
+  if cfg!(any(test, feature = "test-support")) {
+    assert!(
+      takes(call, flags),
+      "the provider for smart cards refuses the flags {flags:#x} at {call}"
+    );
+  }
+  flags
 }
 
 /// A key or a provider, closed on drop.
@@ -42,8 +70,9 @@ impl Drop for Handle {
 #[expect(unsafe_code, reason = "calls CNG")]
 pub(super) fn provider(name: PCWSTR) -> Result<Handle, Code> {
   let mut provider = 0;
+  let flags = flags(Call::Provider, 0);
   // SAFETY: `name` is a constant text with a zero at its end.
-  done(unsafe { NCryptOpenStorageProvider(&raw mut provider, name, 0) })?;
+  done(unsafe { NCryptOpenStorageProvider(&raw mut provider, name, flags) })?;
   Ok(Handle(provider))
 }
 
@@ -65,8 +94,7 @@ impl Key {
     };
     let mut data = vec![0; 2048];
     let mut length = 0;
-    // Without NCRYPT_SILENT_FLAG: the provider for smart cards refuses it here with
-    // NTE_BAD_FLAGS, and a public key never needs a window.
+    let flags = flags(Call::ExportKey, 0);
     // SAFETY: the buffer has the length that it says.
     done(unsafe {
       NCryptExportKey(
@@ -77,11 +105,11 @@ impl Key {
         data.as_mut_ptr(),
         data.len() as u32,
         &raw mut length,
-        0,
+        flags,
       )
     })?;
     data.truncate(length as usize);
-    PublicKey::read(&data, rsa).ok_or(Code::BAD_PUBLIC_KEY)
+    PublicKey::read(&data, rsa).ok_or(Code::UNREADABLE)
   }
 
   #[expect(unsafe_code, reason = "calls CNG")]
@@ -89,6 +117,7 @@ impl Key {
     // The length counts the zero at the end. With this room no copy stays.
     let mut wide = Zeroizing::new(Vec::with_capacity(pin.len() + 1));
     wide.extend(pin.encode_utf16().chain([0]));
+    let flags = flags(Call::GivePin, NCRYPT_SILENT_FLAG);
     // SAFETY: the text has the length that it says.
     done(unsafe {
       NCryptSetProperty(
@@ -96,7 +125,7 @@ impl Key {
         NCRYPT_PIN_PROPERTY,
         wide.as_ptr().cast(),
         (2 * wide.len()) as u32,
-        NCRYPT_SILENT_FLAG,
+        flags,
       )
     })
   }
@@ -115,7 +144,7 @@ impl Key {
       pszAlgId: algorithm,
       cbSalt: hash.bytes() as u32,
     };
-    let (padding, flag): (*const c_void, _) = match scheme {
+    let (padding, way): (*const c_void, _) = match scheme {
       S::RSA_PKCS1_SHA256 | S::RSA_PKCS1_SHA384 | S::RSA_PKCS1_SHA512 => {
         ((&raw const pkcs1).cast(), NCRYPT_PAD_PKCS1_FLAG)
       }
@@ -126,8 +155,9 @@ impl Key {
     // be one more for the card.
     let mut signature = vec![0; 2048];
     let mut length = 0;
+    let flags = flags(Call::Sign, way | NCRYPT_SILENT_FLAG);
     // SAFETY: the buffers have the lengths that they say, and the padding is
-    // the one of the flag and lives through the call.
+    // the one of the flags and lives through the call.
     done(unsafe {
       NCryptSignHash(
         self.key.0,
@@ -137,7 +167,7 @@ impl Key {
         signature.as_mut_ptr(),
         signature.len() as u32,
         &raw mut length,
-        flag | NCRYPT_SILENT_FLAG,
+        flags,
       )
     })?;
     signature.truncate(length as usize);
@@ -146,31 +176,32 @@ impl Key {
 
   /// The driver says it, without a PIN.
   #[expect(unsafe_code, reason = "calls CNG")]
-  fn pin_cache(&self) -> Option<PinCache> {
+  pub(super) fn pin_cache(&self) -> PinPolicy {
     // PIN_INFO of cardmod.h: nine numbers of 32 bits. The seventh is the kind
     // of its policy, and the eighth the seconds of that.
     let mut info = [0u32; 9];
     let mut length = 0;
+    let flags = flags(Call::PinCache, 0);
     // SAFETY: the buffer has the length that it says.
-    let got = done(unsafe {
+    done(unsafe {
       NCryptGetProperty(
         self.key.0,
         NCRYPT_SCARD_PIN_INFO,
         info.as_mut_ptr().cast(),
         size_of_val(&info) as u32,
         &raw mut length,
-        NCRYPT_SILENT_FLAG,
+        flags,
       )
-    });
-    if got.is_err() || length as usize != size_of_val(&info) {
-      return None;
+    })?;
+    if length as usize != size_of_val(&info) {
+      return Err(Code::UNREADABLE);
     }
     match info[6] {
-      0 => Some(PinCache::Normal),
-      1 => Some(PinCache::Timed(info[7])),
-      2 => Some(PinCache::None),
-      3 => Some(PinCache::AlwaysPrompt),
-      _ => None,
+      0 => Ok(PinCache::Normal),
+      1 => Ok(PinCache::Timed(info[7])),
+      2 => Ok(PinCache::None),
+      3 => Ok(PinCache::AlwaysPrompt),
+      _ => Err(Code::UNREADABLE),
     }
   }
 }
@@ -199,29 +230,23 @@ impl SmartCard {
   }
 
   #[expect(unsafe_code, reason = "calls CNG")]
-  fn open_as(&self, kind: u32) -> Result<Key, Code> {
-    let provider = provider(MS_SMART_CARD_KEY_STORAGE_PROVIDER)?;
+  fn open_as(&self, kind: u32) -> Result<Key, Failure> {
+    let provider = provider(MS_SMART_CARD_KEY_STORAGE_PROVIDER).map_err(|code| Call::Provider.failed(code))?;
     let mut key = 0;
+    let flags = flags(Call::OpenKey, NCRYPT_SILENT_FLAG);
     // SAFETY: the name has a zero at its end.
-    done(unsafe {
-      NCryptOpenKey(
-        provider.0,
-        &raw mut key,
-        self.container.as_ptr(),
-        kind,
-        NCRYPT_SILENT_FLAG,
-      )
-    })?;
+    done(unsafe { NCryptOpenKey(provider.0, &raw mut key, self.container.as_ptr(), kind, flags) })
+      .map_err(|code| Call::OpenKey.failed(code))?;
     let key = Key {
       key: Handle(key),
       _provider: provider,
     };
     // Before it gets any PIN. A key that does not show it is not used either.
-    let public = key.public(matches!(self.public, PublicKey::Rsa { .. }))?;
-    if public == self.public {
-      Ok(key)
-    } else {
-      Err(Code::BAD_PUBLIC_KEY)
+    let public = key.public(matches!(self.public, PublicKey::Rsa { .. }));
+    match public {
+      Ok(public) if public == self.public => Ok(key),
+      Ok(_) => Err(Call::ExportKey.failed(Code::ANOTHER_KEY)),
+      Err(code) => Err(Call::ExportKey.failed(code)),
     }
   }
 }
@@ -230,21 +255,11 @@ impl Calls for SmartCard {
   type Key = Key;
 
   /// A container of the older kind has its keys by their use.
-  fn open(&self) -> Result<Key, Code> {
-    let mut first = None;
-    for kind in [0, AT_SIGNATURE, AT_KEYEXCHANGE] {
-      match self.open_as(kind) {
-        Ok(key) => return Ok(key),
-        Err(code) if code.is_removed() => return Err(code),
-        Err(code) => {
-          first.get_or_insert(code);
-        }
-      }
-    }
-    Err(first.unwrap_or(Code::NO_KEY))
+  fn open(&self) -> Result<Key, Failure> {
+    open_as_one_of(&[0, AT_SIGNATURE, AT_KEYEXCHANGE], |kind| self.open_as(kind))
   }
 
-  fn pin_cache(&self, key: &Key) -> Option<PinCache> {
+  fn pin_cache(&self, key: &Key) -> PinPolicy {
     key.pin_cache()
   }
 

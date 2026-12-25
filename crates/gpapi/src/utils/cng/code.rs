@@ -1,6 +1,69 @@
-//! The codes that the calls of Windows for keys and smart cards give.
+//! The calls of Windows for keys, and the codes that they and the smart cards give.
 
 use std::fmt;
+
+/// The calls for a key, each as far as a connection comes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Call {
+  /// Any of those that open the key.
+  Open,
+  Provider,
+  OpenKey,
+  ExportKey,
+  PinCache,
+  GivePin,
+  Sign,
+}
+
+impl Call {
+  pub fn failed(self, code: Code) -> Failure {
+    Failure { call: self, code }
+  }
+}
+
+impl fmt::Display for Call {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::Open => "the opening of the key",
+      Self::Provider => "NCryptOpenStorageProvider",
+      Self::OpenKey => "NCryptOpenKey",
+      Self::ExportKey => "NCryptExportKey",
+      Self::PinCache => "NCryptGetProperty",
+      Self::GivePin => "NCryptSetProperty",
+      Self::Sign => "NCryptSignHash",
+    })
+  }
+}
+
+/// A call that failed, with what it gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+  pub call: Call,
+  pub code: Code,
+}
+
+impl From<Failure> for Code {
+  fn from(failure: Failure) -> Self {
+    failure.code
+  }
+}
+
+/// It never has the PIN in it.
+impl fmt::Display for Failure {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let Self { call, code } = *self;
+    if let Some(what) = code.own() {
+      return write!(f, "{what}, at {call}");
+    }
+    let why = match code {
+      Code::SILENT_CONTEXT => ": Windows wants to ask for the PIN in a window of its own",
+      Code::NO_SERVICE => ": the smart card service of Windows does not run, as when there is no reader",
+      Code::BAD_KEYSET => ": the key of the chosen certificate is not on the card that is in",
+      _ => "",
+    };
+    write!(f, "{call} returned {code}{why}")
+  }
+}
 
 /// What a call gave when it failed: an `HRESULT`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,41 +129,53 @@ codes! {
   PROCESS_ENDED = 0xA000_0002 "its process ended",
   PROCESS_NO_ANSWER = 0xA000_0003 "its process did not answer in time",
   PROCESS_BAD_ANSWER = 0xA000_0004 "its process gave an answer that does not fit",
+  ANOTHER_KEY = 0xA000_0005 "the card has another key by that name than the one of the certificate",
+  UNREADABLE = 0xA000_0006 "the driver gave an answer that does not fit",
+  ONLY_IN_A_WINDOW = 0xA000_0007 "Windows asks for the PIN of this card in a window of its own only",
 }
 
 impl Code {
   /// The card is gone, alone or with its reader, so nothing came to it. Without
   /// any reader Windows ends its smart card service.
   pub fn is_removed(self) -> bool {
+    self.is_without_service()
+      || matches!(
+        self,
+        Self::REMOVED_CARD
+          | Self::UNPOWERED_CARD
+          | Self::NO_SMARTCARD
+          | Self::NO_READERS
+          | Self::READER_UNAVAILABLE
+          | Self::UNKNOWN_READER
+      )
+  }
+
+  /// The smart card service of Windows does not run.
+  pub(super) fn is_without_service(self) -> bool {
+    matches!(self, Self::NO_SERVICE | Self::SERVICE_STOPPED)
+  }
+
+  /// The key is not one to sign with in that way, which says nothing of the PIN. A
+  /// provider can know the padding by its flag or by its hash.
+  pub(super) fn is_unsupported(self) -> bool {
     matches!(
       self,
-      Self::REMOVED_CARD
-        | Self::UNPOWERED_CARD
-        | Self::NO_SMARTCARD
-        | Self::NO_READERS
-        | Self::READER_UNAVAILABLE
-        | Self::UNKNOWN_READER
-        | Self::NO_SERVICE
-        | Self::SERVICE_STOPPED
+      Self::UNSUPPORTED_FEATURE | Self::NOT_SUPPORTED | Self::BAD_FLAGS | Self::BAD_ALGID
     )
   }
 
-  /// What went wrong with the process for the calls, which says nothing of the card.
-  pub(super) fn of_the_process(self) -> Option<&'static str> {
-    match self {
-      Self::PROCESS_NOT_STARTED | Self::PROCESS_ENDED | Self::PROCESS_NO_ANSWER | Self::PROCESS_BAD_ANSWER => {
-        self.name()
-      }
-      _ => None,
-    }
+  /// What went wrong, when no call of Windows gave a code for it.
+  pub(super) fn own(self) -> Option<&'static str> {
+    (self.0.cast_unsigned() >> 28 == 0xA).then(|| self.name()).flatten()
   }
 }
 
 impl fmt::Display for Code {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self.name() {
-      Some(name) => write!(f, "0x{:08X} ({name})", self.0),
-      None => write!(f, "0x{:08X}", self.0),
+    match (self.own(), self.name()) {
+      (Some(what), _) => f.write_str(what),
+      (None, Some(name)) => write!(f, "0x{:08X} ({name})", self.0),
+      (None, None) => write!(f, "0x{:08X}", self.0),
     }
   }
 }

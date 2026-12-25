@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 use super::{
-  Calls, Code, PinCache, PublicKey,
+  Calls, Code, Failure, PinPolicy, PublicKey,
   calls::{Handle, Key, done, provider},
 };
 
@@ -27,7 +27,8 @@ pub enum Algorithm {
   P384,
 }
 
-/// It signs as a key on a card does, and takes any PIN.
+/// It signs as a key on a card does, and takes any PIN. Its calls are those for a
+/// card, with flags that the provider for smart cards takes.
 #[derive(Clone)]
 pub struct SoftwareKey {
   key: Arc<Key>,
@@ -86,12 +87,13 @@ impl SoftwareKey {
 impl Calls for SoftwareKey {
   type Key = Arc<Key>;
 
-  fn open(&self) -> Result<Arc<Key>, Code> {
+  fn open(&self) -> Result<Arc<Key>, Failure> {
     Ok(Arc::clone(&self.key))
   }
 
-  fn pin_cache(&self, _: &Arc<Key>) -> Option<PinCache> {
-    Some(PinCache::Normal)
+  /// Without a card it has none, and Windows says so.
+  fn pin_cache(&self, key: &Arc<Key>) -> PinPolicy {
+    key.pin_cache()
   }
 
   fn give_pin(&self, key: &Arc<Key>, pin: &str) -> Result<(), Code> {

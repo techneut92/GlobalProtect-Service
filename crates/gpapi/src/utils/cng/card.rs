@@ -72,8 +72,18 @@ impl CardIdentity {
     self.key.as_ref().map_err(Clone::clone)?.resolver(self.chain.clone())
   }
 
-  /// Whether the card with the key is there, see [`CardKey::present`].
+  /// Whether the card with the key is there, see [`CardKey::present`]. A certificate or
+  /// PIN that cannot be used says nothing of it.
   pub fn present(&self) -> bool {
-    self.key.as_ref().is_ok_and(CardKey::present)
+    self.key.as_ref().map_or(true, CardKey::present)
+  }
+
+  /// See [`CardKey::sleeps`].
+  pub fn sleeps(&self) {
+    let _ = self.key.as_ref().map(CardKey::sleeps);
+  }
+
+  pub fn woke(&self) {
+    let _ = self.key.as_ref().map(CardKey::woke);
   }
 }

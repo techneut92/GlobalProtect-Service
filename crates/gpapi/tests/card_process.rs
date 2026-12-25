@@ -20,7 +20,7 @@ use std::{
 use gpapi::{
   testing::{Issued, verifies},
   utils::{
-    cng::{COMMAND, Calls, CardIdentity, Code, FakeCard, PinCache, serve},
+    cng::{COMMAND, Calls, CardIdentity, Code, Failure, FakeCard, PinCache, PinPolicy, serve},
     pkcs11::{TokenError, TokenErrorKind},
   },
 };
@@ -250,14 +250,14 @@ fn say(what: &[u8]) {
 impl Calls for Faulty {
   type Key = FaultyKey;
 
-  fn open(&self) -> Result<FaultyKey, Code> {
+  fn open(&self) -> Result<FaultyKey, Failure> {
     self.at("open");
     let hangs = self.fault == "hangs at close";
     self.card.open().map(|key| FaultyKey { key: Some(key), hangs })
   }
 
-  fn pin_cache(&self, _: &FaultyKey) -> Option<PinCache> {
-    Some(PinCache::Normal)
+  fn pin_cache(&self, _: &FaultyKey) -> PinPolicy {
+    Ok(PinCache::Normal)
   }
 
   fn give_pin(&self, key: &FaultyKey, pin: &str) -> Result<(), Code> {
@@ -353,11 +353,7 @@ fn an_end_before() {
     let shared = Shared::new(&format!("ends at {call}"));
     let identity = shared.identity(FakeCard::PIN);
     let error = sign(&identity).unwrap_err();
-    assert_eq!(
-      (error.kind, error.is_final()),
-      (TokenErrorKind::TokenError, false),
-      "{call}"
-    );
+    assert_eq!(error.kind, TokenErrorKind::TokenError, "{call}");
     assert!(error.to_string().contains("its process ended"), "{call}: {error}");
     assert!(identity.present(), "{call}: that does not say that the card is gone");
     shared.fault_is("");
@@ -373,11 +369,8 @@ fn an_end_with() {
     let identity = shared.identity(FakeCard::PIN);
     let clone = identity.clone();
     let error = sign(&identity).unwrap_err();
-    assert_eq!(
-      (error.kind, error.is_final()),
-      (TokenErrorKind::TokenError, true),
-      "{call}"
-    );
+    assert_eq!(error.kind, TokenErrorKind::PinRejected, "{call}");
+    assert!(error.to_string().contains("its process ended"), "{call}: {error}");
     shared.fault_is("");
     for identity in [&identity, &clone] {
       assert_eq!(sign(identity).unwrap_err(), error, "{call}");
@@ -395,7 +388,7 @@ fn an_end_after() {
   shared.soon_free(LONG);
   shared.fault_is("");
   let error = sign(&identity).unwrap_err();
-  assert_eq!((error.kind, error.is_final()), (TokenErrorKind::TokenError, false));
+  assert_eq!(error.kind, TokenErrorKind::TokenError);
   sign(&identity).unwrap();
   sign(&identity).unwrap();
   assert_eq!((shared.count("pin"), shared.count("start")), (2, 2));
@@ -406,12 +399,12 @@ fn nonsense() {
     let shared = Shared::new(&format!("{fault} at pin"));
     let identity = shared.identity(FakeCard::PIN);
     let error = sign(&identity).unwrap_err();
-    assert_eq!(error.kind, TokenErrorKind::TokenError, "{fault}");
+    assert_eq!(error.kind, TokenErrorKind::PinRejected, "{fault}");
     assert!(error.to_string().contains("that does not fit"), "{fault}: {error}");
     // It ends, though the identity is still there.
     shared.soon_free(LONG);
     shared.fault_is("");
-    assert_eq!(kind(&identity), Some(TokenErrorKind::TokenError), "{fault}");
+    assert_eq!(kind(&identity), Some(TokenErrorKind::PinRejected), "{fault}");
     assert_eq!(shared.count("pin"), 1, "{fault}");
   }
 }
@@ -421,11 +414,11 @@ fn a_call_that_hangs() {
   let identity = shared.identity_with(FakeCard::PIN, Duration::from_secs(5));
   let start = Instant::now();
   let error = sign(&identity).unwrap_err();
-  assert_eq!(error.kind, TokenErrorKind::TokenError);
+  assert_eq!(error.kind, TokenErrorKind::PinRejected);
   assert!(error.to_string().contains("did not answer in time"), "{error}");
   assert!(start.elapsed() >= Duration::from_secs(5));
   shared.soon_free(LONG);
-  assert_eq!(kind(&identity), Some(TokenErrorKind::TokenError));
+  assert_eq!(kind(&identity), Some(TokenErrorKind::PinRejected));
   assert_eq!(shared.count("pin"), 1);
 }
 

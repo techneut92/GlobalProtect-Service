@@ -97,7 +97,8 @@ pub enum TokenErrorKind {
 }
 
 impl TokenErrorKind {
-  /// The token refused the PIN, so trying it again could lock the token.
+  /// The token refused the PIN or can have done so, so trying it again could lock the
+  /// token.
   pub fn is_pin(self) -> bool {
     matches!(self, Self::PinIncorrect | Self::PinLocked | Self::PinRejected)
   }
@@ -124,7 +125,6 @@ pub struct TokenError {
   /// The session is gone, as after its card was pulled; a new one can work.
   session_ended: bool,
   unsupported_key: Option<String>,
-  is_final: bool,
 }
 
 impl TokenError {
@@ -135,20 +135,7 @@ impl TokenError {
       reset: false,
       session_ended: false,
       unsupported_key: None,
-      is_final: false,
     }
-  }
-
-  /// This failure, after which the token does not get the PIN again: nobody knows
-  /// whether it refused it.
-  pub fn into_final(self) -> Self {
-    Self { is_final: true, ..self }
-  }
-
-  /// Whether nothing may give the token this PIN again. Then every other try with it
-  /// ends the same way.
-  pub fn is_final(&self) -> bool {
-    self.is_final || self.kind.is_pin()
   }
 
   /// A key of the kind `algorithm` names, which the token or this signer

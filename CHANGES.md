@@ -1624,8 +1624,14 @@ asks for openconnect gets it too, with a warning:
   at a server (`utils/cng/remote.rs`, `process.rs`, `serve.rs` and `wire.rs`, all
   new). It starts at the first call, gets the PIN over a pipe, and ends with the last
   use of the certificate or with the service. When it ends or fails while it has a
-  PIN that no signature came of, the PIN is not given again for that connection. A
-  tunnel that was up ends then, as after a refused PIN (`TokenError::is_final`).
+  PIN that no signature came of, that counts as a refused PIN: the PIN is not given
+  again for that connection, and a tunnel that was up ends.
+- **`crates/gpapi` and `apps/gpservice`, on Windows:** a tunnel ends for a card that
+  is gone only when Windows says so twice, and not in the first 25 s after a wake-up,
+  in which the reader comes back (`utils/cng.rs`, `vpn_task.rs`, and
+  `windows/service.rs`, which hears of the sleep). An error of a card names the call
+  that failed (`utils/cng/code.rs`). The PIN policy of the card is read without
+  `NCRYPT_SILENT_FLAG` too, and when Windows does not give it the log says why.
 - **`crates/gpapi`, on Windows:** `utils/reverse_dns.rs` (new) looks up the name of
   an address for the internal host detection (`portal/config.rs`), with DNS and the
   hosts file only. Other systems use the crate `dns-lookup` as before.

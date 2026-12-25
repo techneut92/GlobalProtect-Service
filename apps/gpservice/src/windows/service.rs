@@ -275,7 +275,10 @@ async fn until_stopped(mut asked: mpsc::UnboundedReceiver<Asked>, resumer: Resum
   while let Some(asked) = asked.recv().await {
     match asked {
       Asked::Stop => return,
-      Asked::Sleep => info!("The computer goes to sleep"),
+      Asked::Sleep => {
+        info!("The computer goes to sleep");
+        resumer.sleeps();
+      }
       Asked::Resume => {
         info!("The computer woke up");
         // It can wait for the network, and a stop does not wait for that.

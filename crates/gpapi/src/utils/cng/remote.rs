@@ -1,6 +1,7 @@
 //! The calls for a key on a card, made by a process of their own, see
 //! [`super::serve`]. It starts at the first call and ends with the last key.
-//! When it fails, so does the call, and the next key opens in a new one.
+//! When it fails, so does the call, and the next key opens in a new one. So it does
+//! when the smart card service of Windows did not run.
 
 use std::{
   io::{self, PipeReader, PipeWriter},
@@ -17,7 +18,7 @@ use log::{debug, warn};
 use rustls::SignatureScheme;
 
 use super::{
-  Calls, Code, PinCache, lock,
+  Call, Calls, Code, Failure, PinPolicy, lock,
   process::{Process, Started},
   wire::{self, Message, Question},
 };
@@ -127,16 +128,23 @@ fn talk(mut to: PipeWriter, mut from: PipeReader, asked: mpsc::Receiver<(Message
 }
 
 impl Child {
-  /// The answer to `question` as `read` takes it, and the number of the question.
-  fn ask<T>(&self, question: &Question, read: impl FnOnce(&[u8]) -> Option<T>) -> Result<(u32, T), Code> {
+  /// The answer to `question` as `read` takes it, and the number of the question. It
+  /// is about `call`.
+  fn ask<T>(
+    &self,
+    call: Call,
+    question: &Question,
+    read: impl FnOnce(&[u8]) -> Option<T>,
+  ) -> Result<(u32, T), Failure> {
     let number = self.number.fetch_add(1, Ordering::Relaxed);
-    let question = question.write(number).ok_or(Code::INVALID_PARAMETER)?;
+    let question = question.write(number);
+    let question = question.ok_or_else(|| call.failed(Code::INVALID_PARAMETER))?;
     let (sender, answer) = mpsc::channel();
     // When this fails the sender goes with it, and there is no answer below.
     let _ = self.questions.send((question, Some(sender)));
     let fits = |answer: &[u8]| match wire::read_answer(answer, number)? {
       Ok(given) => read(given).map(|given| Ok((number, given))),
-      Err(code) => Some(Err(code)),
+      Err(failure) => Some(Err(failure)),
     };
     let code = match answer.recv_timeout(self.limit) {
       Ok(Ok(Some(answer))) => match fits(&answer) {
@@ -151,7 +159,7 @@ impl Child {
     if let Some(process) = &self.process {
       process.kill();
     }
-    Err(code)
+    Err(call.failed(code))
   }
 }
 
@@ -159,7 +167,7 @@ impl Child {
 pub struct RemoteKey {
   child: Arc<Child>,
   number: u32,
-  cache: Option<PinCache>,
+  cache: PinPolicy,
 }
 
 impl Drop for RemoteKey {
@@ -174,19 +182,26 @@ impl Drop for RemoteKey {
 impl Calls for Remote {
   type Key = RemoteKey;
 
-  fn open(&self) -> Result<RemoteKey, Code> {
-    let child = self.child()?;
-    let (number, cache) = child.ask(&Question::Open, wire::read_cache)?;
+  fn open(&self) -> Result<RemoteKey, Failure> {
+    let child = self.child().map_err(|code| Call::Open.failed(code))?;
+    let opened = child.ask(Call::Open, &Question::Open, wire::read_cache);
+    if opened.as_ref().is_err_and(|failure| failure.code.is_without_service()) {
+      // Windows ends the service with the last reader. A process that used it then can
+      // go on to hear that when it runs again.
+      child.failed.store(true, Ordering::Relaxed);
+    }
+    let (number, cache) = opened?;
     Ok(RemoteKey { child, number, cache })
   }
 
-  fn pin_cache(&self, key: &RemoteKey) -> Option<PinCache> {
+  fn pin_cache(&self, key: &RemoteKey) -> PinPolicy {
     key.cache
   }
 
   fn give_pin(&self, key: &RemoteKey, pin: &str) -> Result<(), Code> {
     let question = Question::GivePin { key: key.number, pin };
-    key.child.ask(&question, |given| given.is_empty().then_some(()))?;
+    let nothing = |given: &[u8]| given.is_empty().then_some(());
+    key.child.ask(Call::GivePin, &question, nothing)?;
     Ok(())
   }
 
@@ -194,7 +209,7 @@ impl Calls for Remote {
     let RemoteKey { child, number, .. } = key;
     let key = *number;
     let signature = |given: &[u8]| (!given.is_empty()).then(|| given.to_vec());
-    let (_, signature) = child.ask(&Question::Sign { key, scheme, digest }, signature)?;
+    let (_, signature) = child.ask(Call::Sign, &Question::Sign { key, scheme, digest }, signature)?;
     Ok(signature)
   }
 }

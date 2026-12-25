@@ -7,17 +7,18 @@
 //! ([`serve`](mod@serve)), which ends with it. The next connection gives the card
 //! its PIN again, also when it is another one by then.
 //!
-//! No call can show a window, so the PIN comes from the caller. A card locks
-//! after a few wrong PINs. Therefore a PIN that it refused is not given again by
-//! the same identity, whose key signs nothing more. Nobody knows whether a PIN is
-//! right until a signature came of it. Before that the card does not get it again,
-//! and a failure that does not explain itself counts as a refusal, such as the end
-//! of the process.
+//! No window can open, so the PIN comes from the caller: each call that could need
+//! one is silent, see [`Calls`]. A card locks after a few wrong PINs. Therefore a
+//! PIN that it refused is not given again by the same identity, whose key signs
+//! nothing more. Nobody knows whether a PIN is right until a signature came of it.
+//! Before that the card does not get it again, and a failure that does not explain
+//! itself counts as a refusal, such as the end of the process.
 
 use std::{
   collections::HashMap,
   fmt, mem,
   sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+  time::{Duration, Instant},
 };
 
 use cryptoki::object::KeyType;
@@ -58,7 +59,7 @@ mod wire;
 #[cfg(windows)]
 pub use calls::SmartCard;
 pub use card::{COMMAND, CardIdentity};
-pub use code::Code;
+pub use code::{Call, Code, Failure};
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeCard;
 pub use remote::Remote;
@@ -79,15 +80,20 @@ pub enum PinCache {
   AlwaysPrompt,
 }
 
-/// The calls for one key. None may show a window. [`CardKey`] makes them one at a
-/// time.
+/// What the driver of a card says of its PIN, or why that is not known.
+pub type PinPolicy = Result<PinCache, Code>;
+
+/// The calls for one key. [`CardKey`] makes them one at a time. None shows a window:
+/// giving the PIN and signing are silent, so where Windows needs one they fail. What
+/// only reads of an open key never needs one, and can refuse to be silent.
 pub trait Calls: Send + Sync + 'static {
   type Key: Send + 'static;
 
   /// It takes no PIN, and gives only a key with the public key of the certificate.
-  fn open(&self) -> Result<Self::Key, Code>;
+  fn open(&self) -> Result<Self::Key, Failure>;
 
-  fn pin_cache(&self, key: &Self::Key) -> Option<PinCache>;
+  /// It takes no PIN either.
+  fn pin_cache(&self, key: &Self::Key) -> PinPolicy;
 
   fn give_pin(&self, key: &Self::Key, pin: &str) -> Result<(), Code>;
 
@@ -96,23 +102,41 @@ pub trait Calls: Send + Sync + 'static {
   fn sign(&self, key: &Self::Key, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code>;
 }
 
-/// The call that failed, for the text of an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Call {
-  Open,
-  PinCache,
-  GivePin,
-  Sign,
+/// The key as the first of `kinds` that `open` finds. When it is none, the failure is
+/// that of the kind that came furthest, and the first of those.
+#[cfg(any(windows, test))]
+fn open_as_one_of<K>(kinds: &[u32], open: impl Fn(u32) -> Result<K, Failure>) -> Result<K, Failure> {
+  let mut furthest = Call::Open.failed(Code::NO_KEY);
+  for kind in kinds {
+    match open(*kind) {
+      Err(failure) if failure.code.is_removed() => return Err(failure),
+      Err(failure) if failure.call > furthest.call => furthest = failure,
+      Err(_) => {}
+      Ok(key) => return Ok(key),
+    }
+  }
+  Err(furthest)
 }
 
-impl fmt::Display for Call {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(match self {
-      Self::Open => "NCryptOpenKey",
-      Self::PinCache => "the PIN policy of the card",
-      Self::GivePin => "NCryptSetProperty",
-      Self::Sign => "NCryptSignHash",
-    })
+/// How long after the computer woke up a card that is not there can still come back.
+/// Its reader and the smart card service of Windows need a moment then. The tunnel
+/// tries at once, after about 10 s and after about 30 s.
+const WAKES: Duration = Duration::from_secs(25);
+
+/// The sleep of the computer, in which a card seems to be gone.
+#[derive(Clone, Copy)]
+enum Sleep {
+  /// It goes to sleep, or its wake-up is not known yet.
+  Now,
+  Until(Instant),
+}
+
+impl Sleep {
+  fn hides_a_card(self) -> bool {
+    match self {
+      Self::Now => true,
+      Self::Until(woke) => woke.elapsed() < WAKES,
+    }
   }
 }
 
@@ -124,9 +148,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Opens the key and closes it again, without a PIN, and tells how long Windows
-/// keeps its PIN.
-pub fn look_at(calls: &impl Calls) -> Result<Option<PinCache>, Code> {
+/// Opens the key and closes it again, without a PIN.
+pub fn look_at(calls: &impl Calls) -> Result<PinPolicy, Failure> {
   Ok(calls.pin_cache(&calls.open()?))
 }
 
@@ -150,6 +173,8 @@ struct Inner<C: Calls> {
   kind: KeyKind,
   public: PublicKey,
   state: Mutex<State<C::Key>>,
+  /// The last one.
+  sleep: Mutex<Option<Sleep>>,
 }
 
 struct State<K> {
@@ -160,9 +185,15 @@ struct State<K> {
 
 /// Why there is no signature.
 enum Failed {
-  At(Call, Code),
+  At(Failure),
   /// The card would get the PIN again while it is unproven.
   Unproven,
+}
+
+impl From<Failure> for Failed {
+  fn from(failure: Failure) -> Self {
+    Self::At(failure)
+  }
 }
 
 struct Open<K> {
@@ -191,6 +222,7 @@ impl<C: Calls> CardKey<C> {
         session: KeySession::Lost,
         unproven: false,
       }),
+      sleep: Mutex::default(),
     })))
   }
 
@@ -209,14 +241,30 @@ impl<C: Calls> CardKey<C> {
   }
 
   /// Whether the card with the key is there. It gets no PIN for this, and a signature
-  /// that is being made goes first. When the look at it fails for another reason than
-  /// the card, nobody knows, and it counts as there.
+  /// that is being made goes first. Only a failure that says that the card is gone
+  /// counts, and when it is still so at a second look: it can be back, or another
+  /// program reset it.
   pub fn present(&self) -> bool {
     let _state = lock(&self.0.state);
-    match look_at(&self.0.calls) {
-      Ok(_) => true,
-      Err(code) => code.of_the_process().is_some(),
-    }
+    let look = || look_at(&self.0.calls).err();
+    let doubtful = |failure: &Failure| failure.code.is_removed() || failure.code == Code::RESET_CARD;
+    let gone = look().filter(doubtful).and_then(|_| look());
+    let Some(gone) = gone.filter(|failure| failure.code.is_removed()) else {
+      return true;
+    };
+    let hidden = lock(&self.0.sleep).is_some_and(Sleep::hides_a_card);
+    let but = if hidden { ", but the computer just woke up" } else { "" };
+    warn!("The smart card is not there: {gone}{but}");
+    hidden
+  }
+
+  /// The computer goes to sleep. This waits for nothing, and nor does [`Self::woke`].
+  pub fn sleeps(&self) {
+    *lock(&self.0.sleep) = Some(Sleep::Now);
+  }
+
+  pub fn woke(&self) {
+    *lock(&self.0.sleep) = Some(Sleep::Until(Instant::now()));
   }
 
   /// Signs `message` for `scheme`, as TLS wants it.
@@ -280,20 +328,21 @@ impl<C: Calls> Inner<C> {
     let mut first_try = true;
     let mut removed = None;
     loop {
-      let (call, code) = match self.attempt(&mut open, &mut state.unproven, what) {
+      let failure = match self.attempt(&mut open, &mut state.unproven, what) {
         Ok(signature) => {
           state.session = open.map_or(KeySession::Lost, KeySession::Open);
           return Ok(signature);
         }
-        Err(Failed::At(call, code)) => (call, code),
+        Err(Failed::At(failure)) => failure,
         Err(Failed::Unproven) => {
           let why = "no signature came of it, so the card does not get it again";
           return Err(state.refuse(TokenError::new(TokenErrorKind::PinRejected, why)));
         }
       };
-      warn!("{call} failed: {code}");
-      let error = |kind| TokenError::new(kind, detail(call, code));
-      if let Some(kind) = refusal(call, code, state.unproven) {
+      warn!("The smart card failed: {failure}");
+      let Failure { call, code } = failure;
+      let error = |kind| TokenError::new(kind, detail(failure, kind));
+      if let Some(kind) = refusal(failure, state.unproven) {
         return Err(state.refuse(error(kind)));
       }
       let once_more = mem::take(&mut first_try);
@@ -314,8 +363,7 @@ impl<C: Calls> Inner<C> {
           }
         }
         code if code.is_removed() => return Err(error(TokenErrorKind::TokenRemoved)),
-        Code::CANCELLED_BY_USER => return Err(state.refuse(error(TokenErrorKind::TokenError))),
-        Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED if call == Call::Sign => {
+        code if code.is_unsupported() && call == Call::Sign => {
           // A card that gets the PIN each time has looked at it, and refused no
           // more than this way to sign.
           state.unproven &= open.as_ref().is_some_and(|open| open.given);
@@ -350,30 +398,34 @@ impl<C: Calls> Inner<C> {
       match self.calls.give_pin(&open.key, self.pin.expose_secret()) {
         Ok(()) => {}
         Err(Code::NO_PIN_CACHE) => open.each_time = true,
-        Err(code) => return Err(Failed::At(Call::GivePin, code)),
+        Err(code) => return Err(Call::GivePin.failed(code).into()),
       }
     }
     open.given = !open.each_time;
-    let signature = self
-      .calls
-      .sign(&open.key, scheme, digest)
-      .map_err(|code| Failed::At(Call::Sign, code))?;
+    let signature = self.calls.sign(&open.key, scheme, digest);
+    let signature = signature.map_err(|code| Call::Sign.failed(code))?;
     *unproven = false;
     Ok(signature)
   }
 
-  fn open_key(&self) -> Result<Open<C::Key>, Failed> {
-    let key = self.calls.open().map_err(|code| Failed::At(Call::Open, code))?;
+  fn open_key(&self) -> Result<Open<C::Key>, Failure> {
+    let key = self.calls.open()?;
     let cache = self.calls.pin_cache(&key);
-    debug!("The PIN policy of the smart card: {cache:?}");
-    if cache == Some(PinCache::AlwaysPrompt) {
+    match cache {
       // Windows would take the PIN, ask nobody whether it is right, and fail.
-      return Err(Failed::At(Call::PinCache, Code::SILENT_CONTEXT));
+      Ok(PinCache::AlwaysPrompt) => return Err(Call::PinCache.failed(Code::ONLY_IN_A_WINDOW)),
+      Ok(cache) => debug!("The PIN policy of the smart card: {cache:?}"),
+      // Then it goes as if Windows keeps the PIN. When it does not, a signature fails
+      // without it, and the rule in `attempt` decides whether the card gets it again.
+      Err(code) => warn!(
+        "The PIN policy of the smart card is not known: {}",
+        Call::PinCache.failed(code)
+      ),
     }
     Ok(Open {
       key,
       given: false,
-      each_time: cache == Some(PinCache::None),
+      each_time: cache == Ok(PinCache::None),
     })
   }
 }
@@ -381,47 +433,37 @@ impl<C: Calls> Inner<C> {
 impl<K> State<K> {
   /// Nothing more goes to the card with this PIN.
   fn refuse(&mut self, error: TokenError) -> TokenError {
-    let error = error.into_final();
     self.session = KeySession::Refused(error.clone());
     error
   }
 }
 
 /// How the card refused the PIN, when it did or may have done so.
-fn refusal(call: Call, code: Code, unproven: bool) -> Option<TokenErrorKind> {
+fn refusal(Failure { call, code }: Failure, unproven: bool) -> Option<TokenErrorKind> {
   match code {
     Code::WRONG_CHV | Code::INVALID_CHV => return Some(TokenErrorKind::PinIncorrect),
     Code::CHV_BLOCKED => return Some(TokenErrorKind::PinLocked),
-    // Nothing came to the card, or it says something else than a refusal.
-    Code::CANCELLED_BY_USER => return None,
+    // Nothing came to the card.
     code if code.is_removed() => return None,
     _ => {}
   }
   let open_question = match call {
-    Call::Open | Call::PinCache => false,
     Call::GivePin => true,
-    Call::Sign => unproven && !matches!(code, Code::UNSUPPORTED_FEATURE | Code::NOT_SUPPORTED),
+    Call::Sign => code == Code::CANCELLED_BY_USER || unproven && !code.is_unsupported(),
+    _ => false,
   };
-  // When the process ended the card may have refused the PIN, and nothing says so.
-  let kind = code
-    .of_the_process()
-    .map_or(TokenErrorKind::PinRejected, |_| TokenErrorKind::TokenError);
-  open_question.then_some(kind)
+  open_question.then_some(TokenErrorKind::PinRejected)
 }
 
 /// The text of an error, which never has the PIN in it.
-fn detail(call: Call, code: Code) -> String {
-  if let Some(what) = code.of_the_process() {
-    return format!("{what}, at {call}");
-  }
-  let why = match code {
-    Code::SILENT_CONTEXT => ": Windows wants to ask for the PIN in a window of its own",
-    Code::NO_SERVICE => ": the smart card service of Windows does not run, as when there is no reader",
-    Code::BAD_KEYSET => ": the key of the chosen certificate is not on the card that is in",
-    Code::BAD_PUBLIC_KEY => ": the card has another key by that name than the one of the certificate",
-    _ => "",
+fn detail(failure: Failure, kind: TokenErrorKind) -> String {
+  let unknown = kind == TokenErrorKind::PinRejected && failure.code.own().is_some();
+  let more = if unknown {
+    ". Whether the PIN is right is not known"
+  } else {
+    ""
   };
-  format!("{call} returned {code}{why}")
+  format!("{failure}{more}")
 }
 
 /// The key as rustls uses it.

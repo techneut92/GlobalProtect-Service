@@ -10,7 +10,7 @@ use std::{
 };
 
 use gpapi::utils::cng::{
-  Algorithm, Calls, Code, PinCache, Remote, SmartCard, look_at, serve,
+  Algorithm, Calls, Failure, PinCache, PinPolicy, Remote, SmartCard, look_at, serve,
   store::{Certificate, Store, Unfit},
 };
 use openssl::{nid::Nid, x509::X509};
@@ -356,7 +356,7 @@ impl Trial {
   }
 
   /// Opens the key and closes it again, without a PIN.
-  fn look(&self, card: impl Calls) -> (Vec<Step>, Option<Result<Option<PinCache>, Code>>) {
+  fn look(&self, card: impl Calls) -> (Vec<Step>, Option<Result<PinPolicy, Failure>>) {
     let log = Log::new(true);
     let look = Recorded {
       calls: card,
@@ -377,8 +377,8 @@ impl Trial {
     self.report.opened = opened;
     let cache = match looked {
       Some(Ok(cache)) => cache,
-      Some(Err(code)) => {
-        self.report.user = Some(Part::failed(format!("the key cannot be opened: {code}")));
+      Some(Err(failure)) => {
+        self.report.user = Some(Part::failed(format!("the key cannot be opened: {failure}")));
         return self.end();
       }
       None => {
@@ -386,8 +386,8 @@ impl Trial {
         return self.end();
       }
     };
-    self.report.cache = cache;
-    if cache == Some(PinCache::AlwaysPrompt) {
+    self.report.cache = Some(cache);
+    if cache == Ok(PinCache::AlwaysPrompt) {
       self.report.user = Some(Part::failed(
         "this card takes its PIN only in a window of Windows, so no program can give it; it was not asked for",
       ));
@@ -464,8 +464,8 @@ impl Trial {
     removed
   }
 
-  fn announce(&self, cache: Option<PinCache>, most: u32) {
-    let once = matches!(cache, Some(PinCache::Normal));
+  fn announce(&self, cache: PinPolicy, most: u32) {
+    let once = cache == Ok(PinCache::Normal);
     println!("\nYour PIN is asked for once. This is how often it goes to the card:");
     if once {
       println!("  now 1 time, and 1 time from the service.");

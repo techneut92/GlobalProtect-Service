@@ -1,6 +1,7 @@
 //! What each of the two, the user and the service, does with the key.
 
 use std::{
+  fmt::Display,
   sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -13,7 +14,7 @@ use std::{
 use gpapi::{
   testing::{certify, issue, verifies},
   utils::{
-    cng::{Algorithm, Calls, CardKey, Code, PinCache, SoftwareKey},
+    cng::{Algorithm, Call, Calls, CardKey, Code, Failure, PinCache, PinPolicy, SoftwareKey},
     pkcs11::{TokenError, TokenErrorKind},
   },
 };
@@ -97,10 +98,10 @@ pub fn schemes(certificate: &X509) -> Vec<SignatureScheme> {
 
 /// How often the PIN can go to the card in one part. When Windows keeps it that
 /// is once, and once more if Windows lost it.
-pub fn most_pins(cache: Option<PinCache>, schemes: &[SignatureScheme]) -> u32 {
+pub fn most_pins(cache: PinPolicy, schemes: &[SignatureScheme]) -> u32 {
   match cache {
-    Some(PinCache::Normal) => 2,
-    Some(PinCache::AlwaysPrompt) => 0,
+    Ok(PinCache::Normal) => 2,
+    Ok(PinCache::AlwaysPrompt) => 0,
     _ => schemes.len() as u32,
   }
 }
@@ -288,15 +289,16 @@ impl Log {
     self.add(&mut self.lock(), what.into(), ok, result, Instant::now());
   }
 
-  fn call<T>(&self, what: &str, call: impl FnOnce() -> Result<T, Code>) -> Result<T, Code> {
+  fn call<T, E: Copy + Display + Into<Code>>(&self, what: &str, call: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let start = Instant::now();
     self.lock().pending = Some((what.into(), start));
     let result = call();
     let entries = &mut *self.lock();
     // Without it nobody waits for the call any more.
     if entries.pending.take().is_some() {
-      let text = result.as_ref().err().map_or("ok".into(), Code::to_string);
-      if let Err(code) = &result {
+      let text = result.as_ref().err().map_or("ok".into(), E::to_string);
+      if let Err(failure) = &result {
+        let code: Code = (*failure).into();
         entries.part.code = Some(code.0);
       }
       self.add(entries, what.into(), result.is_ok(), &text, start);
@@ -324,12 +326,12 @@ impl<C> Recorded<C> {
 impl<C: Calls> Calls for Recorded<C> {
   type Key = C::Key;
 
-  fn open(&self) -> Result<C::Key, Code> {
-    self.goes_on()?;
+  fn open(&self) -> Result<C::Key, Failure> {
+    self.goes_on().map_err(|code| Call::Open.failed(code))?;
     self.log.call("open the key", || self.calls.open())
   }
 
-  fn pin_cache(&self, key: &C::Key) -> Option<PinCache> {
+  fn pin_cache(&self, key: &C::Key) -> PinPolicy {
     self.calls.pin_cache(key)
   }
 
@@ -399,12 +401,12 @@ impl DryCard {
 impl Calls for DryCard {
   type Key = <SoftwareKey as Calls>::Key;
 
-  fn open(&self) -> Result<Self::Key, Code> {
+  fn open(&self) -> Result<Self::Key, Failure> {
     self.key.open()
   }
 
-  fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
-    self.key.pin_cache(key)
+  fn pin_cache(&self, _: &Self::Key) -> PinPolicy {
+    Ok(PinCache::Normal)
   }
 
   /// The PIN stays here. For a key in software Windows sends it on to another
@@ -486,11 +488,11 @@ mod tests {
     assert!(part.stopped.is_some());
     let schemes = [SignatureScheme::RSA_PKCS1_SHA256; 3];
     for (cache, most) in [
-      (Some(PinCache::Normal), 2),
-      (Some(PinCache::None), 3),
-      (Some(PinCache::Timed(10)), 3),
-      (None, 3),
-      (Some(PinCache::AlwaysPrompt), 0),
+      (Ok(PinCache::Normal), 2),
+      (Ok(PinCache::None), 3),
+      (Ok(PinCache::Timed(10)), 3),
+      (Err(Code::BAD_FLAGS), 3),
+      (Ok(PinCache::AlwaysPrompt), 0),
     ] {
       assert_eq!(most_pins(cache, &schemes), most, "{cache:?}");
     }
@@ -578,11 +580,11 @@ mod tests {
   impl Calls for Failing {
     type Key = <FakeCard as Calls>::Key;
 
-    fn open(&self) -> Result<Self::Key, Code> {
+    fn open(&self) -> Result<Self::Key, Failure> {
       self.0.open()
     }
 
-    fn pin_cache(&self, key: &Self::Key) -> Option<PinCache> {
+    fn pin_cache(&self, key: &Self::Key) -> PinPolicy {
       self.0.pin_cache(key)
     }
 

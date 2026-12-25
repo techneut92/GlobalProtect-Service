@@ -6,7 +6,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 
-use gp_protocol::{AuthCredential, ClientCertificate, ConnectedInfo, Failure, Secret, SecretBytes, TunnelTransport};
+use gp_protocol::{AuthCredential, ConnectedInfo, Failure, Secret, TunnelTransport};
 use gp_testgw::device::{self, Device};
 use gp_testgw::scenario::DeviceKnobs;
 use gp_testgw::{At, ConfigTemplate, Fault, Gateway, RequestKind, Setup};
@@ -14,6 +14,7 @@ use gpapi::utils::cng::FakeCard;
 use gpst::{Network as Tun, ScriptReason, ScriptStatus, Spec, TestHooks};
 
 use super::*;
+use crate::attempt::fake::on_a_card;
 use crate::auth_flow::GatewayAuth;
 use crate::native;
 use crate::network::TunnelNetwork;
@@ -281,18 +282,8 @@ fn a_connection_that_the_gateway_ends_comes_back_with_the_routes_repaired() {
 
 /// [`sign_in`] with the certificate of `card`, whose key has the name `container`.
 fn with_card(gateway: &Gateway, card: &FakeCard, container: &str) -> Value {
-  card.insert(container);
   let mut request = sign_in(gateway);
-  let certificate = ClientCertificate::SmartCard {
-    container: container.into(),
-    chain: card
-      .chain()
-      .iter()
-      .map(|certificate| SecretBytes::new(certificate.to_vec()).unwrap())
-      .collect(),
-    pin: Some(Secret::new(FakeCard::PIN)),
-  };
-  request["target"]["clientCertificate"] = serde_json::to_value(certificate).unwrap();
+  request["target"]["clientCertificate"] = serde_json::to_value(on_a_card(card, container)).unwrap();
   request
 }
 

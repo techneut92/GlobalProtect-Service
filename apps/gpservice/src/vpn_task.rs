@@ -257,10 +257,10 @@ pub(crate) trait Link: Send + Sync {
   fn peer_cert_rejection(&self) -> Option<PeerCertRejection>;
   /// What the engine cannot serve, when the connection ended for it.
   fn unsupported(&self) -> Option<String>;
-  /// How the smart card refused the PIN, or failed for good with it, once it has.
+  /// How the smart card refused the PIN, once it has.
   fn refused_pin(&self) -> Option<TokenErrorKind>;
-  /// Tells the connection of such a failure beside it, so that it does not give the
-  /// card the PIN again.
+  /// Says that the card refused the PIN beside the connection, which must not
+  /// give it again.
   fn refuse_pin(&self, error: &TokenError);
 }
 
@@ -548,6 +548,11 @@ impl VpnTunnel {
         link: Some(Arc::clone(&link)),
         stopping: false,
         interface: None,
+        #[cfg(windows)]
+        card: match &spec.vetted.certificate {
+          Some(Credential::Card(card)) => Some(card.clone()),
+          _ => None,
+        },
       }),
       stop: Stop::default(),
       retrying: Mutex::new(None),
@@ -610,6 +615,16 @@ pub(crate) struct Resumer {
 }
 
 impl Resumer {
+  /// The tunnel can notice the end of the sleep before `resume` comes.
+  #[cfg(windows)]
+  pub(crate) fn sleeps(&self) {
+    if let Some(run) = &*self.hub.current()
+      && let Some(card) = &run.slot().card
+    {
+      card.sleeps();
+    }
+  }
+
   /// An in-place reconnect of the tunnel that is up, with the same cookie:
   /// after a resume the gateway is gone, and dead peer detection would take
   /// long to notice.
@@ -649,6 +664,9 @@ struct Slot {
   stopping: bool,
   /// The tunnel's interface once it was up.
   interface: Option<String>,
+  /// Gone with the tunnel: the last copy ends the process that has its PIN.
+  #[cfg(windows)]
+  card: Option<CardIdentity>,
 }
 
 /// One started tunnel, as its thread, its callbacks and the attempt share it.
@@ -808,6 +826,11 @@ impl Run {
   /// back, then has the engine reconnect in place: the tun device stays up,
   /// so nothing but the pinned gateway leaves outside the tunnel meanwhile.
   fn resume(&self) {
+    // Also of a tunnel that noticed it by itself and reconnects already.
+    #[cfg(windows)]
+    if let Some(card) = &self.slot().card {
+      card.woke();
+    }
     if !self.up.load(Ordering::SeqCst) || self.stopping() {
       info!("The tunnel is not up; no reconnect after the resume");
       return;
@@ -913,6 +936,10 @@ impl Drop for Worker {
     let interface = {
       let mut slot = run.slot();
       slot.link = None;
+      #[cfg(windows)]
+      {
+        slot.card = None;
+      }
       slot.interface.take()
     };
     if let Some(interface) = interface {
@@ -1686,6 +1713,8 @@ mod tests {
   use super::*;
   use crate::attempt::fake::{self, FakeAuth, FakeSession, SharedLog, Step};
   use crate::attempt::{Machine, Request};
+  #[cfg(windows)]
+  use crate::client_identity::ClientIdentity;
   use crate::proxy;
 
   const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -1697,6 +1726,8 @@ mod tests {
       };
       let certificate = match &request.target.client_certificate {
         Some(ClientCertificate::Pkcs11 { uri, .. }) => Some(Credential::Pkcs11(uri.clone())),
+        #[cfg(windows)]
+        Some(card @ ClientCertificate::SmartCard { .. }) => Some(ClientIdentity::new(card).unwrap().credential()),
         _ => None,
       };
       let vetted = Vetted {
@@ -2117,6 +2148,40 @@ mod tests {
       rig.host.hold.store(false, Ordering::SeqCst);
       assert_eq!(rig.disconnected().await, DisconnectReason::SmartCardRemoved);
       assert_eq!(rig.engine.built(), 1);
+    });
+  }
+
+  /// The reader of the card comes back some seconds after the computer.
+  #[cfg(windows)]
+  #[test]
+  fn a_tunnel_waits_for_its_smart_card_only_after_a_sleep() {
+    runtime().block_on(async {
+      for (sleeps, wakes) in [(false, false), (true, false), (true, true)] {
+        let rig = rig();
+        let card = gpapi::utils::cng::FakeCard::new();
+        let mut input = fake::input(false);
+        if let Request::SignIn(request) = &mut input.request {
+          request.target.client_certificate = Some(fake::on_a_card(&card, "the-card-of-a-computer-that-sleeps"));
+        }
+        let link = rig.start(input).await;
+        link.act(Act::Up(session_from_engine("tun0")));
+        rig.reaches("connected").await;
+        if sleeps {
+          rig.resumer.sleeps();
+        }
+        if wakes {
+          rig.resumer.resume().await;
+        }
+        card.pull();
+        link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+        if sleeps {
+          rig.engine.link(1).await;
+          rig.end().await;
+        } else {
+          assert_eq!(rig.disconnected().await, DisconnectReason::SmartCardRemoved);
+          assert_eq!(rig.engine.built(), 1);
+        }
+      }
     });
   }
 

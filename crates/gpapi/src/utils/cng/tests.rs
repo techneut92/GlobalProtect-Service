@@ -77,12 +77,7 @@ fn soon(what: &str, done: impl Fn() -> bool) {
 /// at the handshake, however right it was.
 #[test]
 fn the_card_gets_the_pin_with_the_first_signature_and_not_before() {
-  for cache in [
-    Some(PinCache::Normal),
-    Some(PinCache::Timed(1)),
-    Some(PinCache::None),
-    None,
-  ] {
+  for cache in [PinCache::Normal, PinCache::Timed(1), PinCache::None] {
     let card = FakeCard::new();
     card.card().cache = cache;
     let counted = || {
@@ -99,16 +94,19 @@ fn the_card_gets_the_pin_with_the_first_signature_and_not_before() {
 
 #[test]
 fn a_refused_pin_reaches_the_card_once() {
-  for (late, cache) in [
-    (false, Some(PinCache::Normal)),
-    (true, Some(PinCache::Normal)),
-    (true, None),
-    (false, Some(PinCache::None)),
+  let unknown = Some(Code::NOT_SUPPORTED);
+  for (late, cache, cache_gives) in [
+    (false, PinCache::Normal, None),
+    (true, PinCache::Normal, None),
+    (true, PinCache::Normal, unknown),
+    (false, PinCache::None, None),
+    (false, PinCache::None, unknown),
   ] {
     let card = FakeCard::new();
     card.card().late = late;
     card.card().cache = cache;
-    let what = format!("late: {late}, {cache:?}");
+    card.card().cache_gives = cache_gives;
+    let what = format!("late: {late}, {cache:?}, {cache_gives:?}");
     let key = open(&card, "wrong").unwrap();
     let error = sign(&key).unwrap_err();
     assert_eq!(error.kind, TokenErrorKind::PinIncorrect, "{what}");
@@ -269,7 +267,7 @@ fn an_answer_that_does_not_fit_ends_the_process_and_is_no_answer() {
       [&5u32.to_le_bytes()[..], &number.to_le_bytes(), &[9]].concat()
     }),
     ("a code that is cut", |number| {
-      [&6u32.to_le_bytes()[..], &number.to_le_bytes(), &[1, 0]].concat()
+      [&7u32.to_le_bytes()[..], &number.to_le_bytes(), &[1, 0, 0]].concat()
     }),
     ("too long", |_| u32::MAX.to_le_bytes().to_vec()),
     ("the words of a driver", |_| b"The driver says hello\r\n".to_vec()),
@@ -284,7 +282,10 @@ fn an_answer_that_does_not_fit_ends_the_process_and_is_no_answer() {
         let (number, question) = Question::read(&message).unwrap();
         let answer = match question {
           Question::Card { .. } | Question::Close { .. } => continue,
-          Question::Open => wire::answer(number, Ok(&wire::cache(None))).unwrap().to_vec(),
+          Question::Open => {
+            let cache = wire::cache(Ok(PinCache::Normal));
+            wire::answer(number, Ok(&cache)).unwrap().to_vec()
+          }
           Question::GivePin { .. } => {
             pins += 1;
             if what == NO_SIGNATURE {
@@ -307,7 +308,7 @@ fn an_answer_that_does_not_fit_ends_the_process_and_is_no_answer() {
     let resolver = identity.client_cert_resolver().unwrap();
     let kinds = [sign_as(&resolver), sign_as(&resolver), sign_with(&identity)];
     // Nobody knows what became of the PIN, so the card does not get it again.
-    assert_eq!(kinds, [Err(TokenErrorKind::TokenError); 3], "{what}");
+    assert_eq!(kinds, [Err(TokenErrorKind::PinRejected); 3], "{what}");
     let error = identity.client_cert_resolver().map(|_| ()).unwrap_err().to_string();
     let said = if odd(1).is_empty() {
       "ended"
@@ -398,9 +399,7 @@ fn a_pin_that_became_wrong_costs_two_tries_at_most() {
     let kinds: Vec<_> = (0..6).map(|_| sign(&key).unwrap_err().kind).collect();
     let tries = card.card().wrong_tries;
     assert!(tries <= 2, "{says}: {tries}");
-    if says != Code::CANCELLED_BY_USER {
-      assert_eq!(kinds[5], TokenErrorKind::PinRejected, "{says}");
-    }
+    assert_eq!(kinds[5], TokenErrorKind::PinRejected, "{says}");
   }
 }
 
@@ -446,7 +445,7 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
       (Code::NO_SMARTCARD, Some(K::TokenRemoved), 1, false),
       (Code::NO_READERS, Some(K::TokenRemoved), 1, false),
       (Code::NO_SERVICE, Some(K::TokenRemoved), 1, false),
-      (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
+      (Code::CANCELLED_BY_USER, Some(K::PinRejected), 1, false),
       (Code::SILENT_CONTEXT, Some(K::PinRejected), 1, false),
       (Code::NOT_AUTHENTICATED, Some(K::PinRejected), 1, false),
       (Code::PIN_CACHE_EXPIRED, Some(K::PinRejected), 1, false),
@@ -455,6 +454,9 @@ fn every_code_of_the_pin_is_a_refusal_unless_it_says_what_it_is() {
       (Code(0x1234), Some(K::PinRejected), 1, false),
       (Code::REMOVED_CARD, Some(K::PinRejected), 1, false),
       (Code::RESET_CARD, Some(K::PinRejected), 1, false),
+      // An app holds a PIN back that was rejected, and gives another one again.
+      (Code::PROCESS_BAD_ANSWER, Some(K::PinRejected), 1, false),
+      (Code::PROCESS_NO_ANSWER, Some(K::PinRejected), 1, false),
     ],
   );
 }
@@ -478,9 +480,12 @@ fn until_the_first_signature_an_unknown_code_is_a_refusal() {
       ),
       (Code::NO_READERS, Some(K::TokenRemoved), 1 + usize::from(proven), proven),
       (Code::NO_SERVICE, Some(K::TokenRemoved), 1 + usize::from(proven), proven),
-      (Code::CANCELLED_BY_USER, Some(K::TokenError), 1, false),
+      (Code::CANCELLED_BY_USER, Some(K::PinRejected), 1, false),
       (Code::UNSUPPORTED_FEATURE, Some(K::TokenError), 1, true),
       (Code::NOT_SUPPORTED, Some(K::TokenError), 1, true),
+      // The padding, where the provider knows it by its flag or by its hash.
+      (Code::BAD_FLAGS, Some(K::TokenError), 1, true),
+      (Code::BAD_ALGID, Some(K::TokenError), 1, true),
     ]
   };
   check("for the first signature", gives, false, &rows(false));
@@ -533,7 +538,7 @@ fn a_pin_that_windows_lost_is_given_once_more_and_not_again() {
 #[test]
 fn a_card_that_keeps_no_pin_gets_it_for_each_signature_until_it_refuses_one() {
   let card = FakeCard::new();
-  card.card().cache = Some(PinCache::None);
+  card.card().cache = PinCache::None;
   let key = ready(&card);
   for signatures in 1..=3 {
     sign(&key).unwrap();
@@ -550,7 +555,7 @@ fn a_card_that_keeps_no_pin_gets_it_for_each_signature_until_it_refuses_one() {
 #[test]
 fn an_unknown_code_for_a_later_pin_is_a_refusal_too() {
   let card = FakeCard::new();
-  card.card().cache = Some(PinCache::None);
+  card.card().cache = PinCache::None;
   let key = ready(&card);
   sign(&key).unwrap();
   card.card().pin_gives.push_back(Code::COMM_ERROR);
@@ -563,11 +568,44 @@ fn an_unknown_code_for_a_later_pin_is_a_refusal_too() {
 #[test]
 fn a_card_that_only_a_window_can_unlock_gets_no_pin() {
   let card = FakeCard::new();
-  card.card().cache = Some(PinCache::AlwaysPrompt);
+  card.card().cache = PinCache::AlwaysPrompt;
   let error = open(&card, FakeCard::PIN).map(|_| ()).unwrap_err();
   assert_eq!(error.kind, TokenErrorKind::TokenError);
   assert!(error.to_string().contains("in a window of its own"), "{error}");
   assert_eq!(card.card().pins_given, 0);
+}
+
+/// The driver does not say what Windows does with the PIN, so it goes as if Windows
+/// keeps it. That costs no try, whatever it is.
+#[test]
+fn a_policy_that_is_not_known_costs_no_try_and_is_logged() {
+  for (cache, signs, pins) in [
+    (PinCache::Normal, true, 1),
+    (PinCache::None, true, 4),
+    (PinCache::AlwaysPrompt, false, 1),
+  ] {
+    let card = FakeCard::new();
+    card.card().cache = cache;
+    card.card().cache_gives = Some(Code::BAD_FLAGS);
+    let ((), lines) = logged(|| {
+      let identity = card.identity("the-card-with-an-unknown-policy", FakeCard::PIN);
+      let made = (0..4).filter(|_| sign_with(&identity).is_ok()).count();
+      assert_eq!(made, if signs { 4 } else { 0 }, "{cache:?}");
+    });
+    let said = "is not known: NCryptGetProperty returned 0x80090009 (NTE_BAD_FLAGS)";
+    assert_eq!(
+      lines.iter().filter(|line| line.contains(said)).count(),
+      1,
+      "{cache:?}: {lines:?}"
+    );
+    assert_eq!(card.card().pins_given, pins, "{cache:?}");
+
+    // One that became wrong meanwhile goes to the card once.
+    card.card().pin = "another".into();
+    let wrong = card.identity("the-card-with-an-unknown-policy", FakeCard::PIN);
+    (0..4).for_each(|_| assert!(sign_with(&wrong).is_err()));
+    assert_eq!(card.card().wrong_tries, usize::from(signs), "{cache:?}");
+  }
 }
 
 #[test]
@@ -590,6 +628,89 @@ fn a_pulled_card_is_missed_and_signs_again_when_it_is_back() {
   card.card().open_gives.push_back(Code::BAD_KEYSET);
   assert_eq!(sign(&key).unwrap_err().kind, TokenErrorKind::TokenRemoved);
   assert_eq!(card.card().pins_given, 2);
+}
+
+/// Such as after sleep, or when another program resets it.
+#[test]
+fn only_a_card_that_is_gone_at_a_second_look_is_missed() {
+  for (looks, there) in [
+    (&[Code::RESET_CARD][..], true),
+    (&[Code::RESET_CARD, Code::RESET_CARD], true),
+    (&[Code::REMOVED_CARD], true),
+    (&[Code::NO_SMARTCARD], true),
+    (&[Code::REMOVED_CARD, Code::REMOVED_CARD], false),
+    (&[Code::RESET_CARD, Code::REMOVED_CARD], false),
+    (&[Code::REMOVED_CARD, Code::NO_SMARTCARD], false),
+    (&[Code::NO_READERS, Code::NO_READERS], false),
+    // These say nothing of whether it is there.
+    (&[Code::BAD_KEYSET, Code::BAD_KEYSET], true),
+    (&[Code::COMM_ERROR, Code::COMM_ERROR], true),
+    (&[Code::SHARING_VIOLATION, Code::SHARING_VIOLATION], true),
+    (&[Code::BAD_FLAGS, Code::BAD_FLAGS], true),
+    (&[Code(0x1234), Code(0x1234)], true),
+    (&[Code::REMOVED_CARD, Code::COMM_ERROR], true),
+  ] {
+    let card = FakeCard::new();
+    let key = ready(&card);
+    card.card().open_gives = looks.iter().copied().collect();
+    assert_eq!(key.present(), there, "{looks:?}");
+    assert_eq!(card.card().pins_given, 0, "{looks:?}");
+  }
+  let nameless = CardIdentity::new(
+    "a key",
+    FakeCard::new().chain().iter().map(|c| c.to_vec()).collect(),
+    "",
+  );
+  assert!(nameless.present(), "that there is no PIN says nothing of the card");
+}
+
+/// The reader and the smart card service come back some seconds after the computer.
+#[test]
+fn a_card_gets_time_to_come_back_after_sleep_and_no_pin_for_it() {
+  let card = FakeCard::new();
+  let key = ready(&card);
+  sign(&key).unwrap();
+  card.pull();
+  assert!(!key.present(), "somebody took it out");
+  key.sleeps();
+  assert!(
+    key.present(),
+    "the tunnel can notice the wake-up before this hears of it"
+  );
+  key.clone().woke();
+  assert!(key.present());
+  assert_eq!(sign(&key).unwrap_err().kind, TokenErrorKind::TokenRemoved);
+  assert_eq!(card.card().pins_given, 1);
+  card.card().present = true;
+  sign(&key).unwrap();
+  assert_eq!(card.card().pins_given, 2, "once, as after any time that it was out");
+
+  card.pull();
+  *lock(&key.0.sleep) = Instant::now().checked_sub(WAKES).map(Sleep::Until);
+  assert!(!key.present(), "it does not come back");
+}
+
+/// What a process had of the smart card service is of no use once that ended.
+#[test]
+fn a_card_signs_again_after_the_service_of_windows_ended() {
+  let card = FakeCard::new();
+  let identity = card.identity("the-card-whose-service-ends", FakeCard::PIN);
+  let resolver = identity.client_cert_resolver().unwrap();
+  let made = |card: &FakeCard| {
+    let card = card.card();
+    (card.processes - 1, card.pins_given)
+  };
+  sign_as(&resolver).unwrap();
+  sign_as(&resolver).unwrap();
+  assert_eq!(made(&card), (1, 1));
+  for ended in 1..=2 {
+    card.restart_service();
+    assert_eq!(sign_as(&resolver), Err(TokenErrorKind::TokenRemoved));
+    assert!(identity.present(), "the second look is that of a new process");
+    sign_as(&resolver).unwrap();
+    assert_eq!(made(&card), (1 + ended, 1 + ended));
+  }
+  assert_eq!(card.card().wrong_tries, 0);
 }
 
 /// A YubiKey is a reader with its card, and both go when it is pulled. Without
@@ -625,7 +746,8 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
     (Code::NO_READERS, TokenErrorKind::TokenRemoved),
     (Code::NO_SERVICE, TokenErrorKind::TokenRemoved),
     (Code::BAD_KEYSET, TokenErrorKind::TokenError),
-    (Code::BAD_PUBLIC_KEY, TokenErrorKind::TokenError),
+    (Code::ANOTHER_KEY, TokenErrorKind::TokenError),
+    (Code::CANCELLED_BY_USER, TokenErrorKind::TokenError),
     (Code(0x1234), TokenErrorKind::TokenError),
   ] {
     let card = FakeCard::new();
@@ -642,6 +764,45 @@ fn a_card_that_cannot_be_opened_gets_no_pin() {
     assert!(open(&card, pin).is_err());
   }
   assert_eq!(card.card().opened, 0);
+}
+
+/// The message that sent somebody the wrong way named another call, and the code of a
+/// kind of key that the card does not have.
+#[test]
+fn a_key_that_does_not_open_fails_with_the_call_that_came_furthest() {
+  use Call::{ExportKey, OpenKey, Provider};
+  let none = OpenKey.failed(Code::BAD_KEYSET);
+  let gone = OpenKey.failed(Code::NO_SMARTCARD);
+  let flags = ExportKey.failed(Code::BAD_FLAGS);
+  let other = ExportKey.failed(Code::ANOTHER_KEY);
+  for (kinds, failure, tried) in [
+    ([none, none, none], none, 3),
+    ([none, flags, none], flags, 3),
+    ([none, other, flags], other, 3),
+    ([flags, none, gone], gone, 3),
+    ([gone, flags, flags], gone, 1),
+    (
+      [Provider.failed(Code::NOT_FOUND); 3],
+      Provider.failed(Code::NOT_FOUND),
+      3,
+    ),
+  ] {
+    let asked = std::cell::Cell::new(0);
+    let open = |kind| {
+      asked.set(asked.get() + 1);
+      Err::<(), _>(kinds[kind as usize])
+    };
+    assert_eq!(open_as_one_of(&[0, 1, 2], open), Err(failure), "{kinds:?}");
+    assert_eq!(asked.get(), tried, "{kinds:?}");
+  }
+  let second = |kind| if kind == 1 { Ok(kind) } else { Err(none) };
+  assert_eq!(open_as_one_of(&[0, 1, 2], second), Ok(1));
+
+  assert_eq!(flags.to_string(), "NCryptExportKey returned 0x80090009 (NTE_BAD_FLAGS)");
+  assert_eq!(
+    other.to_string(),
+    "the card has another key by that name than the one of the certificate, at NCryptExportKey"
+  );
 }
 
 /// A public key as CNG gives it: `head` numbers of 32 bits, and then `parts`.
@@ -744,7 +905,7 @@ fn the_trial_of_pss_is_made_once_and_decides_the_version_of_tls() {
   // This card looks at the PIN each time, also when it cannot sign that way.
   let card = FakeCard::with_rsa();
   card.card().pss_gives = Some(Code::UNSUPPORTED_FEATURE);
-  card.card().cache = Some(PinCache::None);
+  card.card().cache = PinCache::None;
   let config = client_config(resolver(&card).unwrap(), true).unwrap();
   sign_in_with(config, &card.ca, |_| {}).unwrap();
   assert_eq!(card.card().pins_given, 2);
@@ -777,7 +938,7 @@ fn no_pin_is_shown_by_an_error_a_log_line_or_debug() {
     }
     // Its process ends when it gets the PIN.
     let ends = remote_of(Duration::from_secs(60), |mut from, mut to| {
-      for answer in [None, Some(wire::cache(None))] {
+      for answer in [None, Some(wire::cache(Ok(PinCache::Normal)))] {
         let message = wire::read(&mut from).unwrap().unwrap();
         let (number, _) = Question::read(&message).unwrap();
         if let Some(cache) = answer {
@@ -818,6 +979,21 @@ mod windows {
     remote_of(Duration::from_secs(60), move |from, to| {
       serve::serve_over(from, to, |_, _| Some(key.clone())).unwrap();
     })
+  }
+
+  /// The provider for smart cards itself, up to where it needs a card. Elsewhere one
+  /// can be in the reader of whoever runs the tests.
+  #[test]
+  fn the_provider_for_smart_cards_misses_the_card_and_takes_the_flags() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+      return;
+    }
+    let (_, certificate, _) = client(Algorithm::Rsa);
+    let card = SmartCard::new("a-key-that-no-card-has", &certificate.to_der().unwrap()).unwrap();
+    let (told, looked) = mpsc::channel();
+    thread::spawn(move || told.send(look_at(&card)));
+    let failure = looked.recv_timeout(Duration::from_secs(120)).unwrap().unwrap_err();
+    assert_ne!(failure.code, Code::BAD_FLAGS, "{failure}");
   }
 
   #[test]

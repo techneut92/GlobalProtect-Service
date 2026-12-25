@@ -1685,6 +1685,18 @@ pub(crate) mod fake {
     }
   }
 
+  /// The certificate of `card`, which goes in as the one with the key `container`.
+  #[cfg(windows)]
+  pub(crate) fn on_a_card(card: &gpapi::utils::cng::FakeCard, container: &str) -> ClientCertificate {
+    card.insert(container);
+    let certificate = |der: &[u8]| gp_protocol::SecretBytes::new(der.to_vec()).unwrap();
+    ClientCertificate::SmartCard {
+      container: container.to_string(),
+      chain: card.chain().iter().map(|der| certificate(der)).collect(),
+      pin: Some(Secret::new(gpapi::utils::cng::FakeCard::PIN)),
+    }
+  }
+
   pub(crate) fn input(v5: bool) -> AttemptInput {
     AttemptInput {
       request: Request::SignIn(Box::new(request())),

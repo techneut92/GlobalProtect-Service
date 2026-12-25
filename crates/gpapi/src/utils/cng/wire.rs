@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Read};
 use rustls::SignatureScheme;
 use secrecy::zeroize::Zeroizing;
 
-use super::{Code, PinCache};
+use super::{Call, Code, Failure, PinCache, PinPolicy};
 
 /// Of what follows the length. The certificate is the longest thing in it.
 const LONGEST: usize = 80 * 1024;
@@ -94,44 +94,63 @@ impl<'a> Question<'a> {
   }
 }
 
-/// The answer to the question `number`: what the call gave, or its code.
-pub(super) fn answer(number: u32, result: Result<&[u8], Code>) -> Option<Message> {
+/// A failure has the place of its call in this.
+const CALLS: [Call; 7] = [
+  Call::Open,
+  Call::Provider,
+  Call::OpenKey,
+  Call::ExportKey,
+  Call::PinCache,
+  Call::GivePin,
+  Call::Sign,
+];
+
+/// The answer to the question `number`: what the call gave, or how it failed.
+pub(super) fn answer(number: u32, result: Result<&[u8], Failure>) -> Option<Message> {
   match result {
     Ok(given) => message(number, 0, &[given]),
-    Err(code) => message(number, 1, &[&code.0.to_le_bytes()]),
+    Err(Failure { call, code }) => {
+      let call = CALLS.iter().position(|known| *known == call)?;
+      message(number, 1, &[&[u8::try_from(call).ok()?], &code.0.to_le_bytes()])
+    }
   }
 }
 
 /// Nothing when it is no answer to the question `number`.
-pub(super) fn read_answer(message: &[u8], number: u32) -> Option<Result<&[u8], Code>> {
+pub(super) fn read_answer(message: &[u8], number: u32) -> Option<Result<&[u8], Failure>> {
   match parts(message)? {
     (of, 0, given) if of == number => Some(Ok(given)),
-    (of, 1, code) if of == number => Some(Err(Code(i32::from_le_bytes(code.try_into().ok()?)))),
+    (of, 1, failure) if of == number => {
+      let (call, code) = failure.split_first()?;
+      let code = Code(i32::from_le_bytes(code.try_into().ok()?));
+      Some(Err(CALLS.get(usize::from(*call))?.failed(code)))
+    }
     _ => None,
   }
 }
 
-/// How long Windows keeps the PIN, in the answer to [`Question::Open`].
-pub(super) fn cache(cache: Option<PinCache>) -> [u8; 5] {
-  let (kind, seconds) = match cache {
-    None => (0, 0),
-    Some(PinCache::Normal) => (1, 0),
-    Some(PinCache::Timed(seconds)) => (2, seconds),
-    Some(PinCache::None) => (3, 0),
-    Some(PinCache::AlwaysPrompt) => (4, 0),
+/// How long Windows keeps the PIN, or why that is not known, in the answer to
+/// [`Question::Open`].
+pub(super) fn cache(cache: PinPolicy) -> [u8; 5] {
+  let (kind, number) = match cache {
+    Err(code) => (0, code.0.cast_unsigned()),
+    Ok(PinCache::Normal) => (1, 0),
+    Ok(PinCache::Timed(seconds)) => (2, seconds),
+    Ok(PinCache::None) => (3, 0),
+    Ok(PinCache::AlwaysPrompt) => (4, 0),
   };
-  let [a, b, c, d] = u32::to_le_bytes(seconds);
+  let [a, b, c, d] = u32::to_le_bytes(number);
   [kind, a, b, c, d]
 }
 
-pub(super) fn read_cache(body: &[u8]) -> Option<Option<PinCache>> {
-  let (kind, seconds) = body.split_first()?;
-  match (kind, number_in(seconds)?) {
-    (0, (0, [])) => Some(None),
-    (1, (0, [])) => Some(Some(PinCache::Normal)),
-    (2, (seconds, [])) => Some(Some(PinCache::Timed(seconds))),
-    (3, (0, [])) => Some(Some(PinCache::None)),
-    (4, (0, [])) => Some(Some(PinCache::AlwaysPrompt)),
+pub(super) fn read_cache(body: &[u8]) -> Option<PinPolicy> {
+  let (kind, number) = body.split_first()?;
+  match (kind, number_in(number)?) {
+    (0, (code, [])) => Some(Err(Code(code.cast_signed()))),
+    (1, (0, [])) => Some(Ok(PinCache::Normal)),
+    (2, (seconds, [])) => Some(Ok(PinCache::Timed(seconds))),
+    (3, (0, [])) => Some(Ok(PinCache::None)),
+    (4, (0, [])) => Some(Ok(PinCache::AlwaysPrompt)),
     _ => None,
   }
 }
@@ -239,9 +258,14 @@ mod tests {
     let given = sent(&answer(5, Ok(b"signature")).unwrap());
     assert_eq!(read_answer(&given, 5), Some(Ok(&b"signature"[..])));
     assert_eq!(read_answer(&given, 6), None);
-    let failed = sent(&answer(5, Err(Code::WRONG_CHV)).unwrap());
-    assert_eq!(read_answer(&failed, 5), Some(Err(Code::WRONG_CHV)));
-    assert_eq!(read_answer(&failed[..failed.len() - 1], 5), None);
+    for call in CALLS {
+      let failure = call.failed(Code::WRONG_CHV);
+      let failed = sent(&answer(5, Err(failure)).unwrap());
+      assert_eq!(read_answer(&failed, 5), Some(Err(failure)));
+      assert_eq!(read_answer(&failed[..failed.len() - 1], 5), None);
+      assert_eq!(read_answer(&failed[..HEAD], 5), None);
+      assert_eq!(read_answer(&[&failed[..HEAD], &[7, 0, 0, 0, 0]].concat(), 5), None);
+    }
     assert_eq!(read_answer(&[5, 0, 0, 0, 2], 5), None);
     for length in 0..HEAD {
       assert_eq!(read_answer(&given[..length], 5), None);
@@ -251,12 +275,12 @@ mod tests {
   #[test]
   fn every_policy_of_a_pin_is_read_as_it_was_written() {
     for policy in [
-      None,
-      Some(PinCache::Normal),
-      Some(PinCache::Timed(0)),
-      Some(PinCache::Timed(u32::MAX)),
-      Some(PinCache::None),
-      Some(PinCache::AlwaysPrompt),
+      Err(Code::BAD_FLAGS),
+      Ok(PinCache::Normal),
+      Ok(PinCache::Timed(0)),
+      Ok(PinCache::Timed(u32::MAX)),
+      Ok(PinCache::None),
+      Ok(PinCache::AlwaysPrompt),
     ] {
       let written = cache(policy);
       assert_eq!(read_cache(&written), Some(policy));

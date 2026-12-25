@@ -2,7 +2,7 @@
 
 use std::{fmt::Write as _, fs, io, path::Path};
 
-use gpapi::utils::cng::{Code, PinCache};
+use gpapi::utils::cng::{Code, PinCache, PinPolicy};
 use rustls::SignatureScheme;
 
 use crate::part::{Part, Step};
@@ -14,7 +14,8 @@ pub struct Report {
   pub dry: bool,
   /// The kind of the key and the provider that the certificate names.
   pub key: String,
-  pub cache: Option<PinCache>,
+  /// None while the key did not open.
+  pub cache: Option<PinPolicy>,
   /// The user sits at another machine, and so does the card.
   pub remote: bool,
   /// The key opened without a PIN.
@@ -67,13 +68,14 @@ pub fn line(step: &Step) -> String {
   line.trim_end().to_owned()
 }
 
-fn cache(cache: Option<PinCache>) -> String {
+fn cache(cache: Option<PinPolicy>) -> String {
   match cache {
-    Some(PinCache::Normal) => "Windows keeps it for the process".into(),
-    Some(PinCache::Timed(seconds)) => format!("Windows keeps it for {seconds} s"),
-    Some(PinCache::None) => "Windows does not keep it: each signature needs it".into(),
-    Some(PinCache::AlwaysPrompt) => "only a window of Windows can ask for it".into(),
-    None => "the driver does not say".into(),
+    Some(Ok(PinCache::Normal)) => "Windows keeps it for the process".into(),
+    Some(Ok(PinCache::Timed(seconds))) => format!("Windows keeps it for {seconds} s"),
+    Some(Ok(PinCache::None)) => "Windows does not keep it: each signature needs it".into(),
+    Some(Ok(PinCache::AlwaysPrompt)) => "only a window of Windows can ask for it".into(),
+    Some(Err(code)) => format!("the driver does not say whether Windows keeps it: {code}"),
+    None => "nobody asked whether Windows keeps it".into(),
   }
 }
 
@@ -275,7 +277,7 @@ mod tests {
     let report = Report {
       dry: true,
       key: "RSA 2048".into(),
-      cache: Some(PinCache::Normal),
+      cache: Some(Err(Code::BAD_FLAGS)),
       user: Some(part(1, 2, None)),
       service: Some(part(1, 0, Some("0x8010001D"))),
       after: part(1, 0, None).steps,
@@ -284,6 +286,7 @@ mod tests {
     let text = report.text();
     for wanted in [
       "DRY RUN",
+      "PIN: the driver does not say whether Windows keeps it: 0x80090009 (NTE_BAD_FLAGS)",
       "User: at the machine itself",
       "open the key           ok       12 ms",
       "STOPPED: 0x8010001D",

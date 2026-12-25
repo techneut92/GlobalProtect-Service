@@ -23,7 +23,9 @@ use openssl::{
 };
 use rustls::{SignatureScheme, pki_types::CertificateDer};
 
-use super::{Calls, CardIdentity, Code, PinCache, process::Started, remote::Remote, serve::serve_over};
+use super::{
+  Call, Calls, CardIdentity, Code, Failure, PinCache, PinPolicy, process::Started, remote::Remote, serve::serve_over,
+};
 use crate::{
   testing::{Issued, issue, issue_for},
   utils::pkcs11::signer::Hash,
@@ -31,6 +33,8 @@ use crate::{
 
 /// The cards that a [`super::CardIdentity`] finds, by the name of their key.
 static INSERTED: LazyLock<Mutex<HashMap<String, FakeCard>>> = LazyLock::new(Mutex::default);
+/// The number of the next process.
+static PROCESSES: AtomicUsize = AtomicUsize::new(0);
 
 /// Its clones are the same card, as one process has it.
 #[derive(Clone)]
@@ -58,7 +62,10 @@ struct Kept {
 /// What a test sets and reads.
 pub struct Card {
   pub pin: String,
-  pub cache: Option<PinCache>,
+  /// What Windows does with the PIN.
+  pub cache: PinCache,
+  /// What the question for `cache` gives, in the place of the answer.
+  pub cache_gives: Option<Code>,
   /// The PIN goes to the card with the first signature, not when it is given.
   pub late: bool,
   /// The words for a wrong PIN at a signature.
@@ -90,6 +97,9 @@ pub struct Card {
   pub running: usize,
   at_once: usize,
   kept: HashMap<usize, Kept>,
+  /// The processes before this one used the smart card service of Windows before it
+  /// ended, and hear that ever since.
+  first_with_service: usize,
 }
 
 impl FakeCard {
@@ -120,7 +130,8 @@ impl FakeCard {
   pub fn of(client: Issued, ca: Issued) -> Self {
     let card = Arc::new(Mutex::new(Card {
       pin: Self::PIN.into(),
-      cache: Some(PinCache::Normal),
+      cache: PinCache::Normal,
+      cache_gives: None,
       late: false,
       says: Code::WRONG_CHV,
       loses_after: None,
@@ -141,6 +152,7 @@ impl FakeCard {
       running: 0,
       at_once: 0,
       kept: HashMap::new(),
+      first_with_service: 0,
     }));
     Self {
       client: Arc::new(client),
@@ -201,6 +213,27 @@ impl FakeCard {
     card.present = false;
     card.kept.clear();
   }
+
+  /// Windows ends its smart card service, as with the last reader, and starts it for
+  /// the next process that needs it.
+  pub fn restart_service(&self) {
+    let mut card = self.card();
+    card.first_with_service = PROCESSES.load(Ordering::Relaxed);
+    card.kept.clear();
+  }
+
+  /// The card, when a call of this process comes to it.
+  fn reach(&self) -> Result<MutexGuard<'_, Card>, Code> {
+    let mut card = self.card();
+    card.threads.insert(thread::current().id());
+    if self.process.number < card.first_with_service {
+      Err(Code::SERVICE_STOPPED)
+    } else if card.present {
+      Ok(card)
+    } else {
+      Err(Code::NO_SMARTCARD)
+    }
+  }
 }
 
 /// `process` on a thread, in the place of a real one.
@@ -217,9 +250,8 @@ pub(super) fn played(process: impl FnOnce(PipeReader, PipeWriter) + Send + 'stat
 
 impl FakeProcess {
   fn new(card: &Arc<Mutex<Card>>) -> Arc<Self> {
-    static NUMBERS: AtomicUsize = AtomicUsize::new(0);
     let process = Self {
-      number: NUMBERS.fetch_add(1, Ordering::Relaxed),
+      number: PROCESSES.fetch_add(1, Ordering::Relaxed),
       card: Arc::clone(card),
     };
     let mut card = card.lock().unwrap();
@@ -245,11 +277,6 @@ impl Default for FakeCard {
 }
 
 impl Card {
-  fn there(&mut self) -> Result<(), Code> {
-    self.threads.insert(thread::current().id());
-    if self.present { Ok(()) } else { Err(Code::NO_SMARTCARD) }
-  }
-
   fn try_pin(&mut self, pin: &str) -> Result<(), Code> {
     if pin == self.pin {
       return Ok(());
@@ -274,28 +301,31 @@ impl Drop for FakeKey {
 impl Calls for FakeCard {
   type Key = FakeKey;
 
-  fn open(&self) -> Result<FakeKey, Code> {
-    let mut card = self.card();
-    card.there()?;
+  fn open(&self) -> Result<FakeKey, Failure> {
+    let mut card = self.reach().map_err(|code| Call::OpenKey.failed(code))?;
     card.opened += 1;
     match card.open_gives.pop_front() {
-      Some(code) => Err(code),
+      Some(code) => Err(Call::OpenKey.failed(code)),
       None => Ok(FakeKey(self.clone())),
     }
   }
 
-  fn pin_cache(&self, _: &FakeKey) -> Option<PinCache> {
-    self.card().cache
+  fn pin_cache(&self, _: &FakeKey) -> PinPolicy {
+    let card = self.reach()?;
+    card.cache_gives.map_or(Ok(card.cache), Err)
   }
 
   fn give_pin(&self, _: &FakeKey, pin: &str) -> Result<(), Code> {
-    let mut card = self.card();
-    card.there()?;
+    let mut card = self.reach()?;
     card.pins_given += 1;
     if let Some(code) = card.pin_gives.pop_front() {
       return Err(given(code, card));
     }
-    let for_one = card.cache == Some(PinCache::None);
+    if card.cache == PinCache::AlwaysPrompt {
+      // Windows takes it, and does nothing with it.
+      return Ok(());
+    }
+    let for_one = card.cache == PinCache::None;
     if for_one {
       card.try_pin(pin)?;
     }
@@ -315,8 +345,7 @@ impl Calls for FakeCard {
 
   fn sign(&self, _: &FakeKey, scheme: SignatureScheme, digest: &[u8]) -> Result<Vec<u8>, Code> {
     {
-      let mut card = self.card();
-      card.there()?;
+      let mut card = self.reach()?;
       card.asked += 1;
       if let Some(code) = card.sign_gives.pop_front() {
         return Err(given(code, card));
@@ -324,6 +353,9 @@ impl Calls for FakeCard {
       let loses_after = card.loses_after;
       let kept = card.kept.remove(&self.process.number);
       let kept = kept.filter(|kept| loses_after.is_none_or(|time| kept.used.elapsed() <= time));
+      if card.cache == PinCache::AlwaysPrompt {
+        return Err(Code::SILENT_CONTEXT);
+      }
       let mut kept = kept.ok_or(Code::NOT_AUTHENTICATED)?;
       if !kept.for_one {
         kept.used = Instant::now();
