@@ -1,3 +1,8 @@
+self-hosted-runner:
+  # GitHub-hosted runner labels newer than actionlint 1.7.12 knows.
+  labels:
+    - ubuntu-26.04-arm
+
 # Publish jobs that are not set up yet are switched off with `if: false`.
 paths:
   .github/workflows/**/*.yaml:
