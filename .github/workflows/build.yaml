@@ -48,7 +48,7 @@ jobs:
       - name: Set up matrix
         id: set-matrix
         run: |
-          echo 'matrix=[{"runner": "ubuntu-latest", "arch": "amd64"}, {"runner": "ubuntu-24.04-arm", "arch": "ubuntu-24.04-arm"}]' >> "$GITHUB_OUTPUT"
+          echo 'matrix=[{"runner": "ubuntu-latest", "arch": "amd64"}, {"runner": "ubuntu-26.04-arm", "arch": "arm64"}]' >> "$GITHUB_OUTPUT"
 
   # fmt, clippy and the workspace tests. The D-Bus tests start a private
   # dbus-daemon of their own and never touch the runner's buses.
@@ -550,7 +550,7 @@ jobs:
         include:
           - runner: ubuntu-latest
             platform: linux/amd64
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-26.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -644,7 +644,7 @@ jobs:
         for file in gh-release/gp/.build/artifacts/artifact-gp-apk-amd64/*.apk; do
           mv "$file" "${file%.apk}-x86_64.apk"
         done
-        for file in gh-release/gp/.build/artifacts/artifact-gp-apk-ubuntu-24.04-arm/*.apk; do
+        for file in gh-release/gp/.build/artifacts/artifact-gp-apk-arm64/*.apk; do
           mv "$file" "${file%.apk}-aarch64.apk"
         done
         # GitHub renames the tilde of a release candidate's rpm and deb to a
