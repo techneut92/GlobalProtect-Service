@@ -34,8 +34,9 @@
   leaves waiting now and then comes a moment later. When Windows is slow to make
   the adapter, the gateway does not count as gone meanwhile, so ESP stays up. The
   tunnel ends when somebody disables or removes the adapter. **Other programs that
-  use Wintun** can lose their adapter to this file: it removes those that old
-  versions made and those that are disabled, and replaces an older driver.
+  use Wintun** can lose their adapter to this file, or stop: it removes those that
+  old versions made and those that are disabled, and replaces an older driver. GP
+  Client asks you first when that can happen to the adapter of another VPN.
 - **A test gateway that runs on its own,** for developers:
   `cargo run -p gp-testgw --example serve`. It listens on this machine only, and
   a tunnel to it changes no route but that of 198.18.0.0/15. Rekeys, faults and
