@@ -77,7 +77,7 @@ apk)
     tar -xzf /workspace/*.tar.gz -C /build --no-same-owner
     chown -R builder:builder /build
     su builder -c "abuild-keygen -a -n"
-    cp /home/builder/.abuild/*.rsa.pub /etc/apk/keys/
+    cp /home/builder/.config/abuild/*.rsa.pub /etc/apk/keys/
     su builder -c "set -eux; cd /build/*/ && make apk"
     set -- /build/*/.build/apk/*.apk
     '"$collect"
