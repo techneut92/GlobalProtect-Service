@@ -1037,8 +1037,8 @@ mod windows {
     })
   }
 
-  /// The provider for smart cards itself, up to where it needs a card. Elsewhere one
-  /// can be in the reader of whoever runs the tests.
+  /// The provider for smart cards itself, as far as it goes without a card: it opens, and
+  /// then looks for a key. Elsewhere a card can be in the reader of whoever runs the tests.
   #[test]
   fn the_provider_for_smart_cards_misses_the_card_and_takes_the_flags() {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
@@ -1048,12 +1048,14 @@ mod windows {
     let card = SmartCard::new("a-key-that-no-card-has", &certificate.to_der().unwrap()).unwrap();
     let (told, looked) = mpsc::channel();
     thread::spawn(move || told.send(look_at(&card)));
+    // GitHub shows it with the job. `eprintln!` is not seen of a test that passes.
+    let say = |what: &str| writeln!(io::stderr(), "\n::notice::The provider for smart cards {what}").unwrap();
     // A service that Windows is slow to start says nothing of the flags.
     let Ok(looked) = looked.recv_timeout(Duration::from_secs(60)) else {
-      return;
+      return say("did not answer in time, so its flags were not tested");
     };
     let failure = looked.unwrap_err();
-    eprintln!("the provider for smart cards says: {failure}");
+    say(&format!("without a card: {failure}"));
     assert_ne!(failure.code, Code::BAD_FLAGS, "{failure}");
     // Or a tunnel goes on without its card.
     assert!(failure.call != Call::OpenKey || failure.is_without_card(), "{failure}");

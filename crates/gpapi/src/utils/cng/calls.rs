@@ -31,8 +31,9 @@ pub(super) fn done(result: i32) -> Result<(), Code> {
   if result == 0 { Ok(()) } else { Err(Code(result)) }
 }
 
-/// Whether the provider for smart cards takes `flags` at `call`, as a real card showed.
-/// What none showed yet is left out.
+/// Whether the provider for smart cards takes `flags` at `call`. A real card showed it for
+/// NCRYPT_SILENT_FLAG, which is left out where none did. The two paddings are from the
+/// documentation of NCryptSignHash: which of them a real card took is not known.
 fn takes(call: Call, flags: u32) -> bool {
   let known = match call {
     // It answers NCRYPT_SILENT_FLAG at the export with NTE_BAD_FLAGS, though the
