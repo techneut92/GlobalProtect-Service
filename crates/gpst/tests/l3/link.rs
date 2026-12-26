@@ -112,12 +112,13 @@ fn each_pause_is_told_before_the_gateway_answers() {
   run.wait("the gateway keeps silent", || {
     gateway.records().connections.get(1)?.silent
   });
-  assert_eq!(run.count(&Seen::Reconnected), 1);
+  run.has_reconnected(1);
   assert_eq!(run.tunnel.configuration(), configuration);
   assert!(run.tunnel.statistics().is_some());
   run.tunnel.pause();
   run.wait_line("Tunnel re-established");
-  assert_eq!(run.count(&Seen::Reconnected), 3, "each pause, and the end of it");
+  // Each pause, and the end of it.
+  run.has_reconnected(3);
   assert_eq!(run.tunnel.configuration(), configuration);
   assert_eq!(gateway.records().connections.len(), 3);
   let ended = run.disconnect();

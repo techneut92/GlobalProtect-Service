@@ -143,7 +143,8 @@ fn scripts_run_one_after_another_at_their_times() {
   run.up();
   run.tunnel.pause();
   run.wait_line("Tunnel re-established");
-  assert_eq!(run.count(&Seen::Reconnected), 2, "at the pause, and when it is done");
+  // At the pause, and when it is done.
+  run.has_reconnected(2);
   run.disconnect();
   let mut expected = String::new();
   for reason in ["pre-init", "connect", "attempt-reconnect", "reconnect", "disconnect"] {

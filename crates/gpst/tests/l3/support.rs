@@ -190,6 +190,14 @@ impl Run {
     self.seen().iter().filter(|seen| *seen == what).count()
   }
 
+  /// The engine has told of `times` reconnects, and of no more. It tells of one after
+  /// its line in the log, so who has waited for the line can still be too early.
+  pub fn has_reconnected(&self, times: usize) {
+    let told = || self.count(&Seen::Reconnected);
+    self.wait("the reconnect is told", || (told() >= times).then_some(()));
+    assert_eq!(told(), times);
+  }
+
   pub fn lines(&self) -> Vec<Line> {
     logs::of(&self.name)
   }
