@@ -16,10 +16,10 @@ on:
         required: false
         default: ""
       rust:
-        description: 'Rust version to use'
+        description: 'Rust version to use. Leave empty for the rust-version of the tag.'
         type: "string"
-        required: true
-        default: "1.95"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -120,6 +120,8 @@ jobs:
           --pattern '*.offline.tar.gz' \
           --dir publish-ppa
     - name: Patch the source code
+      env:
+        RUST: ${{ inputs.rust }}
       run: |
         cd publish-ppa
 
@@ -145,8 +147,8 @@ jobs:
         cp -v packaging/deb/copyright .build/debian/copyright
 
         # Update the control file with the correct Rust version
-        sed -i "s/@RUST_VERSION@/${{ inputs.rust }}/g" .build/debian/control
-        sed -i "s/@RUST_VERSION@/${{ inputs.rust }}/g" .build/debian/rules
+        rust=${RUST:-$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)}
+        sed -i "s/@RUST_VERSION@/$rust/g" .build/debian/control .build/debian/rules
         sed -i "s/DISABLE_RUST_TOOLCHAIN = 0/DISABLE_RUST_TOOLCHAIN = 1/g" .build/debian/rules
 
     - name: Publish to PPA

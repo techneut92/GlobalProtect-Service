@@ -88,9 +88,9 @@ jobs:
           const inputs = ${{ toJson(inputs) }}
           const { arch } = inputs
           const osMap = {
-            "all": ["ubuntu-latest", "ubuntu-24.04-arm"],
+            "all": ["ubuntu-latest", "ubuntu-26.04-arm"],
             "x86_64": ["ubuntu-latest"],
-            "arm64": ["ubuntu-24.04-arm"]
+            "arm64": ["ubuntu-26.04-arm"]
           }
 
           const package = Object.entries(inputs)
@@ -160,7 +160,7 @@ jobs:
         include:
           - runner: ubuntu-latest
             platform: linux/amd64
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-26.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -275,7 +275,7 @@ jobs:
         for file in gh-release/artifact-ubuntu-latest-apk/*.apk; do
           mv "$file" "${file%.apk}-x86_64.apk"
         done
-        for file in gh-release/artifact-ubuntu-24.04-arm-apk/*.apk; do
+        for file in gh-release/artifact-ubuntu-*-arm-apk/*.apk; do
           mv "$file" "${file%.apk}-aarch64.apk"
         done
         # GitHub renames the tilde of a release candidate's rpm and deb to a

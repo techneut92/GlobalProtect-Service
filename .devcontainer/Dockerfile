@@ -7,7 +7,6 @@ ARG USER_GID=$USER_UID
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
-    RUST_VERSION=1.100.1 \
     DEBIAN_FRONTEND=noninteractive
 
 # Install all system dependencies in a single layer and clean up apt cache
@@ -39,13 +38,12 @@ RUN set -eux; \
   echo $USERNAME ALL=\(root\) NOPASSWD:ALL > /etc/sudoers.d/$USERNAME; \
   chmod 0440 /etc/sudoers.d/$USERNAME
 
-# Install Rust
+# Install rustup. The first call of cargo in the checkout installs the toolchain
+# of rust-toolchain.toml.
 RUN set -eux; \
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain $RUST_VERSION --profile minimal; \
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal; \
   chown -R $USERNAME:$USERNAME $RUSTUP_HOME $CARGO_HOME; \
-  rustup --version; \
-  cargo --version; \
-  rustc --version
+  rustup --version
 
 # Install Node.js and global npm packages
 RUN set -eux; \

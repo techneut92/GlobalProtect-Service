@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-ARG ALPINE_VERSION=3.24
-ARG RUST_VERSION=1.100
+ARG ALPINE_VERSION=3.25
 
-FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder
+# The rustup in it installs the toolchain of rust-toolchain.toml.
+FROM rust:alpine${ALPINE_VERSION} AS builder
 
 WORKDIR /src
 
