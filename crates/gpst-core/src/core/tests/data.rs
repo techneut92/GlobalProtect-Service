@@ -111,6 +111,30 @@ fn a_connection_from_before_the_tunnel_ends_and_the_gateway_gets_nothing() {
   assert_eq!(rig.core.counters().tx_packets, 4);
 }
 
+/// Without a route of its own the gateway is behind the tunnel for the kernel.
+#[test]
+fn what_carries_the_tunnel_does_not_go_into_it() {
+  for (peer, version, at) in [(FIRST, 0x45, 16), ("[2001:db8::10]:443", 0x60, 24)] {
+    let (mut rig, conn) = Rig::up_at(config(), peer);
+    let gateway = match peer.parse::<SocketAddr>().unwrap().ip() {
+      IpAddr::V4(gateway) => gateway.octets().to_vec(),
+      IpAddr::V6(gateway) => gateway.octets().to_vec(),
+    };
+    let mut packet = vec![0; 60];
+    packet[0] = version;
+    packet[at..at + gateway.len()].copy_from_slice(&gateway);
+    rig.input(Input::Tun(Packet::new(&packet)));
+    rig.quiet();
+    assert_eq!(rig.core.counters().tx_packets, 0);
+
+    // The host beside it.
+    packet[at + gateway.len() - 1] += 1;
+    let packet = Packet::new(&packet);
+    rig.input(Input::Tun(packet.clone()));
+    assert_eq!(sent(&mut rig, conn), [frame_of(&packet)]);
+  }
+}
+
 /// The script can still lead it past the tunnel.
 #[test]
 fn a_connection_from_before_the_tunnel_ends_only_when_the_connect_script_is_done() {

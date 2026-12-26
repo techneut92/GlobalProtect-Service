@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
   Failure, Line, TaskId,
-  reset::Own,
+  reset::{self, Own},
   script_env::{self, Environment},
 };
 use tunnel_types::{Proxy, VpnSessionInfo, VpnSessionWarning, configuration::split_route};
@@ -46,6 +46,8 @@ pub(super) struct Scripts {
   waiting: VecDeque<(TaskId, ScriptReason)>,
   /// The addresses that the device got, whatever a later configuration says.
   pub own: Own,
+  /// The address of the gateway, or of the proxy that leads to it.
+  server: Option<IpAddr>,
   /// The log has the line about connections from before the tunnel.
   pub told_of_earlier: bool,
 }
@@ -67,6 +69,12 @@ impl Scripts {
   /// Whether the connect script is done, so that the device takes packets.
   pub fn is_up(&self) -> bool {
     matches!(self.tun, Tun::Up(_))
+  }
+
+  /// Whether `packet` carries the tunnel itself. While the network has no route to the
+  /// server, a tunnel that takes every route gets its own packets.
+  pub fn is_our_own(&self, packet: &[u8]) -> bool {
+    self.server.is_some() && reset::destination(packet) == self.server
   }
 
   pub fn running(&self) -> Option<TaskId> {
@@ -185,6 +193,8 @@ impl Core {
       &mut lines,
     );
     self.scripts.own = Own::new(configured.settings.addresses());
+    let server: Option<IpAddr> = configured.gateway.parse().ok();
+    self.scripts.server = server.map(|server| server.to_canonical());
     lines.extend(
       self
         .config

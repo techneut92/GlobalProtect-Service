@@ -7,6 +7,7 @@ use std::net::Shutdown;
 use super::*;
 
 const TEST: &str = "uplinks::a_logout_stays_on_its_way_while_the_routes_go";
+const NO_NETWORK: &str = "uplinks::a_tunnel_does_not_carry_itself_while_there_is_no_network";
 const GATEWAY: &str = "198.51.100.1";
 /// What each byte takes to the gateway, and back again. So the request of the
 /// logout leaves long after the script has taken the gateway's route away.
@@ -43,6 +44,10 @@ impl Outside {
       let gateway = Gateway::start(setup);
       let to = SocketAddr::from(([127, 0, 0, 1], gateway.port()));
       let listener = TcpListener::bind((GATEWAY, gateway.port())).unwrap();
+      let datagrams = UdpSocket::bind((GATEWAY, gateway.udp_port())).unwrap();
+      let inside = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+      inside.connect(("127.0.0.1", gateway.udp_port())).unwrap();
+      thread::spawn(move || pass_on(datagrams, inside));
       // SAFETY: it only asks.
       let thread = unsafe { libc::gettid() };
       sender.send(Outside { gateway, thread }).unwrap();
@@ -81,6 +86,24 @@ impl Outside {
       &["route", "add", "default", "via", router, "dev", name, "metric", metric],
     );
   }
+}
+
+/// Passes on the datagrams of the first client that sends one, and the answers.
+fn pass_on(near: UdpSocket, far: UdpSocket) {
+  let forward = |from: UdpSocket, to: UdpSocket| {
+    let mut bytes = [0; 1 << 11];
+    loop {
+      // An error tells of an earlier datagram that nobody took.
+      if let Ok(length) = from.recv(&mut bytes) {
+        let _ = to.send(&bytes[..length]);
+      }
+    }
+  };
+  let (_, client) = near.peek_from(&mut []).unwrap();
+  near.connect(client).unwrap();
+  let (near2, far2) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+  thread::spawn(move || forward(near, far));
+  forward(far2, near2);
 }
 
 /// Passes on what comes, each byte [`DELAY`] later.
@@ -203,4 +226,42 @@ fn a_logout_stays_on_its_way_while_the_routes_go() {
       }
     }
   }
+}
+
+/// The only link goes, and the kernel drops the route to the gateway with it. For
+/// the kernel the gateway is behind the tunnel then, which takes every route.
+#[test]
+#[ignore = "makes a tunnel interface: needs root and a network namespace of its own, as CI gives it"]
+fn a_tunnel_does_not_carry_itself_while_there_is_no_network() {
+  /// How many packets the kernel gave to the interface of the tunnel.
+  fn packets() -> u64 {
+    let devices = fs::read_to_string("/proc/self/net/dev").unwrap();
+    let (_, counts) = devices.split_once(&format!("{INTERFACE}:")).unwrap();
+    counts.split_whitespace().nth(9).unwrap().parse().unwrap()
+  }
+
+  take_the_network(NO_NETWORK);
+  let outside = Outside::new(Setup::default().sign_in());
+  outside.uplink("first", "10.1.0.2/24", "10.1.0.1", "600");
+  outside.ip(&["address", "add", "10.1.0.1/24", "dev", "first-peer"]);
+  let mut client = Client::start_packaged(&outside.gateway, 0);
+  client.wait_until_up();
+  client.wait("ESP", |client| {
+    client.read("output").contains("ESP tunnel connected").then_some(())
+  });
+
+  let program = UdpSocket::bind("0.0.0.0:0").unwrap();
+  run("ip", &["link", "set", "dev", "first", "down"]);
+  let before = packets();
+  for _ in 0..5 {
+    program.send_to(b"hello", "10.99.0.1:9").unwrap();
+  }
+  thread::sleep(Duration::from_secs(2));
+  let given = packets() - before;
+  println!("{given} packets while there was no network");
+  assert!((5..100).contains(&given), "{given}: {}", client.read("output"));
+
+  run("ip", &["link", "set", "dev", "first", "up"]);
+  client.interrupt();
+  client.wait("the end", |client| client.child.try_wait().unwrap());
 }

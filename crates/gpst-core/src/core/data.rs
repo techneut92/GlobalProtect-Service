@@ -203,7 +203,8 @@ impl Core {
   /// A packet from the tun. The driver reads none while
   /// [`Core::accepts_tun`] is false, so nothing is lost beyond the queue. One
   /// of a TCP connection from before the tunnel is not sent but answered, once
-  /// the connect script is done (design §5.5).
+  /// the connect script is done (design §5.5). One that carries the tunnel is
+  /// dropped (§5.4).
   pub(super) fn tun_packet(&mut self, packet: Packet) {
     if self.scripts.device().is_none() || packet.is_empty() {
       return;
@@ -221,6 +222,10 @@ impl Core {
         self.out.line(Line::info(EARLIER));
       }
       self.out.push(Action::WriteTun(reset));
+      return;
+    }
+    // It would go into the tunnel again, and what carries it as well, without an end.
+    if self.scripts.is_our_own(packet.data()) {
       return;
     }
     count(&mut self.counters.tx_packets, &mut self.counters.tx_bytes, &packet);

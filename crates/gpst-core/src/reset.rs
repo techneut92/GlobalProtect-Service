@@ -63,6 +63,15 @@ impl Own {
   }
 }
 
+/// Where `packet` goes. None for what is no packet, or is cut off.
+pub fn destination(packet: &[u8]) -> Option<IpAddr> {
+  match packet.first()? >> 4 {
+    4 => at::<4>(packet, 16).map(IpAddr::from),
+    6 => at::<16>(packet, 24).map(IpAddr::from),
+    _ => None,
+  }
+}
+
 fn differs<const N: usize>(source: Option<&[u8]>, own: Option<&[u8; N]>) -> bool {
   source.zip(own).is_some_and(|(source, own)| source != own)
 }
@@ -99,7 +108,7 @@ impl Segment<'_> {
         }
         Some(Segment {
           source: at::<4>(packet, 12)?.into(),
-          destination: at::<4>(packet, 16)?.into(),
+          destination: destination(packet)?,
           tcp: packet.get(header..length)?,
           whole: fragment & 0x2000 == 0,
         })
@@ -108,7 +117,7 @@ impl Segment<'_> {
         let length = usize::from(u16_at(packet, 4)?).saturating_add(IPV6_HEADER);
         Some(Segment {
           source: at::<16>(packet, 8)?.into(),
-          destination: at::<16>(packet, 24)?.into(),
+          destination: destination(packet)?,
           tcp: packet.get(IPV6_HEADER..length)?,
           whole: true,
         })

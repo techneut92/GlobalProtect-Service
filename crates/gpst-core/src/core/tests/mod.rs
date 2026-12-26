@@ -161,8 +161,12 @@ impl Rig {
 
   /// The tunnel is up over TLS, and so is the device; its connection.
   fn up(config: CoreConfig) -> (Rig, ConnId) {
-    let mut rig = Rig::started(config, &[FIRST]);
-    let conn = rig.open(FIRST);
+    Rig::up_at(config, FIRST)
+  }
+
+  fn up_at(config: CoreConfig, gateway: &str) -> (Rig, ConnId) {
+    let mut rig = Rig::started(config, &[gateway]);
+    let conn = rig.open(gateway);
     rig.serve_setup(conn);
     rig.bring_up_device();
     rig.quiet();
