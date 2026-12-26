@@ -21,6 +21,7 @@ use crate::{
   },
   rng::{Rng, keyed},
   scenario::{Answer, At, Fault, Location, NlbElement, Setup},
+  tcp,
 };
 
 /// The most plaintext a TLS record carries: a request longer than that comes
@@ -978,6 +979,8 @@ impl GatewayModel {
           });
           let reply = frame::data(&echo.reply().packet());
           self.send(conn, reply);
+        } else if let Some(answer) = tcp::answer(&packet) {
+          self.send(conn, frame::data(&answer));
         }
       }
     }
