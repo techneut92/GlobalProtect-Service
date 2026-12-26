@@ -1627,6 +1627,7 @@ ESP coming up, the fallback to TLS and a pause run no script.
 
 - **MTU.** The core computes it (§3.5). The script sets it on the device from `INTERNAL_IP4_MTU`; the engine never does.
 - **Routes** are all the script's, the gateway's host route through `VPNGATEWAY` included. gpservice captures that one and restores it on resume (`gateway_pin.rs`).
+- **Without a route of its own** the gateway is behind the tunnel for the kernel, when the tunnel takes every route: the only cable was pulled, and the kernel dropped the route with it. What carries the tunnel then comes out of the device, and to send it on would carry it again, in packets that carry packets, without an end. So the engine drops what comes out of the device for the address of the gateway, or of the proxy to it (`Scripts::is_our_own` in `core/tun.rs`).
 - **DNS.** The packaged script sets it through `resolvectl`, scoped by `GP_DNS_DOMAINS`. gpservice reverts the interface's DNS on every stop as well: the disconnect script can wait for another one, or hang. Once the device is gone it does not: another program can have its name.
 
 ### 5.5 Connections that programs still have
@@ -2290,6 +2291,7 @@ The workflow `.github/workflows/build.yaml` runs:
 - the job `test-windows`, on Windows: clippy and the tests of the crates that are built for Windows. The tests that make an adapter, change the network or install a service are ignored ones, also there;
 - the scripts of `packaging/tests`, `tunnel-watch.py` for the patterns of §6.5 among them;
 - `a_logout_stays_on_its_way_while_the_routes_go` (`apps/gpclient/tests/container/uplinks.rs`), under the same rules as the other tests of `container.rs`: the packaged vpnc-script, and a gateway behind a router and 200 ms away. The gateway gets the logout and gpclient its answer (§3.14) with one uplink and a DNS restore that hangs, with a second and better uplink in another network or in the same one, and with another VPN;
+- `a_tunnel_does_not_carry_itself_while_there_is_no_network`, in the same file: ESP, every route in the tunnel, and the only link goes. The kernel gives the interface a few packets then, and not thousands (§5.4);
 - `packaging/tests/needed.sh` on the installed gpservice and gpclient of the rpm and the deb: the libraries they link to must be those of `packaging/tests/needed/`. The names have no version, as those differ between distributions. `libm` may be missing, as on musl;
 - the builds for Alpine and arm64. Nix has a workflow of its own.
 

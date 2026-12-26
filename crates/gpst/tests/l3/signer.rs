@@ -596,7 +596,7 @@ fn a_reconnect_waits_for_the_signer(fault: Fault, line: &str, change: impl FnOnc
   assert!(!run.logged("sleep "), "{:#?}", run.lines());
   let took = signed.elapsed();
   assert!(took < Duration::from_secs(1), "{took:?}");
-  assert_eq!(run.count(&Seen::Reconnected), 1);
+  run.has_reconnected(1);
   run.disconnect();
 }
 
