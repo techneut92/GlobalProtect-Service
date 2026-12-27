@@ -179,6 +179,83 @@ jobs:
       working-directory: gp
       run: cargo test --config packaging/windows/cargo.toml --locked --no-fail-fast (-split $env:CRATES)
 
+  # gpservice for Windows as a file of its own, with which GP Client updates the
+  # service (gp-client#67). The runner is thrown away, so here it is installed too.
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # As in test-windows.
+      OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
+      OPENSSL_RUST_USE_NASM: "1"
+    steps:
+    # The program holds the paths that it is built in.
+    - name: Build outside the folder of the user
+      run: |
+        git config --global core.autocrlf false
+        $drive = Split-Path -Qualifier $env:GITHUB_WORKSPACE
+        Add-Content $env:GITHUB_ENV "CARGO_HOME=$drive\cargo"
+        Add-Content $env:GITHUB_ENV "RUSTUP_HOME=$drive\rustup"
+        Add-Content $env:GITHUB_ENV "TEMP=$env:RUNNER_TEMP"
+        Add-Content $env:GITHUB_ENV "TMP=$env:RUNNER_TEMP"
+
+    - name: Checkout GlobalProtect-openconnect
+      uses: actions/checkout@v7
+      with:
+        repository: techneut92/GlobalProtect-Service
+        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        path: gp
+        persist-credentials: false
+
+    - name: Install NASM
+      run: |
+        choco install nasm --version 3.2.0 --yes --no-progress
+        Add-Content $env:GITHUB_PATH "$env:ProgramFiles\NASM"
+
+    - name: Install the toolchain of rust-toolchain.toml
+      working-directory: gp
+      run: |
+        $channel = (Select-String '^channel *= *"(.*)"' rust-toolchain.toml).Matches[0].Groups[1].Value
+        rustup toolchain install $channel --profile minimal --no-self-update
+        rustup default $channel
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: gp
+
+    # A release candidate has its rc.N in the version of the program and in the name
+    # of the file, as the tarball has it for the packages of Linux.
+    - name: Build gpservice
+      id: build
+      working-directory: gp
+      run: |
+        if ($env:GITHUB_REF -match '^refs/tags/.+-(rc\..+)$') { $env:GP_PRERELEASE = $Matches[1] }
+        $version = (Select-String '^version *= *"(.*)"' Cargo.toml).Matches[0].Groups[1].Value
+        if ($env:GP_PRERELEASE) { $version += "-$env:GP_PRERELEASE" }
+        cargo --config packaging/windows/cargo.toml build --release --locked -p gpservice
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        New-Item -ItemType Directory artifacts | Out-Null
+        Copy-Item target\release\gpservice.exe "artifacts\gpservice-$version-x64.exe"
+        Add-Content $env:GITHUB_OUTPUT "version=$version"
+
+    - name: Install, update and remove the service
+      working-directory: gp
+      env:
+        VERSION: ${{ steps.build.outputs.version }}
+      run: |
+        $commit = git rev-parse --short=9 HEAD
+        packaging\tests\windows\service.ps1 "artifacts\gpservice-$env:VERSION-x64.exe" "$env:VERSION ($commit)"
+
+    - name: Upload gpservice for Windows
+      uses: actions/upload-artifact@v7
+      with:
+        name: artifact-gp-windows-amd64
+        retention-days: 1
+        if-no-files-found: error
+        path: gp/artifacts/*
+
   tarball:
     runs-on: ubuntu-latest
     needs: [setup-matrix]
@@ -501,6 +578,7 @@ jobs:
     needs:
       - test
       - test-windows
+      - build-windows
       - tarball
       - tarball-offline
       - build-gp
@@ -617,6 +695,7 @@ jobs:
     needs:
       - test
       - test-windows
+      - build-windows
       - tarball
       - tarball-offline
       - build-gp
