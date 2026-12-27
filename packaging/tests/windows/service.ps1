@@ -37,8 +37,8 @@ function Invoke-Service([string]$Path, [string]$Command, [int[]]$Expected = 0) {
   if ($LASTEXITCODE -notin $Expected) { throw "$Path $Command ended with $LASTEXITCODE, and not with $Expected" }
 }
 
-function Test-Starts([string]$Path) {
-  try { & $Path *>&1 | Out-Null; $LASTEXITCODE -eq 0 } catch { $false }
+function Test-Starts([string]$Path, [string[]]$Arguments) {
+  try { & $Path @Arguments *>&1 | Out-Null; $LASTEXITCODE -eq 0 } catch { $false }
 }
 
 # The service runs from `From`, a file with the same content, and an update left nothing.
@@ -134,7 +134,16 @@ Copy-Item $Program $new
 Set-Content "$new.manifest" 'a trap'
 Set-Content "$new.local" ''
 $answer = (& $new --version | Out-String).Trim()
-if ($answer -ne "gpservice $Version") { throw 'It loads what is beside it' }
+if ($answer -ne "gpservice $Version") {
+  # Each in a folder of its own says which. That takes a few minutes.
+  $loaded = foreach ($dll in Get-ChildItem $traps -Filter *.dll) {
+    $alone = New-Folder "alone\$($dll.BaseName)"
+    New-Item -ItemType HardLink "$alone\gpservice.exe" -Target $new | Out-Null
+    Copy-Item $dll $alone
+    if (-not (Test-Starts "$alone\gpservice.exe" '--version')) { $dll.Name }
+  }
+  throw "It loads what is beside it: $($loaded -join ', ')"
+}
 
 # Without its pipe no service starts. All else in this one works, the update too.
 $broken = "$work\broken.exe"

@@ -51,6 +51,8 @@ mod upgrade;
 mod vpn_task;
 
 pub use cli::run;
+#[cfg(windows)]
+pub use service::load_only_dlls_of_windows;
 #[cfg(unix)]
 pub use {
   attempt::AttemptFlags,

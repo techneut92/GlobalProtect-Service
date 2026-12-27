@@ -415,7 +415,6 @@ pub(crate) fn update(installation: &Installation) -> anyhow::Result<End> {
   // Before it looks for its own file: a link above that can lead to another program
   // by now.
   folder::follow_no_links_of_users();
-  load_only_dlls_of_windows()?;
   let started = env::current_exe()?;
   let own = fs::canonicalize(&started).map_err(|err| anyhow!("{}: {err}", started.display()))?;
   // From here on nobody can put another file in its place.
@@ -447,10 +446,12 @@ pub(crate) fn update(installation: &Installation) -> anyhow::Result<End> {
   Ok(update::update(&installed, &mut new, &installed.program))
 }
 
-/// Windows itself loads some only when it needs them, and looks in the folder of the
-/// program first. Those that the program names are taken care of in `build.rs`.
+/// From now on a DLL without a path is one of Windows, and never one that lies beside
+/// the program: `gpservice update` runs as an administrator from a folder of the user.
+/// It comes first of all, since `build.rs` has the program load nearly all of them
+/// after it.
 #[expect(unsafe_code, reason = "the standard library has no call for it")]
-fn load_only_dlls_of_windows() -> io::Result<()> {
+pub fn load_only_dlls_of_windows() -> io::Result<()> {
   // SAFETY: the call takes a number.
   if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
     return Err(io::Error::last_os_error());

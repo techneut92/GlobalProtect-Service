@@ -6,6 +6,27 @@
 use std::path::Path;
 use std::process::Command;
 
+/// What the program takes from Windows, for [`load_only_dlls_of_windows`]. A new name
+/// in its import table belongs here too.
+const LATE: [&str; 16] = [
+  "advapi32",
+  "bcrypt",
+  "bcryptprimitives",
+  "cfgmgr32",
+  "combase",
+  "crypt32",
+  "dnsapi",
+  "iphlpapi",
+  "ncrypt",
+  "ole32",
+  "oleaut32",
+  "propsys",
+  "secur32",
+  "shell32",
+  "user32",
+  "ws2_32",
+];
+
 fn main() {
   println!("cargo:rerun-if-env-changed=GPSERVICE_GIT_COMMIT");
   let commit = git_commit()
@@ -25,9 +46,16 @@ fn main() {
 /// `gpservice update` runs as an administrator from a folder where each program of
 /// the user can put a DLL, and Windows looks there before in its own folder.
 fn load_only_dlls_of_windows() {
-  // LOAD_LIBRARY_SEARCH_SYSTEM32, for the DLLs in the import table. A DLL that the
-  // program loads itself, by its path or through Windows, is not one of those.
+  // LOAD_LIBRARY_SEARCH_SYSTEM32, for the DLLs in the import table.
   println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+  // It does not hold for what such a DLL needs itself: advapi32.dll takes
+  // cryptbase.dll along. So all that can wait are loaded at their first use, and by
+  // then `main` has said where Windows looks. The import table keeps kernel32.dll,
+  // ntdll.dll and the names that Windows itself gives a meaning, `api-ms-win-*`.
+  for dll in LATE {
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+  }
+  println!("cargo:rustc-link-arg-bins=delayimp.lib");
   // A file `.manifest` or `.local` beside a program without a manifest comes before
   // any search.
   println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");

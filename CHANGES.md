@@ -1715,9 +1715,9 @@ asks for openconnect gets it too, with a warning:
   place of that of the installed service and goes back when the new one does not
   run (`windows/update.rs`, new, and `windows/service.rs`). It follows no junction
   that a user made, also not to its own file. `install` and `uninstall` remove
-  what an update left that was cut off. `build.rs` tells the linker that the DLLs
-  of the import table come from the folder of Windows only, and puts a manifest in
-  the program, so that no file beside it changes that.
+  what an update left that was cut off. DLLs come from the folder of Windows only:
+  `main` says so first, `build.rs` has nearly all of them loaded after that, and a
+  manifest in the program keeps a file beside it from changing it.
 - **`.github/workflows/build.yaml`** builds `gpservice-<version>-x64.exe` and tries it
   on the runner as a service, with `packaging/tests/windows/service.ps1` (new).
   `scripts/gh-release.sh` makes no release without that file and its checksum.

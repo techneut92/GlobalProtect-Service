@@ -17,9 +17,9 @@
 
 ### Security
 
-- **On Windows gpservice loads the DLLs that it names only from the folder of
-  Windows,** and not from the folder that it lies in. `wintun.dll` still has to be
-  beside it, and is checked before it is loaded.
+- **On Windows gpservice loads DLLs only from the folder of Windows,** and not from
+  the folder that it lies in, also those that Windows needs itself. `wintun.dll`
+  still has to be beside it, and is checked before it is loaded.
 
 ### Fixed
 
