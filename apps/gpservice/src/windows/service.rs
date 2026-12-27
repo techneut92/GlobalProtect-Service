@@ -6,8 +6,13 @@
 //! the screen, or lets somebody else in beside it, stays up.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::Write as _;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io, thread};
@@ -28,10 +33,12 @@ use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::{
   ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ};
+use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows_sys::Win32::System::Services::{
-  QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
+  QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_RUNNING, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use crate::attempt::{Machine, TEARDOWN_LIMIT};
 use crate::auth_flow::GatewayAuth;
@@ -40,6 +47,7 @@ use crate::folder;
 use crate::log_file::LogFile;
 use crate::network::TunnelNetwork;
 use crate::pipe::Server;
+use crate::update::{self, End, Host};
 use crate::vpn_task::{Resumer, VpnTunnel};
 
 /// A service of Windows with everything that has a name of its own.
@@ -51,6 +59,14 @@ pub(crate) struct Installation {
   pub(crate) folder: &'static str,
   /// Its tunnels get the adapter for tests, and nothing outside 198.18.0.0/15.
   pub(crate) for_tests: bool,
+}
+
+impl Installation {
+  /// What gpservice does `command` with for this one.
+  fn arguments(&self, command: &str) -> Vec<OsString> {
+    let test = self.for_tests.then_some("--test");
+    [command].into_iter().chain(test).map(OsString::from).collect()
+  }
 }
 
 /// The one that GP Client looks for.
@@ -299,7 +315,7 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   let folders = folder::of_the_service(installation.folder)?;
   folders.warn();
   let access = ServiceAccess::QUERY_STATUS | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::STOP;
-  let info = service_info(installation, program);
+  let info = service_info(installation, program.clone());
   let service = match find(&manager, installation, access)? {
     Some(service) => {
       stop(&service)?;
@@ -311,14 +327,11 @@ pub(crate) fn install(installation: &Installation) -> anyhow::Result<()> {
   configure(&service).map_err(|err| told("the service cannot be configured", err))?;
   start(&service, folders.logs.path()).map_err(|err| anyhow!("the service is installed and does not run: {err}"))?;
   info!("The service {} runs", installation.name);
+  update::tidy(&program);
   Ok(())
 }
 
 pub(crate) fn service_info(installation: &Installation, program: PathBuf) -> ServiceInfo {
-  let mut launch_arguments = vec!["service".into()];
-  if installation.for_tests {
-    launch_arguments.push("--test".into());
-  }
   ServiceInfo {
     name: installation.name.into(),
     display_name: installation.title.into(),
@@ -326,7 +339,7 @@ pub(crate) fn service_info(installation: &Installation, program: PathBuf) -> Ser
     start_type: ServiceStartType::AutoStart,
     error_control: ServiceErrorControl::Normal,
     executable_path: program,
-    launch_arguments,
+    launch_arguments: installation.arguments("service"),
     // What it asks Windows for the routes with.
     dependencies: ["Nsi", "Tcpip"]
       .map(|name| ServiceDependency::Service(name.into()))
@@ -395,6 +408,109 @@ fn see(logs: &Path) -> String {
   )
 }
 
+/// Puts this program in the place of that of the service, and lets it make the
+/// service its own. GP Client starts it from a folder of the user. An error means
+/// that nothing is changed.
+pub(crate) fn update(installation: &Installation) -> anyhow::Result<End> {
+  load_only_dlls_of_windows()?;
+  let own = fs::canonicalize(env::current_exe()?)?;
+  // From here on nobody can put another file in its place.
+  let mut new = File::options().read(true).share_mode(FILE_SHARE_READ).open(&own)?;
+  folder::follow_no_links_of_users();
+  let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+  let access = ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::STOP;
+  let Some(service) = find(&manager, installation, access)? else {
+    bail!(
+      "there is no service {} to update. The installer of GP Client makes it",
+      installation.name
+    );
+  };
+  let config = service
+    .query_config()
+    .map_err(|err| told("the settings of the service", err))?;
+  let program = within(&folder::of_programs()?, &program_in(&config.executable_path))
+    .map_err(|err| anyhow!("the program of the service: {err}"))?;
+  let _alone = alone(&program)?;
+  let installed = Installed {
+    installation,
+    service,
+    program,
+  };
+  if own == fs::canonicalize(&installed.program)? {
+    let made = installed.install();
+    let running = if made.is_ok() { End::Updated } else { End::AsBefore };
+    return Ok(update::end(&installed, made, running));
+  }
+  Ok(update::update(&installed, &mut new, &installed.program))
+}
+
+/// Windows itself loads some only when it needs them, and looks in the folder of the
+/// program first. Those that the program names are taken care of in `build.rs`.
+#[expect(unsafe_code, reason = "the standard library has no call for it")]
+fn load_only_dlls_of_windows() -> io::Result<()> {
+  // SAFETY: the call takes a number.
+  if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(())
+}
+
+/// The program in `line`, the command line of a service, as [`install`] has it
+/// written: in quotation marks when there is a space in it.
+fn program_in(line: &Path) -> PathBuf {
+  let line = line.to_string_lossy();
+  let program = match line.strip_prefix('"') {
+    Some(quoted) => quoted.split('"').next(),
+    None => line.split(' ').next(),
+  };
+  program.unwrap_or_default().into()
+}
+
+/// One update at a time. Windows removes the file when the update ends, however that
+/// happens.
+fn alone(program: &Path) -> anyhow::Result<File> {
+  let mut options = File::options();
+  options.write(true).create(true).truncate(false);
+  options.share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+  let lock = options.open(update::lock(program));
+  lock.map_err(|err| anyhow!("perhaps another update of the service runs: {err}"))
+}
+
+/// The service that is there, for an update.
+struct Installed<'a> {
+  installation: &'a Installation,
+  service: Service,
+  program: PathBuf,
+}
+
+impl Host for Installed<'_> {
+  fn stop(&self) -> anyhow::Result<()> {
+    stop(&self.service)
+  }
+
+  fn install(&self) -> anyhow::Result<()> {
+    let mut command = Command::new(&self.program);
+    command.args(self.installation.arguments("install"));
+    // GP Client can have started this one without a console, and then it would get
+    // one of its own.
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = update::patiently(|| command.output())
+      .map_err(|err| anyhow!("{} does not start: {err}", self.program.display()))?;
+    let _ = io::stderr().write_all(&output.stderr);
+    ensure!(
+      output.status.success(),
+      "{} cannot make the service: {}",
+      self.program.display(),
+      output.status
+    );
+    Ok(())
+  }
+
+  fn runs(&self) -> bool {
+    status_of(&self.service).is_ok_and(|status| status.dwCurrentState == SERVICE_RUNNING)
+  }
+}
+
 /// Removes the service and what it made, but for the driver of Wintun. An error
 /// says what is still there, and the same again can then remove that. Without a
 /// service it is no error.
@@ -429,6 +545,9 @@ pub(crate) fn uninstall(installation: &Installation) -> anyhow::Result<()> {
     }
     Some(folder) => warn!("{} stays: it is not from the service", folder.display()),
     None => {}
+  }
+  if let Ok(program) = program() {
+    update::tidy(&program);
   }
   info!("If a tunnel installed the driver of Wintun, that stays: other programs can use it");
   Ok(())
@@ -731,6 +850,39 @@ mod tests {
       assert!(refused.contains("has to lie where only administrators"), "{refused}");
       assert!(refused.starts_with(program.to_str().unwrap()), "{refused}");
     }
+  }
+
+  #[test]
+  fn an_update_finds_the_program_that_the_service_manager_has() {
+    for (line, expected) in [
+      (
+        r#""C:\Program Files\GP Client\gpservice.exe" service"#,
+        r"C:\Program Files\GP Client\gpservice.exe",
+      ),
+      (
+        r"C:\Programs\gpservice.exe service --test",
+        r"C:\Programs\gpservice.exe",
+      ),
+      (r"C:\Programs\gpservice.exe", r"C:\Programs\gpservice.exe"),
+      ("", ""),
+    ] {
+      assert_eq!(program_in(Path::new(line)), Path::new(expected), "{line}");
+    }
+  }
+
+  #[test]
+  fn two_updates_do_not_run_at_once() {
+    let folder = tempdir().unwrap();
+    let program = folder.path().join("gpservice.exe");
+    let first = alone(&program).unwrap();
+    let second = alone(&program).unwrap_err().to_string();
+    assert!(second.starts_with("perhaps another update"), "{second}");
+    drop(first);
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    // What stays when the power goes.
+    fs::write(update::lock(&program), "").unwrap();
+    drop(alone(&program).unwrap());
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
   }
 
   #[test]

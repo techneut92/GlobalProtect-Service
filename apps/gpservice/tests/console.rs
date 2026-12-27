@@ -369,6 +369,18 @@ fn without_a_console_it_says_what_it_is() {
   }
 }
 
+/// The service for tests is not installed here.
+#[test]
+fn an_update_needs_a_service_and_the_rights_for_it() {
+  let output = gpservice(&["update", "--test"]).output().unwrap();
+  let refused = said(&output);
+  assert_eq!(output.status.code(), Some(1), "{refused}");
+  let why = ["there is no service", "needs the rights of an administrator"];
+  assert!(why.iter().any(|why| refused.contains(why)), "{refused}");
+  let output = gpservice(&["update", "--console"]).output().unwrap();
+  assert_eq!(output.status.code(), Some(2), "{}", said(&output));
+}
+
 const SERVICE: &str = "io.github.techneut92.GPService.Test";
 const ADDRESS: &str = "198.18.0.2:0";
 /// The users of this machine, a group that every machine has.
@@ -506,8 +518,9 @@ async fn until_the_address_is_gone() {
 }
 
 /// The whole life of the installed service, under its names for tests: installed,
-/// updated while it runs, left by its client, killed and stopped under a tunnel,
-/// removed. It needs an administrator and `wintun.dll` beside gpservice.exe.
+/// updated while it runs by the installer and by itself, left by its client, killed
+/// and stopped under a tunnel, removed. It needs an administrator and `wintun.dll`
+/// beside gpservice.exe.
 #[tokio::test]
 #[ignore = "installs a service and makes an adapter"]
 async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
@@ -516,10 +529,15 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
   installed.run("install");
   let (_pipe, first) = app().await;
 
-  // As an update does, over the one that runs.
+  // As the installer does, over the one that runs.
   installed.run("install");
-  let (mut pipe, second) = app().await;
+  let (_pipe, second) = app().await;
   assert_ne!(first, second);
+  // As GP Client does, with the program from another folder.
+  let updated = gpservice(&["update", "--test"]).output().unwrap();
+  assert!(updated.status.success(), "{}", said(&updated));
+  let (mut pipe, third) = app().await;
+  assert_ne!(second, third);
   let gateways = [gateway(), gateway(), gateway(), gateway()];
   let logouts = |of: usize| gateways[of].records().count(RequestKind::Logout);
   connect(&mut pipe, &gateways[0]).await;
@@ -531,12 +549,12 @@ async fn the_service_lives_from_install_to_uninstall_and_leaves_nothing() {
 
   let (mut pipe, _) = app().await;
   connect(&mut pipe, &gateways[1]).await;
-  windows("taskkill", &["/F", "/PID", &second.to_string()]);
+  windows("taskkill", &["/F", "/PID", &third.to_string()]);
   let killed = Instant::now();
   until_the_address_is_gone().await;
-  let (mut pipe, third) = app().await;
+  let (mut pipe, fourth) = app().await;
   println!("after the kill it was back in {:?}", killed.elapsed());
-  assert_ne!(second, third);
+  assert_ne!(third, fourth);
 
   // As the installer does it.
   connect(&mut pipe, &gateways[2]).await;

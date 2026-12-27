@@ -43,6 +43,9 @@ mod service;
 mod session_runtime;
 #[cfg(unix)]
 mod sleep_monitor;
+#[cfg(any(windows, test))]
+#[path = "windows/update.rs"]
+mod update;
 #[cfg(unix)]
 mod upgrade;
 mod vpn_task;
