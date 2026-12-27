@@ -1709,6 +1709,19 @@ asks for openconnect gets it too, with a warning:
   new). `apps/gpclient/tests/container.rs` and its `uplinks.rs` (new) run in CI, each
   test in a network namespace of its own.
 
+## 2026-12-27: GP Client updates gpservice on Windows (gp-client#67)
+
+- **`apps/gpservice`, on Windows:** `gpservice update` puts its own program in the
+  place of that of the installed service and goes back when the new one does not
+  run (`windows/update.rs`, new, and `windows/service.rs`). It follows no junction
+  that a user made, also not to its own file. `install` and `uninstall` remove
+  what an update left that was cut off. DLLs come from the folder of Windows only:
+  `main` says so first, `build.rs` has nearly all of them loaded after that, and a
+  manifest in the program keeps a file beside it from changing it.
+- **`.github/workflows/build.yaml`** builds `gpservice-<version>-x64.exe` and tries it
+  on the runner as a service, with `packaging/tests/windows/service.ps1` (new).
+  `scripts/gh-release.sh` makes no release without that file and its checksum.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

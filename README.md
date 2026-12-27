@@ -26,8 +26,9 @@ The VPN tunnel runs on this project's own engine,
 >
 > **Want the GUI? Install GP Client first and start it.** On Linux it sees that
 > this backend is missing and installs it with a single prompt. On Windows its
-> installer brings the backend. Use this repository directly only for the
-> **command-line** client, or to install the backend on Linux yourself.
+> installer brings the backend. On both the app updates it. Use this repository
+> directly only for the **command-line** client, or to install the backend on Linux
+> yourself.
 
 <p align="center">
   <img width="406" src="docs/screenshots/gp-client-frontend.png" alt="GP Client, the desktop app that drives this backend">
@@ -87,8 +88,13 @@ and the repositories below.
 ### Windows 11
 
 The installer of [GP Client](https://github.com/techneut92/gp-client#windows-11)
-brings `gpservice` and makes it a service of Windows. This repository has no
-download of its own for Windows.
+brings `gpservice` and makes it a service of Windows. From GP Client 2.2.1 on the
+app also finds a newer version of the service here and installs it, after one
+question of Windows for the rights of an administrator.
+
+For that each release from 1.9.1 on has the file `gpservice-<version>-x64.exe`. It
+only [updates](#the-service-on-windows) a service that is there already: start with
+the installer of GP Client.
 
 ---
 
@@ -322,12 +328,21 @@ a minute without a VPN connection, a connected client or an authorised call.
 ### The service on Windows
 
 On Windows `gpservice` starts with the computer and GP Client reaches it over a
-named pipe. The installer of GP Client does all that is here by itself.
+named pipe. GP Client and its installer do all that is here by themselves.
 
 - `gpservice install` makes the service or updates it, and `gpservice uninstall`
   removes it with its adapter, routes and folder. Both need an administrator.
   `gpservice.exe` and version 0.14.1 of `wintun.dll` have to be in one folder
   under `C:\Program Files`.
+- `gpservice-<version>-x64.exe update` puts itself in the place of the program of
+  that service, from any folder, and starts it. It needs an administrator too,
+  asks nothing, and ends a VPN connection. It does not run through a junction that
+  was made without the rights of an administrator. When the new service does not
+  start, the old one comes back. The exit code is 0 when the new service runs, 1
+  when it did not work and the service that was there runs again or was never
+  touched, 2 when the options are wrong, and 3 when no service runs any more. Why
+  it did not work is on the error stream: run it in a terminal of an administrator
+  to read that.
 - **The log** is in `%ProgramData%\GP Client\logs`. Open it with a program that
   runs as administrator.
 - There is no `tunnel.conf`: the rekey policy and the proxy come from the
@@ -473,7 +488,8 @@ with the notes under `[Unreleased]` in `changelog.md`; the other channels
 take final releases. The channels:
 
 - **GitHub Releases:** `.rpm`, `.deb`, `.pkg.tar.zst`, `.apk` and
-  `.bin.tar.xz`. Live.
+  `.bin.tar.xz`, and for the updates of GP Client on Windows
+  `gpservice-<version>-x64.exe`. Live.
 - **Fedora COPR:** the backend `.rpm`, built and published from the release
   pipeline once the RPM install test passes:
   `dnf copr enable techneut92/globalprotect-openconnect-dw`. It also covers

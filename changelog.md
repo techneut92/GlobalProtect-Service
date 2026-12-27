@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- **GP Client can update gpservice on Windows,** as it does on Linux, from
+  GP Client 2.2.1 on. A release has the file `gpservice-<version>-x64.exe` for it,
+  which only updates a service that the installer of GP Client made.
+  ([gp-client#67](https://github.com/techneut92/gp-client/issues/67))
+- **`gpservice update` on Windows** puts the program that you start in the place of
+  that of the service. It needs an administrator, and ends a VPN connection. When
+  the new service does not start, the old one comes back. The exit code says which
+  of the two runs: 0 is the new one, 1 the old one, and 3 is none. It does not
+  run through a junction that was made without the rights of an administrator, since
+  that can lead to another program a moment later.
+
+### Security
+
+- **On Windows gpservice loads DLLs only from the folder of Windows,** and not from
+  the folder that it lies in, also those that Windows needs itself. `wintun.dll`
+  still has to be beside it, and is checked before it is loaded.
+
 ### Fixed
 
 - **A tunnel that takes all traffic no longer sends its own packets into itself**

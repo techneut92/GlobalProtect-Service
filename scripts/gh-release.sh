@@ -35,6 +35,9 @@ if [ -f "$CHANGELOG" ]; then
   [ -n "$NOTES" ] && RELEASE_NOTES="$NOTES"
 fi
 
+# RELEASE_ARTIFACTS names another folder, for the tests.
+ARTIFACTS="${RELEASE_ARTIFACTS:-$PROJECT_DIR/.build/artifacts}"
+
 # For snapshot release, we don't create a release, just clear the existing assets and upload new ones.
 # This is to avoid notification spam.
 release_snapshot() {
@@ -47,25 +50,34 @@ release_snapshot() {
   echo "Uploading new assets..."
   # Upload all artifacts for snapshot release because we don't need to guarantee stability.
   gh -R "$REPO" release upload "$TAG" \
-    "$PROJECT_DIR"/.build/artifacts/artifact-*/*
+    "$ARTIFACTS"/artifact-*/*
 }
 
 release_tag() {
+  # GP Client on Windows updates the service with this file, and only when it has
+  # the checksum that is listed.
+  WINDOWS="gpservice-${TAG#v}-x64.exe"
+  if ! (cd "$ARTIFACTS/artifact-gp-windows-amd64" &&
+    grep -F "  $WINDOWS" ../artifact-gp-sha256sums/SHA256SUMS | sha256sum --check --strict); then
+    echo "$TAG cannot be released: no $WINDOWS with its checksum in SHA256SUMS" >&2
+    exit 1
+  fi
+
   # The tag stays: a release made again must not move it to the default branch.
   echo "Removing existing release..."
   gh -R "$REPO" release delete "$TAG" --yes || true
 
   echo "Creating release..."
-  # Upload the source tarballs and all native packages (deb/rpm/apk/pkg/binary)
-  # built by the build-gp matrix. This repo is backend-only; the graphical
-  # client (gp-client) is released from its own project.
+  # Upload the source tarballs, all native packages (deb/rpm/apk/pkg/binary)
+  # built by the build-gp matrix, and gpservice for Windows. This repo is
+  # backend-only; the graphical client (gp-client) is released from its own project.
   gh -R "$REPO" release create "$TAG" \
     --verify-tag \
     --title "$TAG" \
     --notes "$RELEASE_NOTES" \
     "${PRERELEASE_FLAGS[@]}" \
-    "$PROJECT_DIR"/.build/artifacts/artifact-source*/* \
-    "$PROJECT_DIR"/.build/artifacts/artifact-gp-*/*
+    "$ARTIFACTS"/artifact-source*/* \
+    "$ARTIFACTS"/artifact-gp-*/*
 }
 
 if [[ $TAG == *"snapshot" ]]; then

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Checks that scripts/release-notes.sh, which gh-release.sh and obs-publish.sh
-# take their notes from, finds a version under both changelog header forms.
+# take their notes from, finds a version under both changelog header forms, and
+# that gh-release.sh releases nothing without gpservice for Windows.
 # Usage: packaging/tests/release-notes.sh
 set -eu
 
@@ -86,11 +87,26 @@ while [ $# -gt 0 ]; do
 done
 EOF
 chmod +x "$work/bin/gh"
-release() {
+artifacts=$work/artifacts
+windows=$artifacts/artifact-gp-windows-amd64
+sums=$artifacts/artifact-gp-sha256sums/SHA256SUMS
+mkdir -p "$artifacts/artifact-source" "$windows" "${sums%/*}"
+echo source >"$artifacts/artifact-source/source.tar.gz"
+# What the build has for a tag.
+build() {
+  rm -f "$windows"/*
+  echo "gpservice of $1" >"$windows/gpservice-${1#v}-x64.exe"
+  (cd "$windows" && sha256sum -- *) >"$sums"
+}
+gh_release() {
   rm -rf "$work/calls"
   mkdir "$work/calls"
-  RELEASE_CHANGELOG=${2:-$work/changelog.md} GH_CALLS=$work/calls PATH="$work/bin:$PATH" \
-    scripts/gh-release.sh "$1" >/dev/null
+  RELEASE_CHANGELOG=${2:-$work/changelog.md} RELEASE_ARTIFACTS=$artifacts GH_CALLS=$work/calls \
+    PATH="$work/bin:$PATH" scripts/gh-release.sh "$1" >/dev/null 2>"$work/message"
+}
+release() {
+  build "$1"
+  gh_release "$@"
   create=$(grep -lx create "$work"/calls/*.args || true)
 }
 version=1.7.0
@@ -121,6 +137,26 @@ fi
 expected=$(notes "$version")
 [ -n "$expected" ] && [ "$(cat "${create%.args}.notes")" = "$expected" ] ||
   fail "v$version does not take the notes of its version"
+for file in "$windows/gpservice-$version-x64.exe" "$sums" "$artifacts/artifact-source/source.tar.gz"; do
+  grep -qxF "$file" "$create" || fail "v$version is released without ${file##*/}"
+done
+
+# refused <why> <tag>: nothing is asked of gh, so the release that is there stays.
+refused() {
+  if gh_release "$2"; then
+    fail "$2 is released with $1"
+  fi
+  [ -z "$(ls "$work/calls")" ] || fail "$2 is refused too late, with $1"
+  grep -q "$2 cannot be released" "$work/message" || fail "$2 is refused without the reason, with $1"
+}
+refused "gpservice of $version for Windows" "v$version-rc.1"
+echo "another build" >"$windows/gpservice-$version-x64.exe"
+refused "another checksum" "v$version"
+build "v$version"
+: >"$sums"
+refused "no checksum" "v$version"
+rm -r "$windows"
+refused "no artifact for Windows" "v$version"
 # shellcheck disable=SC2016
 grep -qF '"$repo_root/scripts/release-notes.sh" --bullets "$VERSION"' scripts/obs-publish.sh ||
   fail "obs-publish.sh does not take its notes from release-notes.sh"

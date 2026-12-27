@@ -115,6 +115,12 @@ enum Command {
   /// which other programs can use, and a folder that another user made in the place
   /// of that of the service.
   Uninstall(Which),
+  /// Put this program in the place of that of the Windows service, start it and exit:
+  /// 0 when the new service runs, 1 when that did not work and the service that was
+  /// there runs again or was never touched, 2 when the options are wrong, 3 when no
+  /// service runs any more. It ends a VPN connection. Needs an administrator, and a
+  /// service that is installed.
+  Update(Which),
   /// What Windows starts.
   #[command(hide = true)]
   Service(Which),
@@ -179,6 +185,7 @@ impl Cli {
     match self.command {
       Some(Command::Install(which)) => return service::install(which.installation()).map(|()| 0),
       Some(Command::Uninstall(which)) => return service::uninstall(which.installation()).map(|()| 0),
+      Some(Command::Update(which)) => return service::update(which.installation()).map(|end| end as u8),
       _ => {}
     }
     info!("gpservice started: {}", *VERSION);
@@ -331,8 +338,8 @@ mod tests {
   fn each_command_is_for_the_service_that_it_names() {
     for installation in [&service::PRODUCT, &service::TESTS] {
       let test = if installation.for_tests { " --test" } else { "" };
-      for name in ["install", "uninstall"] {
-        let (Command::Install(which) | Command::Uninstall(which)) =
+      for name in ["install", "uninstall", "update"] {
+        let (Command::Install(which) | Command::Uninstall(which) | Command::Update(which)) =
           read(&format!("{name}{test}")).unwrap().command.unwrap()
         else {
           panic!("{name}");
