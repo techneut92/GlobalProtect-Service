@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- **On Linux another program can no longer make gpservice stop answering with one
+  D-Bus message.** Any local user could, and the service had to be restarted then.
+  zbus 6.9.0 ignores such a message
+  ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)). (#132)
+
 ## [1.9.1] - 2026-12-27
 
 ### Added
