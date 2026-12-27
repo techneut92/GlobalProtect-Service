@@ -412,11 +412,14 @@ fn see(logs: &Path) -> String {
 /// service its own. GP Client starts it from a folder of the user. An error means
 /// that nothing is changed.
 pub(crate) fn update(installation: &Installation) -> anyhow::Result<End> {
+  // Before it looks for its own file: a link above that can lead to another program
+  // by now.
+  folder::follow_no_links_of_users();
   load_only_dlls_of_windows()?;
-  let own = fs::canonicalize(env::current_exe()?)?;
+  let started = env::current_exe()?;
+  let own = fs::canonicalize(&started).map_err(|err| anyhow!("{}: {err}", started.display()))?;
   // From here on nobody can put another file in its place.
   let mut new = File::options().read(true).share_mode(FILE_SHARE_READ).open(&own)?;
-  folder::follow_no_links_of_users();
   let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
   let access = ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::STOP;
   let Some(service) = find(&manager, installation, access)? else {

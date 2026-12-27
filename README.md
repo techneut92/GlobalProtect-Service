@@ -335,12 +335,14 @@ named pipe. GP Client and its installer do all that is here by themselves.
   `gpservice.exe` and version 0.14.1 of `wintun.dll` have to be in one folder
   under `C:\Program Files`.
 - `gpservice-<version>-x64.exe update` puts itself in the place of the program of
-  that service, from any folder, and starts it. It needs an administrator too, asks
-  nothing, and ends a VPN connection. When the new service does not start, the old
-  one comes back. The exit code is 0 when the new service runs, 1 when it did not
-  work and the service that was there runs again or was never touched, 2 when the
-  options are wrong, and 3 when no service runs any more. Why it did not work is on
-  the error stream: run it in a terminal of an administrator to read that.
+  that service, from any folder, and starts it. It needs an administrator too,
+  asks nothing, and ends a VPN connection. It does not run through a junction that
+  was made without the rights of an administrator. When the new service does not
+  start, the old one comes back. The exit code is 0 when the new service runs, 1
+  when it did not work and the service that was there runs again or was never
+  touched, 2 when the options are wrong, and 3 when no service runs any more. Why
+  it did not work is on the error stream: run it in a terminal of an administrator
+  to read that.
 - **The log** is in `%ProgramData%\GP Client\logs`. Open it with a program that
   runs as administrator.
 - There is no `tunnel.conf`: the rekey policy and the proxy come from the

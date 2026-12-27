@@ -83,9 +83,10 @@ pub(crate) fn of_the_service(product: &str) -> io::Result<Folders> {
   within(&known(&FOLDERID_ProgramData)?, product, |_| ())
 }
 
-/// From now on no path leads this process through a link that somebody without the
-/// rights of an administrator made. An older Windows does not have that, and then
-/// only the open folders keep it from one.
+/// From now on no path leads this process through a junction that somebody without
+/// the rights of an administrator made. A symbolic link takes these rights too,
+/// unless an administrator switched the developer mode on. An older Windows does not
+/// have that, and then only the open folders keep it from one.
 #[expect(unsafe_code, reason = "the standard library has no call for it")]
 pub(crate) fn follow_no_links_of_users() {
   let policy = PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY {

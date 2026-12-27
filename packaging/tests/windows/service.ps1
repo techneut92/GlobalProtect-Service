@@ -80,6 +80,28 @@ function Set-Program([string]$From) {
 
 function New-Folder([string]$Name) { (New-Item -ItemType Directory "$work\$Name").FullName }
 
+# Windows remembers whether an administrator made a junction, so this takes a user who is none.
+function New-LinkOfUser([string]$To) {
+  $user = "gpservice-$PID"
+  # Of more than 14 characters net asks whether that is right.
+  $password = "aA1!$([guid]::NewGuid().ToString('N').Substring(0, 10))"
+  $place = New-Folder 'user'
+  $link = "$place\link"
+  net user $user $password /add | Out-Null
+  if ($LASTEXITCODE) { throw "The user $user cannot be made" }
+  icacls $place /grant "${user}:(OI)(CI)F" | Out-Null
+  $start = @{
+    Credential = [pscredential]::new($user, (ConvertTo-SecureString $password -AsPlainText -Force))
+    WorkingDirectory = $env:SystemRoot
+    LoadUserProfile = $false
+    WindowStyle = 'Hidden'
+  }
+  Start-Process "$env:SystemRoot\System32\cmd.exe" "/c mklink /J `"$link`" `"$To`"" -Wait @start
+  net user $user /delete | Out-Null
+  if (-not (Test-Path "$link\*")) { throw 'The user cannot make a link' }
+  $link
+}
+
 $answer = (& $Program --version | Out-String).Trim()
 if ($answer -ne "gpservice $Version") { throw "--version says '$answer', and not 'gpservice $Version'" }
 $bytes = [IO.File]::ReadAllBytes($Program)
@@ -129,6 +151,14 @@ try {
   Copy-Item $first $installed
   Invoke-Service $installed install
   Assert-Service $first 'its installation'
+
+  # Such a link can lead to another program once this one runs.
+  $link = New-LinkOfUser $traps
+  $linked = "$link\$(Split-Path $new -Leaf)"
+  Invoke-Service $linked '--version'
+  Invoke-Service $linked update 1
+  Assert-Service $first 'an update through a link of a user'
+  [IO.Directory]::Delete($link)
 
   Invoke-Service $new update
   Assert-Service $new 'an update'

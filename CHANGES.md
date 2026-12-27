@@ -1712,11 +1712,12 @@ asks for openconnect gets it too, with a warning:
 ## 2026-12-27: GP Client updates gpservice on Windows (gp-client#67)
 
 - **`apps/gpservice`, on Windows:** `gpservice update` puts its own program in the
-  place of that of the installed service and goes back when the new one does not run
-  (`windows/update.rs`, new, and `windows/service.rs`). `install` and `uninstall`
-  remove what an update left that was cut off. `build.rs` tells the linker that the
-  DLLs of the import table come from the folder of Windows only, and puts a manifest
-  in the program, so that no file beside it changes that.
+  place of that of the installed service and goes back when the new one does not
+  run (`windows/update.rs`, new, and `windows/service.rs`). It follows no junction
+  that a user made, also not to its own file. `install` and `uninstall` remove
+  what an update left that was cut off. `build.rs` tells the linker that the DLLs
+  of the import table come from the folder of Windows only, and puts a manifest in
+  the program, so that no file beside it changes that.
 - **`.github/workflows/build.yaml`** builds `gpservice-<version>-x64.exe` and tries it
   on the runner as a service, with `packaging/tests/windows/service.ps1` (new).
   `scripts/gh-release.sh` makes no release without that file and its checksum.

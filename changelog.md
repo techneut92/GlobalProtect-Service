@@ -11,7 +11,9 @@
 - **`gpservice update` on Windows** puts the program that you start in the place of
   that of the service. It needs an administrator, and ends a VPN connection. When
   the new service does not start, the old one comes back. The exit code says which
-  of the two runs: 0 is the new one, 1 the old one, and 3 is none.
+  of the two runs: 0 is the new one, 1 the old one, and 3 is none. It does not
+  run through a junction that was made without the rights of an administrator, since
+  that can lead to another program a moment later.
 
 ### Security
 
