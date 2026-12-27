@@ -1,6 +1,7 @@
 //! Embeds the short commit of the build in `VERSION` (design 4.1): `git
 //! rev-parse` of this checkout, else the `GPSERVICE_GIT_COMMIT` variable that
-//! tarball builds set, else `unknown`.
+//! tarball builds set, else `unknown`. For Windows it also tells the linker which
+//! DLLs the program may load.
 
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +17,20 @@ fn main() {
     })
     .unwrap_or_else(|| "unknown".to_string());
   println!("cargo:rustc-env=GPSERVICE_COMMIT={commit}");
+  if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    load_only_dlls_of_windows();
+  }
+}
+
+/// `gpservice update` runs as an administrator from a folder where each program of
+/// the user can put a DLL, and Windows looks there before in its own folder.
+fn load_only_dlls_of_windows() {
+  // LOAD_LIBRARY_SEARCH_SYSTEM32, for the DLLs in the import table. A DLL that the
+  // program loads itself, by its path or through Windows, is not one of those.
+  println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+  // A file `.manifest` or `.local` beside a program without a manifest comes before
+  // any search.
+  println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
 }
 
 fn git(args: &[&str]) -> Option<String> {
