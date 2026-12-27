@@ -1709,6 +1709,15 @@ asks for openconnect gets it too, with a warning:
   new). `apps/gpclient/tests/container.rs` and its `uplinks.rs` (new) run in CI, each
   test in a network namespace of its own.
 
+## 2026-12-27: What carries the tunnel stays out of it (#128)
+
+- **`crates/gpst-core`:** a packet from the device that goes to the gateway itself, or
+  to the proxy that leads to it, is dropped (`core/tun.rs`, `core/data.rs`), with the
+  destination read by `reset.rs`. Without a network it came out of the device again and
+  was sent once more, without an end.
+- **`apps/gpclient/tests/container/uplinks.rs`:** a test for it in a network namespace,
+  which CI runs.
+
 ## 2026-12-27: GP Client updates gpservice on Windows (gp-client#67)
 
 - **`apps/gpservice`, on Windows:** `gpservice update` puts its own program in the

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.9.1] - 2026-12-27
 
 ### Added
 
@@ -25,8 +25,8 @@
 
 - **A tunnel that takes all traffic no longer sends its own packets into itself**
   while the computer has no network, such as after the only cable is pulled. Over
-  ESP the `native` engine carried its own packets again and again then, which kept a
-  processor busy until the network was back. (#128)
+  ESP the service carried its own packets again and again then, which kept a processor
+  busy until the network was back. (#128)
 
 ## [1.9.0] - 2026-12-26
 
