@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.9.2] - 2026-12-28
 
 ### Security
 
@@ -8,6 +8,10 @@
   D-Bus message.** Any local user could, and the service had to be restarted then.
   zbus 6.9.0 ignores such a message
   ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)). (#132)
+
+### Changed
+
+- tokio, thiserror and five other Rust packages are at their newest version.
 
 ## [1.9.1] - 2026-12-27
 

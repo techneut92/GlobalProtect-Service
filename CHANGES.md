@@ -1731,6 +1731,12 @@ asks for openconnect gets it too, with a warning:
   on the runner as a service, with `packaging/tests/windows/service.ps1` (new).
   `scripts/gh-release.sh` makes no release without that file and its checksum.
 
+## 2026-12-28: The newest packages (#132)
+
+- **`apps/gpservice/Cargo.toml`, `Cargo.lock`:** zbus 6.9.0, which ignores a D-Bus
+  message with a header field that it does not know (RUSTSEC-2026-0724), and the
+  newest version of seven other crates.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from
