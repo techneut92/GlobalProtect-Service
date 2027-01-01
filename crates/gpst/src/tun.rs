@@ -210,6 +210,8 @@ fn name_device(fd: &OwnedFd, interface: Option<&str>) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+  use std::time::{Duration, Instant};
+
   use super::*;
 
   fn block_on(test: impl Future<Output = ()>) {
@@ -334,7 +336,13 @@ mod tests {
     block_on(async {
       let (mut tun, device) = pair();
       drop(device);
-      assert!(tun.write(Packet::new(b"x")).is_err());
+      // A program that another test starts at this moment can hold it until its
+      // exec. What is written meanwhile can go to the queue, and only a flush asks
+      // the kernel again then.
+      let limit = Instant::now() + Duration::from_secs(20);
+      while tun.write(Packet::new(b"x")).and_then(|()| tun.flush()).is_ok() {
+        assert!(Instant::now() < limit, "somebody holds it");
+      }
       let (mut tun, device) = pair();
       tun.write(Packet::new(b"x")).unwrap();
       drop(device);
