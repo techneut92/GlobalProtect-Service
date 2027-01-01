@@ -10,13 +10,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 use cryptoki::{
-  context::{CInitializeArgs, CInitializeFlags, Pkcs11},
   error::{Error as Pkcs11Error, RvError},
-  slot::{Slot, TokenInfo},
+  slot::TokenInfo,
   types::AuthPin,
 };
 use log::{debug, info, warn};
@@ -35,12 +34,15 @@ use rustls::{
 };
 
 pub(super) mod identity;
+mod module;
 pub(super) mod signer;
 mod token;
 
 use identity::Wanted;
 pub(crate) use identity::issued;
-use token::{Login, Reader, Which};
+use module::{Module, reset_after};
+pub use token::GivenUp;
+use token::{Login, Reader, SHOWS_WITHIN, Which};
 
 #[cfg(test)]
 mod card_tests;
@@ -53,34 +55,9 @@ mod softhsm;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::TestCard;
 
-/// Library directories searched for a PKCS#11 module, across common distros
-/// (Fedora/openSUSE multilib, Debian/Ubuntu/Arch multiarch, Alpine, /usr/local).
-#[cfg(not(windows))]
-const MODULE_DIRS: &[&str] = &[
-  "/usr/lib64/pkcs11",
-  "/usr/lib/pkcs11",
-  "/usr/lib/x86_64-linux-gnu/pkcs11",
-  "/usr/lib/aarch64-linux-gnu/pkcs11",
-  "/usr/lib64",
-  "/usr/lib",
-  "/usr/lib/x86_64-linux-gnu",
-  "/usr/lib/aarch64-linux-gnu",
-  "/usr/local/lib",
-];
-
-/// Module filenames in preference order. Concrete token modules come first —
-/// each exposes exactly one real, loginable token. p11-kit-proxy is the last
-/// resort: it aggregates *every* registered token including the system trust
-/// store, whose tokens can't satisfy a client-cert login and would derail slot
-/// selection when the URI names no token. Overridable via `GP_PKCS11_MODULE`.
-#[cfg(not(windows))]
-const MODULE_NAMES: &[&str] = &[
-  "opensc-pkcs11.so", // PIV smart cards incl. YubiKey
-  "libykcs11.so.2",   // YubiKey native PIV
-  "libykcs11.so",
-  "libsofthsm2.so",   // SoftHSM test tokens
-  "p11-kit-proxy.so", // aggregate, last resort
-];
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn is_pkcs11_uri(s: &str) -> bool {
   s.trim_start().starts_with("pkcs11:")
@@ -92,6 +69,9 @@ pub enum TokenErrorKind {
   PinIncorrect,
   PinLocked,
   PinRejected,
+  /// A look for the token did not find it.
+  TokenNotFound,
+  /// It was there, and went while something was asked of it.
   TokenRemoved,
   TokenError,
 }
@@ -120,9 +100,10 @@ impl TokenErrorKind {
 pub struct TokenError {
   pub kind: TokenErrorKind,
   detail: String,
-  /// The module's state is checked again (see [`reset_after`]).
+  /// The token can be gone, and the login with it (see [`reset_after`]).
   reset: bool,
-  /// The session is gone, as after its card was pulled; a new one can work.
+  /// The session is gone, as after its card was pulled, or its key, or its login, as after another
+  /// program reset the card; a new one can work.
   session_ended: bool,
   unsupported_key: Option<String>,
 }
@@ -167,7 +148,7 @@ impl fmt::Display for TokenError {
       TokenErrorKind::PinIncorrect => "Incorrect PIN",
       TokenErrorKind::PinLocked => "The smart card PIN is locked; unblock it with the PUK",
       TokenErrorKind::PinRejected => "The smart card rejected the PIN",
-      TokenErrorKind::TokenRemoved => "The smart card was removed",
+      TokenErrorKind::TokenNotFound | TokenErrorKind::TokenRemoved => "The smart card was removed",
       TokenErrorKind::TokenError => "The smart card could not be read",
     };
     write!(f, "{message}: {}", self.detail)
@@ -183,7 +164,7 @@ impl From<Pkcs11Error> for TokenError {
     };
     warn!("PKCS#11 C_{function:?} failed: {rv:?}");
     let error = Self::new(TokenErrorKind::of(rv), format!("C_{function:?} returned {rv:?}"));
-    let session_ended = matches!(
+    let is_gone = matches!(
       rv,
       RvError::DeviceRemoved
         | RvError::TokenNotPresent
@@ -191,9 +172,11 @@ impl From<Pkcs11Error> for TokenError {
         | RvError::SessionClosed
         | RvError::CryptokiNotInitialized
     );
+    // A session of opensc can outlive its card, and has no keys then.
+    let is_empty = matches!(rv, RvError::KeyHandleInvalid | RvError::ObjectHandleInvalid);
     Self {
-      reset: session_ended || rv == RvError::DeviceError,
-      session_ended,
+      reset: is_gone || rv == RvError::DeviceError,
+      session_ended: is_gone || is_empty || rv == RvError::UserNotLoggedIn,
       ..error
     }
   }
@@ -325,105 +308,37 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
   Ok(out)
 }
 
-/// Locate a `name` (or any of `names`) under the known module directories.
-#[cfg(not(windows))]
-fn find_module_file(names: &[&str]) -> Option<String> {
-  for name in names {
-    for dir in MODULE_DIRS {
-      let p = std::path::Path::new(dir).join(name);
-      if p.exists() {
-        return Some(p.to_string_lossy().into_owned());
-      }
-    }
-  }
-  None
-}
-
-/// Resolve the PKCS#11 module: explicit `GP_PKCS11_MODULE` wins (an absolute
-/// path is used as-is, a bare filename is resolved against the search dirs),
-/// otherwise auto-detect a known module.
-#[cfg(not(windows))]
-fn module_path() -> Result<String> {
-  if let Ok(m) = std::env::var("GP_PKCS11_MODULE") {
-    if m.is_empty() {
-      // fall through to auto-detection
-    } else if m.contains('/') {
-      return Ok(m);
-    } else if let Some(p) = find_module_file(&[m.as_str()]) {
-      return Ok(p);
-    } else {
-      // Not found under the search dirs; hand the bare name to the loader so a
-      // library on the linker search path still works.
-      return Ok(m);
-    }
-  }
-  find_module_file(MODULE_NAMES).ok_or_else(|| {
-    anyhow!(
-      "no PKCS#11 module found; install opensc (provides opensc-pkcs11.so) or set \
-       GP_PKCS11_MODULE to your module path (e.g. libsofthsm2.so)"
-    )
-  })
-}
-
-/// The module that `GP_PKCS11_MODULE` names by its full path. A module is code
-/// that we run, and Windows looks for any other name in folders that every user
-/// can write: `/usr/lib` is one on the current drive.
-#[cfg(windows)]
-fn module_path() -> Result<String> {
-  full_path(std::env::var("GP_PKCS11_MODULE").unwrap_or_default())
-}
-
-#[cfg(windows)]
-fn full_path(module: String) -> Result<String> {
-  if std::path::Path::new(&module).is_absolute() {
-    Ok(module)
-  } else {
-    Err(anyhow!(
-      "no PKCS#11 module: GP_PKCS11_MODULE has to name one by its full path, with the drive"
-    ))
-  }
-}
-
 /// Is the token addressed by `cert_uri` currently present in a reader?
 ///
 /// Used to classify an abnormal disconnect: if a smart-card connection dropped
-/// and the token is no longer there, the card was pulled (GPS-2). Best-effort —
-/// any failure to load the module or read slots is reported as "not present",
-/// since a token we can't see can't sustain the tunnel anyway. Never logs the
-/// URI (it may carry a `pin-value=`).
-pub fn token_present(cert_uri: &str) -> bool {
-  if !is_pkcs11_uri(cert_uri) {
+/// and the token is no longer there, the card was pulled (GPS-2). That takes a
+/// look that waited for it (see [`Which::find`]), unless `given_up` ends it. A
+/// module that cannot be loaded or read counts as "not present", since a token
+/// we can't see can't sustain the tunnel anyway. Never logs the URI (it may
+/// carry a `pin-value=`).
+pub fn token_present(cert_uri: &str, given_up: &GivenUp) -> bool {
+  let Some(uri) = is_pkcs11_uri(cert_uri)
+    .then(|| parse_pkcs11_uri(cert_uri).ok())
+    .flatten()
+  else {
     return false;
-  }
-  let Ok(parsed) = parse_pkcs11_uri(cert_uri) else {
-    return false;
-  };
-  let which = Which::Named {
-    by: &[&parsed.token],
-    certificate: &[],
   };
   #[cfg(any(test, feature = "test-support"))]
   if let Some(reader) = fake::reader_of(cert_uri) {
-    return reader.has_card();
+    return is_there(&uri.token, &reader, given_up);
   }
-  Module
-    .tokens()
-    .and_then(|tokens| {
-      let present = tokens.iter().any(|(_, token)| which.is(token));
-      present.then_some(()).ok_or_else(|| which.missing())
-    })
-    .inspect_err(reset_after)
-    .is_ok()
+  is_there(&uri.token, &Module, given_up)
 }
 
-/// The tokens in the readers, each with its slot.
-fn tokens(pkcs11: &Pkcs11) -> cryptoki::error::Result<Vec<(Slot, TokenId)>> {
-  let slots = pkcs11.get_slots_with_token()?.into_iter();
-  Ok(
-    slots
-      .filter_map(|slot| Some((slot, TokenId::of(&pkcs11.get_token_info(slot).ok()?))))
-      .collect(),
-  )
+fn is_there<R: Reader>(token: &TokenNames, reader: &R, given_up: &GivenUp) -> bool {
+  let which = Which::Named {
+    by: &[token],
+    certificate: &[],
+  };
+  which
+    .find(reader, SHOWS_WITHIN, given_up)
+    .inspect_err(reset_after)
+    .is_ok()
 }
 
 #[derive(Debug)]
@@ -492,95 +407,6 @@ impl ServerCertVerifier for NoVerifier {
 
   fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
     self.0.signature_verification_algorithms.supported_schemes()
-  }
-}
-
-/// The module, loaded on first use and then kept for the whole process. The
-/// sign-in and the tunnel share it, and `C_Finalize` is process-wide: it would
-/// end the tunnel's sessions and its login too, so the context is never
-/// finalized or dropped. Every use reads the slot list afresh
-/// and opens a session of its own, which finds a card that was put back.
-static MODULE: Mutex<Option<&'static Pkcs11>> = Mutex::new(None);
-
-/// The tokens of the module.
-struct Module;
-
-/// The module, loaded on first use. A failure to load it is not kept, so a
-/// module installed later is found.
-fn module() -> Result<&'static Pkcs11, TokenError> {
-  let mut module = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
-  if let Some(pkcs11) = *module {
-    return Ok(pkcs11);
-  }
-  let pkcs11: &'static Pkcs11 = Box::leak(Box::new(load_module()?));
-  *module = Some(pkcs11);
-  Ok(pkcs11)
-}
-
-/// After a device error, a token that is gone or a failed login, bring this
-/// process's view of the module up to date without finalizing it: forget the
-/// logins on tokens that are no longer present, as pulling a card ends its
-/// login, and when another user in this process finalized the module,
-/// initialize it again on its next use through a new context.
-fn reset_after(error: &TokenError) {
-  if !error.reset {
-    return;
-  }
-  let mut module = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
-  let Some(pkcs11) = *module else {
-    return;
-  };
-  let present = tokens(pkcs11).map(|tokens| tokens.into_iter().map(|(_, token)| token).collect::<HashSet<_>>());
-  let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
-  logins.forget_absent(present.as_ref().ok());
-  if let Err(Pkcs11Error::Pkcs11(RvError::CryptokiNotInitialized, _)) = present {
-    info!("The PKCS#11 module was finalized; it is initialized again on its next use");
-    *module = None;
-  }
-}
-
-/// Load the module, and initialize it again once if it comes up seeing no
-/// token.
-///
-/// opensc and most other modules scan the readers at `C_Initialize` and keep
-/// that list. If a reader is busy at that moment (GNOME's gsd-smartcard,
-/// another pcscd client, or a card still settling), the module comes up with
-/// no slot, and every prelogin fails with "no PKCS#11 token matching" while
-/// the card is there (GPS-15). Scanning the readers again takes `C_Finalize`
-/// and `C_Initialize`. That is done only when this call initialized the
-/// module and before the context is used: then no other library in this
-/// process had it initialized.
-fn load_module() -> Result<Pkcs11, TokenError> {
-  let (pkcs11, we_initialized) = build_pkcs11_context()?;
-  if !we_initialized || pkcs11.get_slots_with_token().is_ok_and(|slots| !slots.is_empty()) {
-    return Ok(pkcs11);
-  }
-  warn!("The PKCS#11 module saw no token when it was initialized; initializing it again to scan the readers");
-  if let Err(e) = pkcs11.finalize() {
-    warn!("Failed to finalize the PKCS#11 module: {e}");
-  }
-  Ok(build_pkcs11_context()?.0)
-}
-
-/// Load and initialize the module. Returns whether this call performed the
-/// `C_Initialize` (`true`), or found the module initialized already, by
-/// another library or an earlier context (`false`).
-fn build_pkcs11_context() -> Result<(Pkcs11, bool), TokenError> {
-  let module = module_path().map_err(|e| TokenError::new(TokenErrorKind::TokenError, e.to_string()))?;
-  info!("Loading PKCS#11 module: {module}");
-  let pkcs11 = Pkcs11::new(&module).map_err(|e| {
-    TokenError::new(
-      TokenErrorKind::TokenError,
-      format!("failed to load PKCS#11 module: {e}"),
-    )
-  })?;
-  match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
-    Ok(()) => Ok((pkcs11, true)),
-    Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {
-      info!("PKCS#11 module already initialized in this process; reusing it");
-      Ok((pkcs11, false))
-    }
-    Err(e) => Err(e.into()),
   }
 }
 
@@ -655,7 +481,7 @@ fn login(
   pin: &str,
   c_login: impl FnOnce() -> cryptoki::error::Result<()>,
 ) -> Result<(), TokenError> {
-  let mut logins = logins.lock().unwrap_or_else(PoisonError::into_inner);
+  let mut logins = lock(logins);
   let digest = logins.digest(user, pin);
   match c_login() {
     Ok(()) => {
@@ -690,8 +516,9 @@ pub fn create_pkcs11_client_config(
   pin: Option<&str>,
   user: u32,
   ignore_tls_errors: bool,
+  given_up: &GivenUp,
 ) -> Result<ClientConfig> {
-  let certified = open_identity(cert_uri, key_uri, pin, user)?;
+  let certified = open_identity(cert_uri, key_uri, pin, user, given_up)?;
   build_client_config(certified, ignore_tls_errors)
 }
 
@@ -703,23 +530,31 @@ pub fn create_pkcs11_client_config(
 /// `user` (see [`login`]). The certificate is sent whatever CAs the server
 /// names. A signature blocks its thread, for as long as the token or a touch
 /// on it takes; only one is made at a time. When it fails, its `rustls::Error`
-/// carries a [`TokenError`].
+/// carries a [`TokenError`]. A token that is not there gets [`SHOWS_WITHIN`] to
+/// show itself, here and at a signature, but no longer than until `given_up`.
 pub fn client_cert_resolver(
   cert_uri: &str,
   key_uri: Option<&str>,
   pin: Option<&str>,
   user: u32,
+  given_up: &GivenUp,
 ) -> Result<Arc<dyn ResolvesClientCert>> {
-  let certified = open_identity(cert_uri, key_uri, pin, user)?;
+  let certified = open_identity(cert_uri, key_uri, pin, user, given_up)?;
   Ok(Arc::new(StaticClientCertResolver { certified }))
 }
 
-fn open_identity(cert_uri: &str, key_uri: Option<&str>, pin: Option<&str>, user: u32) -> Result<Arc<CertifiedKey>> {
+fn open_identity(
+  cert_uri: &str,
+  key_uri: Option<&str>,
+  pin: Option<&str>,
+  user: u32,
+  given_up: &GivenUp,
+) -> Result<Arc<CertifiedKey>> {
   #[cfg(any(test, feature = "test-support"))]
   if let Some(reader) = fake::reader_of(cert_uri) {
-    return certified_key(reader, Vec::new, cert_uri, key_uri, pin, user);
+    return certified_key(reader, Vec::new, cert_uri, key_uri, pin, user, given_up);
   }
-  certified_key(Module, system_authorities, cert_uri, key_uri, pin, user)
+  certified_key(Module, system_authorities, cert_uri, key_uri, pin, user, given_up)
 }
 
 fn certified_key<R: Reader>(
@@ -729,6 +564,7 @@ fn certified_key<R: Reader>(
   key_uri: Option<&str>,
   pin: Option<&str>,
   user: u32,
+  given_up: &GivenUp,
 ) -> Result<Arc<CertifiedKey>> {
   let cert = parse_pkcs11_uri(cert_uri)?;
   let key = key_uri.map(parse_pkcs11_uri).transpose()?;
@@ -741,6 +577,7 @@ fn certified_key<R: Reader>(
     cert,
     key,
     login: Login { user, pin },
+    given_up: given_up.clone(),
   };
   identity::certified_key(reader, wanted, authorities).inspect_err(|error| {
     if let Some(error) = error.downcast_ref() {
@@ -827,24 +664,6 @@ mod tests {
 
   use super::*;
 
-  #[cfg(windows)]
-  #[test]
-  fn a_module_is_only_taken_by_its_full_path() {
-    let given = |module: &str| full_path(module.into()).ok();
-    for module in [r"C:\Program Files\Card\module.dll", "C:/Program Files/Card/module.dll"] {
-      assert_eq!(given(module).as_deref(), Some(module));
-    }
-    for module in [
-      "",
-      "module.dll",
-      r"\usr\lib\module.dll",
-      "/usr/lib/module.dll",
-      r"C:module.dll",
-      r"bin\module.dll",
-    ] {
-      assert_eq!(given(module), None, "{module}");
-    }
-  }
   #[test]
   fn a_sign_in_without_a_certificate_offers_none() {
     let config = build_client_config_without_certificate(true).unwrap();

@@ -1,12 +1,13 @@
 //! The signer, the search for its key and the login, on a token in memory.
 
-use std::thread;
+use std::{thread, time::Duration};
 
 use cryptoki::{
   error::{Error as Pkcs11Error, RvError},
   mechanism::{Mechanism, MechanismType},
   object::{Attribute, AttributeType, ObjectClass},
   session::UserType,
+  slot::Slot,
 };
 use openssl::{
   hash::MessageDigest,
@@ -19,7 +20,7 @@ use rustls::{ClientConfig, sign::SigningKey};
 
 use super::{
   fake::{self, DIGESTS, FakeReader, FakeSession, HASHING, Object, PIN, ec, rsa},
-  token::{OpenToken, Reader, TokenSession},
+  token::{OpenToken, Reader, SHOWS_WITHIN, TokenSession},
   *,
 };
 use crate::{
@@ -68,7 +69,15 @@ impl Client {
   }
 
   fn open_with(&self, uri: &str, key_uri: Option<&str>, pin: Option<&str>) -> Result<Arc<CertifiedKey>> {
-    certified_key(self.reader.clone(), Vec::new, uri, key_uri, pin, 1000)
+    certified_key(
+      self.reader.clone(),
+      Vec::new,
+      uri,
+      key_uri,
+      pin,
+      1000,
+      &GivenUp::default(),
+    )
   }
 
   fn config(&self) -> ClientConfig {
@@ -416,7 +425,16 @@ fn the_issuing_cas_are_sent_without_the_root() {
   };
   let reader = FakeReader::new(own());
   let sign_in = |system: Vec<X509>| {
-    let certified = certified_key(reader.clone(), || system, URI, None, Some(PIN), 1000).unwrap();
+    let certified = certified_key(
+      reader.clone(),
+      || system,
+      URI,
+      None,
+      Some(PIN),
+      1000,
+      &GivenUp::default(),
+    )
+    .unwrap();
     sign_in_with(build_client_config(certified, true).unwrap(), &root, |_| ()).map(|seen| seen.certificates)
   };
   let whole = [&leaf, &lower, &upper].map(|issued| issued.cert.to_der().unwrap());
@@ -452,7 +470,7 @@ fn cas_that_issued_each_other_are_sent_once() {
     Object::certificate(&a.cert, &[7], "a"),
     Object::certificate(&b.cert, &[8], "b"),
   ]);
-  let certified = certified_key(reader, Vec::new, URI, None, Some(PIN), 1000).unwrap();
+  let certified = certified_key(reader, Vec::new, URI, None, Some(PIN), 1000, &GivenUp::default()).unwrap();
   let expected = [&leaf, &a, &b].map(|issued| CertificateDer::from(issued.cert.to_der().unwrap()));
   assert_eq!(certified.cert, expected);
 
@@ -461,7 +479,7 @@ fn cas_that_issued_each_other_are_sent_once() {
     Object::certificate(&alone.cert, LEAF, "client"),
     Object::key(&alone.key, LEAF, "client"),
   ]);
-  let certified = certified_key(reader, Vec::new, URI, None, Some(PIN), 1000).unwrap();
+  let certified = certified_key(reader, Vec::new, URI, None, Some(PIN), 1000, &GivenUp::default()).unwrap();
   assert_eq!(certified.cert.len(), 1, "a self-signed certificate is not sent twice");
 }
 
@@ -495,6 +513,17 @@ fn a_key_that_always_authenticates_gets_the_pin_for_each_signature() {
   for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
     sign_in_with(client.config(), &client.ca, only(version)).unwrap();
   }
+}
+
+/// Another program that resets a card ends its login, and the card stays where it is.
+#[test]
+fn a_card_that_lost_its_login_gets_the_pin_once_more() {
+  let client = client(p256());
+  let certified = client.open(URI).unwrap();
+  sign(&*certified.key, &client).unwrap();
+  client.reader.card().logged_in = false;
+  sign(&*certified.key, &client).unwrap();
+  assert_eq!(client.reader.card().pins_tried, pins(&[false, false]));
 }
 
 #[test]
@@ -553,7 +582,15 @@ fn two_cards() -> (Client, Client, FakeReader) {
 }
 
 fn open_in(readers: &FakeReader, uri: &str, key_uri: Option<&str>) -> Result<Arc<CertifiedKey>> {
-  certified_key(readers.clone(), Vec::new, uri, key_uri, Some(PIN), 1000)
+  certified_key(
+    readers.clone(),
+    Vec::new,
+    uri,
+    key_uri,
+    Some(PIN),
+    1000,
+    &GivenUp::default(),
+  )
 }
 
 /// The PINs that the cards got since the last look.
@@ -591,7 +628,7 @@ fn the_pin_goes_only_to_the_card_that_the_uri_names() {
     "token=PIV%202",
   ] {
     let absent = open_in(&readers, &format!("pkcs11:{names};object=client"), None).unwrap_err();
-    assert_eq!(token_error(&absent).kind, TokenErrorKind::TokenRemoved, "{names}");
+    assert_eq!(token_error(&absent).kind, TokenErrorKind::TokenNotFound, "{names}");
     assert_eq!(pins_tried([&first, &second]), [0, 0], "{names}");
   }
   let absent = open_in(&readers, "pkcs11:serial=0C;token=PIV", Some("pkcs11:token=PIV;id=%01")).unwrap_err();
@@ -599,6 +636,187 @@ fn the_pin_goes_only_to_the_card_that_the_uri_names() {
     absent.to_string().ends_with(r#"matching serial="0C", token="PIV""#),
     "{absent}"
   );
+  // Never the card service: that would end what the others do with these two.
+  assert_eq!(readers.view().renewals, 0);
+}
+
+/// A module sees nothing of a card service that started again, not even when the card goes out and in.
+#[test]
+fn a_card_is_found_again_after_its_service_went_away() {
+  let client = client(p256());
+  sign(&*client.open(URI).unwrap().key, &client).unwrap();
+  for (renewals, touched) in [(1, false), (2, false), (3, true)] {
+    client
+      .reader
+      .service_ends(Duration::from_millis(500), RvError::GeneralError);
+    if touched {
+      client.reader.pull();
+      client.reader.put_back();
+    }
+    client.reader.view().waited = Duration::ZERO;
+    sign(&*client.open(URI).unwrap().key, &client).unwrap();
+    assert_eq!(client.reader.view().waited, Duration::from_millis(600));
+    assert_eq!(client.reader.view().renewals, renewals);
+  }
+  assert_eq!(client.reader.card().pins_tried, pins(&[false; 4]));
+}
+
+#[test]
+fn a_card_whose_reader_settles_is_waited_for_and_no_longer_than_that() {
+  let client = client(p256());
+  for (settles, found, waited) in [
+    (Duration::ZERO, true, Duration::ZERO),
+    (Duration::from_millis(100), true, Duration::from_millis(200)),
+    (SHOWS_WITHIN, true, SHOWS_WITHIN),
+    (SHOWS_WITHIN + Duration::from_millis(1), false, SHOWS_WITHIN),
+    (Duration::MAX / 2, false, SHOWS_WITHIN),
+  ] {
+    client.reader.view().waited = Duration::ZERO;
+    client.reader.shows_after(settles);
+    let opened = client.open(URI);
+    assert_eq!(opened.is_ok(), found, "{settles:?}");
+    if let Err(error) = opened {
+      assert_eq!(token_error(&error).kind, TokenErrorKind::TokenNotFound);
+    }
+    assert_eq!(client.reader.view().waited, waited, "{settles:?}");
+    assert!(client.reader.view().renewals <= 4, "one in a look at most");
+  }
+}
+
+/// As with a card service that hangs until it is ended, or that is slow to start.
+#[test]
+fn a_call_that_takes_long_does_not_cost_the_card_its_time_to_show_itself() {
+  let long = SHOWS_WITHIN * 3;
+  for (lists_take, starts_in) in [
+    (vec![SHOWS_WITHIN], Duration::from_millis(500)),
+    (vec![long], Duration::from_millis(500)),
+    (vec![Duration::ZERO, long], long + Duration::from_millis(500)),
+    (vec![long, long], long + SHOWS_WITHIN),
+  ] {
+    let what = format!("{lists_take:?}, {starts_in:?}");
+    let client = client(p256());
+    let certified = client.open(URI).unwrap();
+    for open_anew in [true, false] {
+      client.reader.service_ends(starts_in, RvError::GeneralError);
+      client.reader.view().lists_take = lists_take.clone().into();
+      let key = if open_anew {
+        client.open(URI).unwrap()
+      } else {
+        // The look at whether the card is in sight comes before the one that waits for it.
+        client.reader.view().lists_take.push_front(Duration::ZERO);
+        Arc::clone(&certified)
+      };
+      sign(&*key.key, &client).unwrap_or_else(|error| panic!("{what}: {error}"));
+    }
+    assert_eq!(client.reader.view().renewals, 2, "{what}");
+  }
+
+  // Without a card it ends all the same.
+  let client = client(p256());
+  client.reader.pull();
+  client.reader.view().lists_take = [long, long].into();
+  client.open(URI).unwrap_err();
+  let view = client.reader.view();
+  assert_eq!((view.waited, view.renewals), (2 * long + SHOWS_WITHIN, 1));
+}
+
+#[test]
+fn an_open_key_signs_again_after_its_card_service_went_away() {
+  for gives in [
+    RvError::GeneralError,
+    RvError::DeviceError,
+    RvError::DeviceRemoved,
+    RvError::TokenNotPresent,
+    RvError::SessionHandleInvalid,
+    RvError::KeyHandleInvalid,
+    RvError::UserNotLoggedIn,
+  ] {
+    let client = client(p256());
+    // Two users of the service, or a sign-in and its tunnel.
+    let keys = [client.open(URI).unwrap(), client.open(URI).unwrap()];
+    client.reader.service_ends(Duration::from_millis(500), gives);
+    for key in &keys {
+      sign(&*key.key, &client).unwrap();
+    }
+    assert_eq!(client.reader.view().renewals, 1, "{gives:?}");
+    assert_eq!(client.reader.card().pins_tried, pins(&[false; 2]), "{gives:?}");
+  }
+}
+
+#[test]
+fn a_failure_of_a_card_in_sight_opens_nothing_anew() {
+  let client = client(p256());
+  let certified = client.open(URI).unwrap();
+  client.reader.card().sign_gives = Some(RvError::GeneralError);
+  let failed = sign(&*certified.key, &client).unwrap_err();
+  assert_eq!(failed.kind, TokenErrorKind::TokenError);
+  client.reader.card().sign_gives = None;
+  sign(&*certified.key, &client).unwrap();
+  assert_eq!(client.reader.card().pins_tried, pins(&[false]));
+  assert_eq!(client.reader.view().waited, Duration::ZERO);
+}
+
+/// As the logout does behind a reconnect that missed the card.
+#[test]
+fn a_signature_right_after_one_that_missed_the_card_does_not_wait_for_it_again() {
+  let client = client(p256());
+  let certified = client.open(URI).unwrap();
+  let signs = || {
+    let before = client.reader.view().waited;
+    let signed = sign(&*certified.key, &client).is_ok();
+    (signed, client.reader.view().waited - before)
+  };
+  client.reader.pull();
+  assert_eq!(signs(), (false, SHOWS_WITHIN));
+  assert_eq!(signs(), (false, Duration::ZERO));
+  client.reader.put_back();
+  assert_eq!(signs(), (true, Duration::ZERO));
+
+  // Hours later the card service can have gone away again.
+  client.reader.pull();
+  client.reader.view().waited += SHOWS_WITHIN;
+  assert_eq!(signs(), (false, SHOWS_WITHIN));
+  client.reader.view().waited += SHOWS_WITHIN;
+  client.reader.put_back();
+  client
+    .reader
+    .service_ends(Duration::from_millis(500), RvError::GeneralError);
+  assert_eq!(signs(), (true, Duration::from_millis(600)));
+}
+
+#[test]
+fn a_look_that_nobody_waits_for_ends() {
+  let client = client(p256());
+  let view = Arc::clone(&client.reader.view);
+  let until = |time| {
+    let view = Arc::clone(&view);
+    GivenUp::when(move || view.lock().unwrap().waited >= time)
+  };
+  let open = |given_up: GivenUp| certified_key(client.reader.clone(), Vec::new, URI, None, Some(PIN), 1000, &given_up);
+  let cancelled_at = Duration::from_millis(600);
+  // A card that is there is found all the same.
+  open(until(Duration::ZERO)).unwrap();
+  let certified = open(until(cancelled_at)).unwrap();
+  client.reader.pull();
+  let missed = sign(&*certified.key, &client).unwrap_err();
+  assert_eq!(missed.kind, TokenErrorKind::TokenNotFound);
+  assert_eq!(client.reader.view().waited, cancelled_at);
+  let missed = open(until(cancelled_at)).unwrap_err();
+  assert_eq!(token_error(&missed).kind, TokenErrorKind::TokenNotFound);
+  assert_eq!(client.reader.view().waited, cancelled_at);
+}
+
+#[test]
+fn a_pin_that_is_refused_after_the_card_service_went_away_is_not_given_again() {
+  let client = client(p256());
+  let certified = client.open(URI).unwrap();
+  client.reader.card().pin = Some("changed".to_string());
+  for _ in 0..3 {
+    client.reader.service_ends(Duration::ZERO, RvError::GeneralError);
+    let refused = sign(&*certified.key, &client).unwrap_err();
+    assert_eq!(refused.kind, TokenErrorKind::PinIncorrect);
+  }
+  assert_eq!(client.reader.card().pins_tried, pins(&[false; 2]));
 }
 
 #[test]
@@ -653,7 +871,7 @@ fn a_key_on_another_card_than_its_certificate_is_refused_before_any_login() {
   let (first, second, readers) = two_cards();
   let (on_first, on_second) = ("pkcs11:serial=0A;object=client", "pkcs11:serial=0B;object=client");
   let refused = open_in(&readers, on_first, Some(on_second)).unwrap_err();
-  assert_eq!(token_error(&refused).kind, TokenErrorKind::TokenRemoved);
+  assert_eq!(token_error(&refused).kind, TokenErrorKind::TokenNotFound);
   assert_eq!(pins_tried([&first, &second]), [0, 0]);
   open_in(&readers, on_second, Some(on_second)).unwrap();
   assert_eq!(pins_tried([&first, &second]), [0, 1]);
@@ -665,7 +883,7 @@ fn a_card_that_is_pulled_is_not_missed_by_another_with_its_label() {
   let certified = open_in(&readers, "pkcs11:serial=0A;object=client", None).unwrap();
   first.reader.pull();
   let pulled = sign(&*certified.key, &first).unwrap_err();
-  assert_eq!(pulled.kind, TokenErrorKind::TokenRemoved);
+  assert_eq!(pulled.kind, TokenErrorKind::TokenNotFound);
   first.reader.put_back();
   sign(&*certified.key, &first).unwrap();
   assert_eq!(pins_tried([&first, &second]), [2, 0]);
@@ -683,6 +901,10 @@ impl Reader for Swapped {
     tokens
   }
 
+  fn renew(&self) -> Result<bool, TokenError> {
+    self.0.renew()
+  }
+
   fn open(&self, slot: Slot) -> Result<OpenToken<FakeSession>, TokenError> {
     self.0.open(slot)
   }
@@ -692,7 +914,7 @@ impl Reader for Swapped {
 fn a_card_that_is_swapped_after_it_was_chosen_does_not_get_the_pin() {
   let client = client(p256());
   let swapped = Swapped(client.reader.clone());
-  let refused = certified_key(swapped, Vec::new, URI, None, Some(PIN), 1000).unwrap_err();
+  let refused = certified_key(swapped, Vec::new, URI, None, Some(PIN), 1000, &GivenUp::default()).unwrap_err();
   assert_eq!(token_error(&refused).kind, TokenErrorKind::TokenRemoved);
   assert!(client.reader.card().pins_tried.is_empty());
 }
@@ -784,7 +1006,7 @@ fn a_card_that_is_put_back_signs_again_and_a_pulled_one_is_missed() {
   client.reader.pull();
   for _ in 0..2 {
     let pulled = sign(&*certified.key, &client).unwrap_err();
-    assert_eq!(pulled.kind, TokenErrorKind::TokenRemoved);
+    assert_eq!(pulled.kind, TokenErrorKind::TokenNotFound);
   }
   client.reader.put_back();
   sign(&*certified.key, &client).unwrap();
@@ -820,7 +1042,7 @@ fn another_card_in_the_reader_never_gets_the_pin() {
   };
   client.reader.put_back();
   let missed = sign(&*certified.key, &client).unwrap_err();
-  assert_eq!(missed.kind, TokenErrorKind::TokenRemoved);
+  assert_eq!(missed.kind, TokenErrorKind::TokenNotFound);
   assert_eq!(client.reader.card().pins_tried, pins(&[false]));
 
   client.reader.card().id = own;
@@ -964,11 +1186,19 @@ fn the_card_of_these_tests_is_not_more_lenient_than_a_module() {
 fn the_card_of_a_test_goes_before_the_module_also_once_it_is_dropped() {
   let (card, other) = (TestCard::insert(), TestCard::insert());
   let uri = card.uri();
-  let open = |pin| client_cert_resolver(&uri, None, Some(pin), 1000);
+  let open = |pin| client_cert_resolver(&uri, None, Some(pin), 1000, &GivenUp::default());
   open(TestCard::PIN).unwrap();
-  create_pkcs11_client_config(&format!("{uri}?pin-value={PIN}"), None, None, 1000, true).unwrap();
+  create_pkcs11_client_config(
+    &format!("{uri}?pin-value={PIN}"),
+    None,
+    None,
+    1000,
+    true,
+    &GivenUp::default(),
+  )
+  .unwrap();
   assert_eq!((card.logins(), card.pins_given()), (2, 1), "one login is shared");
-  assert!(token_present(&uri));
+  assert!(token_present(&uri, &GivenUp::default()));
 
   card.change_pin();
   let refused = open(TestCard::PIN).unwrap_err();
@@ -982,6 +1212,6 @@ fn the_card_of_a_test_goes_before_the_module_also_once_it_is_dropped() {
   );
   drop(card);
   assert!(fake::reader_of(&uri).is_some());
-  assert!(!token_present(&uri));
+  assert!(!token_present(&uri, &GivenUp::default()));
   assert!(open(TestCard::PIN).is_err());
 }

@@ -44,6 +44,11 @@ impl ConnectEnd {
     self == Self::Exited(-libc::EPERM)
   }
 
+  /// The tunnel looked for its smart card and did not find it.
+  pub fn token_gone(self) -> bool {
+    self == Self::Exited(-libc::ENODEV)
+  }
+
   /// This machine could not run the tunnel, whatever the gateway does.
   pub fn local_setup_failed(self) -> bool {
     self == Self::Exited(1)
@@ -59,6 +64,13 @@ mod tests {
     assert!(ConnectEnd::Exited(-libc::EPERM).session_ended());
     assert!(!ConnectEnd::Exited(-libc::EPIPE).session_ended());
     assert!(!ConnectEnd::Cancelled.session_ended());
+  }
+
+  #[test]
+  fn a_missing_smart_card_is_no_other_end() {
+    assert!(ConnectEnd::Exited(-libc::ENODEV).token_gone());
+    assert!(!ConnectEnd::Exited(-libc::EIO).token_gone());
+    assert!(!ConnectEnd::Cancelled.token_gone());
   }
 
   #[test]

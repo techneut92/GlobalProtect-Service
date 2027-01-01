@@ -355,7 +355,7 @@ A tunnel with hooks panics before it would open `/dev/net/tun`. A run with `clie
 |---|---|
 | `utils::pkcs11::client_cert_resolver` | rustls's resolver for a token. The certificate is sent whatever CAs the server names. A signature blocks its thread, and one is made at a time |
 | `utils::pkcs11::protocol_versions` | the TLS versions to offer: 1.2 alone for a key that signs no scheme of TLS 1.3 |
-| `utils::pkcs11::token_present` | whether the token is there (§3.12) |
+| `utils::pkcs11::token_present` | whether the token is there, after a wait for it (§3.12) |
 | `utils::cng::CardIdentity`, on Windows | the same for a smart card as Windows has it: the resolver, and whether the card is there. A process of its own makes the calls (§3.12, §7.4) |
 | `TokenError::unsupported_algorithm` | the `{algorithm}` of §4.7, when nothing can sign with the key |
 | `utils::request::openssl_identity` | certificate, key and chain from PEM (encrypted keys included) or PKCS#12. The certificate is the one that belongs to the key, wherever it stands in the file; the chain follows in the order of its issuers. A key that belongs to none is an error |
@@ -851,12 +851,22 @@ If ESP stays blocked after a loss, as on a network that lets no UDP through, the
 
 **Interruptions.** A pause restarts the loop at once with a fresh budget (§3.13). A cancel quits with a logout.
 
-**A removed smart card.** When a signature fails and gpapi's `token_present` says that the token is gone, the attempt ends at once with `TokenGone`, since the session cannot sign again. gpservice makes `SmartCardRemoved` of it. A HIP check beside the tunnel that meets this counts as `OutOfReach`, and the tunnel goes on. On Windows `CardKey::present` in gpapi says it (`utils/cng.rs`), from the code that the provider gives:
+**A removed smart card.** When a signature fails since the token is not there (`TokenNotFound`), or gpapi's `token_present` says so after it, the attempt ends at once with `TokenGone`, since the session cannot sign again. Either has waited for the token, as below. gpservice looks once more without waiting, and makes `SmartCardRemoved` of it. A HIP check beside the tunnel that meets this counts as `OutOfReach`, and the tunnel goes on. On Windows `CardKey::present` in gpapi says it (`utils/cng.rs`), from the code that the provider gives:
 
 - Only a code that says that the card is gone counts, such as `SCARD_W_REMOVED_CARD` or `SCARD_E_NO_READERS_AVAILABLE`, and only when a second look says so too. The first one can be about a card that is back, or that another program reset. Any other failure says nothing of the card, so the reconnect goes on and meets it itself. Neither look gives a PIN.
 - At `NCryptOpenKey` two more codes count: `NTE_BAD_KEYSET`, since no card that is in has the key, and `NTE_SILENT_CONTEXT`, since the only window that this call can need asks for the card. So a tunnel ends for another card in the reader too. Microsoft does not say which code a silent call gives when the card was pulled from a reader that stays, and no real card has shown it.
 - When the computer wakes up, the reader and the smart card service of Windows come back some seconds after it. So a card that seems to be gone counts as there from the order to sleep until 25 s after the wake-up (`Resumer` in `apps/gpservice/src/vpn_task.rs` tells it). A card that was taken out meanwhile ends the tunnel at the first try after that.
 - Windows ends its smart card service with the last reader. A process that used it before can go on to hear that afterwards, so the next opening of the key starts a new one.
+
+**The look for a token** is one function for whoever needs it, `Which::find` in `crates/gpapi/src/utils/pkcs11/token.rs`: a probe, a sign-in, the opening of the tunnel's identity, the next signature of a key that is open, and `token_present`.
+
+- opensc does not see that the smart card service of the system went away and came back. pcscd can end by itself a minute after its last client, and from then on the module shows no token, without an error, also once the card was taken out and put back. Only `C_Finalize` and `C_Initialize` bring it back, and when pcscd has to start for that, the card shows about half a second later.
+- So a look that does not find its token looks again every 200 ms, for 3 s. When the module shows no token at all, it is first initialized again, once in a look (`renew` in `module.rs` beside it). With another token in sight it is left as it is.
+- The 3 s count from the first answer of the module, and from the first one after its initialization. A pcscd that hangs or is slow to start can hold up a call for longer than that, and shows the card only after it.
+- **Nobody waits after a cancel.** `GivenUp` says so to the look, which then looks once: in the tunnel after `Tunnel::disconnect()`, and in gpservice once the attempt is cancelled. So the logout of a tunnel whose card is out does not hold up a disconnect.
+- **`C_Finalize` ends every session and login in the process,** also those of a tunnel of another user. It takes nothing from anybody all the same: a session ends with its token, so when no token is in sight there is none left. `renew` looks at that again while nobody else can get at the module, and does nothing while anybody is in a call of it, such as a signature that waits for a touch. It does nothing either when another library in the process initialized the module.
+- A key can be open for hours. Its session knows which initialization it belongs to and is never used after it, since the module can give its handle to another one. The next signature opens the token again with the PIN that it has. It does so too after any error, but one about the PIN, when the token is not in sight: a module that lost pcscd says `CKR_GENERAL_ERROR` or whatever it likes. A PIN that was refused stays refused.
+- A key whose look missed the token does not wait for it again within 3 s, such as for the logout after a reconnect (`TokenKey::open` in `signer.rs`).
 
 **A refused PIN is never tried again,** since a card locks after a few wrong ones:
 

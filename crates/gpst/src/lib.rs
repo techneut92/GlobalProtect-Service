@@ -54,7 +54,7 @@ pub use tunnel_types::{
 };
 
 use driver::{Driver, OnConnected};
-use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
+use gpapi::utils::pkcs11::{GivenUp, TokenError, TokenErrorKind};
 use gpst_core::{Failure, Line};
 use identity::{NoIdentity, Refused, Source};
 use log::{debug, info, warn};
@@ -79,7 +79,7 @@ pub struct Tunnel {
   hooks: hooks::TestHooks,
   /// Kept beyond an attempt: a card locks after a few wrong PINs.
   refused: Refused,
-  shared: Shared,
+  shared: Arc<Shared>,
 }
 
 impl fmt::Debug for Tunnel {
@@ -101,7 +101,12 @@ impl Tunnel {
   }
 
   fn build(spec: Spec, mut hooks: hooks::TestHooks) -> Result<Tunnel, SpecError> {
-    let mut checked = Checked::new(spec)?;
+    let shared = Arc::<Shared>::default();
+    let given_up = {
+      let shared = Arc::clone(&shared);
+      GivenUp::when(move || shared.is_cancelled())
+    };
+    let mut checked = Checked::new(spec, given_up)?;
     if let Some(limits) = hooks.limits {
       checked.core.limits = limits;
     }
@@ -123,7 +128,7 @@ impl Tunnel {
       roots: roots.into(),
       hooks,
       refused: Refused::default(),
-      shared: Shared::default(),
+      shared,
     })
   }
 

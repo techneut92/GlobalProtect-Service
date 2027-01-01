@@ -1747,6 +1747,19 @@ asks for openconnect gets it too, with a warning:
   of elements, a bounded size of namespaces and attributes, and no entities of its
   own. `xmltree` goes one call deeper for each level, so 100,000 of them ended the
   program. The crate `xml`, which it is built on, is a dependency of `gpapi` for this.
+- **`crates/gpapi`, smart cards:** `utils/pkcs11/module.rs` (new) has the PKCS#11
+  module, which was in `utils/pkcs11.rs`. It is finalized and initialized again when it
+  shows no token at all, since opensc never sees a pcscd that went away and came back.
+  A look for a token (`utils/pkcs11/token.rs`) goes on for up to 3 s, or until nobody
+  waits for it any more. An open key whose card is out of sight, or lost its login, opens
+  it again with the PIN that it has (`utils/pkcs11/signer.rs`). One that was refused is
+  not given again. The card of the tests (`utils/pkcs11/fake.rs`) can lose its service.
+- **`crates/gpst`, `apps/gpservice`, `crates/tunnel-types`:** they tell that look when
+  the tunnel or the attempt was stopped (`gpst/src/lib.rs`, `auth_flow.rs`,
+  `vpn_task.rs`), and a card that one look missed is not waited for by the next one
+  (`gpst/src/identity.rs`, `session.rs`).
+- **`crates/gpst/src/tun.rs`:** the test of a device that is gone waits for the programs
+  that other tests start, which hold it until their exec.
 - **`crates/auth`:** the address of the sign-in page is checked before the browser
   opens (`browser/auth_server.rs`). With tiny_http 0.12.2 one with a line break ended
   the program, and is an error for who waits now.

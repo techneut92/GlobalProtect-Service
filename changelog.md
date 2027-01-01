@@ -24,6 +24,10 @@
 - **An answer of a portal or gateway with very many nested elements no longer ends
   gpservice,** and every connection with it. The sign-in now fails with an error, as
   with any other answer that cannot be read. (#135)
+- **On Linux gpservice no longer says that your smart card was removed while it is
+  in the computer.** That happened when the smart card service of the system (pcscd)
+  had just stopped by itself, as it does after a minute without use. gpservice now
+  looks for the card for up to 3 seconds before it says so. (#135)
 
 ## [1.9.2] - 2026-12-28
 

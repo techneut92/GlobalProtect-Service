@@ -14,6 +14,7 @@ use crate::portal::PreloginBrowserMode;
 #[cfg(windows)]
 use crate::utils::cng::CardIdentity;
 use crate::utils::host_utils;
+use crate::utils::pkcs11::GivenUp;
 use crate::utils::redact::redact_pkcs11_pin;
 use crate::utils::request::ClientCertificateData;
 #[cfg(not(windows))]
@@ -111,6 +112,8 @@ pub struct GpParams {
   /// process's user when unset.
   #[serde(skip)]
   pkcs11_user: Option<u32>,
+  #[serde(skip)]
+  given_up: GivenUp,
   /// A client certificate whose key is on a smart card, as Windows lists it.
   #[cfg(windows)]
   #[serde(skip)]
@@ -293,6 +296,7 @@ pub struct GpParamsBuilder {
   key_password: Option<String>,
   certificate_data: Option<ClientCertificateData>,
   pkcs11_user: Option<u32>,
+  given_up: GivenUp,
   #[cfg(windows)]
   card: Option<CardIdentity>,
   proxy: Option<Proxy>,
@@ -318,6 +322,7 @@ impl GpParamsBuilder {
       key_password: Default::default(),
       certificate_data: Default::default(),
       pkcs11_user: Default::default(),
+      given_up: Default::default(),
       #[cfg(windows)]
       card: Default::default(),
       proxy: Default::default(),
@@ -404,6 +409,12 @@ impl GpParamsBuilder {
     self
   }
 
+  /// When nobody waits for the PKCS#11 token of the certificate any more.
+  pub fn given_up(&mut self, given_up: GivenUp) -> &mut Self {
+    self.given_up = given_up;
+    self
+  }
+
   /// A client certificate whose key is on a smart card, used instead of a
   /// `certificate` path.
   #[cfg(windows)]
@@ -436,6 +447,7 @@ impl GpParamsBuilder {
       key_password: self.key_password.clone(),
       certificate_data: self.certificate_data.clone(),
       pkcs11_user: self.pkcs11_user,
+      given_up: self.given_up.clone(),
       #[cfg(windows)]
       card: self.card.clone(),
       proxy: self.proxy.clone(),
@@ -533,7 +545,7 @@ fn tls_config(value: &GpParams) -> anyhow::Result<rustls::ClientConfig> {
     if pkcs11::is_pkcs11_uri(cert) {
       info!("Using PKCS#11 (smart-card) client certificate authentication...");
       let user = value.pkcs11_user.unwrap_or_else(this_user);
-      return pkcs11::create_pkcs11_client_config(cert, key, password, user, value.ignore_tls_errors);
+      return pkcs11::create_pkcs11_client_config(cert, key, password, user, value.ignore_tls_errors, &value.given_up);
     }
     let (cert, key) = read_files(cert, key)?;
     openssl_identity(&cert, key.as_deref(), password)?
@@ -561,6 +573,7 @@ fn build_client(value: &GpParams, connect_timeout: Duration, timeout: Duration) 
         value.key_password.as_deref(),
         value.pkcs11_user.unwrap_or_else(this_user),
         value.ignore_tls_errors,
+        &value.given_up,
       )?;
       builder = builder.tls_backend_preconfigured(tls);
     } else if crate::utils::winsign::is_winsign_uri(cert) {

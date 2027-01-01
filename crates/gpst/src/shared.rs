@@ -96,6 +96,11 @@ impl Shared {
     }
   }
 
+  /// Whether the tunnel was stopped.
+  pub fn is_cancelled(&self) -> bool {
+    lock(&self.commands).cancelled
+  }
+
   /// Dropped when no attempt runs, and after a stop, whose logout it must
   /// not interrupt.
   pub fn pause(&self) {
