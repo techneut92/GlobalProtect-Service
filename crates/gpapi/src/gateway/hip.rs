@@ -2,12 +2,16 @@ use std::collections::HashMap;
 
 use log::{info, warn};
 use reqwest::{Client, RequestBuilder, Response};
-use xmltree::Element;
 
 use crate::{
   gp_params::GpParams,
   process::hip_launcher::HipLauncher,
-  utils::{normalize_server, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
+  utils::{
+    normalize_server,
+    redact::redact_xml,
+    remove_url_scheme, send,
+    xml::{self, ElementExt},
+  },
 };
 
 struct HipReporter<'a> {
@@ -69,7 +73,7 @@ impl HipReporter<'_> {
 
     let res = self.send(self.client.post(&config_url).form(&params)).await?;
     let res_xml = res.error_for_status()?.text().await?;
-    let root = Element::parse(res_xml.as_bytes())?;
+    let root = xml::parse(res_xml.as_bytes())?;
 
     // Get <ip-address>
     let ip = root
@@ -129,7 +133,7 @@ impl HipReporter<'_> {
 }
 
 fn is_hip_needed(res_xml: &str) -> anyhow::Result<bool> {
-  let root = Element::parse(res_xml.as_bytes())?;
+  let root = xml::parse(res_xml.as_bytes())?;
   let hip_needed = root
     .descendant_text("hip-report-needed")
     .ok_or_else(|| anyhow::anyhow!("hip-report-needed not found"))?;

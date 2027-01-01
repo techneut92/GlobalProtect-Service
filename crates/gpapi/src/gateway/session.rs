@@ -13,7 +13,12 @@ use crate::{
   gateway::login::{GatewayLogin, gateway_login_with_extend_lifetime},
   gp_params::GpParams,
   session::SessionRequestArgs,
-  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
+  utils::{
+    normalize_server, parse_gp_response,
+    redact::redact_xml,
+    remove_url_scheme, send,
+    xml::{self, ElementExt},
+  },
 };
 
 const EXTEND_SESSION_MESSAGE: &str = "User Session Extension";
@@ -98,7 +103,7 @@ pub async fn extend_session(ctx: &SessionContext) -> anyhow::Result<()> {
   let request = client.post(&url).form(&form);
   let response = send(request, &remove_url_scheme(&base_url), &gp_params).await?;
   let response = parse_gp_response(response).await?;
-  let root = Element::parse(response.as_bytes())?;
+  let root = xml::parse(response.as_bytes())?;
   let status = parse_extend_session_status(&root, &response)?;
 
   info!("Extend-session gateway response status: {}", status);

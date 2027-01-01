@@ -1025,6 +1025,7 @@ dependencies = [
  "whoami",
  "windows-service",
  "windows-sys 0.101.0",
+ "xml",
  "xmltree",
 ]
 

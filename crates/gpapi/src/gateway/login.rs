@@ -9,13 +9,17 @@ use log::{debug, info, warn};
 use reqwest::{Client, Url, tls::TlsInfo};
 use tokio::sync::oneshot;
 use urlencoding::{decode, encode};
-use xmltree::Element;
 
 use crate::{
   credential::Credential,
   error::ProtocolError,
   gp_params::GpParams,
-  utils::{normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
+  utils::{
+    normalize_server, parse_gp_response,
+    redact::redact_xml,
+    remove_url_scheme, send,
+    xml::{self, ElementExt},
+  },
 };
 
 use super::{Gateway, GatewayAuthentication};
@@ -346,7 +350,7 @@ fn login_arguments(res: &str) -> anyhow::Result<Vec<String>> {
     !lower.contains("<!doctype") && !lower.contains("<!entity"),
     "Gateway login response declares a DTD"
   );
-  let root = Element::parse(res.as_bytes())?;
+  let root = xml::parse(res.as_bytes())?;
   anyhow::ensure!(root.name == "jnlp", "Gateway login response is not JNLP");
   anyhow::ensure!(
     root.attr("status").is_none_or(|status| status == "success"),

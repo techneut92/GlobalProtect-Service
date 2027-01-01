@@ -8,6 +8,8 @@ use regex::{Captures, Regex};
 use url::{Url, form_urlencoded};
 use xmltree::{Element, EmitterConfig, XMLNode};
 
+use super::xml;
+
 const MASK: &str = "[**********]";
 
 /// The form and query parameters that carry a sign-in secret, an MFA answer
@@ -166,7 +168,7 @@ pub fn redact_xml(body: &[u8]) -> String {
   if text.to_ascii_lowercase().contains("<!doctype") {
     return "[XML omitted: DTD]".into();
   }
-  let Ok(nodes) = Element::parse_all(body) else {
+  let Ok(nodes) = xml::parse_all(body) else {
     return "[XML omitted: malformed or non-XML response]".into();
   };
   let mut roots = nodes.into_iter().filter_map(|node| match node {

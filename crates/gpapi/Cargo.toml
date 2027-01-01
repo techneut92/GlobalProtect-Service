@@ -19,6 +19,8 @@ rustls-native-certs.workspace = true
 version-compare = "0.2"
 pem.workspace = true
 xmltree.workspace = true
+# The reader in xmltree, which that gives no way to.
+xml = "1"
 serde.workspace = true
 specta = { workspace = true, features = ["derive"] }
 urlencoding.workspace = true

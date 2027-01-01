@@ -18,6 +18,12 @@
 
 - All other Rust packages are at their newest version.
 
+### Fixed
+
+- **An answer of a portal or gateway with very many nested elements no longer ends
+  gpservice,** and every connection with it. The sign-in now fails with an error, as
+  with any other answer that cannot be read. (#135)
+
 ## [1.9.2] - 2026-12-28
 
 ### Security

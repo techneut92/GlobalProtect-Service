@@ -11,8 +11,12 @@ use crate::{
   gateway::{Gateway, GatewayLoginContext, GatewaySelection, parse_gateways, parse_mfa},
   gp_params::GpParams,
   utils::{
-    normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, reverse_dns::lookup_addr, send,
-    xml::ElementExt,
+    normalize_server, parse_gp_response,
+    redact::redact_xml,
+    remove_url_scheme,
+    reverse_dns::lookup_addr,
+    send,
+    xml::{self, ElementExt},
   },
 };
 
@@ -205,7 +209,7 @@ pub async fn retrieve_config(
   }
 
   debug!("Portal config response: {}", redact_xml(res_xml.as_bytes()));
-  let root = Element::parse(res_xml.as_bytes()).map_err(|e| PortalError::ConfigError(e.to_string()))?;
+  let root = xml::parse(res_xml.as_bytes()).map_err(|e| PortalError::ConfigError(e.to_string()))?;
 
   let mut ihd_enabled = false;
   let mut prefer_internal = false;

@@ -1737,6 +1737,17 @@ asks for openconnect gets it too, with a warning:
   message with a header field that it does not know (RUSTSEC-2026-0724), and the
   newest version of seven other crates.
 
+## 2027-01-01: Security updates and known faults (#135)
+
+- **`apps/gpservice/Cargo.toml`, `crates/auth/Cargo.toml`, `Cargo.lock`:** zbus 6.12.0
+  (RUSTSEC-2026-0740, RUSTSEC-2026-0752) and tiny_http 0.12.2 (RUSTSEC-2026-0729,
+  RUSTSEC-2026-0730), and the newest version of the other crates.
+- **`crates/gpapi`:** every answer of a portal or gateway, and every one for the log,
+  is read by one function (`utils/xml.rs`), which takes at most 4 MiB and 128 levels
+  of elements, a bounded size of namespaces and attributes, and no entities of its
+  own. `xmltree` goes one call deeper for each level, so 100,000 of them ended the
+  program. The crate `xml`, which it is built on, is a dependency of `gpapi` for this.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from
