@@ -28,7 +28,8 @@
 - **On Linux gpservice no longer says that your smart card was removed while it is
   in the computer.** That happened when the smart card service of the system (pcscd)
   had just stopped by itself, as it does after a minute without use. gpservice now
-  looks for the card for up to 3 seconds before it says so. (#135)
+  looks for the card for up to 3 seconds before it says so. When the card cannot be
+  read for another reason, gpservice now tries to reconnect. (#135)
 
 ## [1.9.2] - 2026-12-28
 

@@ -313,9 +313,8 @@ fn parse_pkcs11_uri(uri: &str) -> Result<Pkcs11Uri> {
 /// Used to classify an abnormal disconnect: if a smart-card connection dropped
 /// and the token is no longer there, the card was pulled (GPS-2). That takes a
 /// look that waited for it (see [`Which::find`]), unless `given_up` ends it. A
-/// module that cannot be loaded or read counts as "not present", since a token
-/// we can't see can't sustain the tunnel anyway. Never logs the URI (it may
-/// carry a `pin-value=`).
+/// module that cannot be loaded or read says nothing of the card. Never logs the
+/// URI (it may carry a `pin-value=`).
 pub fn token_present(cert_uri: &str, given_up: &GivenUp) -> bool {
   let Some(uri) = is_pkcs11_uri(cert_uri)
     .then(|| parse_pkcs11_uri(cert_uri).ok())
@@ -335,10 +334,11 @@ fn is_there<R: Reader>(token: &TokenNames, reader: &R, given_up: &GivenUp) -> bo
     by: &[token],
     certificate: &[],
   };
-  which
-    .find(reader, SHOWS_WITHIN, given_up)
-    .inspect_err(reset_after)
-    .is_ok()
+  let Err(error) = which.find(reader, SHOWS_WITHIN, given_up) else {
+    return true;
+  };
+  reset_after(&error);
+  error.kind != TokenErrorKind::TokenNotFound
 }
 
 #[derive(Debug)]

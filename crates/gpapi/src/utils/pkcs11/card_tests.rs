@@ -807,6 +807,28 @@ fn a_look_that_nobody_waits_for_ends() {
 }
 
 #[test]
+fn a_module_that_cannot_be_read_does_not_say_that_the_card_is_gone() {
+  let card = TestCard::insert();
+  let uri = card.uri();
+  let reader = fake::reader_of(&uri).unwrap();
+  let present = || token_present(&uri, &GivenUp::default());
+  for is_in in [true, false] {
+    if !is_in {
+      card.pull();
+    }
+    for gives in [RvError::GeneralError, RvError::DeviceError] {
+      reader.view().lists_give = Some(gives);
+      assert!(present(), "{gives:?}");
+      let failed = client_cert_resolver(&uri, None, Some(PIN), 1000, &GivenUp::default()).unwrap_err();
+      assert_eq!(token_error(&failed).kind, TokenErrorKind::TokenError);
+    }
+    reader.view().lists_give = None;
+    assert_eq!(present(), is_in);
+  }
+  assert_eq!(card.pins_given(), 0);
+}
+
+#[test]
 fn a_pin_that_is_refused_after_the_card_service_went_away_is_not_given_again() {
   let client = client(p256());
   let certified = client.open(URI).unwrap();

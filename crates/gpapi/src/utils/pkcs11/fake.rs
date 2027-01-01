@@ -148,6 +148,8 @@ pub(super) struct View {
   pub(super) waited: Duration,
   /// How long the next lists of the tokens take, one after the other. All others take no time.
   pub(super) lists_take: VecDeque<Duration>,
+  /// What every list of the tokens gives, when it is none.
+  pub(super) lists_give: Option<RvError>,
   /// Its card service went away, so it shows no card until it begins anew.
   is_over: bool,
   /// It shows no card before then.
@@ -163,6 +165,7 @@ impl Default for View {
       start: Instant::now(),
       waited: Duration::ZERO,
       lists_take: VecDeque::new(),
+      lists_give: None,
       is_over: false,
       shows_at: Duration::ZERO,
       starts_in: Duration::ZERO,
@@ -383,6 +386,9 @@ impl Reader for FakeReader {
       let mut view = self.view();
       let takes = view.lists_take.pop_front().unwrap_or_default();
       view.waited += takes;
+      if let Some(rv) = view.lists_give {
+        return refused(rv, Function::GetSlotList).map_err(TokenError::from);
+      }
     }
     Ok(self.shown())
   }

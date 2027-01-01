@@ -1755,7 +1755,9 @@ asks for openconnect gets it too, with a warning:
   A look for a token (`utils/pkcs11/token.rs`) goes on for up to 3 s, or until nobody
   waits for it any more. An open key whose card is out of sight, or lost its login, opens
   it again with the PIN that it has (`utils/pkcs11/signer.rs`). One that was refused is
-  not given again. The card of the tests (`utils/pkcs11/fake.rs`) can lose its service.
+  not given again. A module that cannot be loaded or read no longer counts as a card
+  that is gone (`token_present` in `utils/pkcs11.rs`). The card of the tests
+  (`utils/pkcs11/fake.rs`) can lose its service and fail to list its tokens.
 - **`crates/gpst`, `apps/gpservice`, `crates/tunnel-types`:** they tell that look when
   the tunnel or the attempt was stopped (`gpst/src/lib.rs`, `auth_flow.rs`,
   `vpn_task.rs`), and a card that one look missed is not waited for by the next one
