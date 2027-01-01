@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- **On Linux another program can no longer make gpservice use up the memory of the
+  computer or stop answering with one D-Bus message.** Any local user could. zbus
+  6.12.0 has the fixes
+  ([RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740),
+  [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752)). (#135)
+- The small web server that waits for your browser at a sign-in is at tiny_http
+  0.12.2, which fixes two faults in how it reads and writes HTTP
+  ([RUSTSEC-2026-0729](https://rustsec.org/advisories/RUSTSEC-2026-0729),
+  [RUSTSEC-2026-0730](https://rustsec.org/advisories/RUSTSEC-2026-0730)). (#135)
+
+### Changed
+
+- All other Rust packages are at their newest version.
+
 ## [1.9.2] - 2026-12-28
 
 ### Security
