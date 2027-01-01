@@ -15,7 +15,7 @@ use rustls::{pki_types::CertificateDer, sign::CertifiedKey};
 use super::{
   Pkcs11Uri, TokenError, TokenErrorKind,
   signer::{Curve, KeyKind, OpenKey, TokenKey, signing_key},
-  token::{Login, Reader, TokenSession, Which},
+  token::{GivenUp, Login, Reader, SHOWS_WITHIN, TokenSession, Which},
 };
 use crate::utils::redact::redact_pkcs11_pin;
 
@@ -27,6 +27,7 @@ pub(super) struct Wanted<'a> {
   /// Only when the key has a URI of its own.
   pub(super) key: Option<Pkcs11Uri>,
   pub(super) login: Login,
+  pub(super) given_up: GivenUp,
 }
 
 fn unusable(detail: impl Into<String>) -> TokenError {
@@ -50,7 +51,7 @@ pub(super) fn certified_key<R: Reader>(
     by: &by,
     certificate: &template,
   }
-  .open(&reader)?;
+  .open(&reader, SHOWS_WITHIN, &wanted.given_up)?;
   if token.login_required && wanted.login.pin.is_none() {
     bail!(
       "a PIN is required for the PKCS#11 token: pass it with gpclient's --key-password, or in the \
@@ -123,7 +124,15 @@ pub(super) fn certified_key<R: Reader>(
       chain.push(CertificateDer::from(issuer.to_der()?));
     }
   }
-  let mut key = TokenKey::new(reader, token.id, wanted.login, search, (kind, token.mechanisms), open);
+  let mut key = TokenKey::new(
+    reader,
+    token.id,
+    wanted.login,
+    search,
+    (kind, token.mechanisms),
+    open,
+    wanted.given_up,
+  );
   key.try_pss()?;
   Ok(Arc::new(CertifiedKey::new(chain, signing_key(key))))
 }

@@ -3,12 +3,16 @@ use log::{debug, info, warn};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use xmltree::Element;
 
 use crate::{
   error::{PortalError, ProtocolError},
   gp_params::GpParams,
-  utils::{base64, normalize_server, parse_gp_response, redact::redact_xml, remove_url_scheme, send, xml::ElementExt},
+  utils::{
+    base64, normalize_server, parse_gp_response,
+    redact::redact_xml,
+    remove_url_scheme, send,
+    xml::{self, ElementExt},
+  },
 };
 
 /// Base64 of `{"cas_embedded_browser":"yes"}`, which the official clients send
@@ -223,7 +227,7 @@ fn prelogin_params(gp_params: &GpParams) -> Vec<(&'static str, String)> {
 }
 
 fn parse_res_xml(res_xml: &str, is_gateway: bool) -> anyhow::Result<Prelogin> {
-  let root = Element::parse(res_xml.as_bytes())?;
+  let root = xml::parse(res_xml)?;
 
   let status = root
     .descendant_text("status")

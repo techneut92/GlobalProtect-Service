@@ -1737,6 +1737,37 @@ asks for openconnect gets it too, with a warning:
   message with a header field that it does not know (RUSTSEC-2026-0724), and the
   newest version of seven other crates.
 
+## 2027-01-01: Security updates and known faults (#135)
+
+- **`apps/gpservice/Cargo.toml`, `crates/auth/Cargo.toml`, `Cargo.lock`:** zbus 6.12.0
+  (RUSTSEC-2026-0740, RUSTSEC-2026-0752) and tiny_http 0.12.2 (RUSTSEC-2026-0729,
+  RUSTSEC-2026-0730), and the newest version of the other crates.
+- **`crates/gpapi`:** every answer of a portal or gateway, and every one for the log,
+  is read by one function (`utils/xml.rs`), which takes at most 4 MiB and 128 levels
+  of elements, a bounded size of namespaces and attributes, and no entities of its
+  own. `xmltree` goes one call deeper for each level, so 100,000 of them ended the
+  program. An answer that declares entities is refused before anything reads it, since
+  the crate `xml`, which `xmltree` is built on, puts them in each other without a limit
+  as it reads the DTD. That crate is a dependency of `gpapi` for this.
+- **`crates/gpapi`, smart cards:** `utils/pkcs11/module.rs` (new) has the PKCS#11
+  module, which was in `utils/pkcs11.rs`. It is finalized and initialized again when it
+  shows no token at all, since opensc never sees a pcscd that went away and came back.
+  A look for a token (`utils/pkcs11/token.rs`) goes on for up to 3 s, or until nobody
+  waits for it any more. An open key whose card is out of sight, or lost its login, opens
+  it again with the PIN that it has (`utils/pkcs11/signer.rs`). One that was refused is
+  not given again. A module that cannot be loaded or read no longer counts as a card
+  that is gone (`token_present` in `utils/pkcs11.rs`). The card of the tests
+  (`utils/pkcs11/fake.rs`) can lose its service and fail to list its tokens.
+- **`crates/gpst`, `apps/gpservice`, `crates/tunnel-types`:** they tell that look when
+  the tunnel or the attempt was stopped (`gpst/src/lib.rs`, `auth_flow.rs`,
+  `vpn_task.rs`), and a card that one look missed is not waited for by the next one
+  (`gpst/src/identity.rs`, `session.rs`).
+- **`crates/gpst/src/tun.rs`:** the test of a device that is gone waits for the programs
+  that other tests start, which hold it until their exec.
+- **`crates/auth`:** the address of the sign-in page is checked before the browser
+  opens (`browser/auth_server.rs`). With tiny_http 0.12.2 one with a line break ended
+  the program, and is an error for who waits now.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

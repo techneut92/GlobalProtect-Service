@@ -132,7 +132,7 @@ fn token_kind(kind: TokenErrorKind) -> FailureKind {
     TokenErrorKind::PinIncorrect => FailureKind::PinIncorrect,
     TokenErrorKind::PinLocked => FailureKind::PinLocked,
     TokenErrorKind::PinRejected => FailureKind::PinRejected,
-    TokenErrorKind::TokenRemoved => FailureKind::TokenRemoved,
+    TokenErrorKind::TokenNotFound | TokenErrorKind::TokenRemoved => FailureKind::TokenRemoved,
     TokenErrorKind::TokenError => FailureKind::TokenError,
   }
 }

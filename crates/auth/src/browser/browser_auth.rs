@@ -58,12 +58,11 @@ impl<'a> BrowserAuthenticator<'a> {
 
   pub async fn authenticate(&self) -> anyhow::Result<SamlAuthData> {
     let addr = self.determine_addr().await?;
-    let auth_server = AuthServer::new(&addr)?;
+    let auth_server = AuthServer::new(&addr, self.auth_request)?;
     let auth_url = auth_server.auth_url();
 
-    let auth_request = self.auth_request.to_string();
     tokio::spawn(async move {
-      auth_server.serve_request(&auth_request);
+      auth_server.serve_request();
     });
 
     match self.browser {

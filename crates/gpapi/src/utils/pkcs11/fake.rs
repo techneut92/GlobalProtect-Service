@@ -3,9 +3,12 @@
 
 use std::{
   cell::{Cell, RefCell},
+  collections::VecDeque,
   ffi::c_ulong,
+  mem,
   sync::{Arc, Mutex, MutexGuard, PoisonError},
   thread,
+  time::{Duration, Instant},
 };
 
 use cryptoki::{
@@ -114,12 +117,14 @@ pub(super) struct Card {
   pub(super) context_login_gives: Option<RvError>,
   /// What every signature gives, when it is none.
   pub(super) sign_gives: Option<RvError>,
+  /// What a session of an earlier insertion gives.
+  lost_gives: RvError,
   /// Whether it takes a message in parts, as C_SignUpdate gives it.
   pub(super) multi_part: bool,
   present: bool,
   /// The sessions of an earlier insertion are gone.
   insertion: u32,
-  logged_in: bool,
+  pub(super) logged_in: bool,
   /// Every login it was asked for, one that it had already included.
   logins: usize,
   /// Every PIN that was tried, and whether for one signature.
@@ -131,7 +136,43 @@ pub(super) struct Card {
 
 /// The readers, each with a card in it.
 #[derive(Clone)]
-pub(super) struct FakeReader(Vec<Arc<Mutex<Card>>>);
+pub(super) struct FakeReader {
+  cards: Vec<Arc<Mutex<Card>>>,
+  pub(super) view: Arc<Mutex<View>>,
+}
+
+/// What the module shows of the readers. The time goes on only while a look waits, and no test waits
+/// for that.
+pub(super) struct View {
+  start: Instant,
+  pub(super) waited: Duration,
+  /// How long the next lists of the tokens take, one after the other. All others take no time.
+  pub(super) lists_take: VecDeque<Duration>,
+  /// What every list of the tokens gives, when it is none.
+  pub(super) lists_give: Option<RvError>,
+  /// Its card service went away, so it shows no card until it begins anew.
+  is_over: bool,
+  /// It shows no card before then.
+  shows_at: Duration,
+  /// How long the card service takes to start.
+  starts_in: Duration,
+  pub(super) renewals: usize,
+}
+
+impl Default for View {
+  fn default() -> Self {
+    Self {
+      start: Instant::now(),
+      waited: Duration::ZERO,
+      lists_take: VecDeque::new(),
+      lists_give: None,
+      is_over: false,
+      shows_at: Duration::ZERO,
+      starts_in: Duration::ZERO,
+      renewals: 0,
+    }
+  }
+}
 
 /// Every mechanism the signer knows, where the token hashes.
 pub(super) const HASHING: [MechanismType; 10] = [
@@ -161,7 +202,7 @@ impl FakeReader {
     let mut serial = [0; 8];
     openssl::rand::rand_bytes(&mut serial).unwrap();
     let serial = u64::from_be_bytes(serial).to_string();
-    Self(vec![Arc::new(Mutex::new(Card {
+    let card = Card {
       id: TokenId(["test", "fake", &serial, "PIV"].map(str::to_string)),
       pin: Some(PIN.to_string()),
       mechanisms: [&HASHING[..], &DIGESTS[..]].concat(),
@@ -170,6 +211,7 @@ impl FakeReader {
       open_gives: None,
       context_login_gives: None,
       sign_gives: None,
+      lost_gives: RvError::SessionHandleInvalid,
       multi_part: true,
       present: true,
       insertion: 0,
@@ -179,33 +221,83 @@ impl FakeReader {
       signed_with: Vec::new(),
       signing: 0,
       most_at_once: 0,
-    }))])
+    };
+    Self {
+      cards: vec![Arc::new(Mutex::new(card))],
+      view: Arc::default(),
+    }
   }
 
   /// These readers and then those of `others`.
   pub(super) fn beside(&self, others: &Self) -> Self {
-    Self([&self.0[..], &others.0].concat())
+    Self {
+      cards: [&self.cards[..], &others.cards].concat(),
+      view: Arc::default(),
+    }
   }
 
   /// The card in the first reader.
   pub(super) fn card(&self) -> MutexGuard<'_, Card> {
-    self.0[0].lock().unwrap()
+    self.cards[0].lock().unwrap()
+  }
+
+  pub(super) fn view(&self) -> MutexGuard<'_, View> {
+    self.view.lock().unwrap()
   }
 
   /// Pull the card, which ends its sessions and its login.
   pub(super) fn pull(&self) {
     let mut card = self.card();
     card.present = false;
-    card.logged_in = false;
-    card.insertion += 1;
-  }
-
-  pub(super) fn has_card(&self) -> bool {
-    self.card().present
+    card.end();
   }
 
   pub(super) fn put_back(&self) {
     self.card().present = true;
+  }
+
+  /// The module shows the cards only after `time`.
+  pub(super) fn shows_after(&self, time: Duration) {
+    let mut view = self.view();
+    view.shows_at = view.waited + time;
+  }
+
+  /// The tokens that the module shows now.
+  fn shown(&self) -> Vec<(Slot, TokenId)> {
+    let shows = {
+      let view = self.view();
+      !view.is_over && view.waited >= view.shows_at
+    };
+    let mut tokens = Vec::new();
+    for (slot, card) in self.cards.iter().enumerate() {
+      let mut card = card.lock().unwrap();
+      card.lost_gives = RvError::SessionHandleInvalid;
+      if shows && card.present {
+        tokens.push((Slot::try_from(slot as u64).unwrap(), card.id.clone()));
+      }
+    }
+    tokens
+  }
+
+  /// The card service goes away and takes `starts_in` when it is needed again. Until the module looks
+  /// for the cards, a session of before gives `gives`.
+  pub(super) fn service_ends(&self, starts_in: Duration, gives: RvError) {
+    for card in &self.cards {
+      let mut card = card.lock().unwrap();
+      card.end();
+      card.lost_gives = gives;
+    }
+    let mut view = self.view();
+    view.is_over = true;
+    view.starts_in = starts_in;
+  }
+}
+
+impl Card {
+  /// The end of its sessions and its login.
+  fn end(&mut self) {
+    self.logged_in = false;
+    self.insertion += 1;
   }
 }
 
@@ -253,6 +345,22 @@ impl TestCard {
     card.logged_in = false;
   }
 
+  /// Take it out of its reader.
+  pub fn pull(&self) {
+    self.0.pull();
+  }
+
+  /// The card service of the system goes away, and starts when it is needed again. The module does not
+  /// see the card any more until it begins anew.
+  pub fn service_ends(&self) {
+    self.0.service_ends(Duration::from_millis(500), RvError::GeneralError);
+  }
+
+  /// How long all looks for it waited together. In a test nobody waits for that.
+  pub fn waited(&self) -> Duration {
+    self.0.view().waited
+  }
+
   /// How often it was asked for a login, one that it had already included.
   pub fn logins(&self) -> usize {
     self.0.card().logins
@@ -274,17 +382,43 @@ impl Reader for FakeReader {
   type Session = FakeSession;
 
   fn tokens(&self) -> Result<Vec<(Slot, TokenId)>, TokenError> {
-    let cards = self.0.iter().map(|card| card.lock().unwrap()).enumerate();
-    Ok(
-      cards
-        .filter(|(_, card)| card.present)
-        .map(|(slot, card)| (Slot::try_from(slot as u64).unwrap(), card.id.clone()))
-        .collect(),
-    )
+    {
+      let mut view = self.view();
+      let takes = view.lists_take.pop_front().unwrap_or_default();
+      view.waited += takes;
+      if let Some(rv) = view.lists_give {
+        return refused(rv, Function::GetSlotList).map_err(TokenError::from);
+      }
+    }
+    Ok(self.shown())
+  }
+
+  fn renew(&self) -> Result<bool, TokenError> {
+    if !self.shown().is_empty() {
+      return Ok(false);
+    }
+    for card in &self.cards {
+      card.lock().unwrap().end();
+    }
+    let mut view = self.view();
+    view.renewals += 1;
+    if mem::take(&mut view.is_over) {
+      view.shows_at = view.waited + view.starts_in;
+    }
+    Ok(true)
+  }
+
+  fn now(&self) -> Instant {
+    let view = self.view();
+    view.start + view.waited
+  }
+
+  fn sleep(&self, time: Duration) {
+    self.view().waited += time;
   }
 
   fn open(&self, slot: Slot) -> Result<OpenToken<FakeSession>, TokenError> {
-    let shared = &self.0[slot.id() as usize];
+    let shared = &self.cards[slot.id() as usize];
     let card = shared.lock().unwrap();
     let absent = (!card.present).then_some(RvError::TokenNotPresent);
     if let Some(rv) = absent.or(card.open_gives) {
@@ -328,7 +462,7 @@ impl FakeSession {
   fn card(&self, function: Function) -> Pkcs11Result<MutexGuard<'_, Card>> {
     let card = self.card.lock().unwrap();
     if !card.present || card.insertion != self.insertion {
-      return refused(RvError::SessionHandleInvalid, function);
+      return refused(card.lost_gives, function);
     }
     Ok(card)
   }

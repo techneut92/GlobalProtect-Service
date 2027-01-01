@@ -5,6 +5,7 @@ use std::{
   ffi::c_ulong,
   fmt,
   sync::{Arc, Mutex, PoisonError},
+  time::{Duration, Instant},
 };
 
 use cryptoki::{
@@ -15,6 +16,7 @@ use cryptoki::{
   },
   object::{Attribute, AttributeType, ObjectHandle},
   session::UserType,
+  slot::Slot,
   types::AuthPin,
 };
 use log::{debug, info};
@@ -27,8 +29,9 @@ use rustls::{
 use super::{
   TokenError, TokenErrorKind, TokenId,
   identity::KeySearch,
-  reset_after,
-  token::{Login, Reader, TokenSession, Which},
+  lock,
+  module::reset_after,
+  token::{GivenUp, Login, Reader, SHOWS_WITHIN, TokenSession, Which},
 };
 
 /// The schemes of an RSA key. The first two are the ones this signer had
@@ -442,6 +445,9 @@ pub(super) struct TokenKey<R: Reader> {
   mechanisms: Mechanisms,
   /// One signature at a time: a session has room for one operation.
   session: Mutex<KeySession<OpenKey<R::Session>>>,
+  given_up: GivenUp,
+  /// When a look last waited for the token in vain.
+  missed: Mutex<Option<Instant>>,
 }
 
 impl<R: Reader> TokenKey<R> {
@@ -452,6 +458,7 @@ impl<R: Reader> TokenKey<R> {
     search: KeySearch,
     (kind, mechanisms): (KeyKind, Mechanisms),
     open: OpenKey<R::Session>,
+    given_up: GivenUp,
   ) -> Self {
     Self {
       reader,
@@ -461,6 +468,8 @@ impl<R: Reader> TokenKey<R> {
       kind,
       mechanisms,
       session: Mutex::new(KeySession::Open(open)),
+      given_up,
+      missed: Mutex::default(),
     }
   }
 
@@ -506,10 +515,31 @@ impl<R: Reader> TokenKey<R> {
       .find_map(|scheme| self.mechanisms.plan(scheme))
   }
 
+  /// Opens the token again. A signature right after one that waited for the token in vain does not
+  /// wait for it once more, such as that of the logout when a reconnect missed the token.
   fn open(&self) -> Result<OpenKey<R::Session>, TokenError> {
-    let token = Which::Again(&self.token).open(&self.reader)?;
+    let mut missed = lock(&self.missed);
+    let patience = match *missed {
+      Some(at) if self.reader.now().saturating_duration_since(at) < SHOWS_WITHIN => Duration::ZERO,
+      _ => SHOWS_WITHIN,
+    };
+    let token = Which::Again(&self.token)
+      .open(&self.reader, patience, &self.given_up)
+      .inspect_err(|error| {
+        if error.kind == TokenErrorKind::TokenNotFound && !patience.is_zero() {
+          *missed = Some(self.reader.now());
+        }
+      })?;
     self.login.log_in(&token)?;
     OpenKey::find(token.session, &self.search)
+  }
+
+  /// Whether the open session is of no use any more after `error`. A module that lost its readers
+  /// has an error of its own choice for that, so the token has to be in sight.
+  fn is_over(&self, error: &TokenError) -> bool {
+    let is_the_token = |(_, token): &(Slot, TokenId)| *token == self.token;
+    let in_sight = || self.reader.tokens().is_ok_and(|tokens| tokens.iter().any(is_the_token));
+    error.session_ended || !error.kind.is_pin() && !in_sight()
   }
 
   /// Sign `message` in the open session. When that has ended, as it does when
@@ -541,7 +571,7 @@ impl<R: Reader> TokenKey<R> {
       KeySession::Refused(error) => return Err(error.clone()),
       KeySession::Lost => None,
       KeySession::Open(open) => match sign(open) {
-        Err(error) if error.session_ended => {
+        Err(error) if self.is_over(&error) => {
           reset_after(&error);
           None
         }

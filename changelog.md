@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- **On Linux another program can no longer make gpservice use up the memory of the
+  computer or stop answering with one D-Bus message.** Any local user could. zbus
+  6.12.0 has the fixes
+  ([RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740),
+  [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752)). (#135)
+- The small web server that waits for your browser at a sign-in is at tiny_http
+  0.12.2, which fixes two faults in how it reads and writes HTTP
+  ([RUSTSEC-2026-0729](https://rustsec.org/advisories/RUSTSEC-2026-0729),
+  [RUSTSEC-2026-0730](https://rustsec.org/advisories/RUSTSEC-2026-0730)). (#135)
+
+### Changed
+
+- All other Rust packages are at their newest version.
+- Minor changes in the code, without a difference for users. (#135)
+
+### Fixed
+
+- **An answer of a portal or gateway with very many nested elements no longer ends
+  gpservice,** and every connection with it. Nor does a short one that grows to take
+  all memory as it is read. The sign-in now fails with an error, as with any other
+  answer that cannot be read. (#135)
+- **On Linux gpservice no longer says that your smart card was removed while it is
+  in the computer.** That happened when the smart card service of the system (pcscd)
+  had just stopped by itself, as it does after a minute without use. gpservice now
+  looks for the card for up to 3 seconds before it says so. When the card cannot be
+  read for another reason, gpservice now tries to reconnect. (#135)
+
 ## [1.9.2] - 2026-12-28
 
 ### Security

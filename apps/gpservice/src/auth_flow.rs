@@ -32,6 +32,7 @@ use gpapi::portal::{
   can_use_external_browser, prelogin, retrieve_config,
 };
 use gpapi::utils::host_utils;
+use gpapi::utils::pkcs11::GivenUp;
 use log::{info, warn};
 use tokio::sync::oneshot;
 use tunnel_types::settings_file::{Anchor, ChosenProxy};
@@ -253,6 +254,8 @@ pub(crate) struct Client {
   external: bool,
   /// Every request and the tunnel go through it.
   proxy: Option<ChosenProxy>,
+  /// When nobody waits for its smart card any more.
+  given_up: GivenUp,
 }
 
 impl Client {
@@ -312,6 +315,7 @@ impl Client {
       },
       external,
       proxy,
+      given_up: GivenUp::default(),
     })
   }
 
@@ -339,6 +343,7 @@ impl Client {
       .prelogin_browser_mode(self.mode)
       .ignore_tls_errors(self.ignore_tls_errors)
       .pkcs11_user(self.uid)
+      .given_up(self.given_up.clone())
       .proxy(self.proxy.as_ref().map(|chosen| chosen.proxy.clone()));
     if let Some(identity) = identity {
       identity.apply(&mut builder);
@@ -485,7 +490,9 @@ impl AuthFlow for GatewayAuth {
           issued: None,
         }),
         Request::SignIn(request) => {
-          let client = Client::new(&request.target, input.flags.v5, input.caller, proxy)?;
+          let mut client = Client::new(&request.target, input.flags.v5, input.caller, proxy)?;
+          let token = attempt.token().clone();
+          client.given_up = GivenUp::when(move || token.is_cancelled());
           let flow = Flow {
             attempt,
             request,
@@ -3139,6 +3146,39 @@ mod tests {
         assert_eq!(gateway.seen(LOGOUT).len(), 1, "{what}");
         assert_eq!(card.logins() - signed_in, usize::from(!refused), "{what}");
         assert_eq!(card.pins_given(), 1, "{what}");
+      });
+    }
+  }
+
+  #[test]
+  fn a_sign_in_waits_for_its_card_and_a_logout_only_until_the_user_cancels() {
+    for cancelled in [false, true] {
+      runtime().block_on(async {
+        let card = TestCard::insert();
+        card.service_ends();
+        let gateway = gateway("COOKIE-1");
+        let (joined, native, link) = started_with(&card, &gateway).await;
+        assert_eq!((card.pins_given(), card.waited()), (1, Duration::from_millis(600)));
+
+        card.pull();
+        native.links.lock().unwrap().clear();
+        let waits = if cancelled {
+          drop(link);
+          joined.disconnect().await;
+          Duration::ZERO
+        } else {
+          link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+          drop(link);
+          joined.rig.failure().await;
+          joined.idle().await;
+          Duration::from_secs(3)
+        };
+        assert_eq!(
+          card.waited(),
+          Duration::from_millis(600) + waits,
+          "cancelled: {cancelled}"
+        );
+        assert!(gateway.seen(LOGOUT).is_empty(), "without the card");
       });
     }
   }

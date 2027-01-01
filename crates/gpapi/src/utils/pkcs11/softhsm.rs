@@ -1,14 +1,26 @@
 //! The signer on a real PKCS#11 module, SoftHSM.
 
-use std::{env, fs, path::Path, process::Command, sync::MutexGuard, thread};
+use std::{
+  env, fs,
+  path::Path,
+  process::Command,
+  sync::{
+    Weak,
+    atomic::{AtomicUsize, Ordering},
+  },
+  thread,
+  time::Duration,
+};
 
 use cryptoki::{
+  context::{CInitializeArgs, CInitializeFlags, Pkcs11},
   mechanism::{
     Mechanism, MechanismType,
     rsa::{PkcsMgfType, PkcsPssParams},
   },
   object::{Attribute, CertificateType, KeyType, ObjectClass},
   session::{Session, UserType},
+  slot::Slot,
 };
 use openssl::{
   hash::MessageDigest,
@@ -21,6 +33,7 @@ use openssl::{
 
 use super::{
   fake::{ec, rsa},
+  module::{View, ViewSession, module},
   *,
 };
 use crate::{
@@ -33,7 +46,7 @@ static SOFTHSM: Mutex<()> = Mutex::new(());
 
 fn softhsm() -> MutexGuard<'static, ()> {
   only_softhsm();
-  SOFTHSM.lock().unwrap_or_else(PoisonError::into_inner)
+  lock(&SOFTHSM)
 }
 
 /// These tests initialize a token and try wrong PINs, which no other module may
@@ -69,6 +82,13 @@ fn the_tests_with_softhsm_take_no_other_module() {
   }
 }
 
+pub(super) static PINS_GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+/// How often the program gave a PIN to the module, whoever asked for it and whatever came of it.
+fn pins_given() -> usize {
+  PINS_GIVEN.load(Ordering::Relaxed)
+}
+
 /// The slot of the token `label`.
 fn slot(label: &str) -> Slot {
   let tokens = Module.tokens().unwrap();
@@ -85,7 +105,7 @@ fn other_context() -> Pkcs11 {
 /// A new token, made through the shared module.
 struct Token {
   label: String,
-  session: Session,
+  session: ViewSession,
 }
 
 impl Token {
@@ -93,7 +113,8 @@ impl Token {
     let mut serial = [0; 4];
     openssl::rand::rand_bytes(&mut serial).unwrap();
     let label = format!("gpapi-{:08x}", u32::from_be_bytes(serial));
-    let pkcs11 = module().unwrap();
+    let view = module().unwrap();
+    let pkcs11 = &view.pkcs11;
     let free = pkcs11
       .get_all_slots()
       .unwrap()
@@ -103,11 +124,14 @@ impl Token {
     let so_pin = AuthPin::from("so-pin");
     let pin = AuthPin::from(pin);
     pkcs11.init_token(free, &so_pin, &label).unwrap();
-    let session = pkcs11.open_rw_session(slot(&label)).unwrap();
-    session.login(UserType::So, Some(&so_pin)).unwrap();
-    session.init_pin(&pin).unwrap();
-    session.logout().unwrap();
-    session.login(UserType::User, Some(&pin)).unwrap();
+    let session = view.session(|pkcs11| pkcs11.open_rw_session(slot(&label))).unwrap();
+    let fill = session.call(|session| {
+      session.login(UserType::So, Some(&so_pin))?;
+      session.init_pin(&pin)?;
+      session.logout()?;
+      session.login(UserType::User, Some(&pin))
+    });
+    fill.unwrap();
     Self { label, session }
   }
 
@@ -122,20 +146,22 @@ impl Token {
       Attribute::Label(label.into()),
     ];
     let object = [&named[..], &attributes].concat();
-    self.session.create_object(&object).unwrap();
+    self.session.call(|session| session.create_object(&object)).unwrap();
   }
 
   /// End the login that filled the token: the sign-in counts only its own.
   fn filled(self) -> Self {
-    self.session.logout().unwrap();
+    self.session.call(Session::logout).unwrap();
     self
   }
 
   /// A signature without the signer, under the login it made.
   fn sign(&self, mechanism: &Mechanism) -> cryptoki::error::Result<Vec<u8>> {
     let keys = [Attribute::Class(ObjectClass::PRIVATE_KEY)];
-    let key = self.session.find_objects(&keys).unwrap()[0];
-    self.session.sign(mechanism, key, b"x")
+    self.session.call(|session| {
+      let key = session.find_objects(&keys)?[0];
+      session.sign(mechanism, key, b"x")
+    })
   }
 
   fn add_certificate(&self, id: u8, label: &str, issued: &Issued) {
@@ -234,7 +260,12 @@ fn sign_in(label: &str, pin: &str) -> Result<ClientConfig> {
     Some(pin),
     1000,
     true,
+    &GivenUp::default(),
   )
+}
+
+fn token_present(uri: &str) -> bool {
+  super::token_present(uri, &GivenUp::default())
 }
 
 fn token_error(error: &anyhow::Error) -> Option<TokenErrorKind> {
@@ -399,7 +430,7 @@ fn the_id_of_the_certificate_leads_to_the_key_and_the_token_to_the_issuer() {
   token.add_certificate(3, "between", &between);
   let token = token.filled();
 
-  let resolver = client_cert_resolver(&token.uri(), None, Some("1234"), 1000).unwrap();
+  let resolver = client_cert_resolver(&token.uri(), None, Some("1234"), 1000, &GivenUp::default()).unwrap();
   let certified = resolver.resolve(&[], &[]).unwrap();
   assert_eq!(certified.cert.len(), 2);
   let seen = sign_in_with(sign_in(&token.label, "1234").unwrap(), &root, |_| ()).unwrap();
@@ -417,15 +448,156 @@ fn a_session_that_ended_is_opened_again() {
   // Another user of the module ends every session in the process.
   other_context().finalize().unwrap();
   assert!(signs(&config, &key, b"handshake"));
-  assert!(loaded());
 }
 
 fn is<T>(result: &cryptoki::error::Result<T>, expected: RvError) -> bool {
   matches!(result, Err(Pkcs11Error::Pkcs11(rv, _)) if *rv == expected)
 }
 
-fn loaded() -> bool {
-  MODULE.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+/// The module as it is now: gone once it is initialized again.
+fn view() -> Weak<View> {
+  Arc::downgrade(&module().unwrap())
+}
+
+fn is_kept(view: &Weak<View>) -> bool {
+  view.upgrade().is_some()
+}
+
+/// The module shows no token any more, as opensc does when pcscd went away.
+fn blind() -> Weak<View> {
+  let view = module().unwrap();
+  view.blind.store(true, Ordering::Relaxed);
+  Arc::downgrade(&view)
+}
+
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn a_module_that_shows_no_token_is_initialized_again() {
+  let _softhsm = softhsm();
+  let (label, key) = softhsm_token("1234");
+  let (other_label, other_key) = softhsm_token("5678");
+  let open = [
+    sign_in(&label, "1234").unwrap(),
+    sign_in(&label, "1234").unwrap(),
+    sign_in(&other_label, "5678").unwrap(),
+  ];
+  let open = [(&open[0], &key), (&open[1], &key), (&open[2], &other_key)];
+
+  let before = pins_given();
+  let old = blind();
+  // A look, a sign-in and the open keys of two users: all find it by the same way.
+  assert!(token_present(&format!("pkcs11:token={label}")));
+  assert!(!is_kept(&old));
+  let new = view();
+  drop(sign_in(&label, "1234").unwrap());
+  assert_eq!(pins_given() - before, 1);
+  for (config, key) in open {
+    assert!(signs(config, key, b"handshake"));
+    assert!(signs(config, key, b"handshake"));
+  }
+  assert_eq!(pins_given() - before, 4, "one more for each open key");
+  assert!(is_kept(&new));
+
+  // A key finds it as well.
+  let old = blind();
+  assert!(
+    signs(open[0].0, &key, b"handshake"),
+    "the module still knows the session"
+  );
+  assert!(is_kept(&old));
+  other_context().finalize().unwrap();
+  assert!(signs(open[0].0, &key, b"handshake"));
+  assert!(!is_kept(&old));
+}
+
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn a_refused_pin_is_not_given_again_to_a_module_that_was_initialized_again() {
+  let _softhsm = softhsm();
+  let (label, key) = softhsm_token("1234");
+  let config = sign_in(&label, "1234").unwrap();
+
+  let before = pins_given();
+  let old = blind();
+  let refused = sign_in(&label, "0000").unwrap_err();
+  assert!(!is_kept(&old));
+  assert_eq!(token_error(&refused), Some(TokenErrorKind::PinIncorrect), "{refused:?}");
+  assert_eq!(pins_given() - before, 1);
+  // The right one goes to it once more for the key that was open.
+  assert!(signs(&config, &key, b"handshake"));
+  assert_eq!(pins_given() - before, 2);
+}
+
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn a_module_in_use_is_not_finalized() {
+  let _softhsm = softhsm();
+  let (label, key) = softhsm_token("1234");
+  let config = sign_in(&label, "1234").unwrap();
+  let old = blind();
+  // As a signature that takes its time.
+  let call = module().unwrap();
+  assert!(!module::renew().unwrap());
+  thread::scope(|scope| {
+    let look = scope.spawn(|| token_present(&format!("pkcs11:token={label}")));
+    assert!(signs(&config, &key, b"handshake"), "nobody waits for the look");
+    assert!(is_kept(&old));
+    drop(call);
+    assert!(look.join().unwrap(), "it goes on when the call is over");
+  });
+  assert!(!is_kept(&old));
+  assert!(!module::renew().unwrap(), "there are tokens in sight");
+  assert!(signs(&config, &key, b"handshake"));
+}
+
+/// Its sessions have the handles that those of before had.
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn what_is_left_of_a_session_does_not_touch_one_of_the_module_after_it() {
+  let _softhsm = softhsm();
+  let (label, key) = softhsm_token("1234");
+  let left = sign_in(&label, "1234").unwrap();
+  blind();
+  let config = sign_in(&label, "1234").unwrap();
+  let before = pins_given();
+  drop(left);
+  assert!(signs(&config, &key, b"handshake"));
+  assert_eq!(pins_given(), before, "its session is still open");
+}
+
+/// Two users, whose tunnels, sign-ins and looks all meet a module that shows nothing, again and again.
+#[test]
+#[ignore = "needs SoftHSM: GP_PKCS11_MODULE set to libsofthsm2.so and SOFTHSM2_CONF to a config with a token directory"]
+fn a_module_that_is_initialized_again_and_again_serves_everybody() {
+  let _softhsm = softhsm();
+  let tokens = [softhsm_token("1234"), softhsm_token("1234")];
+  thread::scope(|scope| {
+    for (label, key) in &tokens {
+      let uri = format!("pkcs11:token={label}");
+      let config = sign_in(label, "1234").unwrap();
+      scope.spawn(move || {
+        for round in 0..100_u8 {
+          assert!(signs(&config, key, &[round]));
+        }
+      });
+      scope.spawn(move || {
+        for round in 0..40_u8 {
+          assert!(signs(&sign_in(label, "1234").unwrap(), key, &[round]));
+        }
+      });
+      scope.spawn(move || {
+        for _ in 0..40 {
+          assert!(token_present(&uri));
+        }
+      });
+    }
+    scope.spawn(|| {
+      for _ in 0..40 {
+        blind();
+        thread::sleep(Duration::from_millis(5));
+      }
+    });
+  });
 }
 
 #[test]
@@ -433,10 +605,11 @@ fn loaded() -> bool {
 fn a_token_key_signs_and_a_refused_pin_or_a_lost_token_keeps_the_module() {
   let _softhsm = softhsm();
   let (label, key) = softhsm_token("1234");
+  let kept = view();
 
   let refused = sign_in(&label, "0000").unwrap_err();
   assert_eq!(token_error(&refused), Some(TokenErrorKind::PinIncorrect), "{refused:?}");
-  assert!(loaded(), "a reset keeps the module");
+  assert!(is_kept(&kept), "a reset keeps the module");
 
   let config = sign_in(&label, "1234").unwrap();
   assert!(signs(&config, &key, b"handshake"));
@@ -453,10 +626,18 @@ fn a_token_key_signs_and_a_refused_pin_or_a_lost_token_keeps_the_module() {
   assert!(token_present(&named));
   assert!(!token_present(&format!("{named};model=other")));
   assert!(!token_present(&format!("pkcs11:token={label};serial=other")));
-  assert!(loaded());
+  assert!(is_kept(&kept));
   assert!(signs(&config, &key, b"handshake"));
   drop(config);
-  let config = create_pkcs11_client_config(&format!("{named};object=client"), None, Some("1234"), 1000, true).unwrap();
+  let config = create_pkcs11_client_config(
+    &format!("{named};object=client"),
+    None,
+    Some("1234"),
+    1000,
+    true,
+    &GivenUp::default(),
+  )
+  .unwrap();
   assert!(signs(&config, &key, b"handshake"), "without a label");
   drop(config);
   let config = sign_in(&label, "1234").unwrap();
@@ -516,7 +697,11 @@ fn a_reset_leaves_another_user_of_the_module_working() {
   assert_eq!(token_error(&refused), Some(TokenErrorKind::PinIncorrect), "{refused:?}");
   assert!(!token_present("pkcs11:token=absent"));
   let missing = sign_in("absent", "1234").unwrap_err();
-  assert_eq!(token_error(&missing), Some(TokenErrorKind::TokenRemoved), "{missing:?}");
+  assert_eq!(
+    token_error(&missing),
+    Some(TokenErrorKind::TokenNotFound),
+    "{missing:?}"
+  );
 
   assert!(other_signs(), "the resets ended the other user's session or login");
   let config = sign_in(&label, "1234").unwrap();
@@ -537,14 +722,11 @@ fn a_module_another_user_finalized_is_initialized_again() {
   let _softhsm = softhsm();
   let (label, key) = softhsm_token("1234");
 
+  let old = view();
   other_context().finalize().unwrap();
-  let failed = sign_in(&label, "1234").unwrap_err();
-  assert_eq!(token_error(&failed), Some(TokenErrorKind::TokenError), "{failed:?}");
-  assert!(!loaded(), "the finalized context is let go");
-
   let config = sign_in(&label, "1234").unwrap();
   assert!(signs(&config, &key, b"handshake"));
-  assert!(loaded());
+  assert!(!is_kept(&old), "the finalized context is let go");
 }
 
 #[test]
@@ -558,6 +740,6 @@ fn a_sign_in_logs_no_error() {
   assert!(lines.iter().any(|line| line.starts_with("DEBUG")), "{lines:?}");
   assert_eq!(errors(lines), 0);
   // SoftHSM has mechanisms that cryptoki does not know, and says so at error.
-  let (_, lines) = logged(|| module().unwrap().get_mechanism_list(slot(&token.label)));
+  let (_, lines) = logged(|| module().unwrap().pkcs11.get_mechanism_list(slot(&token.label)));
   assert_ne!(errors(lines), 0);
 }

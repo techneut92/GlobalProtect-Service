@@ -22,7 +22,7 @@ use gp_protocol::{
 use gpapi::gp_params::ClientOs;
 #[cfg(windows)]
 use gpapi::utils::cng::CardIdentity;
-use gpapi::utils::pkcs11::{TokenError, TokenErrorKind};
+use gpapi::utils::pkcs11::{GivenUp, TokenError, TokenErrorKind};
 use log::{info, warn};
 use tokio::sync::{mpsc, watch};
 use tunnel_types::settings_file::{self, Anchor, ChosenProxy, EngineSettings};
@@ -306,7 +306,8 @@ pub(crate) trait Host: Send + Sync {
   /// gone. Windows does that itself.
   #[cfg(unix)]
   fn close_connections(&self, addresses: &[IpAddr]);
-  fn token_present(&self, uri: &str) -> bool;
+  /// Gives the token a moment to show itself, unless `given_up` ends that.
+  fn token_present(&self, uri: &str, given_up: &GivenUp) -> bool;
   #[cfg(windows)]
   fn card_present(&self, card: &CardIdentity) -> bool {
     card.present()
@@ -388,8 +389,8 @@ impl Host for System {
     gpst::close_connections(addresses);
   }
 
-  fn token_present(&self, uri: &str) -> bool {
-    gpapi::utils::pkcs11::token_present(uri)
+  fn token_present(&self, uri: &str, given_up: &GivenUp) -> bool {
+    gpapi::utils::pkcs11::token_present(uri, given_up)
   }
 
   fn engine_settings(&self) -> EngineSettings {
@@ -1102,7 +1103,7 @@ impl Worker {
         run.attempt,
         failure::detail(&link.last_error_line().unwrap_or_default())
       );
-      if self.smart_card_removed() {
+      if self.smart_card_removed(end.token_gone()) {
         return;
       }
       if !run.up_once.load(Ordering::SeqCst) {
@@ -1199,16 +1200,24 @@ impl Worker {
   }
 
   /// Ends the tunnel when its smart card is gone: no reconnect can sign the
-  /// handshake without it.
-  fn smart_card_removed(&self) -> bool {
+  /// handshake without it. An engine that `missed` the card has waited for it, so
+  /// that is not done again. True also when a stop ended the look.
+  fn smart_card_removed(&self, missed: bool) -> bool {
+    let given_up = {
+      let run = Arc::clone(&self.run);
+      GivenUp::when(move || missed || run.stopping())
+    };
     let present = match &self.spec.vetted.certificate {
-      Some(Credential::Pkcs11(uri)) => self.run.host.token_present(uri),
+      Some(Credential::Pkcs11(uri)) => self.run.host.token_present(uri, &given_up),
       #[cfg(windows)]
       Some(Credential::Card(card)) => self.run.host.card_present(card),
       _ => true,
     };
     if present {
       return false;
+    }
+    if self.run.stopping() {
+      return true;
     }
     warn!(
       "Attempt {}: the smart card was removed; not reconnecting",
@@ -1292,7 +1301,7 @@ impl Worker {
       if host.wait(&run.stop, wait) || run.stopping() {
         return None;
       }
-      if self.smart_card_removed() {
+      if self.smart_card_removed(false) {
         return None;
       }
       // An extension that was under way can have met it since.
@@ -1716,6 +1725,8 @@ pub(crate) mod fake_engine {
     pub(crate) now: AtomicU64,
     pub(crate) reachable: AtomicBool,
     pub(crate) token: AtomicBool,
+    /// A look that misses the token takes until it is given up.
+    pub(crate) token_waits: AtomicBool,
     pub(crate) pinned: AtomicBool,
     /// Waits block until this is cleared or the tunnel stops.
     pub(crate) hold: AtomicBool,
@@ -1732,6 +1743,7 @@ pub(crate) mod fake_engine {
         now: AtomicU64::new(START),
         reachable: AtomicBool::new(true),
         token: AtomicBool::new(true),
+        token_waits: AtomicBool::new(false),
         pinned: AtomicBool::new(true),
         hold: AtomicBool::new(false),
         #[cfg(unix)]
@@ -1815,9 +1827,13 @@ pub(crate) mod fake_engine {
       }
     }
 
-    fn token_present(&self, uri: &str) -> bool {
+    fn token_present(&self, uri: &str, given_up: &GivenUp) -> bool {
       self.note(format!("token {uri}"));
-      self.token.load(Ordering::SeqCst)
+      let present = self.token.load(Ordering::SeqCst);
+      while !present && self.token_waits.load(Ordering::SeqCst) && !given_up.now() {
+        thread::sleep(Duration::from_millis(5));
+      }
+      present
     }
 
     fn engine_settings(&self) -> EngineSettings {
@@ -2380,6 +2396,36 @@ mod tests {
       assert_eq!(rig.disconnected().await, DisconnectReason::SmartCardRemoved);
       assert_eq!(rig.engine.built(), 1);
       assert!(rig.host.log().contains(&"token pkcs11:id=%01".to_string()));
+    });
+  }
+
+  #[test]
+  fn a_smart_card_that_the_engine_missed_is_not_waited_for_again() {
+    runtime().block_on(async {
+      let rig = rig();
+      let link = rig.up().await;
+      rig.host.token.store(false, Ordering::SeqCst);
+      rig.host.token_waits.store(true, Ordering::SeqCst);
+      link.act(Act::End(ConnectEnd::Exited(-libc::ENODEV)));
+      assert_eq!(rig.disconnected().await, DisconnectReason::SmartCardRemoved);
+    });
+  }
+
+  #[test]
+  fn a_disconnect_does_not_wait_for_a_smart_card() {
+    runtime().block_on(async {
+      let rig = rig();
+      let link = rig.up().await;
+      rig.host.token.store(false, Ordering::SeqCst);
+      rig.host.token_waits.store(true, Ordering::SeqCst);
+      link.act(Act::End(ConnectEnd::Exited(-libc::EIO)));
+      rig.reaches("reconnecting").await;
+      until("nobody looks for the card", || {
+        rig.host.noted("token pkcs11:id=%01") == 1
+      })
+      .await;
+      rig.end().await;
+      assert_eq!(rig.disconnected().await, DisconnectReason::User);
     });
   }
 

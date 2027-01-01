@@ -9,7 +9,7 @@ use std::{os::fd::OwnedFd as TunEnd, path::PathBuf};
 #[cfg(windows)]
 use gpapi::utils::cng::CardIdentity;
 use gpapi::utils::{
-  pkcs11::{client_cert_resolver, token_present},
+  pkcs11::{GivenUp, client_cert_resolver, token_present},
   redact::redact_pkcs11_pin,
 };
 use gpst_core::{ClientOs, Cookie, CoreConfig, HipConfig, IpFamily, Limits, VerifyPolicy};
@@ -212,7 +212,8 @@ pub struct Checked {
 }
 
 impl Checked {
-  pub fn new(spec: Spec) -> Result<Checked, SpecError> {
+  /// `given_up` is when nobody waits for the PKCS#11 token of the tunnel any more.
+  pub fn new(spec: Spec, given_up: GivenUp) -> Result<Checked, SpecError> {
     let settings = Settings::of(&spec);
     let Spec {
       server,
@@ -297,14 +298,14 @@ impl Checked {
         },
         ..CoreConfig::new(host, cookie)
       },
-      identity: client_cert.map(source).transpose()?,
+      identity: client_cert.map(|cert| source(cert, given_up)).transpose()?,
       hip,
       target,
     })
   }
 }
 
-fn source(cert: ClientCert) -> Result<Source, SpecError> {
+fn source(cert: ClientCert, given_up: GivenUp) -> Result<Source, SpecError> {
   Ok(match cert {
     ClientCert::Pkcs11 { uri, key_uri, pin, uid } => {
       let uri = Zeroizing::new(uri);
@@ -313,13 +314,13 @@ fn source(cert: ClientCert) -> Result<Source, SpecError> {
       without_nul("client certificate", Some(&uri))?;
       without_nul("client key", key_uri.as_ref().map(|uri| uri.as_str()))?;
       let present = {
-        let uri = uri.clone();
-        Arc::new(move || token_present(&uri))
+        let (uri, given_up) = (uri.clone(), given_up.clone());
+        Arc::new(move || token_present(&uri, &given_up))
       };
       let open = Arc::new(move || {
         let key_uri = key_uri.as_ref().map(|uri| uri.as_str());
         let pin = pin.as_ref().map(|pin| pin.as_str());
-        client_cert_resolver(&uri, key_uri, pin, uid)
+        client_cert_resolver(&uri, key_uri, pin, uid, &given_up)
       });
       Source::Token { open, present }
     }
@@ -516,6 +517,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+  use gpapi::testing::TestCard;
   use tunnel_types::ProxyLogin;
 
   use super::*;
@@ -551,11 +553,37 @@ mod tests {
   fn check(change: impl FnOnce(&mut Spec)) -> Result<Checked, String> {
     let mut spec = spec();
     change(&mut spec);
-    Checked::new(spec).map_err(|error| error.to_string())
+    Checked::new(spec, GivenUp::default()).map_err(|error| error.to_string())
   }
 
   fn refused(change: impl FnOnce(&mut Spec)) -> String {
     check(change).err().expect("the setting was taken")
+  }
+
+  #[test]
+  fn a_tunnel_that_was_stopped_waits_for_no_smart_card() {
+    let card = TestCard::insert();
+    let spec = Spec {
+      client_cert: Some(ClientCert::Pkcs11 {
+        uri: card.uri(),
+        key_uri: None,
+        pin: Some(TestCard::PIN.to_owned()),
+        uid: 1000,
+      }),
+      ..spec()
+    };
+    let tunnel = crate::Tunnel::new(spec).unwrap();
+    let Some(Source::Token { open, present }) = tunnel.identity.as_deref() else {
+      panic!("no token");
+    };
+    open().unwrap();
+    assert!(present() && card.waited().is_zero());
+    card.pull();
+    assert!(!present() && open().is_err());
+    assert_eq!(card.waited(), Duration::from_secs(6));
+    tunnel.disconnect();
+    assert!(!present() && open().is_err());
+    assert_eq!(card.waited(), Duration::from_secs(6));
   }
 
   #[test]

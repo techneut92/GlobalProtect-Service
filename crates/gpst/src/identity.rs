@@ -200,7 +200,7 @@ fn no_token(error: &anyhow::Error, present: &Present) -> NoIdentity {
   match token.unsupported_algorithm() {
     Some(algorithm) => cannot_sign(algorithm),
     None if token.kind.is_pin() => NoIdentity::PinRefused(RefusedPin { kind: token.kind, text }),
-    None if !present() => NoIdentity::Gone(text),
+    None if token.kind == TokenErrorKind::TokenNotFound || !present() => NoIdentity::Gone(text),
     None => NoIdentity::Failed(text),
   }
 }
@@ -318,6 +318,8 @@ pub enum Outcome {
   Nothing,
   /// The key signs with none of the schemes the gateway accepts.
   NoScheme,
+  /// A look for the token waited for it in vain.
+  Gone,
   Failed(String),
   PinRefused(RefusedPin),
 }
@@ -358,6 +360,7 @@ impl Watch {
           self.refused.refuse(&pin);
           Outcome::PinRefused(pin)
         }
+        Some(token) if token.kind == TokenErrorKind::TokenNotFound => Outcome::Gone,
         _ => Outcome::Failed(text),
       });
     })
@@ -560,6 +563,10 @@ mod tests {
       })
       .unwrap_err();
     assert!(matches!(watch.outcome(), Outcome::Failed(_)));
+    watch
+      .sign(|| Err(token_error(TokenErrorKind::TokenNotFound)))
+      .unwrap_err();
+    assert_eq!(watch.outcome(), Outcome::Gone);
     watch.sign(|| Ok(vec![1])).unwrap();
     watch
       .sign(|| Err(token_error(TokenErrorKind::PinIncorrect)))
@@ -668,6 +675,7 @@ mod tests {
     // Any other failure can be over by the next attempt.
     type Failing = fn() -> anyhow::Error;
     let removed: Failing = || TokenError::new(TokenErrorKind::TokenRemoved, "C_Login failed").into();
+    let absent: Failing = || TokenError::new(TokenErrorKind::TokenNotFound, "there is none").into();
     let broken: Failing = || TokenError::new(TokenErrorKind::TokenError, "C_Login failed").into();
     let other: Failing = || anyhow::anyhow!("no certificate at pkcs11:token=t?pin-value=1234");
     let gone = |text: &str| NoIdentity::Gone(text.to_owned());
@@ -675,6 +683,8 @@ mod tests {
     for (error, there, told) in [
       (removed, false, gone("The smart card was removed: C_Login failed")),
       (removed, true, failed("The smart card was removed: C_Login failed")),
+      // The look that missed it waited for it, so nobody looks once more.
+      (absent, true, gone("The smart card was removed: there is none")),
       (broken, true, failed("The smart card could not be read: C_Login failed")),
       (
         other,
