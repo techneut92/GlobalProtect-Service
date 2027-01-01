@@ -1747,6 +1747,9 @@ asks for openconnect gets it too, with a warning:
   of elements, a bounded size of namespaces and attributes, and no entities of its
   own. `xmltree` goes one call deeper for each level, so 100,000 of them ended the
   program. The crate `xml`, which it is built on, is a dependency of `gpapi` for this.
+- **`crates/auth`:** the address of the sign-in page is checked before the browser
+  opens (`browser/auth_server.rs`). With tiny_http 0.12.2 one with a line break ended
+  the program, and is an error for who waits now.
 
 ### Third-party components
 

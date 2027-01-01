@@ -17,6 +17,7 @@
 ### Changed
 
 - All other Rust packages are at their newest version.
+- Minor changes in the code, without a difference for users. (#135)
 
 ### Fixed
 
