@@ -22,8 +22,9 @@
 ### Fixed
 
 - **An answer of a portal or gateway with very many nested elements no longer ends
-  gpservice,** and every connection with it. The sign-in now fails with an error, as
-  with any other answer that cannot be read. (#135)
+  gpservice,** and every connection with it. Nor does a short one that grows to take
+  all memory as it is read. The sign-in now fails with an error, as with any other
+  answer that cannot be read. (#135)
 - **On Linux gpservice no longer says that your smart card was removed while it is
   in the computer.** That happened when the smart card service of the system (pcscd)
   had just stopped by itself, as it does after a minute without use. gpservice now

@@ -18,7 +18,7 @@ const MAX_NAMESPACE_BYTES: usize = 8 * MAX_BYTES;
 
 /// Reads an answer of a portal or gateway, or any other XML from outside. What is
 /// larger or deeper than any such answer is an error.
-pub(crate) fn parse(body: &[u8]) -> anyhow::Result<Element> {
+pub(crate) fn parse(body: &str) -> anyhow::Result<Element> {
   parse_all(body)?
     .into_iter()
     .find_map(|node| match node {
@@ -29,14 +29,18 @@ pub(crate) fn parse(body: &[u8]) -> anyhow::Result<Element> {
 }
 
 /// [`parse`] for every node at the top, comments too.
-pub(crate) fn parse_all(body: &[u8]) -> anyhow::Result<Vec<XMLNode>> {
+pub(crate) fn parse_all(body: &str) -> anyhow::Result<Vec<XMLNode>> {
   ensure!(
     body.len() <= MAX_BYTES,
     "The XML is longer than {} MiB",
     MAX_BYTES / (1024 * 1024)
   );
+  // Before anything reads the DTD: that puts the text of an entity in each one that names it,
+  // without a limit, so a few bytes can take any amount of memory. UTF-16, which would hide the
+  // keyword, is no `str`.
+  ensure!(!body.contains("<!ENTITY"), "The XML declares entities");
   check_elements(body)?;
-  Ok(Element::parse_all_with_config(body, config())?)
+  Ok(Element::parse_all_with_config(body.as_bytes(), config())?)
 }
 
 fn config() -> ParserConfig {
@@ -48,9 +52,9 @@ fn config() -> ParserConfig {
 
 /// Goes through `body` without a call for each level. Where it stops being XML the
 /// one who builds the elements says so.
-fn check_elements(body: &[u8]) -> anyhow::Result<()> {
+fn check_elements(body: &str) -> anyhow::Result<()> {
   let (mut depth, mut namespace_bytes) = (0_usize, 0_usize);
-  for event in EventReader::new_with_config(body, config()) {
+  for event in EventReader::new_with_config(body.as_bytes(), config()) {
     match event {
       Ok(XmlEvent::StartElement { namespace, .. }) => {
         depth += 1;
@@ -69,8 +73,6 @@ fn check_elements(body: &[u8]) -> anyhow::Result<()> {
           );
         }
       }
-      // A few bytes can name a text of any length.
-      Ok(XmlEvent::Doctype { syntax }) => ensure!(!syntax.contains("<!ENTITY"), "The XML declares entities"),
       Ok(XmlEvent::EndElement { .. }) => depth = depth.saturating_sub(1),
       Ok(_) => {}
       Err(_) => break,
@@ -188,7 +190,7 @@ mod tests {
   }
 
   fn refused(body: &str) -> String {
-    parse(body.as_bytes()).unwrap_err().to_string()
+    parse(body).unwrap_err().to_string()
   }
 
   #[test]
@@ -199,8 +201,12 @@ mod tests {
       "prelogin_saml.xml",
       "prelogin_standard.xml",
     ] {
-      let body = std::fs::read(format!("tests/files/{file}")).unwrap();
-      assert_eq!(parse(&body).unwrap(), Element::parse(&body[..]).unwrap(), "{file}");
+      let body = std::fs::read_to_string(format!("tests/files/{file}")).unwrap();
+      assert_eq!(
+        parse(&body).unwrap(),
+        Element::parse(body.as_bytes()).unwrap(),
+        "{file}"
+      );
     }
     let config = std::fs::read("tests/files/portal_config.xml").unwrap();
     assert!(config.len() * 100 < MAX_BYTES);
@@ -213,7 +219,7 @@ mod tests {
   #[test]
   fn elements_can_be_so_deep_and_no_deeper() {
     let deepest = nested(MAX_DEPTH);
-    let root = parse(deepest.as_bytes()).unwrap();
+    let root = parse(&deepest).unwrap();
     assert_eq!(root.descendants("a").len(), MAX_DEPTH);
     assert!(root.descendant("b").is_none());
     assert!(redact_xml(deepest.as_bytes()).contains('x'));
@@ -225,7 +231,7 @@ mod tests {
       assert!(redact_xml(nested(levels).as_bytes()).starts_with("[XML omitted: "));
     }
     let beside = format!("<a>{}</a>", "<b><c/></b>".repeat(10_000));
-    assert_eq!(parse(beside.as_bytes()).unwrap().children.len(), 10_000);
+    assert_eq!(parse(&beside).unwrap().children.len(), 10_000);
   }
 
   #[test]
@@ -238,15 +244,21 @@ mod tests {
     assert_eq!(refused(&copied), "The XML declares too many namespaces");
     let copied = format!("<a xmlns='{}'>{}</a>", "u".repeat(60_000), "<b/>".repeat(100_000));
     assert_eq!(refused(&copied), "The XML declares too many namespaces");
-    parse(br#"<a xmlns="urn:example" xmlns:b="urn:b"><b:c/></a>"#).unwrap();
+    parse(r#"<a xmlns="urn:example" xmlns:b="urn:b"><b:c/></a>"#).unwrap();
 
     let attributes: String = (0..=MAX_ATTRIBUTES).map(|n| format!(" a{n}=''")).collect();
-    parse(format!("<a{attributes}/>").as_bytes()).unwrap_err();
-    parse(format!("<a b='{}'/>", "x".repeat(MAX_ATTRIBUTE_BYTES + 2)).as_bytes()).unwrap_err();
+    parse(&format!("<a{attributes}/>")).unwrap_err();
+    parse(&format!("<a b='{}'/>", "x".repeat(MAX_ATTRIBUTE_BYTES + 2))).unwrap_err();
 
     let entities = format!("<!DOCTYPE a [<!ENTITY e 'text'>]><a>{}</a>", "&e;".repeat(10));
     assert_eq!(refused(&entities), "The XML declares entities");
-    parse(b"<!DOCTYPE a><a/>").unwrap();
+    parse("<!DOCTYPE a><a/>").unwrap();
+
+    // This DTD has no end, which would be the error if anything read it.
+    let each = |n: usize| format!("<!ENTITY % e{n} '{}'>", format!("%e{};", n - 1).repeat(10));
+    let nested: String = (1..4).map(each).collect();
+    let nested = format!("<!DOCTYPE a [<!ENTITY % e0 '0123456789'>{nested}");
+    assert_eq!(refused(&nested), "The XML declares entities");
   }
 
   /// The program would end here, and not only the test.

@@ -73,7 +73,7 @@ impl HipReporter<'_> {
 
     let res = self.send(self.client.post(&config_url).form(&params)).await?;
     let res_xml = res.error_for_status()?.text().await?;
-    let root = xml::parse(res_xml.as_bytes())?;
+    let root = xml::parse(&res_xml)?;
 
     // Get <ip-address>
     let ip = root
@@ -133,7 +133,7 @@ impl HipReporter<'_> {
 }
 
 fn is_hip_needed(res_xml: &str) -> anyhow::Result<bool> {
-  let root = xml::parse(res_xml.as_bytes())?;
+  let root = xml::parse(res_xml)?;
   let hip_needed = root
     .descendant_text("hip-report-needed")
     .ok_or_else(|| anyhow::anyhow!("hip-report-needed not found"))?;

@@ -168,7 +168,7 @@ pub fn redact_xml(body: &[u8]) -> String {
   if text.to_ascii_lowercase().contains("<!doctype") {
     return "[XML omitted: DTD]".into();
   }
-  let Ok(nodes) = xml::parse_all(body) else {
+  let Ok(nodes) = xml::parse_all(text) else {
     return "[XML omitted: malformed or non-XML response]".into();
   };
   let mut roots = nodes.into_iter().filter_map(|node| match node {

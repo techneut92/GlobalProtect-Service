@@ -227,7 +227,7 @@ fn prelogin_params(gp_params: &GpParams) -> Vec<(&'static str, String)> {
 }
 
 fn parse_res_xml(res_xml: &str, is_gateway: bool) -> anyhow::Result<Prelogin> {
-  let root = xml::parse(res_xml.as_bytes())?;
+  let root = xml::parse(res_xml)?;
 
   let status = root
     .descendant_text("status")

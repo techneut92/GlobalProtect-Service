@@ -209,7 +209,7 @@ pub async fn retrieve_config(
   }
 
   debug!("Portal config response: {}", redact_xml(res_xml.as_bytes()));
-  let root = xml::parse(res_xml.as_bytes()).map_err(|e| PortalError::ConfigError(e.to_string()))?;
+  let root = xml::parse(&res_xml).map_err(|e| PortalError::ConfigError(e.to_string()))?;
 
   let mut ihd_enabled = false;
   let mut prefer_internal = false;

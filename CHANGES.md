@@ -1746,7 +1746,9 @@ asks for openconnect gets it too, with a warning:
   is read by one function (`utils/xml.rs`), which takes at most 4 MiB and 128 levels
   of elements, a bounded size of namespaces and attributes, and no entities of its
   own. `xmltree` goes one call deeper for each level, so 100,000 of them ended the
-  program. The crate `xml`, which it is built on, is a dependency of `gpapi` for this.
+  program. An answer that declares entities is refused before anything reads it, since
+  the crate `xml`, which `xmltree` is built on, puts them in each other without a limit
+  as it reads the DTD. That crate is a dependency of `gpapi` for this.
 - **`crates/gpapi`, smart cards:** `utils/pkcs11/module.rs` (new) has the PKCS#11
   module, which was in `utils/pkcs11.rs`. It is finalized and initialized again when it
   shows no token at all, since opensc never sees a pcscd that went away and came back.

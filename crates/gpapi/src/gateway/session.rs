@@ -103,7 +103,7 @@ pub async fn extend_session(ctx: &SessionContext) -> anyhow::Result<()> {
   let request = client.post(&url).form(&form);
   let response = send(request, &remove_url_scheme(&base_url), &gp_params).await?;
   let response = parse_gp_response(response).await?;
-  let root = xml::parse(response.as_bytes())?;
+  let root = xml::parse(&response)?;
   let status = parse_extend_session_status(&root, &response)?;
 
   info!("Extend-session gateway response status: {}", status);

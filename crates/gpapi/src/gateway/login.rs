@@ -350,7 +350,7 @@ fn login_arguments(res: &str) -> anyhow::Result<Vec<String>> {
     !lower.contains("<!doctype") && !lower.contains("<!entity"),
     "Gateway login response declares a DTD"
   );
-  let root = xml::parse(res.as_bytes())?;
+  let root = xml::parse(res)?;
   anyhow::ensure!(root.name == "jnlp", "Gateway login response is not JNLP");
   anyhow::ensure!(
     root.attr("status").is_none_or(|status| status == "success"),
