@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- All Rust packages are at their newest version, with netdev 1.0 and specta 2.0. What
+  gpservice does stays the same. (#138)
+
 ## [1.9.3] - 2027-01-01
 
 ### Security

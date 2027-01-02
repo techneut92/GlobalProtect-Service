@@ -1768,6 +1768,12 @@ asks for openconnect gets it too, with a warning:
   opens (`browser/auth_server.rs`). With tiny_http 0.12.2 one with a line break ended
   the program, and is an error for who waits now.
 
+## 2027-01-02: The newest packages (#138)
+
+Every crate is as new as its dependents allow. netdev goes from 0.48 to 1.0, where two
+functions that `crates/hip-report` uses have other names, and specta from a release
+candidate to 2.0.1.
+
 ### Third-party components
 
 This program is GPL-3.0-only. The Flatpak additionally bundles, built from

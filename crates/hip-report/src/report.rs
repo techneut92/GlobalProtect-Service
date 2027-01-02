@@ -243,7 +243,7 @@ impl<'a> HostInfoCollector<'a> {
 
   /// Collect network interface information with fallback
   fn collect_network_interface(&self) -> NetworkInterface {
-    match netdev::get_default_interface() {
+    match netdev::default_interface() {
       Ok(iface) => NetworkInterface::new(
         iface.name.clone(),
         iface.description.unwrap_or_else(|| iface.name.clone()),

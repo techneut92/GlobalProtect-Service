@@ -109,9 +109,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.105"
+version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "ascii"
@@ -185,7 +185,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "common",
@@ -259,9 +259,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -310,9 +310,9 @@ dependencies = [
 
 [[package]]
 name = "chunked_transfer"
-version = "1.6.0"
+version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca88cad621b9f8599c2654cdff6ac6b9bf737c51afbc9170b2c5be8665ba7658"
+checksum = "d610f154469c3cda045f655af8c39921860a2ec6bcc09d7c25ea14945ceeb241"
 
 [[package]]
 name = "cipher"
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "1.9.3"
+version = "1.9.4"
 
 [[package]]
 name = "compile-time"
@@ -784,9 +784,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "fnv"
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "gp-testgw"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "gpapi",
  "openssl",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "gpapi"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -1014,7 +1014,7 @@ dependencies = [
  "sha256",
  "specta",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tunnel-types",
  "url",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "gpauth"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "auth",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "gpclient"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "gpservice"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1098,7 +1098,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-util",
  "tunnel-types",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "gpst"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "gpst-core"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "gpst-windows"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "env_logger",
  "gpst-core",
@@ -1212,7 +1212,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hip-report"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "askama",
@@ -1628,7 +1628,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "windows-link 0.100.0",
 ]
 
@@ -1754,9 +1754,9 @@ dependencies = [
 
 [[package]]
 name = "mac-addr"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f"
+checksum = "1d776e6080adfb36effd5dac0444e7dc2c3eb04703f83403428bc8c9a61687ac"
 
 [[package]]
 name = "machine-uid"
@@ -1860,9 +1860,9 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "netdev"
-version = "0.48.2"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2db9a88b3500e22d4ba3a4912bf0e5044c5d9e073f0ccd3561cf1c7c175059f7"
+checksum = "36dcccf571212e18df535f51eeb77ccfa755fddbe089a70d4506c49c9c79dab5"
 dependencies = [
  "block2",
  "dispatch2",
@@ -2912,9 +2912,9 @@ dependencies = [
 
 [[package]]
 name = "specta"
-version = "2.0.0-rc.29"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a5773a351e1d62c132d5038dc941320d588febbb94c19047d606b2f8c228723"
+checksum = "2a0c491fa2f08242a47decce8391935a111fa657eff61a7145947ce522df2304"
 dependencies = [
  "rustc_version",
  "specta-macros",
@@ -2922,13 +2922,13 @@ dependencies = [
 
 [[package]]
 name = "specta-macros"
-version = "2.0.0-rc.29"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f48f3dd94cd7753bbab47bb34d7e3b66899c1c43ec120f4a6a5479ec60c65fff"
+checksum = "ce528ce187d4a2211ddc22574b018880af3cc5fe7539053f8024fbbd1ca74c46"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3057,11 +3057,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.30"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.30",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -3077,9 +3077,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.30"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3130,9 +3130,9 @@ dependencies = [
 
 [[package]]
 name = "tiny_http"
-version = "0.12.2"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22826deb6e42ee87fd85d2a0a786edcfe5038beadc483f9ad4b5c51dba37e215"
+checksum = "43984401e1b794837b9259a01c421ab24dfc3b82dddd90f12909c64773e2bdef"
 dependencies = [
  "ascii",
  "chunked_transfer",
@@ -3294,7 +3294,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tunnel-compare"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "gp-testgw",
  "gpst",
@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel-types"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "libc",
  "tempfile",
@@ -4000,7 +4000,7 @@ dependencies = [
  "futures",
  "log",
  "serde",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "windows",
  "windows-core",
 ]

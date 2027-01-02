@@ -90,7 +90,7 @@ pub(super) fn domain() -> Result<String, Failure> {
 }
 
 pub(super) fn adapters() -> Result<Vec<Interface>, Failure> {
-  let mut adapters = netdev::get_interfaces();
+  let mut adapters: Vec<_> = netdev::interfaces().collect();
   // It says nothing of an error.
   if adapters.is_empty() {
     return Err("there are none".into());
